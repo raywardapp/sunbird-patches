@@ -1,0 +1,389 @@
+From b999b9e897ac8ff1e5f57383af4feed06297a4e0 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 07:13:10 +0000
+Subject: [PATCH 34/34] runtime: an accessory under a message's content can
+ draw a view
+
+A message accessory could only draw text or a pill. A hint for the reader was then a line of text under the message. That line looked like a part of the message.
+
+An accessory under a message's content can now return a view tree with its answer. On mobile, the runtime draws the tree in place of the text. If the accessory has onPress, a tap anywhere on the tree runs it, the same as a tap on its pill. Other places ignore the view. The runtime logs an error for a tree with callbacks and draws no view for it. Only a plugin with the hooks permission can draw a view there.
+---
+ crates/runtime-mobile/src/js/mount.rs        | 25 ++++++---
+ crates/runtime-mobile/src/js/ui.rs           | 34 +++++++++++-
+ crates/runtime-mobile/src/patches/mod.rs     |  4 +-
+ crates/runtime-mobile/src/patches/mount.rs   | 29 +++++++----
+ crates/runtime-mobile/src/patches/sink.rs    | 54 ++++++++++++++++++++
+ crates/runtime-mobile/src/patches/tabs.rs    | 21 +++-----
+ crates/runtime-mobile/src/patches/targets.rs |  8 ++-
+ crates/runtime/phoenix.d.ts                  |  7 +++
+ 8 files changed, 146 insertions(+), 36 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
+index 88efa30..6c8d122 100644
+--- a/crates/runtime-mobile/src/js/mount.rs
++++ b/crates/runtime-mobile/src/js/mount.rs
+@@ -292,14 +292,7 @@ pub fn setting_view<'js>(ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result
+          _ => node.kids.iter().find_map(unknown_kind),
+       }
+    }
+-   let mut handlers = Vec::new();
+-   let node = parse_mount_node(ctx, view, &mut handlers)?;
+-   if !handlers.is_empty() {
+-      return Err(Exception::throw_type(
+-         ctx,
+-         "a view setting takes no onPress or onDismiss",
+-      ));
+-   }
++   let node = callback_free(view, "a view setting")?;
+    if let Some(kind) = unknown_kind(&node) {
+       return Err(Exception::throw_type(
+          ctx,
+@@ -309,6 +302,22 @@ pub fn setting_view<'js>(ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result
+    Ok(View(Arc::new(node)))
+ }
+ 
++/// Parses a tree that takes no callbacks. `what` names the tree in the error.
++pub(super) fn callback_free(
++   tree: &Object<'_>,
++   what: &str,
++) -> rquickjs::Result<patches::mount::MountNode> {
++   let mut handlers = Vec::new();
++   let node = parse_mount_node(tree.ctx(), tree, &mut handlers)?;
++   if !handlers.is_empty() {
++      return Err(Exception::throw_type(
++         tree.ctx(),
++         &format!("{what} takes no onPress or onDismiss"),
++      ));
++   }
++   Ok(node)
++}
++
+ pub(super) fn parse_mount_node<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index f8cc5d1..28369b5 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -11,6 +11,7 @@ use phoenix_runtime::{
+          in_background,
+       },
+       checked_icon,
++      granted,
+       image_allowed,
+    },
+    local,
+@@ -32,7 +33,10 @@ use serde_json::value::RawValue;
+ use crate::{
+    js::{
+       Mobile,
+-      mount::add_mount,
++      mount::{
++         add_mount,
++         callback_free,
++      },
+       page::{
+          add_page,
+          page_of,
+@@ -51,6 +55,7 @@ use crate::{
+       Rendered,
+       TintChange,
+       UiContext,
++      mount::MountNode,
+       targets::Target,
+    },
+ };
+@@ -288,6 +293,16 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+                .filter(|uri| image_allowed(ctx, plugin, uri)),
+             detail:     object.get::<_, Option<String>>("detail").ok().flatten(),
+             label:      object.get::<_, Option<String>>("label").ok().flatten(),
++            view:       if target == Target::Content {
++               view_of(ctx, plugin, object)
++                  .catch(object.ctx())
++                  .unwrap_or_else(|err| {
++                     log::error!("[{plugin}] view: {err}");
++                     None
++                  })
++            } else {
++               None
++            },
+          });
+       }
+       Some(Rendered {
+@@ -298,6 +313,23 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+    Outcome::Text(rendered)
+ }
+ 
++/// Returns the tree of an accessory's `view`, which takes no callbacks and
++/// needs `hooks`.
++fn view_of(
++   ctx: &Ctx<'_>,
++   plugin: &str,
++   object: &Object<'_>,
++) -> rquickjs::Result<Option<Box<MountNode>>> {
++   let Some(tree) = object.get::<_, Option<Object<'_>>>("view")? else {
++      return Ok(None);
++   };
++   if !granted(ctx, plugin).is_some_and(|permissions| permissions.allows(Permission::Hooks)) {
++      log::error!("[{plugin}] view: add hooks to the plugin's // @permissions line");
++      return Ok(None);
++   }
++   Ok(Some(Box::new(callback_free(&tree, "an accessory's view")?)))
++}
++
+ /// A function that undoes a registration, with `update` to redraw it. For a
+ /// message accessory or profile tab, `update(id)` redraws one message or
+ /// profile, and a profile tab's `open(id)` opens its page on that profile.
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 0c42a4c..9b490be 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -168,7 +168,7 @@ impl Place {
+    }
+ }
+ 
+-#[derive(Clone, Default, PartialEq, Eq)]
++#[derive(Clone, Default, PartialEq)]
+ pub struct Rendered {
+    pub text:       String,
+    pub color:      Option<i64>,
+@@ -185,6 +185,8 @@ pub struct Rendered {
+    pub detail:     Option<String>,
+    /// What a screen reader announces for a pill, for one drawn without text.
+    pub label:      Option<String>,
++   /// A view tree drawn in place of the text, under a message's content.
++   pub view:       Option<Box<mount::MountNode>>,
+ }
+ 
+ /// A plugin's answer for one place: the text it renders, or whether its row
+diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
+index 8d35381..50a3649 100644
+--- a/crates/runtime-mobile/src/patches/mount.rs
++++ b/crates/runtime-mobile/src/patches/mount.rs
+@@ -39,7 +39,7 @@ pub enum MountBefore {
+ }
+ 
+ /// A raw node specification for `phoenix.ui.mount`.
+-#[derive(Clone)]
++#[derive(Clone, PartialEq)]
+ pub struct MountNode {
+    pub kind:       ViewKind,
+    pub props:      Props,
+@@ -263,21 +263,28 @@ fn keys_of(node: &MountNode) -> Vec<(Option<String>, usize)> {
+ }
+ 
+ fn to_draft(mount: u32, node: MountNode) -> Draft {
+-   let press = (node.on_press.is_some() || node.on_dismiss.is_some()).then_some(Handler::Mounted {
+-      mount,
+-      press: node.on_press,
+-      dismiss: node.on_dismiss,
+-   });
++   into_draft(node, &|node| {
++      (node.on_press.is_some() || node.on_dismiss.is_some()).then_some(Handler::Mounted {
++         mount,
++         press: node.on_press,
++         dismiss: node.on_dismiss,
++      })
++   })
++}
++
++/// Converts `node` to a draft and gives each view the handler that `press`
++/// returns.
++pub(super) fn into_draft(node: MountNode, press: &impl Fn(&MountNode) -> Option<Handler>) -> Draft {
+    Draft {
+-      kind: node.kind,
++      press: press(&node),
++      kind:  node.kind,
+       props: node.props,
+-      kids: node
++      kids:  node
+          .kids
+          .into_iter()
+-         .map(|kid| to_draft(mount, kid))
++         .map(|kid| into_draft(kid, press))
+          .collect(),
+-      press,
+-      src: None,
++      src:   None,
+    }
+ }
+ 
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index 466077f..9b0d9e2 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -700,6 +700,7 @@ mod tests {
+       Slot,
+       SlotKind,
+       mentions::SPANS,
++      mount::MountNode,
+       slots::FIRST_LINE_INDENT,
+       targets::Target,
+    };
+@@ -753,6 +754,7 @@ mod tests {
+          icon:       icon.map(str::to_owned),
+          detail:     None,
+          label:      None,
++         view:       None,
+       }
+    }
+ 
+@@ -940,6 +942,58 @@ mod tests {
+       }));
+    }
+ 
++   #[test]
++   fn a_view_under_the_content_draws_as_one_pressable_tree() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      let id = ContributionId::next();
++      patches.contributions.push(Contribution {
++         id,
++         plugin: "p".to_owned(),
++         target: Target::Content,
++         label: String::new(),
++         icon: None,
++         tint: None,
++         danger: false,
++         priority: 0,
++         conditional: false,
++         pressable: true,
++      });
++      let leaf = |kind| {
++         MountNode {
++            kind,
++            props: Vec::new(),
++            kids: Vec::new(),
++            on_press: None,
++            on_dismiss: None,
++            key: None,
++         }
++      };
++      let card = MountNode {
++         kids: vec![leaf(ViewKind::Text), leaf(ViewKind::Image)],
++         ..leaf(ViewKind::View)
++      };
++      patches.results.insert(
++         (id, Place::Message("111".to_owned())),
++         Outcome::Text(Some(Rendered {
++            view: Some(Box::new(card)),
++            ..Rendered::default()
++         })),
++      );
++      row(&mut patches, "message.content:111", Vec::new());
++      let slot = &patches.slots[0];
++      assert_eq!(slot.roots.len(), 1);
++      assert_eq!(slot.all.len(), 3);
++      assert!(slot.all.iter().all(|node| {
++         matches!(
++            patches.handlers.get(node),
++            Some(Handler::Press { place: Place::Message(message), .. }) if message == "111"
++         )
++      }));
++   }
++
+    #[test]
+    fn a_recycled_row_s_text_drops_the_old_message_s_marks_and_keeps_answers() {
+       let mention = Value::Obj(vec![
+diff --git a/crates/runtime-mobile/src/patches/tabs.rs b/crates/runtime-mobile/src/patches/tabs.rs
+index 5a24ca7..e0603ae 100644
+--- a/crates/runtime-mobile/src/patches/tabs.rs
++++ b/crates/runtime-mobile/src/patches/tabs.rs
+@@ -30,7 +30,10 @@ use crate::patches::{
+    Draft,
+    Handler,
+    Outcome,
+-   mount::MountNode,
++   mount::{
++      MountNode,
++      into_draft,
++   },
+ };
+ 
+ const DANGER: i64 = 4_294_475_386;
+@@ -295,19 +298,11 @@ fn draw(block: Block, contribution: ContributionId, colors: Palette) -> Draft {
+ }
+ 
+ fn view_block(node: MountNode, contribution: ContributionId) -> Draft {
+-   Draft {
+-      kind:  node.kind,
+-      props: node.props,
+-      kids:  node
+-         .kids
+-         .into_iter()
+-         .map(|kid| view_block(kid, contribution))
+-         .collect(),
+-      press: node
++   into_draft(node, &|node| {
++      node
+          .on_press
+-         .map(|index| block_handler(contribution, index)),
+-      src:   None,
+-   }
++         .map(|index| block_handler(contribution, index))
++   })
+ }
+ 
+ fn entry_head(
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 904a036..281020a 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -29,6 +29,7 @@ use crate::patches::{
+       user_row,
+    },
+    menu::SheetBody,
++   mount,
+    tabs,
+ };
+ 
+@@ -676,6 +677,7 @@ impl Templates {
+                   let Some(Outcome::Text(Some(mut rendered))) = outcome(contribution) else {
+                      return None;
+                   };
++                  let view = rendered.view.take();
+                   if compact {
+                      rendered.icon.as_ref()?;
+                      let text = std::mem::take(&mut rendered.text);
+@@ -685,10 +687,12 @@ impl Templates {
+                      };
+                      rendered.label.get_or_insert(label);
+                   }
+-                  if rendered.text.is_empty() && rendered.icon.is_none() {
++                  if view.is_none() && rendered.text.is_empty() && rendered.icon.is_none() {
+                      return None;
+                   }
+-                  let mut node = if rendered.background.is_some() || rendered.icon.is_some() {
++                  let mut node = if let Some(view) = view {
++                     mount::into_draft(*view, &|_| None)
++                  } else if rendered.background.is_some() || rendered.icon.is_some() {
+                      let mut node = pill(&self.accessory_props(), &rendered);
+                      if matches!(target, Target::ProfileName | Target::UserName) {
+                         node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index b7e609c..e01f27f 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1442,6 +1442,12 @@ declare namespace Phoenix {
+   /// decorations), and `text` shows everywhere else. `background` or `icon` (an image URL tinted
+   /// with `color`) draw the text as a pill, with `detail` after it in a lighter weight. `label` is
+   /// what a screen reader announces for the pill, which a pill with an icon and no text needs.
++  /// On mobile, under a message's content, `view` draws a tree in place of the text, and a
++  /// pressable accessory's `onPress` takes a tap anywhere on it. Other places, and plugins without
++  /// `hooks`, ignore `view`. The runtime sets the root's `margin`, and its `role` and `on` when the
++  /// accessory is pressable.
++  /// If the tree has a callback, the runtime logs an error and ignores `view`. It draws the rest of
++  /// the answer as if `view` were absent.
+   type Rendered =
+     | string
+     | {
+@@ -1454,6 +1460,7 @@ declare namespace Phoenix {
+         icon?: string;
+         detail?: string;
+         label?: string;
++        view?: MountNode;
+       }
+     | null
+     | undefined

@@ -1,0 +1,587 @@
+From ec4122728832aca60a91e3a628f4e4be0bfbc8cb Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 14:47:07 +0000
+Subject: [PATCH 15/34] runtime: plugin answers are asked anew when Discord
+ signs in another account
+
+A gateway READY names the account for its session. Changing accounts clears the cached plugin answers and starts a new render generation, as a theme change does. The runtime discards answers from an earlier generation.
+
+Before the first READY, phoenix.discord.me() reads the cached account. After READY, it waits up to five seconds for the cache to name that account. If the cache still cannot be read after five seconds, the runtime logs the error and phoenix.discord.me() returns null.
+---
+ crates/runtime-mobile/src/js/ui.rs          | 11 ++-
+ crates/runtime-mobile/src/patches/mod.rs    | 44 +++++++++--
+ crates/runtime-mobile/src/patches/slots.rs  | 10 ++-
+ crates/runtime-mobile/src/patches/worker.rs | 81 ++++++++++++--------
+ crates/runtime-mobile/src/socket.rs         | 26 +++++--
+ crates/runtime/src/discord.rs               | 83 +++++++++++++++++++++
+ crates/runtime/src/js/http.rs               |  3 +-
+ crates/runtime/src/store.rs                 | 16 +++-
+ 8 files changed, 221 insertions(+), 53 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index fcfcac0..7046e38 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -70,6 +70,7 @@ pub fn ui_evaluate(
+    id: ContributionId,
+    place: &Place,
+    context: &UiContext,
++   generation: u64,
+ ) -> Option<Outcome> {
+    engine.with(|ctx| {
+       let (plugin, target, evaluate) = {
+@@ -111,21 +112,27 @@ pub fn ui_evaluate(
+          let settled = place.clone();
+          let owner = plugin.clone();
+          let ok = Function::new(ctx.clone(), move |value: Value<'_>| {
++            if generation != patches::generation() {
++               return;
++            }
+             let outcome = if target == Target::Tab {
+                page_of(value.ctx(), id, &settled, Some(&value))
+             } else {
+                outcome_of(value.ctx(), &owner, target, Some(&value))
+             };
+-            patches::evaluated(id, settled.clone(), outcome);
++            patches::evaluated(id, settled.clone(), outcome, generation);
+          });
+          let err = Function::new(ctx.clone(), move |reason: Value<'_>| {
+             log::error!("[{plugin}] render: {reason:?}");
++            if generation != patches::generation() {
++               return;
++            }
+             let outcome = if target == Target::Tab {
+                page_of(reason.ctx(), id, &place, None)
+             } else {
+                outcome_of(reason.ctx(), &plugin, target, None)
+             };
+-            patches::evaluated(id, place.clone(), outcome);
++            patches::evaluated(id, place.clone(), outcome, generation);
+          });
+          let then = promise.then()?;
+          then.call::<_, ()>((rquickjs::function::This(promise.clone()), ok?, err?))
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 10355be..f8744e6 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -487,6 +487,9 @@ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new()
+ static GUARDING: AtomicBool = AtomicBool::new(false);
+ const ORIGINALS_CAP: usize = 256;
+ const USERNAMES_CAP: usize = 512;
++/// Bumped whenever plugin answers are forgotten, so a render begun before is
++/// dropped.
++static GENERATION: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Remembers that a plugin hook turned your message `original` into `shown`.
+ pub fn remember_original(shown: String, original: String) {
+@@ -562,7 +565,7 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+    let mut state = patches();
+    if let Some(place) = place {
+       if state.pending.insert((id, place.clone())) {
+-         queue(Job::Evaluate(id, place));
++         queue(Job::Evaluate(id, place, generation()));
+       }
+       return;
+    }
+@@ -622,23 +625,30 @@ pub fn update_user(id: ContributionId, user: &str) {
+       .into_iter()
+       .filter(|place| pending.insert((id, place.clone())))
+       .collect::<Vec<_>>();
++   let generation = generation();
+    drop(state);
+    for place in asked {
+-      queue(Job::Evaluate(id, place));
++      queue(Job::Evaluate(id, place, generation));
+    }
+ }
+ 
+-/// Tells plugins about a new theme, then draws everything again in it.
+-pub fn theme_changed(dark: bool) {
+-   let mut state = patches();
++/// Forgets every plugin answer and returns the targets to draw again.
++fn forget_results(state: &mut Patches) -> Vec<Target> {
++   GENERATION.fetch_add(1, Ordering::Relaxed);
+    state.results.clear();
++   state.pending.clear();
+    let mut targets = Vec::new();
+    for contribution in &state.contributions {
+       if !targets.contains(&contribution.target) {
+          targets.push(contribution.target);
+       }
+    }
+-   drop(state);
++   targets
++}
++
++/// Tells plugins about a new theme, then draws everything again in it.
++pub fn theme_changed(dark: bool) {
++   let targets = forget_results(&mut patches());
+    queue(Job::Theme(dark));
+    for target in targets {
+       queue(Job::Refresh(target));
+@@ -685,6 +695,19 @@ pub fn profile_fetched(username: String, id: String) {
+    }
+ }
+ 
++/// Asks every plugin anew once a gateway session starts for another account,
++/// or for the first one, since the cached answers were drawn for another or
++/// for no one.
++pub fn viewer_seen(viewer: String) {
++   if !phoenix_runtime::discord::set_viewer(viewer) {
++      return;
++   }
++   let targets = forget_results(&mut patches());
++   for target in targets {
++      queue(Job::Refresh(target));
++   }
++}
++
+ /// What [`update_button`] does to a button's tint.
+ #[derive(Clone, Copy)]
+ pub enum TintChange {
+@@ -738,8 +761,13 @@ pub fn with_tree<R>(
+ }
+ 
+ /// A plugin settled a `render` or `visible` it returned as a promise.
+-pub fn evaluated(contribution: ContributionId, place: Place, outcome: Outcome) {
+-   queue(Job::Evaluated(contribution, place, outcome));
++pub fn evaluated(contribution: ContributionId, place: Place, outcome: Outcome, generation: u64) {
++   queue(Job::Evaluated(contribution, place, outcome, generation));
++}
++
++/// Which round of plugin answers a render begun now belongs to.
++pub fn generation() -> u64 {
++   GENERATION.load(Ordering::Relaxed)
+ }
+ 
+ /// How many `onSend` interceptors plugins hold, so sends are taken only
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index 92d9881..76b68bf 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -131,7 +131,11 @@ impl Patches {
+             && !self.results.contains_key(&key)
+             && self.pending.insert(key)
+          {
+-            queue(Job::Evaluate(contribution.id, place.clone()));
++            queue(Job::Evaluate(
++               contribution.id,
++               place.clone(),
++               super::generation(),
++            ));
+          }
+       }
+       let ids = contributions
+@@ -298,7 +302,11 @@ impl Patches {
+       contribution: ContributionId,
+       place: Place,
+       outcome: Outcome,
++      generation: u64,
+    ) -> Vec<Op> {
++      if generation != super::generation() {
++         return Vec::new();
++      }
+       let key = (contribution, place);
+       self.pending.remove(&key);
+       let Some(target) = self
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index 8173629..05ad415 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -1,17 +1,24 @@
+ //! The worker thread that runs plugin callbacks, and the jobs it takes.
+ 
+-use std::sync::{
+-   LazyLock,
+-   Mutex,
+-   PoisonError,
+-   mpsc::{
+-      self,
+-      Receiver,
+-      Sender,
++use std::{
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::{
++      LazyLock,
++      Mutex,
++      PoisonError,
++      mpsc::{
++         self,
++         Receiver,
++         Sender,
++      },
+    },
+ };
+ 
+ use phoenix_runtime::{
++   discord::me_id,
+    js::Engine,
+    store,
+ };
+@@ -71,8 +78,8 @@ pub enum Job {
+    Refresh(Target),
+    /// The app switched to a dark theme (`true`) or the light one.
+    Theme(bool),
+-   Evaluate(ContributionId, Place),
+-   Evaluated(ContributionId, Place, Outcome),
++   Evaluate(ContributionId, Place, u64),
++   Evaluated(ContributionId, Place, Outcome, u64),
+    Press(ContributionId, Place),
+    Suggest,
+    Pick {
+@@ -273,9 +280,9 @@ pub fn run(job: Job) -> Vec<Op> {
+          text,
+          input,
+       } => profile::block(contribution, &place, index, text, input),
+-      Job::Evaluate(contribution, place) => evaluate(contribution, place),
+-      Job::Evaluated(contribution, place, outcome) => {
+-         patches().evaluated(contribution, place, outcome)
++      Job::Evaluate(contribution, place, generation) => evaluate(contribution, place, generation),
++      Job::Evaluated(contribution, place, outcome, generation) => {
++         patches().evaluated(contribution, place, outcome, generation)
+       },
+       Job::Press(contribution, place) => {
+          let context = press_context(&place);
+@@ -342,26 +349,29 @@ fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
+    Vec::new()
+ }
+ 
+-fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
++fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<Op> {
++   if generation != super::generation() {
++      return Vec::new();
++   }
+    let decorates = patches()
+       .contributions
+       .iter()
+       .find(|known| known.id == contribution)
+       .is_some_and(|known| known.target.decorates());
+    if decorates {
+-      return decorate(contribution, place);
++      return decorate(contribution, place, generation);
+    }
+    let context = press_context(&place);
+    let outcome = phoenix_runtime::engine()
+-      .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context));
++      .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
+    outcome.map_or_else(Vec::new, |outcome| {
+-      patches().evaluated(contribution, place, outcome)
++      patches().evaluated(contribution, place, outcome, generation)
+    })
+ }
+ 
+ /// Evaluates member or header decoration `contribution` for the user `place`
+ /// is about, or draws nothing when there is none, like in a group DM.
+-fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
++fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<Op> {
+    let known = patches().users.get(&place).cloned();
+    let user = known.unwrap_or_else(|| {
+       let user = match &place {
+@@ -378,16 +388,16 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
+       user
+    });
+    let Some(user) = user else {
+-      return patches().evaluated(contribution, place, Outcome::Text(None));
++      return patches().evaluated(contribution, place, Outcome::Text(None), generation);
+    };
+    let context = UiContext {
+       user_id: Some(user),
+       ..UiContext::default()
+    };
+    let outcome = phoenix_runtime::engine()
+-      .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context));
++      .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
+    outcome.map_or_else(Vec::new, |outcome| {
+-      patches().evaluated(contribution, place, outcome)
++      patches().evaluated(contribution, place, outcome, generation)
+    })
+ }
+ 
+@@ -496,10 +506,22 @@ impl From<Snowflake> for String {
+    }
+ }
+ 
+-/// The `me` row of Phoenix's `meta` table.
+-#[derive(Deserialize)]
+-struct Me {
+-   id: Snowflake,
++/// The cache whose `me` row names `viewer`, or the one Phoenix wrote to last
++/// before any READY named one.
++fn viewer_cache(files: &Path, viewer: Option<&str>) -> Option<PathBuf> {
++   let caches = store::caches(files);
++   let Some(viewer) = viewer else {
++      return caches.into_iter().next();
++   };
++   caches.into_iter().find(|database| {
++      store::meta(database, "me")
++         .ok()
++         .flatten()
++         .as_deref()
++         .and_then(me_id)
++         .as_deref()
++         == Some(viewer)
++   })
+ }
+ 
+ /// The `selected` row of Phoenix's `meta` table.
+@@ -511,8 +533,9 @@ struct Selected {
+ /// `ctx` for a press: the open channel, and the message when there is one.
+ /// It reads Phoenix's cache, so it runs on the worker.
+ pub fn press_context(place: &Place) -> UiContext {
+-   let database =
+-      phoenix_runtime::state().and_then(|state| store::database(&state.files_dir()).ok());
++   let viewer = phoenix_runtime::discord::viewer();
++   let database = phoenix_runtime::state()
++      .and_then(|state| viewer_cache(&state.files_dir(), viewer.as_deref()));
+    let rows = |sql: &str, args: &[String]| {
+       let database = database.as_ref()?;
+       store::query(database, sql, args)
+@@ -580,9 +603,7 @@ pub fn press_context(place: &Place) -> UiContext {
+          .ok()
+          .flatten()
+    };
+-   context.current_user_id = meta("me")
+-      .and_then(|me| serde_json::from_str::<Me>(&me).ok())
+-      .map(|me| me.id.into());
++   context.current_user_id = viewer.or_else(|| meta("me").as_deref().and_then(me_id));
+    if context.channel_id.is_none() {
+       context.channel_id = meta("selected")
+          .and_then(|selected| serde_json::from_str::<Selected>(&selected).ok())
+diff --git a/crates/runtime-mobile/src/socket.rs b/crates/runtime-mobile/src/socket.rs
+index 8815586..1e52b76 100644
+--- a/crates/runtime-mobile/src/socket.rs
++++ b/crates/runtime-mobile/src/socket.rs
+@@ -1,6 +1,7 @@
+ //! `READY`, which Phoenix's gateway session applies itself and never passes
+ //! through the registry. It is read off the host's `@ws` events, where Java
+-//! hands Rust each inflated gateway message.
++//! hands Rust each inflated gateway message. Its user also names the account
++//! plugin answers are drawn for.
+ 
+ use std::sync::OnceLock;
+ 
+@@ -27,6 +28,16 @@ use crate::{
+ /// and every other frame is skipped with one scan.
+ const READY_TAG: &[u8] = br#""t":"READY""#;
+ 
++#[derive(Deserialize)]
++struct Ready {
++   user: ReadyUser,
++}
++
++#[derive(Deserialize)]
++struct ReadyUser {
++   id: String,
++}
++
+ #[derive(Deserialize)]
+ struct Message<'a> {
+    #[serde(borrow)]
+@@ -45,15 +56,15 @@ impl Sink for Socket {
+    fn dispatch(&self, frame: &[u8]) -> Action {
+       static READY: OnceLock<Option<EventId>> = OnceLock::new();
+ 
+-      let Some(ready) = *READY.get_or_init(|| gateway::event("READY")) else {
+-         return Action::Pass;
+-      };
+-      if !gateway::listened(ready) || memmem::find(frame, READY_TAG).is_none() {
++      if memmem::find(frame, READY_TAG).is_none() {
+          return Action::Pass;
+       }
+       let Ok(items) = decode_dispatch(frame) else {
+          return Action::Pass;
+       };
++      let listened = READY
++         .get_or_init(|| gateway::event("READY"))
++         .filter(|ready| gateway::listened(*ready));
+       // Before the host names load, the body alone tells a gateway message.
+       let ws = crate::host::table().and_then(|host| host.event(Event::Ws));
+       let edits = items
+@@ -67,7 +78,10 @@ impl Sink for Socket {
+             }
+             let message = serde_json::from_slice::<Message<'_>>(body).ok()?;
+             let data = message.d.filter(|_| message.t == Some("READY"))?.get();
+-            let json = gateway::intercept(ready, data)?;
++            if let Ok(ready) = serde_json::from_str::<Ready>(data) {
++               crate::patches::viewer_seen(ready.user.id);
++            }
++            let json = gateway::intercept(listened?, data)?;
+             let start = data.as_ptr().addr() - body.as_ptr().addr();
+             let head = &frame[item.offset..item.offset + item.len - body.len()];
+             let mut out = Vec::with_capacity(head.len() + body.len() - data.len() + json.len());
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index 0f42752..2f26d3f 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -9,6 +9,7 @@
+ 
+ use std::{
+    collections::HashMap,
++   path::Path,
+    sync::{
+       Arc,
+       LazyLock,
+@@ -20,6 +21,7 @@ use std::{
+       },
+       mpsc,
+    },
++   thread,
+    time::{
+       Duration,
+       Instant,
+@@ -32,6 +34,10 @@ use crate::{
+       Permission,
+       Permissions,
+    },
++   store::{
++      self,
++      StoreError,
++   },
+ };
+ 
+ pub const TIMEOUT: Duration = Duration::from_secs(30);
+@@ -448,6 +454,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+       .authorize(request)
+ }
+ 
++/// The Discord account the last gateway `READY` named.
++static VIEWER: Mutex<Option<String>> = Mutex::new(None);
++
++pub fn viewer() -> Option<String> {
++   VIEWER
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .clone()
++}
++
++/// Remembers the account a gateway `READY` named. False when it is the one
++/// already remembered.
++pub fn set_viewer(viewer: String) -> bool {
++   let mut current = VIEWER.lock().unwrap_or_else(PoisonError::into_inner);
++   if current.as_ref() == Some(&viewer) {
++      return false;
++   }
++   *current = Some(viewer);
++   true
++}
++
++/// The `me` row of the cache Phoenix wrote to last, once it names the account
++/// the last READY did.
++///
++/// Phoenix writes it only after it applies READY, so this waits up to five
++/// seconds and answers no one if the two still disagree or the cache still
++/// cannot be read. Before the first login there is no cache, which also
++/// answers no one.
++pub fn signed_in(files: &Path) -> Result<Option<String>, StoreError> {
++   let deadline = Instant::now() + Duration::from_secs(5);
++   loop {
++      let me = match store::database(files) {
++         Err(StoreError::Missing { .. }) => Ok(None),
++         database => database.and_then(|database| store::meta(&database, "me")),
++      };
++      let Some(viewer) = viewer() else {
++         return me;
++      };
++      if me
++         .as_ref()
++         .is_ok_and(|me| me.as_deref().and_then(me_id) == Some(viewer))
++      {
++         return me;
++      }
++      if Instant::now() >= deadline {
++         if let Err(err) = me {
++            log::warn!("reading the signed-in account: {err}");
++         }
++         return Ok(None);
++      }
++      thread::sleep(Duration::from_millis(50));
++   }
++}
++
++/// The user id in a `me` row, which Phoenix's cache keeps as a string or a
++/// number.
++#[must_use]
++pub fn me_id(me: &str) -> Option<String> {
++   match serde_json::from_str::<serde_json::Value>(me)
++      .ok()?
++      .get("id")?
++   {
++      serde_json::Value::String(id) => Some(id.clone()),
++      serde_json::Value::Number(id) => Some(id.to_string()),
++      _ => None,
++   }
++}
++
+ #[cfg(test)]
+ mod tests {
+    use super::*;
+@@ -477,4 +551,13 @@ mod tests {
+       assert!(!filter.matches("POST", "/users/@me/badges"));
+       assert!(!filter.matches("GET", "/users/@me/profile"));
+    }
++
++   #[test]
++   fn no_store_before_ready_is_no_one() {
++      let files = std::env::temp_dir().join(format!("phoenix-files-{}", std::process::id()));
++      std::fs::create_dir_all(&files).unwrap();
++      let answer = signed_in(&files);
++      std::fs::remove_dir_all(&files).unwrap();
++      assert!(matches!(answer, Ok(None)), "{answer:?}");
++   }
+ }
+diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
+index eaec369..588ef15 100644
+--- a/crates/runtime/src/js/http.rs
++++ b/crates/runtime/src/js/http.rs
+@@ -26,7 +26,6 @@ use crate::{
+       Permission,
+       Permissions,
+    },
+-   store,
+ };
+ 
+ /// `{status, ok, headers, text(), json()}`, a subset of the web's `Response`.
+@@ -214,7 +213,7 @@ pub fn discord_object<'js>(
+          allow(&ctx, &granted, "GET", "/users/@me")?;
+          let files = state().files_dir();
+          in_background(&ctx, move || {
+-            Settlement::Json(store::database(&files).and_then(|db| store::meta(&db, "me")))
++            Settlement::Json(crate::discord::signed_in(&files))
+          })
+       })?,
+    )?;
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index cc5bb03..9b95547 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -117,15 +117,23 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
+    {
+       return Ok(path);
+    }
+-   fs::read_dir(&dir)
++   caches(files)
++      .into_iter()
++      .next()
++      .ok_or(StoreError::Missing { dir })
++}
++
++/// Every account's cache, the one Phoenix wrote to last first.
++pub fn caches(files: &Path) -> Vec<PathBuf> {
++   let mut caches = fs::read_dir(files.join("store"))
+       .into_iter()
+       .flatten()
+       .filter_map(Result::ok)
+       .map(|entry| entry.path().join("cache.sqlite"))
+       .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
+-      .max()
+-      .map(|(_, path)| path)
+-      .ok_or(StoreError::Missing { dir })
++      .collect::<Vec<_>>();
++   caches.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
++   caches.into_iter().map(|(_, path)| path).collect()
+ }
+ 
+ /// Desktop's `desktop.main_account`, the account switched to last.

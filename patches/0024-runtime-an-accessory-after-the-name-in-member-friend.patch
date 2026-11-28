@@ -1,0 +1,487 @@
+From 598da5c0fdb01213266f55379f01a0d62ab7e61a Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 08:54:18 +0000
+Subject: [PATCH 24/34] runtime: an accessory after the name in member, friend,
+ suggestion and DM rows
+
+phoenix.ui.addUserAccessory draws text or a pill after the name in member lists, friend pickers, @ suggestions and the DM list. A DM row gets its user from Discord's cache, and an @ suggestion draws only the icon because that row has no space for text. An update without an id also asks again about answers that are still running, so an old answer cannot replace a new one.
+---
+ crates/runtime-mobile/src/js/ui.rs           |  6 ++-
+ crates/runtime-mobile/src/patches/aids.rs    | 29 +++++++++++
+ crates/runtime-mobile/src/patches/mod.rs     | 37 +++++++++++---
+ crates/runtime-mobile/src/patches/slots.rs   | 24 ++++++++-
+ crates/runtime-mobile/src/patches/targets.rs | 50 ++++++++++++++++--
+ crates/runtime-mobile/src/patches/worker.rs  | 53 +++++++++++++++++++-
+ crates/runtime/phoenix.d.ts                  | 17 ++++++-
+ 7 files changed, 197 insertions(+), 19 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index 4a0a4eb..735ff33 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -345,7 +345,7 @@ pub fn remover<'js>(
+                   return;
+                }
+                let place = at.map(|at| {
+-                  if matches!(target, Target::Tab | Target::ProfileName) {
++                  if matches!(target, Target::Tab | Target::ProfileName | Target::UserName) {
+                      Place::User(Some(at))
+                   } else {
+                      Place::Message(at)
+@@ -381,6 +381,7 @@ pub fn ui_object<'js>(
+       ("addMessageAccessory", Target::Content),
+       ("addMessageAction", Target::Action),
+       ("addProfileNameAccessory", Target::ProfileName),
++      ("addUserAccessory", Target::UserName),
+       ("addProfileSection", Target::Profile),
+       ("addProfileTab", Target::Tab),
+       ("addMemberDecoration", Target::Member),
+@@ -595,7 +596,8 @@ fn add_contribution<'js>(
+       | Target::Member
+       | Target::Author
+       | Target::AuthorName
+-      | Target::ProfileName => (evaluate.is_some(), "render"),
++      | Target::ProfileName
++      | Target::UserName => (evaluate.is_some(), "render"),
+       Target::Profile | Target::Tab | Target::TabPage => {
+          (label.is_some() && evaluate.is_some(), "title and render")
+       },
+diff --git a/crates/runtime-mobile/src/patches/aids.rs b/crates/runtime-mobile/src/patches/aids.rs
+index 732c9c4..3aeea38 100644
+--- a/crates/runtime-mobile/src/patches/aids.rs
++++ b/crates/runtime-mobile/src/patches/aids.rs
+@@ -14,6 +14,35 @@ pub const PROFILE_SCROLL: &str = "profile-scroll";
+ pub const EMOJI_SHEET: &str = "xp-sheet";
+ pub const MESSAGE_ROW_PREFIX: &str = "message.actions.";
+ 
++/// A row that names one user, and where its name sits.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum UserRow {
++   /// A member list row, in a server, a DM, a group DM or a member search:
++   /// `row > [avatar, column > row > [name, …]]`.
++   Member,
++   /// A friend in the New Message and New Group pickers:
++   /// `column > row > [avatar, column > [name, username]]`.
++   Friend,
++   /// An `@` suggestion in the message box: `row > [avatar, name, username]`.
++   Suggestion,
++   /// A DM in the DM list, named by its channel:
++   /// `row > [avatar, column > [row > [name, age], preview]]`.
++   Dm,
++}
++
++/// Splits the id of a row that names a user into its kind and the user's id,
++/// or the DM's channel id for [`UserRow::Dm`].
++pub fn user_row(aid: &str) -> Option<(UserRow, &str)> {
++   [
++      (UserRow::Member, MEMBER_ROW_PREFIX),
++      (UserRow::Friend, "user-"),
++      (UserRow::Suggestion, "composer.suggestion.user:"),
++      (UserRow::Dm, DM_ROW_PREFIX),
++   ]
++   .into_iter()
++   .find_map(|(kind, prefix)| Some((kind, snowflake(aid, prefix)?)))
++}
++
+ /// The part of a message a `message.<part>:<id>` id names.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub enum MessagePart {
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index ff73138..c16bd57 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -144,7 +144,7 @@ pub enum Place {
+       offset: i32,
+    },
+    User(Option<String>),
+-   /// A DM, whose one recipient member decorations are about.
++   /// A DM, for the user it is with, whom member decorations are about.
+    Channel(String),
+ }
+ 
+@@ -422,6 +422,9 @@ struct Patches {
+    handlers:       HashMap<i32, Handler>,
+    results:        HashMap<(ContributionId, Place), Outcome>,
+    pending:        HashSet<(ContributionId, Place)>,
++   /// Pending evaluations an update superseded. A drawn one shows its answer,
++   /// so the page and its callbacks agree, and is asked again. Others drop it.
++   stale:          HashSet<(ContributionId, Place)>,
+    next_id:        i32,
+    /// The channel last seen open.
+    channel:        Option<String>,
+@@ -563,15 +566,10 @@ pub fn remove(id: ContributionId) {
+ }
+ 
+ /// Draws `id` again, asking its plugin anew: everywhere, or only at `place`,
+-/// where the old result stays up until the new one is in.
++/// where the old result stays up until the new one is in. A place with no
++/// slot drawn is asked once one is.
+ pub fn update(id: ContributionId, place: Option<Place>) {
+    let mut state = patches();
+-   if let Some(place) = place {
+-      if state.pending.insert((id, place.clone())) {
+-         queue(Job::Evaluate(id, place, generation()));
+-      }
+-      return;
+-   }
+    let Some(target) = state
+       .contributions
+       .iter()
+@@ -580,9 +578,31 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+    else {
+       return;
+    };
++   if let Some(place) = place {
++      let key = (id, place);
++      if state.pending.contains(&key) {
++         state.stale.insert(key);
++      } else if state.slots.iter().any(|slot| {
++         slot.place == key.1
++            && matches!(slot.kind, SlotKind::Target(drawn) if drawn.drawn_by() == target)
++      }) {
++         state.pending.insert(key.clone());
++         queue(Job::Evaluate(key.0, key.1, generation()));
++      } else {
++         state.results.remove(&key);
++      }
++      return;
++   }
+    state
+       .results
+       .retain(|(contribution, _), _| *contribution != id);
++   let running = state
++      .pending
++      .iter()
++      .filter(|(contribution, _)| *contribution == id)
++      .cloned()
++      .collect::<Vec<_>>();
++   state.stale.extend(running);
+    drop(state);
+    queue(Job::Refresh(target));
+ }
+@@ -648,6 +668,7 @@ fn forget_results(state: &mut Patches) -> Vec<Target> {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    state.results.clear();
+    state.pending.clear();
++   state.stale.clear();
+    let mut targets = Vec::new();
+    for contribution in &state.contributions {
+       if !targets.contains(&contribution.target) {
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index d5423a3..0c773ae 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -21,6 +21,7 @@ use crate::patches::{
+    RESULTS_CAP,
+    Slot,
+    SlotKind,
++   aids,
+    targets::Target,
+    worker::{
+       Job,
+@@ -145,9 +146,14 @@ impl Patches {
+          .iter()
+          .map(|contribution| contribution.id)
+          .collect::<Vec<_>>();
++      let compact = self
++         .mirror
++         .accessibility_id(self.slots[index].anchor)
++         .and_then(aids::user_row)
++         .is_some_and(|(kind, _)| kind == aids::UserRow::Suggestion);
+       let drafts = self
+          .templates
+-         .draw(target, &contributions, &place, &|contribution| {
++         .draw(target, &contributions, &place, compact, &|contribution| {
+             self.results.get(&(contribution.id, place.clone())).cloned()
+          });
+       let drafts = if self.grown.contains(&self.slots[index].parent) {
+@@ -311,15 +317,29 @@ impl Patches {
+          return Vec::new();
+       }
+       let key = (contribution, place);
+-      self.pending.remove(&key);
+       let Some(target) = self
+          .contributions
+          .iter()
+          .find(|known| known.id == contribution)
+          .map(|known| known.target)
+       else {
++         self.stale.remove(&key);
++         self.pending.remove(&key);
+          return Vec::new();
+       };
++      if self.stale.remove(&key) {
++         if !self.slots.iter().any(|slot| {
++            slot.place == key.1
++               && matches!(slot.kind, SlotKind::Target(drawn) if drawn.drawn_by() == target)
++         }) {
++            self.pending.remove(&key);
++            self.results.remove(&key);
++            return Vec::new();
++         }
++         queue(Job::Evaluate(contribution, key.1.clone(), generation));
++      } else {
++         self.pending.remove(&key);
++      }
+       if self.results.len() >= RESULTS_CAP {
+          self.results.clear();
+       }
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 02b6d4f..821cb3d 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -24,7 +24,9 @@ use crate::patches::{
+    aids::{
+       self,
+       MessagePart,
++      UserRow,
+       message_part,
++      user_row,
+    },
+    menu::SheetBody,
+    tabs,
+@@ -49,6 +51,9 @@ pub enum Target {
+    AuthorName,
+    /// After the display name in a profile's header.
+    ProfileName,
++   /// After the name in a row that names a user: member lists, friends, `@`
++   /// suggestions and DMs.
++   UserName,
+    /// The message long-press menu, above Delete.
+    Action,
+    /// The end of a profile's main tab.
+@@ -65,13 +70,14 @@ pub enum Target {
+ }
+ 
+ impl Target {
+-   pub const ALL: [Self; 12] = [
++   pub const ALL: [Self; 13] = [
+       Self::Header,
+       Self::Composer,
+       Self::Content,
+       Self::Timestamp,
+       Self::AuthorName,
+       Self::ProfileName,
++      Self::UserName,
+       Self::Action,
+       Self::Profile,
+       Self::Tab,
+@@ -96,6 +102,7 @@ impl Target {
+          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
+          Self::AuthorName => matches!(message_part(aid), Some((MessagePart::Author, _))),
+          Self::ProfileName => aid == aids::AVATAR,
++         Self::UserName => user_row(aid).is_some(),
+          Self::Action => aid == aids::MESSAGE_ACTIONS,
+          Self::Profile | Self::Tab | Self::TabPage => aid == aids::PROFILE_TAB_PAGES,
+          Self::Member => {
+@@ -140,6 +147,24 @@ impl Target {
+                Place::User(Some(seen.profile_user.clone()?)),
+             )
+          },
++         Self::UserName => {
++            let (kind, user) = user_row(aid)?;
++            let name = first_text(mirror, id, 4)?;
++            let node = if kind == UserRow::Friend {
++               mirror.parent(name)?
++            } else {
++               name
++            };
++            after(
++               mirror,
++               node,
++               if kind == UserRow::Dm {
++                  Place::Channel(user.to_owned())
++               } else {
++                  Place::User(Some(user.to_owned()))
++               },
++            )
++         },
+          Self::Action => {
+             let groups = *mirror.kids(id).last()?;
+             let delete = mirror.kids(groups).iter().copied().find(|group| {
+@@ -201,6 +226,7 @@ impl Target {
+             | Self::Timestamp
+             | Self::AuthorName
+             | Self::ProfileName
++            | Self::UserName
+             | Self::Profile
+             | Self::TabPage
+             | Self::Member
+@@ -575,29 +601,45 @@ impl Templates {
+ 
+    /// The nodes `contributions` draw at `place`. `outcome` answers what
+    /// plugins already evaluated there, `None` while it is pending.
++   /// A `compact` row has no room for text, so it draws only accessories
++   /// with an icon, and their text becomes the label unless one is set.
+    pub fn draw(
+       &self,
+       target: Target,
+       contributions: &[&Contribution],
+       place: &Place,
++      compact: bool,
+       outcome: &impl Fn(&Contribution) -> Option<Outcome>,
+    ) -> Vec<Draft> {
+       match target {
+          Target::Header => Self::icon_buttons(self.header.as_ref(), contributions, place),
+          Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
+-         Target::Content | Target::Timestamp | Target::AuthorName | Target::ProfileName => {
++         Target::Content
++         | Target::Timestamp
++         | Target::AuthorName
++         | Target::ProfileName
++         | Target::UserName => {
+             contributions
+                .iter()
+                .filter_map(|contribution| {
+-                  let Some(Outcome::Text(Some(rendered))) = outcome(contribution) else {
++                  let Some(Outcome::Text(Some(mut rendered))) = outcome(contribution) else {
+                      return None;
+                   };
++                  if compact {
++                     rendered.icon.as_ref()?;
++                     let text = std::mem::take(&mut rendered.text);
++                     let label = match rendered.detail.take() {
++                        Some(detail) => format!("{text} {detail}"),
++                        None => text,
++                     };
++                     rendered.label.get_or_insert(label);
++                  }
+                   if rendered.text.is_empty() && rendered.icon.is_none() {
+                      return None;
+                   }
+                   let mut node = if rendered.background.is_some() || rendered.icon.is_some() {
+                      let mut node = pill(&self.accessory_props(), &rendered);
+-                     if target == Target::ProfileName {
++                     if matches!(target, Target::ProfileName | Target::UserName) {
+                         node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
+                      }
+                      node
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index a8c3769..ed83707 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -375,7 +375,16 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+    if decorates {
+       return decorate(contribution, place, generation);
+    }
+-   let context = press_context(&place);
++   let (context, resolved) = place_context(&place);
++   if !resolved {
++      let key = (contribution, place);
++      {
++         let mut state = patches();
++         state.pending.remove(&key);
++         state.stale.remove(&key);
++      }
++      return Vec::new();
++   }
+    let outcome = phoenix_runtime::engine()
+       .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
+    outcome.map_or_else(Vec::new, |outcome| {
+@@ -538,15 +547,48 @@ fn viewer_cache(files: &Path, viewer: Option<&str>) -> Option<PathBuf> {
+    })
+ }
+ 
++/// A `channels` row, for the user a DM is with.
++#[derive(Deserialize)]
++struct Dm {
++   #[serde(rename = "type")]
++   kind:          u8,
++   #[serde(default)]
++   recipient_ids: Vec<Snowflake>,
++}
++
+ /// The `selected` row of Phoenix's `meta` table.
+ #[derive(Deserialize)]
+ struct Selected {
+    channel_id: Snowflake,
+ }
+ 
++/// The user DM `id` is with, `Some(None)` for a group DM, or `None` while
++/// Phoenix's cache has no row for it. A DM's key has a zero server.
++#[expect(clippy::option_option, reason = "uncached differs from a group DM")]
++fn dm_user(database: Option<&Path>, id: &str) -> Option<Option<String>> {
++   let found = store::query(database?, "SELECT v FROM channels WHERE k = ?", &[format!(
++      "{:0>20}:{id:0>20}",
++      ""
++   )])
++   .inspect_err(|err| log::warn!("patches: DM {id}: {err}"))
++   .ok()?;
++   let dm = serde_json::from_str::<Dm>(found.first("v")?.text()?).ok()?;
++   Some(
++      (dm.kind == 1)
++         .then(|| dm.recipient_ids.into_iter().next().map(String::from))
++         .flatten(),
++   )
++}
++
+ /// `ctx` for a press: the open channel, and the message when there is one.
+ /// It reads Phoenix's cache, so it runs on the worker.
+ pub fn press_context(place: &Place) -> UiContext {
++   place_context(place).0
++}
++
++/// `ctx` at `place`, and whether it is whole: false for a DM Phoenix's
++/// cache has no row for yet.
++fn place_context(place: &Place) -> (UiContext, bool) {
+    let viewer = phoenix_runtime::discord::viewer();
+    let database = phoenix_runtime::state()
+       .and_then(|state| viewer_cache(&state.files_dir(), viewer.as_deref()));
+@@ -610,6 +652,13 @@ pub fn press_context(place: &Place) -> UiContext {
+    if let Place::User(id) = place {
+       context.user_id.clone_from(id);
+    }
++   let mut resolved = true;
++   if let Place::Channel(id) = place {
++      match dm_user(database.as_deref(), id) {
++         Some(user) => context.user_id = user,
++         None => resolved = false,
++      }
++   }
+    let meta = |key: &str| {
+       let database = database.as_ref()?;
+       store::meta(database, key)
+@@ -630,7 +679,7 @@ pub fn press_context(place: &Place) -> UiContext {
+    if context.channel_id.is_some() {
+       patches().channel.clone_from(&context.channel_id);
+    }
+-   context
++   (context, resolved)
+ }
+ 
+ impl Patches {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 87bdd6e..188bca3 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1393,7 +1393,8 @@ declare namespace Phoenix {
+ 
+   /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
+   /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
+-  /// name accessory or a member decoration, `update(userId)` only that user's.
++  /// name accessory, a user accessory or a member decoration, `update(userId)` only that user's.
++  /// A user accessory's DM rows are kept per DM, so only `update()` redraws them.
+   interface Remover {
+     (): void;
+     update?(id?: string): void;
+@@ -1554,6 +1555,20 @@ declare namespace Phoenix {
+       render(ctx: ProfileContext): Rendered | Promise<Rendered>;
+       onPress?(ctx: ProfileContext): void;
+     }): Remover;
++    /// Text or a pill after the name in a row that names one user: member lists (a server's, a
++    /// DM's, a group DM's and member search), friends in the New Message and New Group pickers,
++    /// where it trails the name and username, `@` suggestions in the message box, and DMs in the
++    /// DM list, once Discord's cache has the DM. Its result is kept per user, or per DM in the DM
++    /// list, and not per open channel. Drawn the same way as a message accessory, except in `@`
++    /// suggestions: there an accessory draws only its icon, its text becomes the accessibility
++    /// label unless `label` is set, and one without an icon is not drawn. `ctx.userId` is the
++    /// row's user, or for a DM the user it is with, and is absent for a group DM. `ctx.channelId`
++    /// is the channel open when the answer was asked.
++    addUserAccessory(options: {
++      priority?: number;
++      render(ctx: ProfileContext): Rendered | Promise<Rendered>;
++      onPress?(ctx: ProfileContext): void;
++    }): Remover;
+     /// A row in the message long-press menu, above Delete. The menu closes on press.
+     addMessageAction(options: {
+       label: string;

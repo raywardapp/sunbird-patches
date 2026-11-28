@@ -1,0 +1,629 @@
+From fa00f116a29d9a3c58a1268ad58e816450e7ec45 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:27:57 +0000
+Subject: [PATCH 20/34] runtime: a mount's replace swaps a keyed node's
+ children in place
+
+A plugin can give a mounted node a key and later replace the children of that node with MountRemover.replace. The keyed node and the rest of the tree stay, so a scroll view above the node keeps its position. The runtime drops the callbacks of the old children, and a key that occurs twice in one mount makes mount and replace throw a TypeError.
+---
+ crates/runtime-mobile/src/js/mod.rs         |   2 +-
+ crates/runtime-mobile/src/js/mount.rs       | 174 ++++++++++++++-
+ crates/runtime-mobile/src/patches/mod.rs    |   3 +
+ crates/runtime-mobile/src/patches/mount.rs  | 221 +++++++++++++++++++-
+ crates/runtime-mobile/src/patches/slots.rs  |   3 +
+ crates/runtime-mobile/src/patches/worker.rs |   8 +
+ crates/runtime/phoenix.d.ts                 |  12 +-
+ 7 files changed, 415 insertions(+), 8 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
+index efa1a9e..3a0b2c0 100644
+--- a/crates/runtime-mobile/src/js/mod.rs
++++ b/crates/runtime-mobile/src/js/mod.rs
+@@ -58,7 +58,7 @@ pub struct Mobile<'js> {
+    pub banners:        RefCell<HashMap<u32, (String, Function<'js>)>>,
+    /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
+    /// by mount id.
+-   pub mounts:         RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
++   pub mounts:         RefCell<HashMap<u32, (String, mount::Callbacks<'js>)>>,
+ }
+ 
+ // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
+index 10e8094..754f948 100644
+--- a/crates/runtime-mobile/src/js/mount.rs
++++ b/crates/runtime-mobile/src/js/mount.rs
+@@ -1,5 +1,10 @@
+ //! `phoenix.ui.mount`, subtrees plugins build and attach to the view tree.
+ 
++use std::collections::{
++   HashMap,
++   HashSet,
++};
++
+ use phoenix_runtime::js::Engine;
+ use rquickjs::{
+    CatchResultExt,
+@@ -25,9 +30,8 @@ pub fn mount_callback(engine: &Engine, mount: u32, index: u32) {
+    engine.with(|ctx| {
+       let Some((plugin, handler)) = ctx.userdata::<Mobile<'_>>().and_then(|registry| {
+          let mounts = registry.mounts.borrow();
+-         let (plugin, handlers) = mounts.get(&mount)?;
+-         let handler = handlers.get(usize::try_from(index).ok()?)?;
+-         Some((plugin.clone(), handler.clone()))
++         let (plugin, callbacks) = mounts.get(&mount)?;
++         Some((plugin.clone(), callbacks.by_index.get(&index)?.clone()))
+       }) else {
+          return;
+       };
+@@ -46,6 +50,131 @@ pub fn mount_closed(engine: &Engine, mount: u32) {
+    });
+ }
+ 
++/// A mount's callbacks by index, with the node tree that holds them, so a
++/// replace frees what the replaced children held.
++pub struct Callbacks<'js> {
++   by_index: HashMap<u32, Function<'js>>,
++   next:     u32,
++   tree:     Holder,
++}
++
++impl<'js> Callbacks<'js> {
++   /// Fails when two nodes of `root` share a key, which the worker would
++   /// resolve to a different node than [`Holder::find`].
++   fn new(handlers: Vec<Function<'js>>, root: &patches::mount::MountNode) -> Result<Self, String> {
++      if let Some(key) = duplicate_key(root, &mut HashSet::new()) {
++         return Err(used_twice(&key));
++      }
++      #[expect(
++         clippy::cast_possible_truncation,
++         reason = "mounted trees have few callbacks"
++      )]
++      let next = handlers.len() as u32;
++      Ok(Self {
++         by_index: (0..).zip(handlers).collect(),
++         next,
++         tree: Holder::of(root),
++      })
++   }
++
++   /// Frees the callbacks under the node keyed `key` and holds `added` for
++   /// `kids` instead, or returns false when no node has that key. Indices are
++   /// never reused, so a press on a retired node finds nothing. Fails, changing
++   /// nothing, when `kids` reuse a key that stays in the mount.
++   fn replace(
++      &mut self,
++      key: &str,
++      added: Vec<Function<'js>>,
++      kids: &mut [patches::mount::MountNode],
++   ) -> Result<bool, String> {
++      let mut taken = HashSet::new();
++      self.tree.keys(&mut taken);
++      let Some(node) = self.tree.find(key) else {
++         return Ok(false);
++      };
++      let mut retired = HashSet::new();
++      for kid in &node.kids {
++         kid.keys(&mut retired);
++      }
++      taken.retain(|key| !retired.contains(key));
++      if let Some(key) = kids.iter().find_map(|kid| duplicate_key(kid, &mut taken)) {
++         return Err(used_twice(&key));
++      }
++      let mut freed = Vec::new();
++      for kid in &node.kids {
++         kid.collect(&mut freed);
++      }
++      for index in freed {
++         self.by_index.remove(&index);
++      }
++      for kid in kids.iter_mut() {
++         kid.offset_callbacks(self.next);
++      }
++      node.kids = kids.iter().map(Holder::of).collect();
++      #[expect(
++         clippy::cast_possible_truncation,
++         reason = "mounted trees have few callbacks"
++      )]
++      let count = added.len() as u32;
++      self.by_index.extend((self.next..).zip(added));
++      self.next += count;
++      Ok(true)
++   }
++}
++
++/// A mounted node's key and the callback indices it holds, with its children.
++struct Holder {
++   key:       Option<String>,
++   callbacks: Vec<u32>,
++   kids:      Vec<Self>,
++}
++
++impl Holder {
++   fn of(node: &patches::mount::MountNode) -> Self {
++      Self {
++         key:       node.key.clone(),
++         callbacks: node.on_press.into_iter().chain(node.on_dismiss).collect(),
++         kids:      node.kids.iter().map(Self::of).collect(),
++      }
++   }
++
++   fn find(&mut self, key: &str) -> Option<&mut Self> {
++      if self.key.as_deref() == Some(key) {
++         return Some(self);
++      }
++      self.kids.iter_mut().find_map(|kid| kid.find(key))
++   }
++
++   fn collect(&self, out: &mut Vec<u32>) {
++      out.extend(&self.callbacks);
++      for kid in &self.kids {
++         kid.collect(out);
++      }
++   }
++
++   fn keys(&self, out: &mut HashSet<String>) {
++      out.extend(self.key.clone());
++      for kid in &self.kids {
++         kid.keys(out);
++      }
++   }
++}
++
++/// The first key in `node` that is already in `taken` or appears twice,
++/// adding the rest to `taken`.
++fn duplicate_key(node: &patches::mount::MountNode, taken: &mut HashSet<String>) -> Option<String> {
++   if let Some(key) = &node.key
++      && !taken.insert(key.clone())
++   {
++      return Some(key.clone());
++   }
++   node.kids.iter().find_map(|kid| duplicate_key(kid, taken))
++}
++
++fn used_twice(key: &str) -> String {
++   format!("the key {key:?} is used twice in one mount")
++}
++
+ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
+    let owner = plugin.to_owned();
+    ui.set(
+@@ -100,13 +229,47 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
+             let mut handlers = Vec::new();
+             let parsed = parse_mount_node(&ctx, &node, &mut handlers)?;
+             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            let callbacks = Callbacks::new(handlers, &parsed)
++               .map_err(|err| Exception::throw_type(&ctx, &err))?;
+             ctx.userdata::<Mobile<'js>>()
+                .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
+                .mounts
+                .borrow_mut()
+-               .insert(id, (owner.clone(), handlers));
++               .insert(id, (owner.clone(), callbacks));
+             patches::mount::mount(id, parent_id, before, parsed);
+-            remover(&ctx, move |_| patches::mount::unmount(id), None)
++            let remove = remover(&ctx, move |_| patches::mount::unmount(id), None)?;
++            remove.set(
++               "replace",
++               Function::new(
++                  ctx.clone(),
++                  move |ctx: Ctx<'js>, key: String, kids: Vec<Object<'js>>| {
++                     let mut added = Vec::new();
++                     let mut kids = kids
++                        .iter()
++                        .map(|kid| parse_mount_node(&ctx, kid, &mut added))
++                        .collect::<rquickjs::Result<Vec<_>>>()?;
++                     let registry = ctx
++                        .userdata::<Mobile<'js>>()
++                        .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?;
++                     let mut mounts = registry.mounts.borrow_mut();
++                     let Some((_, callbacks)) = mounts.get_mut(&id) else {
++                        return Ok(());
++                     };
++                     match callbacks.replace(&key, added, &mut kids) {
++                        Ok(true) => {},
++                        Ok(false) => {
++                           log::warn!("mount {id}: no node keyed {key}");
++                           return Ok(());
++                        },
++                        Err(err) => return Err(Exception::throw_type(&ctx, &err)),
++                     }
++                     drop(mounts);
++                     patches::mount::replace(id, key, kids);
++                     Ok::<_, rquickjs::Error>(())
++                  },
++               )?,
++            )?;
++            Ok(remove)
+          },
+       )?,
+    )?;
+@@ -164,6 +327,7 @@ pub(super) fn parse_mount_node<'js>(
+       kids,
+       on_press,
+       on_dismiss,
++      key: object.get::<_, Option<String>>("key")?,
+    })
+ }
+ 
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 51729fe..ff73138 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -415,6 +415,9 @@ struct Patches {
+    /// id).
+    patched_lists:  HashMap<i32, HashSet<u64>>,
+    slots:          Vec<Slot>,
++   /// Keyed nodes of raw JS mounts, by mount and key: the node and every node
++   /// under it.
++   keyed:          HashMap<(u32, String), (i32, Vec<i32>)>,
+    anchors:        HashMap<Target, HashSet<i32>>,
+    handlers:       HashMap<i32, Handler>,
+    results:        HashMap<(ContributionId, Place), Outcome>,
+diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
+index b888b91..7d21cf0 100644
+--- a/crates/runtime-mobile/src/patches/mount.rs
++++ b/crates/runtime-mobile/src/patches/mount.rs
+@@ -1,6 +1,9 @@
+ //! `phoenix.ui.mount`: raw plugin-built subtrees under any Phoenix node.
+ 
+-use std::sync::atomic::Ordering;
++use std::{
++   collections::HashSet,
++   sync::atomic::Ordering,
++};
+ 
+ use phoenix_ui_mobile::{
+    Op,
+@@ -43,6 +46,18 @@ pub struct MountNode {
+    pub kids:       Vec<Self>,
+    pub on_press:   Option<u32>,
+    pub on_dismiss: Option<u32>,
++   pub key:        Option<String>,
++}
++
++impl MountNode {
++   /// Moves callback indices past the `by` callbacks its mount already holds.
++   pub fn offset_callbacks(&mut self, by: u32) {
++      self.on_press = self.on_press.map(|index| index + by);
++      self.on_dismiss = self.on_dismiss.map(|index| index + by);
++      for kid in &mut self.kids {
++         kid.offset_callbacks(by);
++      }
++   }
+ }
+ 
+ /// Mounts a raw JS-constructed Phoenix subtree onto `parent` (or the root view
+@@ -62,6 +77,11 @@ pub fn unmount(id: u32) {
+    queue(Job::Unmount(id));
+ }
+ 
++/// Replaces the children of the node keyed `key` in mount `id`.
++pub fn replace(id: u32, key: String, kids: Vec<MountNode>) {
++   queue(Job::Replace { id, key, kids });
++}
++
+ impl Patches {
+    pub fn open_mount(
+       &mut self,
+@@ -78,6 +98,7 @@ impl Patches {
+          log::warn!("mount {id}: parent {parent} not found in mirror");
+          return Vec::new();
+       }
++      let keys = keys_of(&node);
+       let draft = to_draft(id, node);
+       let before = match before {
+          MountBefore::Start => Before::Start,
+@@ -87,6 +108,7 @@ impl Patches {
+       let mut out = Vec::new();
+       let mut all = Vec::new();
+       let root = self.emit(draft, None, &mut out, &mut all);
++      self.keep_keys(id, keys, &all);
+       self.slots.push(Slot {
+          kind: SlotKind::Mounted(id),
+          anchor: parent,
+@@ -103,6 +125,64 @@ impl Patches {
+       out
+    }
+ 
++   /// Swaps the children of a keyed node for `kids`. The keyed node and its
++   /// ancestors stay, so a scroll view above it keeps its offset.
++   pub fn replace_mount(&mut self, id: u32, key: &str, kids: Vec<MountNode>) -> Vec<Op> {
++      let Some((container, old)) = self.keyed.get(&(id, key.to_owned())).cloned() else {
++         log::warn!("mount {id}: no node keyed {key}");
++         return Vec::new();
++      };
++      let retired = old.iter().copied().collect::<HashSet<_>>();
++      self
++         .keyed
++         .retain(|(mount, _), (node, _)| *mount != id || !retired.contains(node));
++      self.forget_ids(&old);
++      let inherited = self.handlers.get(&container).cloned();
++      let mut out = Vec::new();
++      let mut all = Vec::new();
++      let mut roots = Vec::new();
++      for kid in kids {
++         let keys = keys_of(&kid);
++         let start = all.len();
++         roots.push(self.emit(to_draft(id, kid), inherited.as_ref(), &mut out, &mut all));
++         self.keep_keys(id, keys, &all[start..]);
++      }
++      for ((mount, _), (node, under)) in &mut self.keyed {
++         if *mount == id && (*node == container || under.contains(&container)) {
++            under.retain(|node| !retired.contains(node));
++            under.extend(&all);
++         }
++      }
++      if let Some(slot) = self
++         .slots
++         .iter_mut()
++         .find(|slot| slot.kind == SlotKind::Mounted(id))
++      {
++         slot.all.retain(|node| !retired.contains(node));
++         slot.all.extend(&all);
++      }
++      out.push(Op::Children {
++         id:  container,
++         ids: roots,
++      });
++      if !old.is_empty() {
++         out.push(Op::Delete { ids: old });
++      }
++      out
++   }
++
++   /// Records each keyed node of a mount with every node under it. `ids` are
++   /// the ids `emit` gave the tree `keys` came from.
++   fn keep_keys(&mut self, mount: u32, keys: Vec<(Option<String>, usize)>, ids: &[i32]) {
++      for (at, (key, size)) in keys.into_iter().enumerate() {
++         if let Some(key) = key {
++            self
++               .keyed
++               .insert((mount, key), (ids[at], ids[at + 1 - size..at].to_vec()));
++         }
++      }
++   }
++
+    fn close_mount(&mut self, id: u32) -> Vec<Op> {
+       let Some(at) = self
+          .slots
+@@ -113,6 +193,7 @@ impl Patches {
+       };
+       let slot = self.slots.remove(at);
+       self.forget_ids(&slot.all);
++      self.keyed.retain(|(mount, _), _| *mount != id);
+       let mut out = Vec::new();
+       if self.mirror.has_kids(slot.parent) {
+          out.push(Op::Children {
+@@ -125,6 +206,18 @@ impl Patches {
+    }
+ }
+ 
++/// Each node's key and subtree size, in the order `emit` gives out ids.
++fn keys_of(node: &MountNode) -> Vec<(Option<String>, usize)> {
++   fn walk(node: &MountNode, out: &mut Vec<(Option<String>, usize)>) -> usize {
++      let size = 1 + node.kids.iter().map(|kid| walk(kid, out)).sum::<usize>();
++      out.push((node.key.clone(), size));
++      size
++   }
++   let mut out = Vec::new();
++   walk(node, &mut out);
++   out
++}
++
+ fn to_draft(mount: u32, node: MountNode) -> Draft {
+    let press = (node.on_press.is_some() || node.on_dismiss.is_some()).then_some(Handler::Mounted {
+       mount,
+@@ -151,3 +244,129 @@ pub fn close(id: u32) -> Vec<Op> {
+    }
+    ops
+ }
++
++#[cfg(test)]
++mod tests {
++   use phoenix_ui_mobile::Op;
++
++   use crate::patches::{
++      Patches,
++      mount::{
++         MountBefore,
++         MountNode,
++      },
++   };
++
++   fn node(key: Option<&str>, kids: Vec<MountNode>) -> MountNode {
++      MountNode {
++         kind: "view".to_owned().into(),
++         props: Vec::new(),
++         kids,
++         on_press: None,
++         on_dismiss: None,
++         key: key.map(str::to_owned),
++      }
++   }
++
++   fn children(ops: &[Op]) -> Vec<(i32, Vec<i32>)> {
++      ops.iter()
++         .filter_map(|op| {
++            match op {
++               Op::Children { id, ids } => Some((*id, ids.clone())),
++               _ => None,
++            }
++         })
++         .collect()
++   }
++
++   fn deleted(ops: &[Op]) -> Vec<i32> {
++      let mut ids = ops
++         .iter()
++         .filter_map(|op| {
++            match op {
++               Op::Delete { ids } => Some(ids.clone()),
++               _ => None,
++            }
++         })
++         .flatten()
++         .collect::<Vec<_>>();
++      ids.sort_unstable();
++      ids
++   }
++
++   #[test]
++   fn replace_keeps_ancestors_and_deletes_each_retired_node_once() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      patches.mirror.apply(
++         &[Op::Root { id: 1 }, Op::Children {
++            id:  1,
++            ids: Vec::new(),
++         }],
++         false,
++      );
++      // ids in emit order: 100 under inner, 101 inner, 102 under outer, 103
++      // outer, 104 scroll, 105 sheet.
++      let tree = node(None, vec![node(None, vec![node(Some("outer"), vec![
++         node(Some("inner"), vec![node(None, Vec::new())]),
++         node(None, Vec::new()),
++      ])])]);
++      let opened = patches.open_mount(7, None, MountBefore::End, tree);
++      assert_eq!(children(&opened).last(), Some(&(1, vec![105])));
++
++      let inner = patches.replace_mount(7, "inner", vec![node(None, Vec::new())]);
++      assert_eq!(children(&inner), vec![(101, vec![106])]);
++      assert_eq!(deleted(&inner), vec![100]);
++
++      let outer = patches.replace_mount(7, "outer", vec![
++         node(None, Vec::new()),
++         node(Some("late"), vec![node(None, Vec::new())]),
++      ]);
++      assert_eq!(children(&outer), vec![
++         (109, vec![108]),
++         (103, vec![107, 109])
++      ]);
++      let created = outer
++         .iter()
++         .position(|op| matches!(op, Op::Create { id: 109, .. }));
++      let filled = outer
++         .iter()
++         .position(|op| matches!(op, Op::Children { id: 109, .. }));
++      assert!(created.is_some() && created < filled);
++      assert_eq!(deleted(&outer), vec![101, 102, 106]);
++      assert_eq!(patches.replace_mount(7, "inner", Vec::new()), Vec::new());
++
++      let late = patches.replace_mount(7, "late", vec![node(None, Vec::new())]);
++      assert_eq!(children(&late), vec![(109, vec![110])]);
++      assert_eq!(deleted(&late), vec![108]);
++
++      assert_eq!(deleted(&patches.close_mount(7)), vec![
++         103, 104, 105, 107, 109, 110
++      ]);
++   }
++
++   #[test]
++   fn replace_after_the_mount_parent_is_deleted_emits_nothing() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      patches.mirror.apply(
++         &[Op::Children {
++            id:  1,
++            ids: Vec::new(),
++         }],
++         false,
++      );
++      let opened = patches.open_mount(7, Some(1), MountBefore::End, node(Some("body"), Vec::new()));
++      assert_eq!(children(&opened), [(1, vec![100])]);
++      let (_, deleted) = patches.mirror.apply(&[Op::Delete { ids: vec![1] }], false);
++      assert_eq!(patches.drop_deleted(&deleted), [100]);
++      assert_eq!(
++         patches.replace_mount(7, "body", vec![node(None, Vec::new())]),
++         []
++      );
++   }
++}
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index 76b68bf..d5423a3 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -40,6 +40,9 @@ impl Patches {
+          self.slots = kept;
+          self.grown.remove(id);
+          for slot in gone {
++            if let SlotKind::Mounted(mount) = slot.kind {
++               self.keyed.retain(|(owner, _), _| *owner != mount);
++            }
+             if let SlotKind::Menu(menu) = slot.kind
+                && let Some(answer) = self.menus.remove(&menu)
+             {
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index 13ef6fd..a8c3769 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -206,6 +206,12 @@ pub enum Job {
+    },
+    /// Unmount a raw JS-built subtree.
+    Unmount(u32),
++   /// Replace the children of the node keyed `key` in raw JS mount `id`.
++   Replace {
++      id:   u32,
++      key:  String,
++      kids: Vec<MountNode>,
++   },
+    /// Run callback `callback` for raw JS mount `mount`.
+    MountCallback {
+       mount:    u32,
+@@ -244,6 +250,7 @@ pub fn queue(job: Job) {
+ 
+ /// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
+ /// The engine and the patch state are never held together.
++#[expect(clippy::too_many_lines, reason = "one arm per job")]
+ pub fn run(job: Job) -> Vec<Op> {
+    match job {
+       Job::Refresh(target) => patches().redraw(target),
+@@ -341,6 +348,7 @@ pub fn run(job: Job) -> Vec<Op> {
+          node,
+       } => patches().open_mount(id, parent, before, node),
+       Job::Unmount(id) => mount::close(id),
++      Job::Replace { id, key, kids } => patches().replace_mount(id, &key, kids),
+       Job::MountCallback {
+          mount,
+          callback: id,
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 20d9aba..11a8daa 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1317,6 +1317,9 @@ declare namespace Phoenix {
+     onPress?(): void;
+     /// Dismiss handler (for overlays like `"sheet"`).
+     onDismiss?(): void;
++    /// Names the node for `MountRemover.replace`. Keys must be unique in a mount: `mount` and
++    /// `replace` throw a `TypeError` for a key used twice.
++    key?: string;
+   }
+ 
+   interface MountOptions {
+@@ -1394,6 +1397,13 @@ declare namespace Phoenix {
+     update?(id?: string): void;
+   }
+ 
++  interface MountRemover extends Remover {
++    /// Replaces the children of the node keyed `key` in this mount. That node and the rest of
++    /// the tree stay, so a scroll view above it keeps its position. Does nothing once unmounted.
++    /// The replaced children's callbacks are dropped.
++    replace(key: string, children: MountNode[]): void;
++  }
++
+   interface ProfileTabRemover extends Remover {
+     /// Opens the tab's page on the profile of `userId`, when that profile is on screen.
+     open(userId: string): void;
+@@ -1646,7 +1656,7 @@ declare namespace Phoenix {
+     root(): number | null;
+     /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
+     /// function that unmounts and deletes all created nodes.
+-    mount(parentId: number | "root", node: MountNode, options?: MountOptions): Remover;
++    mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
+     /// Shows a native Discord in-app notification banner at the top of the screen, or in the
+     /// bottom right corner on desktop, under the plugin's name. Desktop shows the three newest at
+     /// once and the others after one is closed. Returns a function that dismisses it early.

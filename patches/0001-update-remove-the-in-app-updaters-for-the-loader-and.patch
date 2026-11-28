@@ -1,0 +1,3442 @@
+From 526e99580abae5e65d0a54311616d4c98e5d2ef5 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:14:13 +0000
+Subject: [PATCH 01/34] update: remove the in-app updaters for the loader and
+ Discord
+
+Rayward ships its own loader, so installing the site's loader would remove the Rayward changes. The Android app no longer downloads Discord builds or installs replacement APKs signed with Sunbird's committed key. Desktop reports failed patches without replacing the loader or launcher from the site.
+
+The update check still offers plugin updates and verifies them before installation. The Android installer stays available for builds that use the caller's signing key.
+---
+ AGENTS.md                                     |   2 +-
+ Cargo.lock                                    |   1 -
+ crates/runtime-desktop/src/discord_version.rs | 209 ------
+ crates/runtime-desktop/src/gpui.rs            |  31 +-
+ crates/runtime-desktop/src/lib.rs             |  91 +--
+ crates/runtime-desktop/src/recovery.rs        | 513 +--------------
+ crates/runtime-mobile/Cargo.toml              |   1 -
+ crates/runtime-mobile/src/debug.rs            |   8 -
+ crates/runtime-mobile/src/discord_update.rs   | 612 ------------------
+ crates/runtime-mobile/src/install.rs          | 107 ---
+ crates/runtime-mobile/src/lib.rs              |  48 +-
+ crates/runtime-mobile/src/loader.rs           | 174 -----
+ crates/runtime-mobile/src/patches/banners.rs  |  12 -
+ crates/runtime-mobile/src/settings/actions.rs |  16 +-
+ crates/runtime-mobile/src/settings/batch.rs   |  22 +-
+ crates/runtime-mobile/src/settings/cards.rs   | 114 ----
+ crates/runtime-mobile/src/settings/mod.rs     |  26 -
+ crates/runtime-mobile/src/settings/pages.rs   | 112 +---
+ crates/runtime-mobile/src/settings/render.rs  |  17 +-
+ crates/runtime-mobile/src/settings/updater.rs | 280 --------
+ crates/runtime/src/lib.rs                     |   2 -
+ crates/runtime/src/platform.rs                |  22 +-
+ crates/runtime/src/remote.rs                  |   2 -
+ crates/runtime/src/update.rs                  | 335 +---------
+ 24 files changed, 61 insertions(+), 2696 deletions(-)
+ delete mode 100644 crates/runtime-desktop/src/discord_version.rs
+ delete mode 100644 crates/runtime-mobile/src/discord_update.rs
+ delete mode 100644 crates/runtime-mobile/src/loader.rs
+ delete mode 100644 crates/runtime-mobile/src/settings/updater.rs
+
+diff --git a/AGENTS.md b/AGENTS.md
+index be6e83a..e4a8867 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -33,7 +33,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
+ | `crates/runtime-mobile/src/discord.rs` | Plugin requests to Discord through Phoenix's own `Networking` module. |
+ | `crates/runtime-mobile/src/host.rs` | Phoenix's host call, event, and field numbers, read at startup from the installed APK's dex name table or the host's Swift name table on iOS (`host::send` and `host::ask` call host modules). |
+ | `crates/runtime-mobile/src/picker.rs` | File picker, toasts, clipboard, and links through Phoenix's host modules. |
+-| `crates/runtime-mobile/src/install.rs`, `loader.rs` | APK self-update and Android's installer opened through Discord's `FileProvider`. |
++| `crates/runtime-mobile/src/install.rs` | Android's installer opened through Discord's `FileProvider`. |
+ | `crates/runtime-desktop` | Desktop runtime for `Discord.exe`, Linux `discord-phoenix`, and macOS `Discord`: access gate, HTTP transport hooks, Sunbird pages in User Settings, message accessories, and the tray (`os.rs` holds per-OS code). |
+ | `crates/ui-mobile` | Typed codec for mobile UI-op batches (`src/props.in` is Phoenix's prop table, `templates.json` holds captured layouts, `motion.rs` drives native springs, `mirror.rs` keeps a live view tree for host tests). |
+ | `crates/ui-desktop` | Desktop UI host primitives (clipboard, URLs, notifications, tray, GPUI surface hooks), one file per OS. |
+diff --git a/Cargo.lock b/Cargo.lock
+index e63717c..67d0414 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -700,7 +700,6 @@ dependencies = [
+  "rquickjs",
+  "serde",
+  "serde_json",
+- "sha2",
+ ]
+ 
+ [[package]]
+diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
+deleted file mode 100644
+index 612dbfe..0000000
+--- a/crates/runtime-desktop/src/discord_version.rs
++++ /dev/null
+@@ -1,209 +0,0 @@
+-//! Warns when Discord is not the build `web/discord.json` lists for this OS,
+-//! older or newer, since the locators were checked on that build.
+-
+-use std::{
+-   cmp::Ordering,
+-   collections::HashMap,
+-};
+-
+-use phoenix_runtime::update::ASSETS;
+-
+-use crate::notices::{
+-   self,
+-   Notice,
+-};
+-
+-/// Discord's warning yellow.
+-const WARNING: u32 = 0xFFF0_B232;
+-
+-/// The key `web/discord.json` lists this OS's supported build under.
+-const OS: &str = if cfg!(windows) {
+-   "windows"
+-} else if cfg!(target_os = "linux") {
+-   "linux"
+-} else {
+-   "macos"
+-};
+-
+-#[derive(serde::Deserialize)]
+-struct Builds {
+-   #[serde(default)]
+-   desktop: HashMap<String, String>,
+-}
+-
+-/// Compares the running Discord with the supported build and shows a notice
+-/// when they differ. Blocks on the network, so it runs off Discord's threads.
+-pub fn check() {
+-   let Some(installed) = installed() else {
+-      log::info!("discord version: cannot read this Discord's version");
+-      return;
+-   };
+-   let supported = match supported() {
+-      Ok(Some(supported)) => supported,
+-      Ok(None) => return,
+-      Err(err) => {
+-         log::info!("discord version check: {err}");
+-         return;
+-      },
+-   };
+-   let (title, advice) = match compare(&installed, &supported) {
+-      Some(Ordering::Equal) => return,
+-      Some(Ordering::Less) => ("Discord is older than Sunbird supports", "Update Discord."),
+-      Some(Ordering::Greater) => {
+-         (
+-            "Discord is newer than Sunbird supports",
+-            "Some features may not work until Sunbird updates.",
+-         )
+-      },
+-      None => {
+-         (
+-            "Discord is not a build Sunbird supports",
+-            "Some features may not work.",
+-         )
+-      },
+-   };
+-   log::warn!("discord version: running {installed}, supported {supported}");
+-   let body = format!("Running {installed}, Sunbird supports {supported}. {advice}");
+-   // Stays until closed: a five second banner at startup goes unread.
+-   let notice = Notice {
+-      source:    "Sunbird".to_owned(),
+-      title:     title.to_owned(),
+-      body:      Some(body.clone()),
+-      accent:    WARNING,
+-      duration:  None,
+-      pressable: false,
+-   };
+-   if notices::show(notice).is_none() {
+-      phoenix_ui_desktop::notify(title, Some(&body));
+-   }
+-}
+-
+-fn supported() -> Result<Option<String>, String> {
+-   let body = phoenix_runtime::fetch::get(&format!("{ASSETS}discord.json"))
+-      .map_err(|err| err.to_string())?;
+-   let mut builds =
+-      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
+-   Ok(builds.desktop.remove(OS))
+-}
+-
+-/// Orders dotted versions part by part, `None` when either is not one.
+-fn compare(installed: &str, supported: &str) -> Option<Ordering> {
+-   let parts = |version: &str| {
+-      version
+-         .split('.')
+-         .map(|part| part.parse::<u32>().ok())
+-         .collect::<Option<Vec<_>>>()
+-   };
+-   Some(parts(installed)?.cmp(&parts(supported)?))
+-}
+-
+-/// The `AppImage`'s version, from the desktop entry its runtime mounts at
+-/// `APPDIR`.
+-#[cfg(target_os = "linux")]
+-fn installed() -> Option<String> {
+-   let dir = std::env::var_os("APPDIR")?;
+-   std::fs::read_dir(dir)
+-      .ok()?
+-      .flatten()
+-      .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "desktop"))
+-      .find_map(|entry| {
+-         std::fs::read_to_string(entry.path())
+-            .ok()?
+-            .lines()
+-            .find_map(|line| {
+-               line
+-                  .strip_prefix("X-AppImage-Version=")
+-                  .map(|version| version.trim().to_owned())
+-            })
+-      })
+-}
+-
+-/// The exe's file version, from its version resource.
+-#[cfg(windows)]
+-fn installed() -> Option<String> {
+-   use std::{
+-      ffi::c_void,
+-      os::windows::ffi::OsStrExt,
+-      ptr,
+-   };
+-
+-   #[link(name = "version")]
+-   unsafe extern "system" {
+-      fn GetFileVersionInfoSizeW(name: *const u16, handle: *mut u32) -> u32;
+-      fn GetFileVersionInfoW(name: *const u16, handle: u32, len: u32, data: *mut c_void) -> i32;
+-      fn VerQueryValueW(
+-         block: *const c_void,
+-         sub_block: *const u16,
+-         buffer: *mut *mut c_void,
+-         len: *mut u32,
+-      ) -> i32;
+-   }
+-
+-   let exe = std::env::current_exe().ok()?;
+-   let name = exe
+-      .as_os_str()
+-      .encode_wide()
+-      .chain([0])
+-      .collect::<Vec<u16>>();
+-   let root = [u16::from(b'\\'), 0];
+-   // SAFETY: `name` is a NUL-terminated path, and a null handle is allowed.
+-   let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), ptr::null_mut()) };
+-   if size == 0 {
+-      return None;
+-   }
+-   let mut data = vec![0u8; size as usize];
+-   // SAFETY: `data` holds the `size` bytes the call may write.
+-   if unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+-      return None;
+-   }
+-   let mut fixed = ptr::null_mut::<c_void>();
+-   let mut len = 0u32;
+-   // SAFETY: `data` is the block filled above, `root` a NUL-terminated `\`,
+-   // and the out pointers are live locals.
+-   if unsafe {
+-      VerQueryValueW(
+-         data.as_ptr().cast(),
+-         root.as_ptr(),
+-         &raw mut fixed,
+-         &raw mut len,
+-      )
+-   } == 0
+-      || fixed.is_null()
+-      || len < 16
+-   {
+-      return None;
+-   }
+-   // SAFETY: `VS_FIXEDFILEINFO` starts with signature, struct version, then
+-   // the file version's high and low words, all inside the `len` bytes that
+-   // `VerQueryValueW` pointed into `data`.
+-   let [signature, _, high, low] =
+-      std::array::from_fn(|at| unsafe { fixed.cast::<u32>().add(at).read_unaligned() });
+-   (signature == 0xFEEF_04BD).then(|| {
+-      format!(
+-         "{}.{}.{}.{}",
+-         high >> 16,
+-         high & 0xFFFF,
+-         low >> 16,
+-         low & 0xFFFF
+-      )
+-   })
+-}
+-
+-/// macOS lists no supported build yet.
+-#[cfg(target_os = "macos")]
+-const fn installed() -> Option<String> {
+-   None
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-   use super::*;
+-
+-   #[test]
+-   fn orders_versions() {
+-      assert_eq!(compare("0.1.0.2229", "0.1.0.2334"), Some(Ordering::Less));
+-      assert_eq!(compare("0.1.0.2334", "0.1.0.2334"), Some(Ordering::Equal));
+-      assert_eq!(compare("0.1.1.0", "0.1.0.2334"), Some(Ordering::Greater));
+-      assert_eq!(compare("0.1.0-dev", "0.1.0.2334"), None);
+-   }
+-}
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 879dbd0..3cd83ff 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2390,31 +2390,12 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+       );
+    }
+    if let Some(found) = update::found() {
+-      if !found.plugins.is_empty() {
+-         let desc = match &found.loader {
+-            Some(version) => {
+-               format!(
+-                  "Plugin updates ready: {} · Sunbird {version} available (restart to update)",
+-                  found.plugins.join(", ")
+-               )
+-            },
+-            None => format!("Plugin updates ready: {}", found.plugins.join(", ")),
+-         };
+-         return (
+-            desc,
+-            "Apply Updates",
+-            BtnVariant::Primary,
+-            Action::ApplyUpdates,
+-         );
+-      }
+-      if let Some(version) = found.loader {
+-         return (
+-            format!("Sunbird {version} is available — restart Sunbird to update."),
+-            "Check for Updates",
+-            BtnVariant::Secondary,
+-            Action::CheckUpdates,
+-         );
+-      }
++      return (
++         format!("Plugin updates ready: {}", found.plugins.join(", ")),
++         "Apply Updates",
++         BtnVariant::Primary,
++         Action::ApplyUpdates,
++      );
+    }
+    (
+       status.unwrap_or_else(|| format!("Sunbird {} is up to date.", update::VERSION)),
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 20306e7..9b748dc 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -17,7 +17,6 @@ mod config;
+ mod context_menu;
+ mod counts;
+ mod discord;
+-mod discord_version;
+ mod double_click;
+ mod emoji;
+ mod fetch;
+@@ -323,8 +322,6 @@ pub fn open_gate_only() -> Result<(), Error> {
+ 
+ /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
+ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+-   // `recovery` stages plugins for the loader it installs on every OS.
+-   phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
+    let prepared = PREPARED
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -339,8 +336,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+       gateway_send::install(&image);
+       phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
+    })();
+-   // Without a runtime `started` never runs, so the offer to update is made
+-   // here.
++   // Without a runtime `started` never runs, so the error is reported here.
+    if started.is_err() && !health::snapshot().critical_failures().is_empty() {
+       recovery::start();
+    }
+@@ -554,13 +550,9 @@ impl Platform for Desktop {
+          phoenix_ui_desktop::DEVTOOLS_SHORTCUT
+       );
+       phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
+-      std::thread::spawn(discord_version::check);
+       let config = config::load();
+       if config.auto_update {
+-         std::thread::spawn(|| {
+-            phoenix_runtime::update::check_and_notify();
+-            recovery::refresh_launcher();
+-         });
++         phoenix_runtime::update::check();
+       }
+       if !health::snapshot().critical_failures().is_empty() {
+          recovery::start();
+@@ -580,18 +572,7 @@ impl Platform for Desktop {
+    fn notify(&self, notice: Notice<'_>) {
+       match notice {
+          Notice::UpdateAvailable(update) => {
+-            let mut parts = Vec::new();
+-            if let Some(version) = &update.loader {
+-               parts.push(format!("Sunbird {version} (restart to update)"));
+-            }
+-            if !update.plugins.is_empty() {
+-               parts.push(format!("plugins: {}", update.plugins.join(", ")));
+-            }
+-            let body = if parts.is_empty() {
+-               "Open Settings -> Sunbird".to_owned()
+-            } else {
+-               parts.join(" · ")
+-            };
++            let body = format!("plugins: {}", update.plugins.join(", "));
+             phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
+          },
+          Notice::PluginsUpdated(names) if !names.is_empty() => {
+@@ -602,26 +583,6 @@ impl Platform for Desktop {
+       }
+    }
+ 
+-   #[cfg(target_os = "macos")]
+-   fn updates_loader(&self) -> bool {
+-      macos_loader_path().is_some()
+-   }
+-
+-   #[cfg(target_os = "macos")]
+-   fn update_loader(
+-      &self,
+-      slot: phoenix_runtime::update::Slot,
+-      version: &str,
+-      update: &phoenix_runtime::update::Update,
+-   ) {
+-      let msg = update_macos_loader(&slot, version, update).unwrap_or_else(|msg| {
+-         log::error!("loader update: {msg}");
+-         format!("Loader update failed: {msg}")
+-      });
+-      slot.finish(Some(msg.clone()));
+-      phoenix_ui_desktop::toast(&msg);
+-   }
+-
+    fn route(&self, request: &remote::Request) -> Option<remote::Reply> {
+       let html = || {
+          (
+@@ -712,49 +673,3 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
+    let index = modal::ask(title, content, options, Duration::from_secs(120));
+    remote::ok_json(&DialogAnswer { index })
+ }
+-
+-#[cfg(target_os = "macos")]
+-fn macos_loader_path() -> Option<PathBuf> {
+-   let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+-   // SAFETY: queries the Mach-O image that holds this function.
+-   let ok = unsafe { libc::dladdr(macos_loader_path as *const c_void, info.as_mut_ptr()) };
+-   if ok == 0 {
+-      return None;
+-   }
+-   // SAFETY: `dladdr` returned non-zero, so `info` is initialized.
+-   let info = unsafe { info.assume_init() };
+-   if info.dli_fname.is_null() {
+-      return None;
+-   }
+-   // SAFETY: `dli_fname` is a NUL-terminated path from dyld.
+-   let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }
+-      .to_str()
+-      .ok()?;
+-   let path = PathBuf::from(path);
+-   // `sunbird-macos.sh` writes `version` beside the dylib it installs, and a
+-   // dev build injected from `target/` has none, so updates leave it alone.
+-   (path.is_file() && path.with_file_name("version").is_file()).then_some(path)
+-}
+-
+-#[cfg(target_os = "macos")]
+-fn update_macos_loader(
+-   slot: &phoenix_runtime::update::Slot,
+-   version: &str,
+-   update: &phoenix_runtime::update::Update,
+-) -> Result<String, String> {
+-   use phoenix_runtime::update;
+-
+-   slot.step(format!("Downloading Sunbird {version}..."));
+-   recovery::install_loader(version, update)?;
+-   let failed_plugins = update::stage_plugins(version, update);
+-   Ok(if failed_plugins.is_empty() {
+-      format!("Updated to Sunbird {version}. Restart Sunbird to apply.")
+-   } else {
+-      format!(
+-         "Updated loader to Sunbird {version}, but failed to stage {} plugin(s) ({}). Restart \
+-          Sunbird to apply.",
+-         failed_plugins.len(),
+-         failed_plugins.join("; ")
+-      )
+-   })
+-}
+diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
+index 6429f55..0b73be5 100644
+--- a/crates/runtime-desktop/src/recovery.rs
++++ b/crates/runtime-desktop/src/recovery.rs
+@@ -1,36 +1,12 @@
+-//! When a critical patch failed, Discord most likely updated past this
+-//! Sunbird. This asks, through native dialogs that need none of the patches,
+-//! whether to fetch a newer Sunbird, installs its loader over the running one
+-//! and restarts Discord through the launcher.
+-//!
+-//! It also brings the installed launcher up to the site's, for installs from
+-//! before launchers replaced themselves.
++//! Reports critical patch failures through a native dialog even when the
++//! settings UI cannot open.
+ 
+-use std::{
+-   collections::BTreeMap,
+-   path::{
+-      Path,
+-      PathBuf,
+-   },
+-   sync::{
+-      Mutex,
+-      PoisonError,
+-      atomic::{
+-         AtomicBool,
+-         Ordering,
+-      },
+-   },
++use std::sync::atomic::{
++   AtomicBool,
++   Ordering,
+ };
+ 
+-use phoenix_runtime::update::{
+-   self,
+-   Update,
+-   VERSION,
+-};
+-use phoenix_ui_desktop::{
+-   alert,
+-   confirm,
+-};
++use phoenix_runtime::update::VERSION;
+ 
+ const TITLE: &str = "Sunbird - Patch Error";
+ 
+@@ -59,479 +35,8 @@ fn run() {
+       })
+       .collect::<Vec<_>>()
+       .join("\n");
+-   let asked = format!(
+-      "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
+-       updated before Sunbird did. Check for a Sunbird update and install it now?"
++   phoenix_ui_desktop::alert(
++      TITLE,
++      &format!("Sunbird {VERSION} could not patch this Discord build:\n\n{failed}"),
+    );
+-   if !confirm(TITLE, &asked) {
+-      log::info!("recovery: update declined");
+-      return;
+-   }
+-   let update = match update::check_blocking() {
+-      Ok(update) => update,
+-      Err(err) => {
+-         alert(
+-            TITLE,
+-            &format!(
+-               "The update check failed: {err}\n\nTry again later from the Sunbird tray menu."
+-            ),
+-         );
+-         return;
+-      },
+-   };
+-   let Some((version, update)) = update.and_then(|update| Some((update.loader.clone()?, update)))
+-   else {
+-      alert(
+-         TITLE,
+-         &format!(
+-            "Sunbird {VERSION} is already the latest release. Discord likely updated before a \
+-             Sunbird build for it shipped.\n\nUntil one does, start Sunbird in access-gate-only \
+-             mode (--gate-only) to use Discord without plugins, or wait for an update."
+-         ),
+-      );
+-      return;
+-   };
+-   if let Err(err) = install_loader(&version, &update) {
+-      log::error!("recovery: {err}");
+-      alert(
+-         TITLE,
+-         &format!("Installing Sunbird {version} failed: {err}"),
+-      );
+-      return;
+-   }
+-   let failed_plugins = update::stage_plugins(&version, &update);
+-   if !failed_plugins.is_empty() {
+-      log::warn!(
+-         "recovery: plugins not staged: {}",
+-         failed_plugins.join("; ")
+-      );
+-   }
+-   // An old Windows launcher ignores `--wait-pid` and would find this
+-   // Discord still running.
+-   refresh_launcher();
+-   log::info!("recovery: installed Sunbird {version}, restarting");
+-   if let Err(err) = restart() {
+-      alert(
+-         TITLE,
+-         &format!(
+-            "Sunbird updated to {version}, but Discord could not be restarted ({err}). Quit \
+-             Discord and open Sunbird again."
+-         ),
+-      );
+-   }
+-}
+-
+-/// Spawns the launcher to start Discord again once this process exits, then
+-/// exits. Returns only when it could not.
+-fn restart() -> Result<(), String> {
+-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
+-   spawn_after_exit(&launcher, std::process::id())
+-      .map_err(|err| format!("{}: {err}", launcher.display()))?;
+-   std::process::exit(0);
+-}
+-
+-#[cfg(windows)]
+-fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
+-   std::process::Command::new(launcher)
+-      .arg("--wait-pid")
+-      .arg(pid.to_string())
+-      .spawn()
+-      .map(drop)
+-}
+-
+-#[cfg(unix)]
+-fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
+-   use std::{
+-      os::unix::process::CommandExt as _,
+-      process::{
+-         Command,
+-         Stdio,
+-      },
+-   };
+-
+-   let script = if cfg!(target_os = "macos") {
+-      r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open -n -a "$2""#
+-   } else {
+-      r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec "$2""#
+-   };
+-   Command::new("/bin/sh")
+-      .args(["-c", script, "_"])
+-      .arg(pid.to_string())
+-      .arg(launcher)
+-      .stdin(Stdio::null())
+-      .stdout(Stdio::null())
+-      .stderr(Stdio::null())
+-      // Its own group, so nothing that ends Discord's ends it too.
+-      .process_group(0)
+-      .spawn()
+-      .map(drop)
+-}
+-
+-/// [`update_launcher`] with the last check's CRC-32s, only logged.
+-pub fn refresh_launcher() {
+-   match update_launcher(&update::launcher_crcs()) {
+-      Ok(true) => log::info!("launcher: replaced with the site's"),
+-      Ok(false) => {},
+-      Err(err) => log::warn!("launcher: {err}"),
+-   }
+-}
+-
+-/// Replaces the installed launcher when the site lists a different one.
+-/// True when it did. A loader without the launcher's version file beside it
+-/// is a dev build, whose launcher is left alone.
+-pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
+-   // The background check and recovery may both get here, and they share the
+-   // temporary file names.
+-   static ONE: Mutex<()> = Mutex::new(());
+-   let Some(&expected) = crcs.get(LAUNCHER) else {
+-      return Ok(false);
+-   };
+-   // A macOS dev build's loader has no path to report.
+-   let Ok(loader) = loaded_path() else {
+-      return Ok(false);
+-   };
+-   let home = loader
+-      .parent()
+-      .ok_or("the loader path has no parent directory")?;
+-   if !home.join(STAMP).is_file() {
+-      return Ok(false);
+-   }
+-   let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
+-   let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+-   replace_launcher(home, &launcher, expected)
+-}
+-
+-#[cfg(windows)]
+-const LAUNCHER: &str = "sunbird-windows-x86_64.exe";
+-#[cfg(target_os = "linux")]
+-const LAUNCHER: &str = "sunbird-linux.sh";
+-#[cfg(target_os = "macos")]
+-const LAUNCHER: &str = "sunbird-macos.sh";
+-
+-#[cfg(windows)]
+-fn replace_launcher(_home: &Path, launcher: &Path, expected: u32) -> Result<bool, String> {
+-   let have =
+-      std::fs::read(launcher).map_err(|err| format!("read {}: {err}", launcher.display()))?;
+-   if crc32fast::hash(&have) == expected {
+-      return Ok(false);
+-   }
+-   let bytes = update::download_verified(LAUNCHER, b"MZ", expected)?;
+-   swap(launcher, &bytes)?;
+-   // Held only when a launcher still runs; its next start removes it then.
+-   let _ = std::fs::remove_file(launcher.with_file_name("sunbird.exe.old"));
+-   Ok(true)
+-}
+-
+-/// Runs the site's installer with `--launcher-only`, which rewrites the
+-/// launcher and records the installer's CRC-32 in `installer.crc`.
+-#[cfg(unix)]
+-fn replace_launcher(home: &Path, launcher: &Path, expected: u32) -> Result<bool, String> {
+-   use std::process::{
+-      Command,
+-      Stdio,
+-   };
+-
+-   let have = std::fs::read_to_string(home.join("installer.crc")).unwrap_or_default();
+-   if have.trim() == expected.to_string() {
+-      return Ok(false);
+-   }
+-   let script = if cfg!(target_os = "macos") {
+-      // Sunbird.app in /Applications belongs to the admin who installed it.
+-      let contents = launcher.join("Contents");
+-      if !writable(&contents) || !writable(&contents.join("MacOS")) {
+-         return Ok(false);
+-      }
+-      contents.join("MacOS/sunbird")
+-   } else {
+-      launcher.to_path_buf()
+-   };
+-   let text = std::fs::read_to_string(&script)
+-      .map_err(|err| format!("read {}: {err}", script.display()))?;
+-   let discord = script_value(&text, "discord")
+-      .ok_or_else(|| format!("{} names no Discord", script.display()))?;
+-   let bytes = update::download_verified(LAUNCHER, b"#!/bin/sh", expected)?;
+-   let tmp = home.join(format!("installer.{}.sh", std::process::id()));
+-   std::fs::write(&tmp, &bytes).map_err(|err| format!("write {}: {err}", tmp.display()))?;
+-   let mut command = Command::new("/bin/sh");
+-   command
+-      .arg(&tmp)
+-      .arg("--launcher-only")
+-      .arg(&discord)
+-      // Not this process's loader in the installer and the tools it runs.
+-      .env_remove("LD_PRELOAD")
+-      .env_remove("DYLD_INSERT_LIBRARIES")
+-      .stdin(Stdio::null())
+-      .stdout(Stdio::null())
+-      .stderr(Stdio::null());
+-   if let Some(site) = script_value(&text, "site") {
+-      command.env("SUNBIRD_SITE", site);
+-   }
+-   let status = command.status();
+-   let _ = std::fs::remove_file(&tmp);
+-   match status {
+-      Ok(status) if status.success() => Ok(true),
+-      Ok(status) => Err(format!("the launcher installer failed ({status})")),
+-      Err(err) => Err(format!("run the launcher installer: {err}")),
+-   }
+-}
+-
+-#[cfg(target_os = "macos")]
+-fn writable(dir: &Path) -> bool {
+-   use std::os::unix::ffi::OsStrExt as _;
+-
+-   std::ffi::CString::new(dir.as_os_str().as_bytes()).is_ok_and(|path| {
+-      // SAFETY: `path` is NUL-terminated and outlives the call.
+-      unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+-   })
+-}
+-
+-#[cfg(target_os = "linux")]
+-const fn writable(_dir: &Path) -> bool {
+-   true
+-}
+-
+-/// `key`'s value in a launcher `sunbird-{linux,macos}.sh` generated, where
+-/// it is written single-quoted, with `'\''` for each quote inside.
+-#[cfg(any(unix, test))]
+-fn script_value(script: &str, key: &str) -> Option<String> {
+-   let mut rest = script
+-      .lines()
+-      .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))?;
+-   let mut value = String::new();
+-   while !rest.is_empty() {
+-      if let Some(after) = rest.strip_prefix("\\'") {
+-         value.push('\'');
+-         rest = after;
+-         continue;
+-      }
+-      let inner = rest.strip_prefix('\'')?;
+-      let end = inner.find('\'')?;
+-      value.push_str(&inner[..end]);
+-      rest = &inner[end + 1..];
+-   }
+-   Some(value)
+-}
+-
+-/// Writes `bytes` beside `dest` and renames it over `dest`. The mapped old
+-/// file stays valid for this process, since the name now points at a new one.
+-#[cfg(unix)]
+-fn swap_in(
+-   dest: &Path,
+-   bytes: &[u8],
+-   prepare: impl FnOnce(&Path) -> Result<(), String>,
+-) -> Result<(), String> {
+-   let name = dest.file_name().ok_or("the loader path has no file name")?;
+-   let tmp = dest.with_file_name(format!(
+-      "{}.next.{}",
+-      name.to_string_lossy(),
+-      std::process::id()
+-   ));
+-   std::fs::write(&tmp, bytes).map_err(|err| format!("write {}: {err}", tmp.display()))?;
+-   let swapped = prepare(&tmp).and_then(|()| {
+-      std::fs::rename(&tmp, dest).map_err(|err| format!("replace {}: {err}", dest.display()))
+-   });
+-   if swapped.is_err() {
+-      let _ = std::fs::remove_file(&tmp);
+-   }
+-   swapped
+-}
+-
+-/// Downloads loader `version` and puts it where the running one was loaded
+-/// from, stamping the version file the launcher reads. A loader without that
+-/// file was not installed by a launcher (a dev build), so it is left alone.
+-pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
+-   let dest = loaded_path()?;
+-   let dir = dest
+-      .parent()
+-      .ok_or("the loader path has no parent directory")?;
+-   let stamp = dir.join(STAMP);
+-   if !stamp.is_file() {
+-      return Err(format!(
+-         "{} was not installed by the Sunbird launcher, so it is left alone",
+-         dest.display()
+-      ));
+-   }
+-   let bytes = update::download_loader(ASSET, MAGIC, version, update)?;
+-   swap(&dest, &bytes)?;
+-   std::fs::write(&stamp, format!("{version}\n"))
+-      .map_err(|err| format!("write {}: {err}", stamp.display()))
+-}
+-
+-#[cfg(windows)]
+-const ASSET: &str = "phoenix-windows-x86_64.dll";
+-#[cfg(windows)]
+-const MAGIC: &[u8] = b"MZ";
+-/// `crates/inject` keeps the installed loader's version here.
+-#[cfg(windows)]
+-const STAMP: &str = "version.txt";
+-
+-#[cfg(target_os = "linux")]
+-const ASSET: &str = "libphoenix-linux-x86_64.so";
+-#[cfg(target_os = "linux")]
+-const MAGIC: &[u8] = b"\x7fELF";
+-
+-#[cfg(target_os = "macos")]
+-const ASSET: &str = "libphoenix-macos-arm64.dylib";
+-/// A 64-bit Mach-O.
+-#[cfg(target_os = "macos")]
+-const MAGIC: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE];
+-
+-/// `sunbird-{linux,macos}.sh` keep the installed loader's version here.
+-#[cfg(unix)]
+-const STAMP: &str = "version";
+-
+-#[cfg(target_os = "linux")]
+-fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+-   swap_in(dest, bytes, |_| Ok(()))
+-}
+-
+-/// Signed ad hoc like `sunbird-macos.sh` leaves it, or dyld refuses it.
+-#[cfg(target_os = "macos")]
+-fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+-   swap_in(dest, bytes, |tmp| {
+-      let signed = std::process::Command::new("/usr/bin/codesign")
+-         .args(["--force", "--sign", "-"])
+-         .arg(tmp)
+-         .status()
+-         .is_ok_and(|status| status.success());
+-      if signed {
+-         Ok(())
+-      } else {
+-         Err("codesign failed".to_owned())
+-      }
+-   })
+-}
+-
+-/// Windows lets a loaded DLL be renamed but not overwritten, so it moves
+-/// aside to `.old`, and back when the new one can't take its place.
+-#[cfg(windows)]
+-fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+-   let name = dest
+-      .file_name()
+-      .ok_or("the loader path has no file name")?
+-      .to_string_lossy();
+-   let fresh = dest.with_file_name(format!("{name}.{}.new", std::process::id()));
+-   let old = dest.with_file_name(format!("{name}.old"));
+-   std::fs::write(&fresh, bytes).map_err(|err| format!("write {}: {err}", fresh.display()))?;
+-   let _ = std::fs::remove_file(&old);
+-   if let Err(err) = std::fs::rename(dest, &old) {
+-      let _ = std::fs::remove_file(&fresh);
+-      return Err(format!("move {} aside: {err}", dest.display()));
+-   }
+-   if let Err(err) = std::fs::rename(&fresh, dest) {
+-      let _ = std::fs::remove_file(&fresh);
+-      let restored = std::fs::rename(&old, dest).is_ok();
+-      return Err(format!(
+-         "replace {}: {err}{}",
+-         dest.display(),
+-         if restored {
+-            ""
+-         } else {
+-            " (the old loader is at .old)"
+-         }
+-      ));
+-   }
+-   Ok(())
+-}
+-
+-/// The file this loader was mapped from.
+-#[cfg(windows)]
+-fn loaded_path() -> Result<PathBuf, String> {
+-   use std::{
+-      ffi::{
+-         OsString,
+-         c_void,
+-      },
+-      os::windows::ffi::OsStringExt as _,
+-   };
+-
+-   const FROM_ADDRESS: u32 = 0x4;
+-   const UNCHANGED_REFCOUNT: u32 = 0x2;
+-
+-   #[link(name = "kernel32")]
+-   unsafe extern "system" {
+-      fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
+-      fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
+-   }
+-
+-   let mut module = std::ptr::null_mut();
+-   // SAFETY: with `FROM_ADDRESS` the name is an address inside this module,
+-   // and `UNCHANGED_REFCOUNT` takes no reference that would need releasing.
+-   let found = unsafe {
+-      GetModuleHandleExW(
+-         FROM_ADDRESS | UNCHANGED_REFCOUNT,
+-         (loaded_path as *const ()).cast::<u16>(),
+-         &raw mut module,
+-      )
+-   } != 0;
+-   if !found {
+-      return Err(format!(
+-         "GetModuleHandleExW: {}",
+-         std::io::Error::last_os_error()
+-      ));
+-   }
+-   let mut name = vec![0u16; 32_768];
+-   let capacity = u32::try_from(name.len()).unwrap_or(u32::MAX);
+-   // SAFETY: `module` is this loaded module and `name` holds `capacity` units.
+-   let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), capacity) };
+-   if len == 0 || len >= capacity {
+-      return Err(format!(
+-         "GetModuleFileNameW: {}",
+-         std::io::Error::last_os_error()
+-      ));
+-   }
+-   name.truncate(len as usize);
+-   Ok(PathBuf::from(OsString::from_wide(&name)))
+-}
+-
+-#[cfg(target_os = "linux")]
+-fn loaded_path() -> Result<PathBuf, String> {
+-   use std::os::unix::ffi::OsStrExt as _;
+-
+-   let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+-   // SAFETY: queries the shared object that holds this function.
+-   let ok = unsafe { libc::dladdr(loaded_path as *const libc::c_void, info.as_mut_ptr()) };
+-   // SAFETY: `info` was zeroed, so every field reads either way.
+-   let info = unsafe { info.assume_init() };
+-   if ok == 0 || info.dli_fname.is_null() {
+-      return Err("dladdr found no file for the loader".to_owned());
+-   }
+-   // SAFETY: `dli_fname` is a NUL-terminated path from the dynamic linker.
+-   let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+-   Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
+-}
+-
+-#[cfg(target_os = "macos")]
+-fn loaded_path() -> Result<PathBuf, String> {
+-   crate::macos_loader_path()
+-      .ok_or_else(|| "could not locate the loaded libphoenix.dylib".to_owned())
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-   #[test]
+-   fn reads_values_from_generated_launchers() {
+-      let linux = "#!/bin/sh\nhome='/home/a/.local/share/sunbird'\nsite='https://assets.sunbird.tools'\n\
+-                   fetch() { curl; }\ndiscord='/home/a/Apps/it'\\''s Discord.AppImage'\npids= sunbird=\n";
+-      assert_eq!(
+-         super::script_value(linux, "discord").as_deref(),
+-         Some("/home/a/Apps/it's Discord.AppImage")
+-      );
+-      assert_eq!(
+-         super::script_value(linux, "site").as_deref(),
+-         Some("https://assets.sunbird.tools")
+-      );
+-      let macos = "#!/bin/sh\nhome='/Users/a/Library/Application \
+-                   Support/Sunbird'\ndiscord='/Applications/Discord \
+-                   Phoenix.app'\ncopy=\"$home/Sunbird.app\"\n      source=$discord\n";
+-      assert_eq!(
+-         super::script_value(macos, "discord").as_deref(),
+-         Some("/Applications/Discord Phoenix.app")
+-      );
+-      assert_eq!(super::script_value(macos, "missing"), None);
+-      assert_eq!(
+-         super::script_value("discord=$(q \"$discord\")\n", "discord"),
+-         None
+-      );
+-   }
+ }
+diff --git a/crates/runtime-mobile/Cargo.toml b/crates/runtime-mobile/Cargo.toml
+index 9594241..fd5f48e 100644
+--- a/crates/runtime-mobile/Cargo.toml
++++ b/crates/runtime-mobile/Cargo.toml
+@@ -22,7 +22,6 @@ libc              = { workspace = true }
+ [target.'cfg(target_os = "android")'.dependencies]
+ jni-sys = { workspace = true }
+ patcher = { workspace = true }
+-sha2    = { default-features = false, version = "0.10" }
+ 
+ [target.'cfg(target_os = "ios")'.dependencies]
+ phoenix-runtime = { features = [ "sqlite" ], workspace = true }
+diff --git a/crates/runtime-mobile/src/debug.rs b/crates/runtime-mobile/src/debug.rs
+index bb0511d..41781f4 100644
+--- a/crates/runtime-mobile/src/debug.rs
++++ b/crates/runtime-mobile/src/debug.rs
+@@ -53,9 +53,6 @@ pub fn record_ops(ops: &[Op]) {
+    }
+ }
+ 
+-#[cfg(target_os = "android")]
+-pub const ROUTES: &str = ", GET /ops[?match=&limit=], GET /tree[/<id>][?depth=], POST /update/self";
+-#[cfg(target_os = "ios")]
+ pub const ROUTES: &str = ", GET /ops[?match=&limit=], GET /tree[/<id>][?depth=]";
+ 
+ pub fn route(request: &Request) -> Option<Reply> {
+@@ -78,11 +75,6 @@ pub fn route(request: &Request) -> Option<Reply> {
+          };
+          tree(Some(id), depth())
+       },
+-      #[cfg(target_os = "android")]
+-      ("POST", "/update/self") => {
+-         crate::loader::self_update_from_site();
+-         remote::ok_json(&Done::Started)
+-      },
+       _ => return None,
+    };
+    Some(reply)
+diff --git a/crates/runtime-mobile/src/discord_update.rs b/crates/runtime-mobile/src/discord_update.rs
+deleted file mode 100644
+index eea72c5..0000000
+--- a/crates/runtime-mobile/src/discord_update.rs
++++ /dev/null
+@@ -1,612 +0,0 @@
+-//! Updates Discord itself to a build CI checked against the release the site
+-//! serves (`.github/workflows/discord.yml`), which lists it in
+-//! `web/discord.json` with each split's SHA-256.
+-//!
+-//! The splits this phone needs come from the tracker the file names, each
+-//! checked against its hash, and merge with the site's loader and the
+-//! installed APK's plugins into one APK, signed like the site's, under the
+-//! installed package and label, so it installs over this one and keeps the
+-//! login.
+-
+-use std::{
+-   collections::{
+-      BTreeMap,
+-      HashSet,
+-   },
+-   ffi::CStr,
+-   fmt::Write as _,
+-   sync::{
+-      Mutex,
+-      MutexGuard,
+-      PoisonError,
+-   },
+-   thread,
+-   time::Instant,
+-};
+-
+-use patcher::{
+-   LOADER,
+-   Library,
+-   PackageName,
+-   Payload,
+-   Runtime,
+-   manifest::Info,
+-   zip,
+-};
+-use phoenix_runtime::fetch;
+-use phoenix_sigs::PLUGIN_BUNDLE;
+-use sha2::{
+-   Digest,
+-   Sha256,
+-};
+-
+-/// `web/discord.json` on main, where CI publishes the builds that passed, so a
+-/// ready build needs no site release. A Cloudflare worker serves it, sparing
+-/// phones raw.githubusercontent.com's rate limits.
+-const BUILDS: &str = "https://update.sunbird.tools/discord.json";
+-/// Under [`fetch::LIMIT`], which caps one response.
+-const CHUNK: usize = 4 << 20;
+-/// This phone's ABI split and the directory its libraries sit in.
+-const ABI: (&str, &str) = if cfg!(target_arch = "x86_64") {
+-   ("config.x86_64", "x86_64")
+-} else if cfg!(target_arch = "arm") {
+-   ("config.armeabi_v7a", "armeabi-v7a")
+-} else {
+-   ("config.arm64_v8a", "arm64-v8a")
+-};
+-/// Android's density buckets, by split name.
+-const DENSITIES: [(&str, u32); 7] = [
+-   ("ldpi", 120),
+-   ("mdpi", 160),
+-   ("tvdpi", 213),
+-   ("hdpi", 240),
+-   ("xhdpi", 320),
+-   ("xxhdpi", 480),
+-   ("xxxhdpi", 640),
+-];
+-
+-/// `web/discord.json`: the Android build CI checked, if any, beside the
+-/// desktop builds kept by hand.
+-#[derive(serde::Deserialize)]
+-struct Builds {
+-   android: Option<Build>,
+-}
+-
+-/// The Android build `web/discord.json` lists.
+-#[derive(Clone, serde::Deserialize)]
+-#[serde(rename_all = "camelCase")]
+-pub struct Build {
+-   pub version_code: u32,
+-   pub version_name: String,
+-   url:              String,
+-   splits:           BTreeMap<String, Split>,
+-}
+-
+-#[derive(Clone, serde::Deserialize)]
+-struct Split {
+-   sha256: String,
+-   size:   usize,
+-}
+-
+-/// A running update: its steps in order, the one under way, and the bytes
+-/// downloaded of all its splits.
+-#[derive(Clone)]
+-pub struct Progress {
+-   pub steps:   Vec<Step>,
+-   pub at:      usize,
+-   pub done:    usize,
+-   pub total:   usize,
+-   /// When the downloads began, for their speed.
+-   pub started: Option<Instant>,
+-}
+-
+-#[derive(Clone)]
+-pub struct Step {
+-   /// What it does, like "Download native libraries".
+-   pub label: String,
+-   /// The bytes a download fetches.
+-   pub size:  Option<usize>,
+-}
+-
+-impl Progress {
+-   /// The bytes step `index` has fetched.
+-   #[must_use]
+-   pub fn fetched(&self, index: usize) -> usize {
+-      let before = self.steps[..index.min(self.steps.len())]
+-         .iter()
+-         .filter_map(|step| step.size)
+-         .sum::<usize>();
+-      let size = self
+-         .steps
+-         .get(index)
+-         .and_then(|step| step.size)
+-         .unwrap_or(0);
+-      self.done.saturating_sub(before).min(size)
+-   }
+-
+-   /// How much of the download is done, from 0 to 1.
+-   #[must_use]
+-   pub fn fraction(&self) -> f64 {
+-      #[expect(
+-         clippy::cast_precision_loss,
+-         reason = "a bar's width needs no byte precision"
+-      )]
+-      let fraction = if self.total == 0 {
+-         0.0
+-      } else {
+-         self.done as f64 / self.total as f64
+-      };
+-      fraction.clamp(0.0, 1.0)
+-   }
+-
+-   #[must_use]
+-   pub fn percent(&self) -> u32 {
+-      #[expect(
+-         clippy::cast_possible_truncation,
+-         clippy::cast_sign_loss,
+-         reason = "a percentage between 0 and 100"
+-      )]
+-      let percent = (self.fraction() * 100.0).round() as u32;
+-      percent
+-   }
+-
+-   /// Bytes a second so far, and the seconds left at that pace.
+-   #[must_use]
+-   pub fn pace(&self) -> Option<(f64, u64)> {
+-      let seconds = self.started?.elapsed().as_secs_f64();
+-      if seconds < 1.0 || self.done == 0 || self.done >= self.total {
+-         return None;
+-      }
+-      #[expect(
+-         clippy::cast_precision_loss,
+-         reason = "a download's speed needs no byte precision"
+-      )]
+-      let speed = self.done as f64 / seconds;
+-      #[expect(
+-         clippy::cast_precision_loss,
+-         clippy::cast_possible_truncation,
+-         clippy::cast_sign_loss,
+-         reason = "whole seconds left, never negative"
+-      )]
+-      let left = ((self.total - self.done) as f64 / speed).ceil() as u64;
+-      Some((speed, left))
+-   }
+-}
+-
+-#[derive(Clone)]
+-pub enum State {
+-   /// Unchecked, or no newer build.
+-   Current,
+-   Available(Build),
+-   Running(Build, Progress),
+-   Failed {
+-      build:    Build,
+-      error:    String,
+-      /// How far it got, which the page marks the failed step in.
+-      progress: Option<Progress>,
+-   },
+-   /// Android's installer has it.
+-   Handed(Build),
+-}
+-
+-static STATE: Mutex<State> = Mutex::new(State::Current);
+-/// The installed version's name, from the check.
+-static INSTALLED: Mutex<String> = Mutex::new(String::new());
+-/// Set by the banner, so the update page opens once Settings shows.
+-static OPEN_PAGE: Mutex<Option<Instant>> = Mutex::new(None);
+-
+-fn state_mut() -> MutexGuard<'static, State> {
+-   STATE.lock().unwrap_or_else(PoisonError::into_inner)
+-}
+-
+-fn set(state: State) {
+-   *state_mut() = state;
+-   phoenix_runtime::refresh_settings();
+-}
+-
+-#[must_use]
+-pub fn state() -> State {
+-   state_mut().clone()
+-}
+-
+-/// The installed Discord's version name, once checked.
+-#[must_use]
+-pub fn installed_name() -> String {
+-   INSTALLED
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .clone()
+-}
+-
+-/// The bytes this phone downloads for `build`.
+-#[must_use]
+-pub fn download_size(build: &Build) -> usize {
+-   wanted(build).map_or(0, |names| {
+-      names.iter().map(|name| build.splits[name].size).sum()
+-   })
+-}
+-
+-/// Whether Settings should open the update page, once.
+-pub fn take_open_page() -> bool {
+-   /// Settings shows well within this after the banner's tap.
+-   const FRESH: std::time::Duration = std::time::Duration::from_secs(15);
+-   OPEN_PAGE
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .take()
+-      .is_some_and(|tapped| tapped.elapsed() < FRESH)
+-}
+-
+-/// Opens Settings, which then shows the update page.
+-pub fn open_page() {
+-   *OPEN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+-   if let Err(err) = crate::install::open_in_app("discord://app/settings") {
+-      *OPEN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+-      log::warn!("discord update: opening Settings: {err}");
+-   }
+-}
+-
+-/// Looks for a newer checked build, and offers it once no other banner shows.
+-pub fn check() {
+-   match newer() {
+-      Ok(Some(build)) => {
+-         log::info!("discord update: {} is ready", build.version_code);
+-         let name = build.version_name.clone();
+-         set(State::Available(build));
+-         // A banner replaces the one showing, so this waits its turn.
+-         for _ in 0..60 {
+-            if !crate::patches::banners::busy() {
+-               break;
+-            }
+-            thread::sleep(std::time::Duration::from_millis(500));
+-         }
+-         crate::patches::banners::show_banner(
+-            "Discord update available".to_owned(),
+-            Some(format!("{name}, checked for Sunbird. Tap to update")),
+-            Some("res://ic_mana_puzzle_piece_retry".to_owned()),
+-            Some(crate::ACCENT),
+-            8000,
+-            crate::patches::banners::BannerAction::OpenDiscordUpdate,
+-         );
+-      },
+-      Ok(None) => {},
+-      Err(err) => log::info!("discord update check: {err}"),
+-   }
+-}
+-
+-fn newer() -> Result<Option<Build>, String> {
+-   /// Discord's largest split is a few hundred MB.
+-   const LARGEST: usize = 1 << 30;
+-   // The site ships no x86_64 loader, so such a phone could not finish.
+-   if cfg!(target_arch = "x86_64") {
+-      return Ok(None);
+-   }
+-   let body = fetch::get(BUILDS).map_err(|err| err.to_string())?;
+-   let builds =
+-      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
+-   let Some(build) = builds.android else {
+-      return Ok(None);
+-   };
+-   if !build.url.starts_with("https://") {
+-      return Err(format!("discord.json: {} is not https", build.url));
+-   }
+-   if let Some((name, _)) = build.splits.iter().find(|(_, split)| split.size > LARGEST) {
+-      return Err(format!("discord.json: {name} is too large"));
+-   }
+-   let installed = installed()?;
+-   *INSTALLED.lock().unwrap_or_else(PoisonError::into_inner) = installed.version_name;
+-   Ok((build.version_code > installed.version_code).then_some(build))
+-}
+-
+-/// What the running APK's manifest says.
+-fn installed() -> Result<Info, String> {
+-   let base = crate::host::base_apk().map_err(|err| err.to_string())?;
+-   let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
+-   patcher::manifest_info(map.bytes()).map_err(|err| err.to_string())
+-}
+-
+-/// Starts the update the page offers, unless one runs. One already handed to
+-/// the installer opens it again.
+-pub fn start() {
+-   let build = {
+-      let mut state = state_mut();
+-      let build = match &*state {
+-         State::Handed(build) => {
+-            if let Ok(path) = crate::loader::update_path(crate::loader::DISCORD_UPDATE_APK)
+-               && path.exists()
+-            {
+-               let build = build.clone();
+-               drop(state);
+-               if let Err(err) = crate::install::open(&path) {
+-                  set(State::Failed {
+-                     build,
+-                     error: err,
+-                     progress: None,
+-                  });
+-               }
+-               return;
+-            }
+-            build.clone()
+-         },
+-         State::Available(build) | State::Failed { build, .. } => build.clone(),
+-         State::Current | State::Running(..) => return,
+-      };
+-      *state = State::Running(build.clone(), Progress {
+-         steps:   vec![Step {
+-            label: "Get ready".to_owned(),
+-            size:  None,
+-         }],
+-         at:      0,
+-         done:    0,
+-         total:   0,
+-         started: None,
+-      });
+-      build
+-   };
+-   phoenix_runtime::refresh_settings();
+-   thread::spawn(move || {
+-      // A retry takes a build CI listed since, if any.
+-      let build = newer().ok().flatten().unwrap_or(build);
+-      match update(&build) {
+-         Ok(()) => set(State::Handed(build)),
+-         Err(error) => {
+-            log::error!("discord update: {error}");
+-            let progress = match state() {
+-               State::Running(_, progress) => Some(progress),
+-               _ => None,
+-            };
+-            set(State::Failed {
+-               build,
+-               error,
+-               progress,
+-            });
+-         },
+-      }
+-   });
+-}
+-
+-/// What a split holds, for the step list.
+-fn label(name: &str) -> String {
+-   match name.strip_prefix("config.") {
+-      None => "Discord".to_owned(),
+-      Some(config) if config == ABI.0.trim_start_matches("config.") => {
+-         "Native libraries".to_owned()
+-      },
+-      Some(config) if DENSITIES.iter().any(|(density, _)| *density == config) => {
+-         "Images for your screen".to_owned()
+-      },
+-      Some(language) => format!("Language pack ({language})"),
+-   }
+-}
+-
+-fn update(build: &Build) -> Result<(), String> {
+-   let installed = installed()?;
+-   let names = wanted(build)?;
+-   let mut progress = Progress {
+-      steps:   names
+-         .iter()
+-         .map(|name| {
+-            Step {
+-               label: if name == "base" {
+-                  "Download Discord".to_owned()
+-               } else {
+-                  format!("Download {}", label(name).to_lowercase())
+-               },
+-               size:  Some(build.splits[name].size),
+-            }
+-         })
+-         .chain(
+-            [
+-               "Download the Sunbird loader",
+-               "Patch and sign",
+-               "Open the installer",
+-            ]
+-            .map(|label| {
+-               Step {
+-                  label: label.to_owned(),
+-                  size:  None,
+-               }
+-            }),
+-         )
+-         .collect(),
+-      at:      0,
+-      done:    0,
+-      total:   names.iter().map(|name| build.splits[name].size).sum(),
+-      started: Some(Instant::now()),
+-   };
+-   let mut apks = Vec::with_capacity(names.len());
+-   for (at, name) in names.iter().enumerate() {
+-      progress.at = at;
+-      set(State::Running(build.clone(), progress.clone()));
+-      apks.push(download(build, name, &mut progress)?);
+-   }
+-
+-   progress.at = names.len();
+-   set(State::Running(build.clone(), progress.clone()));
+-   let loader = crate::loader::download()?;
+-   // Installed plugins live in the app's files and outlast the update, so only
+-   // the bundled ones ride along.
+-   let plugins = phoenix_runtime::plugins()
+-      .into_iter()
+-      .filter_map(|plugin| {
+-         phoenix_runtime::bundled_source(&plugin.name).map(|source| (plugin.name, source))
+-      })
+-      .collect();
+-   // `wanted` puts the ABI split second.
+-   let mut libraries = carried(&apks[1])?;
+-   libraries.push(loader);
+-   let prepared = Payload {
+-      runtime: Some(Runtime { libraries, plugins }),
+-      frida:   None,
+-   }
+-   .prepare()
+-   .map_err(|err| err.to_string())?;
+-   let package = installed
+-      .package
+-      .parse::<PackageName>()
+-      .map_err(|err| err.to_string())?;
+-
+-   progress.at += 1;
+-   set(State::Running(build.clone(), progress.clone()));
+-   let apk = patcher::merge(
+-      &mut apks,
+-      &prepared,
+-      &package,
+-      installed.label.as_deref(),
+-      &mut |line| log::info!("discord update: {line}"),
+-   )
+-   .map_err(|err| err.to_string())?;
+-   let path = crate::loader::update_path(crate::loader::DISCORD_UPDATE_APK)?;
+-   crate::loader::write_apk(&apk, &path)?;
+-   drop(apk);
+-   drop(apks);
+-
+-   progress.at += 1;
+-   set(State::Running(build.clone(), progress));
+-   crate::install::open(&path)
+-}
+-
+-/// The libraries the installed APK carries beside the loader that Discord's
+-/// own ABI split lacks, like `ShadowHook`'s probe, so the update keeps them.
+-/// The loader and the plugin bundle are made anew.
+-fn carried(abi: &[u8]) -> Result<Vec<Library>, String> {
+-   let base = crate::host::base_apk().map_err(|err| err.to_string())?;
+-   // An install from separate splits keeps its libraries in the ABI split
+-   // beside the base.
+-   let split = std::path::Path::new(&base)
+-      .with_file_name(format!("split_{}.apk", ABI.0))
+-      .to_str()
+-      .map(str::to_owned)
+-      .filter(|split| std::path::Path::new(split).exists());
+-   let dir = format!("lib/{}/", ABI.1);
+-   let shipped = zip::read(abi)
+-      .map_err(|err| err.to_string())?
+-      .into_iter()
+-      .map(|record| record.name)
+-      .collect::<HashSet<String>>();
+-   let mut libraries = Vec::new();
+-   for path in std::iter::once(base).chain(split) {
+-      let map = crate::host::Map::open(&path).map_err(|err| format!("{path}: {err}"))?;
+-      let installed = map.bytes();
+-      for record in zip::read(installed).map_err(|err| err.to_string())? {
+-         let Some(name) = record.name.strip_prefix(&dir) else {
+-            continue;
+-         };
+-         if name == LOADER || name == PLUGIN_BUNDLE || shipped.contains(&record.name) {
+-            continue;
+-         }
+-         let data = record
+-            .entry(installed)
+-            .data()
+-            .map_err(|err| err.to_string())?
+-            .into_owned();
+-         libraries.push(Library::new(name, data).map_err(|err| format!("{name}: {err}"))?);
+-      }
+-   }
+-   Ok(libraries)
+-}
+-
+-/// The base, this phone's ABI and nearest density, and its language plus
+-/// English, as far as the build has them.
+-fn wanted(build: &Build) -> Result<Vec<String>, String> {
+-   let mut names = Vec::new();
+-   for need in ["base", ABI.0] {
+-      if !build.splits.contains_key(need) {
+-         return Err(format!(
+-            "Discord {} has no {need} split",
+-            build.version_code
+-         ));
+-      }
+-      names.push(need.to_owned());
+-   }
+-   let dpi = property(c"ro.sf.lcd_density")
+-      .and_then(|value| value.parse::<u32>().ok())
+-      .unwrap_or(480);
+-   if let Some((density, _)) = DENSITIES
+-      .iter()
+-      .filter(|(name, _)| build.splits.contains_key(&format!("config.{name}")))
+-      .min_by_key(|(_, bucket)| (bucket.abs_diff(dpi), u32::MAX - bucket))
+-   {
+-      names.push(format!("config.{density}"));
+-   }
+-   let locale = property(c"persist.sys.locale").or_else(|| property(c"ro.product.locale"));
+-   let language = locale
+-      .as_deref()
+-      .and_then(|locale| locale.split(['-', '_']).next())
+-      .unwrap_or("en");
+-   // Android names some language splits by their legacy codes.
+-   let legacy = match language {
+-      "he" => "iw",
+-      "id" => "in",
+-      "yi" => "ji",
+-      other => other,
+-   };
+-   for language in [language, legacy, "en"] {
+-      let name = format!("config.{language}");
+-      if build.splits.contains_key(&name) && !names.contains(&name) {
+-         names.push(name);
+-      }
+-   }
+-   Ok(names)
+-}
+-
+-/// A system property, or `None` when unset.
+-fn property(name: &CStr) -> Option<String> {
+-   let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
+-   // SAFETY: `value` holds PROP_VALUE_MAX bytes, the most the call writes,
+-   // NUL included.
+-   let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
+-   if len <= 0 {
+-      return None;
+-   }
+-   CStr::from_bytes_until_nul(&value)
+-      .ok()?
+-      .to_str()
+-      .ok()
+-      .map(str::to_owned)
+-}
+-
+-/// Downloads split `name` in ranges, each within one response's limit, and
+-/// checks it against the build's hash.
+-fn download(build: &Build, name: &str, progress: &mut Progress) -> Result<Vec<u8>, String> {
+-   let split = &build.splits[name];
+-   let url = format!("{}{name}", build.url);
+-   let mut bytes = Vec::with_capacity(split.size);
+-   let mut hash = Sha256::new();
+-   while bytes.len() < split.size {
+-      let end = (bytes.len() + CHUNK).min(split.size) - 1;
+-      let range = format!("bytes={}-{end}", bytes.len());
+-      let chunk = fetch::get_with(&url, vec![("Range".to_owned(), range)]).map_err(|err| {
+-         match err {
+-            fetch::FetchError::Status { status, .. } => {
+-               format!(
+-                  "{} did not download: Discord's server answered {status}",
+-                  label(name)
+-               )
+-            },
+-            other => format!("{} did not download: {other}", label(name)),
+-         }
+-      })?;
+-      if chunk.is_empty() || bytes.len() + chunk.len() > split.size {
+-         return Err(format!("{name}: the server sent {} bytes", chunk.len()));
+-      }
+-      hash.update(&chunk);
+-      bytes.extend_from_slice(&chunk);
+-      progress.done += chunk.len();
+-      set(State::Running(build.clone(), progress.clone()));
+-   }
+-   let found = hash
+-      .finalize()
+-      .iter()
+-      .fold(String::with_capacity(64), |mut hex, byte| {
+-         let _ = write!(hex, "{byte:02x}");
+-         hex
+-      });
+-   if found != split.sha256 {
+-      return Err(format!(
+-         "{} differs from the build Sunbird checked",
+-         label(name)
+-      ));
+-   }
+-   Ok(bytes)
+-}
+diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
+index bf85d3c..9ab7a4f 100644
+--- a/crates/runtime-mobile/src/install.rs
++++ b/crates/runtime-mobile/src/install.rs
+@@ -107,113 +107,6 @@ pub fn open(apk: &Path) -> Result<(), String> {
+    }
+ }
+ 
+-/// Opens `url` in this app itself, so another app that takes the same links
+-/// never offers to.
+-pub fn open_in_app(url: &str) -> Result<(), String> {
+-   let env = jvm::env().ok_or("no JNI env")?;
+-   let url = CString::new(url).map_err(|err| err.to_string())?;
+-   // SAFETY: `env` is this thread's, and every reference made here is local
+-   // to the frame popped below. Each call's exception is checked before its
+-   // result is used.
+-   unsafe {
+-      if jni!(env, PushLocalFrame, 16) != 0 {
+-         return Err(failure(env, "out of local references"));
+-      }
+-      let result = application(env).and_then(|app| {
+-         let uri_class = URI.find(env)?;
+-         let parse = jvm::static_method(env, uri_class, c"parse", signature!((STRING) -> URI))?;
+-         let uri = checked(
+-            env,
+-            jni!(
+-               env,
+-               CallStaticObjectMethodA,
+-               uri_class,
+-               parse,
+-               [jvalue {
+-                  l: jni!(env, NewStringUTF, url.as_ptr()),
+-               }]
+-               .as_ptr()
+-            ),
+-            "could not parse the link",
+-         )?;
+-         let app_class = jni!(env, GetObjectClass, app);
+-         let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
+-         let package = checked(
+-            env,
+-            jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
+-            "no package name",
+-         )?;
+-         let intent_class = INTENT.find(env)?;
+-         let intent_init = method(
+-            env,
+-            intent_class,
+-            c"<init>",
+-            signature!((STRING, URI) -> void),
+-         )?;
+-         let intent = checked(
+-            env,
+-            jni!(
+-               env,
+-               NewObjectA,
+-               intent_class,
+-               intent_init,
+-               [
+-                  jvalue {
+-                     l: jni!(env, NewStringUTF, c"android.intent.action.VIEW".as_ptr()),
+-                  },
+-                  jvalue { l: uri },
+-               ]
+-               .as_ptr()
+-            ),
+-            "could not make an Intent",
+-         )?;
+-         let set_package = method(
+-            env,
+-            intent_class,
+-            c"setPackage",
+-            signature!((STRING) -> INTENT),
+-         )?;
+-         jni!(
+-            env,
+-            CallObjectMethodA,
+-            intent,
+-            set_package,
+-            [jvalue { l: package }].as_ptr()
+-         );
+-         let add_flags = method(env, intent_class, c"addFlags", signature!((int) -> INTENT))?;
+-         jni!(
+-            env,
+-            CallObjectMethodA,
+-            intent,
+-            add_flags,
+-            [jvalue {
+-               i: FLAG_ACTIVITY_NEW_TASK,
+-            }]
+-            .as_ptr()
+-         );
+-         let start = method(
+-            env,
+-            app_class,
+-            c"startActivity",
+-            signature!((INTENT) -> void),
+-         )?;
+-         jni!(
+-            env,
+-            CallVoidMethodA,
+-            app,
+-            start,
+-            [jvalue { l: intent }].as_ptr()
+-         );
+-         if jni!(env, ExceptionCheck) {
+-            return Err(failure(env, "the link did not open"));
+-         }
+-         Ok(())
+-      });
+-      jni!(env, PopLocalFrame, ptr::null_mut());
+-      result
+-   }
+-}
+-
+ /// The app's `Application`.
+ ///
+ /// # Safety
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index e909274..667ba64 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -7,14 +7,12 @@
+ mod bridge;
+ mod debug;
+ mod discord;
+-#[cfg(target_os = "android")] mod discord_update;
+ #[cfg(target_os = "android")] mod fetch;
+ #[cfg(target_os = "ios")] mod foundation;
+ mod host;
+ #[cfg(target_os = "android")] mod install;
+ mod js;
+ #[cfg(target_os = "android")] mod jvm;
+-#[cfg(target_os = "android")] mod loader;
+ mod patches;
+ mod picker;
+ mod settings;
+@@ -39,11 +37,6 @@ use std::{
+ };
+ 
+ use phoenix_hook::image::Image;
+-#[cfg(target_os = "android")]
+-use phoenix_runtime::update::{
+-   Slot,
+-   Update,
+-};
+ use phoenix_runtime::{
+    Error,
+    Notice,
+@@ -200,11 +193,6 @@ impl Platform for Mobile {
+       patches::remember_original(shown, original);
+    }
+ 
+-   #[cfg(target_os = "android")]
+-   fn before_plugins(&self, home: &Path) {
+-      phoenix_runtime::update::adopt_staged(home, &home.join("plugins"));
+-   }
+-
+    #[cfg(target_os = "ios")]
+    fn before_plugins(&self, _home: &Path) {
+       if let Some(state) = phoenix_runtime::state() {
+@@ -215,10 +203,6 @@ impl Platform for Mobile {
+    fn started(&self, _first_run: bool, _plugins: &[String]) {
+       // The shell is a saved setting here, so it comes back on at launch.
+       phoenix_runtime::remote::ensure_started();
+-      #[cfg(target_os = "android")]
+-      if let Some(state) = phoenix_runtime::state() {
+-         loader::forget_update(&state.files_dir());
+-      }
+       std::thread::spawn(|| {
+          if let Err(err) = host::load() {
+             log::error!("host names: {err}");
+@@ -247,20 +231,9 @@ impl Platform for Mobile {
+    fn notify(&self, notice: Notice<'_>) {
+       match notice {
+          Notice::UpdateAvailable(update) => {
+-            let body = update.loader.as_ref().map_or_else(
+-               || {
+-                  format!(
+-                     "Updated plugins: {}, tap to update now",
+-                     update.plugins.join(", ")
+-                  )
+-               },
+-               |version| {
+-                  if cfg!(target_os = "ios") {
+-                     format!("Build {version}, patch a new IPA on the site")
+-                  } else {
+-                     format!("Build {version}, tap to update in-app")
+-                  }
+-               },
++            let body = format!(
++               "Updated plugins: {}, tap to update now",
++               update.plugins.join(", ")
+             );
+             banners::show_banner(
+                "Sunbird update available".to_owned(),
+@@ -284,21 +257,6 @@ impl Platform for Mobile {
+       }
+    }
+ 
+-   #[cfg(target_os = "android")]
+-   fn updates_loader(&self) -> bool {
+-      true
+-   }
+-
+-   #[cfg(target_os = "ios")]
+-   fn loader_update_hint(&self) -> &'static str {
+-      "patch a new IPA on sunbird.tools and install it over this one"
+-   }
+-
+-   #[cfg(target_os = "android")]
+-   fn update_loader(&self, slot: Slot, version: &str, update: &Update) {
+-      loader::install(slot, version, update);
+-   }
+-
+    fn route(&self, request: &remote::Request) -> Option<remote::Reply> {
+       debug::route(request)
+    }
+diff --git a/crates/runtime-mobile/src/loader.rs b/crates/runtime-mobile/src/loader.rs
+deleted file mode 100644
+index 588927d..0000000
+--- a/crates/runtime-mobile/src/loader.rs
++++ /dev/null
+@@ -1,174 +0,0 @@
+-//! Updates the loader in-app. The site's plugins are built against its loader,
+-//! so they wait in `plugins.next/` while the new loader,
+-//! `plugins/libphoenix-<abi>.so`, is swapped into the installed APK with
+-//! [`patcher::swap_loader`], signed again and handed to Android's installer
+-//! through Discord's own `FileProvider`. The new loader moves the staged
+-//! plugins in before it loads any. An install from separate splits cannot
+-//! update from one APK, so it opens the site instead.
+-
+-use std::{
+-   fs::{
+-      self,
+-      File,
+-   },
+-   io::{
+-      BufWriter,
+-      Write,
+-   },
+-   path::{
+-      Path,
+-      PathBuf,
+-   },
+-   thread,
+-};
+-
+-use memchr::memmem;
+-use phoenix_runtime::update::{
+-   self,
+-   Slot,
+-   Update,
+-};
+-
+-/// Where the signed update waits for Android's installer, under the app's
+-/// `files` directory, which Discord's `FileProvider` shares.
+-const UPDATE_APK: &str = "phoenix-update.apk";
+-/// Where a Discord update waits, apart from the loader's so neither updater
+-/// overwrites what the other handed to the installer.
+-pub const DISCORD_UPDATE_APK: &str = "discord-update.apk";
+-
+-/// Named as `loader_crcs` lists it, without the `plugins/` prefix.
+-const LOADER_ASSET: &str = if cfg!(target_arch = "x86_64") {
+-   "libphoenix-x86_64.so"
+-} else if cfg!(target_arch = "arm") {
+-   "libphoenix-armv7.so"
+-} else {
+-   "libphoenix-arm64.so"
+-};
+-const ELF: &[u8] = b"\x7fELF";
+-
+-/// Stages `update`'s plugins for loader `version`, then installs it.
+-pub fn install(slot: Slot, version: &str, update: &Update) {
+-   slot.step("Downloading plugins...");
+-   let _ = update::stage_plugins(version, update);
+-   run_loader_self_update(slot, || listed(version, update));
+-}
+-
+-/// Runs the in-app loader self-update directly against the site's current
+-/// `libphoenix-*.so` (also exposed to the gated localhost debug shell).
+-pub fn self_update_from_site() {
+-   let Some(slot) = update::begin("Downloading loader...") else {
+-      log::info!("self-update: already running");
+-      return;
+-   };
+-   thread::spawn(move || run_loader_self_update(slot, download));
+-}
+-
+-fn run_loader_self_update(slot: Slot, loader: impl FnOnce() -> Result<patcher::Library, String>) {
+-   match self_update(&slot, loader) {
+-      Ok(()) => slot.finish(None),
+-      Err(message) => {
+-         log::error!("self-update: {message}");
+-         slot.finish(Some(message.clone()));
+-         let _ = crate::picker::toast(&message);
+-      },
+-   }
+-}
+-
+-fn self_update(
+-   slot: &Slot,
+-   loader: impl FnOnce() -> Result<patcher::Library, String>,
+-) -> Result<(), String> {
+-   slot.step("Downloading loader...");
+-   let _ = crate::picker::toast("Downloading Sunbird update...");
+-
+-   let loader = loader()?;
+-   let base = crate::host::base_apk().map_err(|err| format!("Self-update failed: {err}"))?;
+-   if installed_from_splits(&base) {
+-      let _ = crate::picker::open(update::SITE);
+-      return Err("Split APK install, update from the site".to_owned());
+-   }
+-
+-   slot.step("Signing the update...");
+-   let path = update_path(UPDATE_APK).map_err(|err| format!("Self-update failed: {err}"))?;
+-   write_update(&base, &loader, &path).map_err(|err| format!("Self-update failed: {err}"))?;
+-   slot.step("Opening Android's installer...");
+-   crate::install::open(&path).map_err(|err| format!("Self-update failed: {err}"))
+-}
+-
+-/// The loader for `version`, which a release landing after the check replaces
+-/// on the site.
+-fn listed(version: &str, update: &Update) -> Result<patcher::Library, String> {
+-   let bytes = update::download_loader(LOADER_ASSET, ELF, version, update)
+-      .map_err(|err| format!("Download failed: {err}"))?;
+-   library(bytes)
+-}
+-
+-/// The site's loader for this phone's ABI, whatever version it is.
+-pub fn download() -> Result<patcher::Library, String> {
+-   let url = format!("{}plugins/{LOADER_ASSET}", update::ASSETS);
+-   let bytes =
+-      phoenix_runtime::fetch::get(&url).map_err(|err| format!("Download failed: {err}"))?;
+-   if !bytes.starts_with(ELF) || memmem::find(&bytes, b"phoenix-version:").is_none() {
+-      return Err("Downloaded loader is invalid".to_owned());
+-   }
+-   library(bytes)
+-}
+-
+-fn library(bytes: Vec<u8>) -> Result<patcher::Library, String> {
+-   patcher::Library::new(patcher::LOADER, bytes)
+-      .map_err(|err| format!("Downloaded loader is invalid: {err}"))
+-}
+-
+-/// Where signed update `name` waits for Android's installer, its directory
+-/// made.
+-pub fn update_path(name: &str) -> Result<PathBuf, String> {
+-   let state = phoenix_runtime::state().ok_or("phoenix has not started")?;
+-   let files = crate::install::files_dir().unwrap_or_else(|| state.files_dir());
+-   fs::create_dir_all(&files).map_err(|err| format!("{}: {err}", files.display()))?;
+-   Ok(files.join(name))
+-}
+-
+-/// Whether the app runs from split APKs, which sit next to `base`.
+-fn installed_from_splits(base: &str) -> bool {
+-   Path::new(base)
+-      .parent()
+-      .and_then(|dir| fs::read_dir(dir).ok())
+-      .is_some_and(|entries| {
+-         entries.flatten().any(|entry| {
+-            entry.file_name().to_str().is_some_and(|name| {
+-               name.starts_with("split_")
+-                  && Path::new(name)
+-                     .extension()
+-                     .is_some_and(|extension| extension.eq_ignore_ascii_case("apk"))
+-            })
+-         })
+-      })
+-}
+-
+-/// Writes `base` with `loader` swapped in and signed to `path`.
+-fn write_update(base: &str, loader: &patcher::Library, path: &Path) -> Result<(), String> {
+-   let map = crate::host::Map::open(base).map_err(|err| format!("{base}: {err}"))?;
+-   let apk = patcher::swap_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
+-   write_apk(&apk, path)
+-}
+-
+-/// Writes `apk` to `path`.
+-pub fn write_apk(apk: &patcher::Apk<'_>, path: &Path) -> Result<(), String> {
+-   let mut file =
+-      BufWriter::new(File::create(path).map_err(|err| format!("{}: {err}", path.display()))?);
+-   for part in apk.parts() {
+-      file.write_all(part).map_err(|err| err.to_string())?;
+-   }
+-   file.flush().map_err(|err| err.to_string())
+-}
+-
+-/// Deletes an update Android's installer has had its chance at, since it is as
+-/// big as the app.
+-pub fn forget_update(files: &Path) {
+-   let real = crate::install::files_dir().filter(|real| real != files);
+-   for dir in [Some(files), real.as_deref()].into_iter().flatten() {
+-      for name in [UPDATE_APK, DISCORD_UPDATE_APK] {
+-         let _ = fs::remove_file(dir.join(name));
+-      }
+-   }
+-}
+diff --git a/crates/runtime-mobile/src/patches/banners.rs b/crates/runtime-mobile/src/patches/banners.rs
+index b82de53..0d49af3 100644
+--- a/crates/runtime-mobile/src/patches/banners.rs
++++ b/crates/runtime-mobile/src/patches/banners.rs
+@@ -48,8 +48,6 @@ use crate::{
+ pub enum BannerAction {
+    None,
+    ApplyUpdate,
+-   /// Opens Settings on the Discord update page.
+-   OpenDiscordUpdate,
+    JsCallback,
+ }
+ 
+@@ -473,12 +471,6 @@ fn banner_dismiss(id: u32) -> Draft {
+    }
+ }
+ 
+-/// Whether a banner shows or waits to, since a new one replaces it.
+-pub fn busy() -> bool {
+-   let patches = patches();
+-   !patches.banner_actions.is_empty() || !patches.banner_queue.pending.is_empty()
+-}
+-
+ pub fn dismiss(id: u32) -> Vec<Op> {
+    let (ops, notify_js) = patches().close_banner(id);
+    if notify_js && let Some(engine) = phoenix_runtime::engine() {
+@@ -494,10 +486,6 @@ pub fn pressed(id: u32) -> Vec<Op> {
+       BannerAction::ApplyUpdate => {
+          phoenix_runtime::update::apply();
+       },
+-      BannerAction::OpenDiscordUpdate => {
+-         #[cfg(target_os = "android")]
+-         crate::discord_update::open_page();
+-      },
+       BannerAction::JsCallback => {
+          if let Some(engine) = phoenix_runtime::engine() {
+             banner_press(&engine, id);
+diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
+index 4b5a813..63cec75 100644
+--- a/crates/runtime-mobile/src/settings/actions.rs
++++ b/crates/runtime-mobile/src/settings/actions.rs
+@@ -169,11 +169,6 @@ fn press(pressed: Press) {
+       Press::ApplyUpdate => {
+          phoenix_runtime::update::apply();
+       },
+-      Press::OpenSite => {
+-         if let Err(err) = crate::picker::open(phoenix_runtime::update::SITE) {
+-            log::error!("opening {}: {err}", phoenix_runtime::update::SITE);
+-         }
+-      },
+       Press::ToggleStaff => {
+          phoenix_runtime::set_staff_enabled(!phoenix_runtime::staff_enabled());
+       },
+@@ -181,16 +176,7 @@ fn press(pressed: Press) {
+          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
+       },
+       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
+-      Press::StartDiscordUpdate => {
+-         #[cfg(target_os = "android")]
+-         crate::discord_update::start();
+-      },
+-      Press::OpenMain
+-      | Press::OpenConsole
+-      | Press::OpenPlugin(_)
+-      | Press::OpenDiscordUpdate
+-      | Press::Measure
+-      | Press::Back => {},
++      Press::OpenMain | Press::OpenConsole | Press::OpenPlugin(_) | Press::Back => {},
+    }
+ }
+ 
+diff --git a/crates/runtime-mobile/src/settings/batch.rs b/crates/runtime-mobile/src/settings/batch.rs
+index 68c51f7..0bfe851 100644
+--- a/crates/runtime-mobile/src/settings/batch.rs
++++ b/crates/runtime-mobile/src/settings/batch.rs
+@@ -15,7 +15,6 @@ use phoenix_ui_mobile::{
+    ViewKind,
+    decode,
+    encode,
+-   prop,
+ };
+ use phoenix_wire::{
+    DispatchEvent,
+@@ -116,19 +115,7 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
+                (*event == Prop::SUBMIT.key()).then_some(Job::Submit(field))
+             }
+          } else if let Some(&press) = state.handlers.get(node) {
+-            if press == Press::Measure {
+-               let width = payload.field(prop!("width").key()).and_then(|width| {
+-                  match width {
+-                     Value::F64(width) => Some(*width),
+-                     Value::I32(width) => Some(f64::from(*width)),
+-                     _ => None,
+-                  }
+-               });
+-               (*event == prop!("layout").key() && width.is_some_and(super::cards::measured))
+-                  .then_some(Job::Refresh)
+-            } else {
+-               (*event == Prop::PRESS.key()).then_some(Job::Press(press))
+-            }
++            (*event == Prop::PRESS.key()).then_some(Job::Press(press))
+          } else {
+             continue;
+          };
+@@ -379,15 +366,8 @@ impl Settings {
+          return false;
+       };
+       if screen.stack.is_empty() {
+-         let first = navigator.rust_pages.is_none();
+          navigator.rust_pages = Some(ids);
+          out.push(original);
+-         #[cfg(target_os = "android")]
+-         if first && crate::discord_update::take_open_page() {
+-            super::open_discord_update();
+-         }
+-         #[cfg(not(target_os = "android"))]
+-         let _ = first;
+          return false;
+       }
+       let mut all = ids.clone();
+diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
+index f3fec0a..1f65b40 100644
+--- a/crates/runtime-mobile/src/settings/cards.rs
++++ b/crates/runtime-mobile/src/settings/cards.rs
+@@ -2,16 +2,10 @@
+ //! has no captured layout for. Phoenix's own groups shrink children they do
+ //! not know, so these stretch themselves.
+ 
+-use std::sync::atomic::{
+-   AtomicU64,
+-   Ordering,
+-};
+-
+ use phoenix_ui_mobile::{
+    Prop,
+    Props,
+    ViewKind,
+-   motion::Spring,
+    prop,
+    templates,
+ };
+@@ -24,7 +18,6 @@ use crate::settings::{
+       template_color,
+    },
+    tree::{
+-      Animate,
+       Tree,
+       text,
+    },
+@@ -33,28 +26,7 @@ use crate::settings::{
+ pub const BLURPLE: i64 = 0xFF58_65F2;
+ pub const GREEN: i64 = 0xFF23_A55A;
+ pub const WHITE: i64 = 0xFFFF_FFFF;
+-/// The settings rows' translucent surface and the track under a bar, as the
+-/// captured dark layouts have them; [`template_color`] maps them for light.
+ const SURFACE: i64 = 0x1497_979F;
+-const TRACK: i64 = 0x1F97_979F;
+-/// Damped past critical (2 * sqrt(200) is about 28.3), so a bar eases into
+-/// each new width without overshooting and never moves back.
+-const EASE: Spring = Spring {
+-   mass:      1.0,
+-   stiffness: 200.0,
+-   damping:   30.0,
+-};
+-/// A bar track's width in dp, as its `layout` event last gave it. Every bar
+-/// spans its card, so one width serves them all.
+-static BAR_WIDTH: AtomicU64 = AtomicU64::new(0);
+-
+-/// Records a bar track's width, and whether it is the first, which the bars
+-/// drawn before it need a refresh for. Later ones apply on the next render,
+-/// so bars of slightly different widths cannot refresh each other forever.
+-pub fn measured(width: f64) -> bool {
+-   width > 0.0 && BAR_WIDTH.swap(width.to_bits(), Ordering::Relaxed) == 0
+-}
+-
+ pub fn card(kids: Vec<Tree>) -> Tree {
+    node(
+       ViewKind::View,
+@@ -97,19 +69,6 @@ pub fn column(gap: f64, kids: Vec<Tree>) -> Tree {
+    )
+ }
+ 
+-/// A thin line between a card's items.
+-pub fn divider() -> Tree {
+-   node(
+-      ViewKind::View,
+-      vec![
+-         (prop!("width"), Value::Str("fill".to_owned())),
+-         (Prop::HEIGHT, Value::F64(1.0)),
+-         (prop!("background"), Value::I64(template_color(TRACK))),
+-      ],
+-      Vec::new(),
+-   )
+-}
+-
+ /// A paragraph across its parent.
+ pub fn line(value: &str, color: i64) -> Tree {
+    let mut node = label(value, 14.0, 400, color);
+@@ -175,20 +134,6 @@ pub fn heading(badge: Tree, title: &str, subtitle: &str, trailing: Option<Tree>)
+    row(14.0, kids)
+ }
+ 
+-/// A full-width button.
+-pub fn button(text_value: &str, press: Press) -> Tree {
+-   pressable(
+-      vec![
+-         (prop!("width"), Value::Str("fill".to_owned())),
+-         (Prop::HEIGHT, Value::F64(48.0)),
+-         (Prop::RADIUS, Value::F64(10.0)),
+-      ],
+-      label(text_value, 16.0, 700, WHITE),
+-      text_value,
+-      press,
+-   )
+-}
+-
+ /// A small rounded button for the end of a row.
+ pub fn pill(text_value: &str, press: Press) -> Tree {
+    pressable(
+@@ -228,70 +173,11 @@ fn pressable(mut props: Props, content: Tree, name: &str, press: Press) -> Tree
+    tree
+ }
+ 
+-/// A bar filled `fraction` of the way in `color`. Once a track has reported
+-/// its width, the fill has one in dp and springs to each new width on the
+-/// host; until then it is two flex weights.
+-pub fn bar(fraction: f64, height: f64, color: i64) -> Tree {
+-   let fill_props = |width: (Prop, Value)| {
+-      vec![
+-         width,
+-         (Prop::HEIGHT, Value::F64(height)),
+-         (prop!("background"), Value::I64(color)),
+-         (Prop::RADIUS, Value::F64(height / 2.0)),
+-      ]
+-   };
+-   let track = f64::from_bits(BAR_WIDTH.load(Ordering::Relaxed));
+-   let kids = if track > 0.0 {
+-      let props = fill_props((prop!("width"), Value::F64(track * fraction)));
+-      let mut fill = node(ViewKind::View, props.clone(), Vec::new());
+-      fill.animate = Some(Animate {
+-         worklet: &templates().knob_worklet,
+-         other:   props,
+-         flipped: false,
+-         spring:  EASE,
+-      });
+-      vec![fill]
+-   } else {
+-      vec![
+-         node(
+-            ViewKind::View,
+-            fill_props((prop!("flex"), Value::F64(fraction))),
+-            Vec::new(),
+-         ),
+-         node(
+-            ViewKind::View,
+-            vec![(prop!("flex"), Value::F64(1.0 - fraction))],
+-            Vec::new(),
+-         ),
+-      ]
+-   };
+-   let mut bar = node(
+-      ViewKind::View,
+-      vec![
+-         (prop!("direction"), Value::Str("row".to_owned())),
+-         (prop!("width"), Value::Str("fill".to_owned())),
+-         (Prop::HEIGHT, Value::F64(height)),
+-         (Prop::RADIUS, Value::F64(height / 2.0)),
+-         (prop!("clip"), Value::Bool(true)),
+-         (prop!("background"), Value::I64(template_color(TRACK))),
+-         (Prop::ON, Value::Arr(vec![text("layout")])),
+-      ],
+-      kids,
+-   );
+-   bar.press = Some(Press::Measure);
+-   bar
+-}
+-
+ pub fn grow(mut tree: Tree) -> Tree {
+    tree.set(prop!("flex"), Some(Value::F64(1.0)));
+    tree
+ }
+ 
+-pub fn fixed(mut tree: Tree, width: f64) -> Tree {
+-   tree.set(prop!("width"), Some(Value::F64(width)));
+-   tree
+-}
+-
+ pub const fn node(kind: ViewKind, props: Props, kids: Vec<Tree>) -> Tree {
+    Tree {
+       id: 0,
+diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
+index 59b55b7..b93fc7a 100644
+--- a/crates/runtime-mobile/src/settings/mod.rs
++++ b/crates/runtime-mobile/src/settings/mod.rs
+@@ -17,7 +17,6 @@ mod render;
+ mod rows;
+ pub mod theme;
+ mod tree;
+-#[cfg(target_os = "android")] mod updater;
+ 
+ use std::{
+    collections::{
+@@ -102,15 +101,7 @@ enum Press {
+    Setting(usize, usize),
+    /// Option `option` of a plugin's select setting.
+    Choose(usize, usize, usize),
+-   /// Apply the pending update in-app (OTA plugins / APK self-updater).
+    ApplyUpdate,
+-   /// The site, to get the update [`crate::update`] found.
+-   OpenSite,
+-   /// The page that updates Discord itself, and starting that update.
+-   OpenDiscordUpdate,
+-   StartDiscordUpdate,
+-   /// A progress bar's track, which reports its width for its fill's spring.
+-   Measure,
+    ToggleStaff,
+    ToggleRemoteShell,
+    Back,
+@@ -123,7 +114,6 @@ enum PageKind {
+    Install,
+    Plugin(usize),
+    Code(usize),
+-   DiscordUpdate,
+ }
+ 
+ /// What the UI thread hands to the worker. UI ops must not be sent from the
+@@ -321,25 +311,9 @@ pub fn start() {
+          }
+       }
+    });
+-   #[cfg(target_os = "android")]
+-   thread::spawn(|| {
+-      // Sunbird's banner first, since a banner replaces the one showing.
+-      phoenix_runtime::update::check_and_notify();
+-      crate::discord_update::check();
+-   });
+-   #[cfg(not(target_os = "android"))]
+    phoenix_runtime::update::check();
+ }
+ 
+-/// Opens the Discord update page on the worker, over the main page.
+-#[cfg(target_os = "android")]
+-fn open_discord_update() {
+-   if let Some(worker) = WORKER.get() {
+-      let _ = worker.send(Job::Press(Press::OpenMain));
+-      let _ = worker.send(Job::Press(Press::OpenDiscordUpdate));
+-   }
+-}
+-
+ /// Rebuilds the open pages, for state that changed outside them.
+ pub fn refresh() {
+    if let Some(worker) = WORKER.get() {
+diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
+index a4ad1e0..3cdffea 100644
+--- a/crates/runtime-mobile/src/settings/pages.rs
++++ b/crates/runtime-mobile/src/settings/pages.rs
+@@ -21,16 +21,12 @@ use crate::settings::{
+       BLURPLE,
+       GREEN,
+       badge,
+-      bar,
+       card,
+       column,
+-      divider,
+-      grow,
+       heading,
+       label,
+       line,
+       pill,
+-      row,
+    },
+    console::log_line,
+    rows::{
+@@ -101,22 +97,11 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+       .collect()
+ }
+ 
+-/// One card for what can update: Sunbird and its plugins, and on Android
+-/// Discord itself.
+ fn updates_section() -> Option<Tree> {
+-   let mut items = sunbird_item().into_iter().collect::<Vec<_>>();
+-   if let Some(discord) = discord_item() {
+-      if !items.is_empty() {
+-         items.push(divider());
+-      }
+-      items.push(discord);
+-   }
+-   if items.is_empty() {
+-      return None;
+-   }
++   let item = sunbird_item()?;
+    let mut header = Tree::from_template(&templates().header);
+    header.set(Prop::TEXT, Some(text("Updates")));
+-   Some(column(0.0, vec![header, card(items)]))
++   Some(column(0.0, vec![header, card(vec![item])]))
+ }
+ 
+ fn sunbird_item() -> Option<Tree> {
+@@ -137,50 +122,22 @@ fn sunbird_item() -> Option<Tree> {
+          line(&status, Color::Warn.argb()),
+       ]));
+    };
+-   let title = update.loader.as_ref().map_or_else(
+-      || "Plugin updates".to_owned(),
+-      |version| format!("Sunbird {version}"),
+-   );
+-   // The IPA is signed, so iOS takes a new loader only from a reinstall.
+-   let reinstall = cfg!(target_os = "ios") && update.loader.is_some();
+    let subtitle = if busy {
+       status.unwrap_or_else(|| "Updating...".to_owned())
+-   } else if reinstall {
+-      "Patch a new IPA on the site and install it over this one".to_owned()
+    } else {
+-      let plugins = summary(&update.plugins);
+-      match (&update.loader, plugins) {
+-         (Some(_), Some(plugins)) => format!("New loader, and {plugins}"),
+-         (Some(_), None) => "A new loader, installed in-app".to_owned(),
+-         (None, plugins) => plugins.unwrap_or_default(),
+-      }
++      summary(&update.plugins)?
+    };
+    let trailing = if busy {
+       label("Updating", 14.0, 700, BLURPLE)
+-   } else if reinstall {
+-      pill("Site", Press::OpenSite)
+    } else {
+       pill("Update", Press::ApplyUpdate)
+    };
+    let mut kids = vec![heading(
+       badge(GREEN, 44.0, ICON_RELOAD),
+-      &title,
++      "Plugin updates",
+       &subtitle,
+       Some(trailing),
+    )];
+-   // Plugins update in place, so the site's full download is only for a
+-   // loader.
+-   if update.loader.is_some() && !busy && !reinstall {
+-      kids.push(row(8.0, vec![
+-         grow(label(
+-            "Or get the full download from the site",
+-            13.0,
+-            400,
+-            Color::Muted.argb(),
+-         )),
+-         pill("Site", Press::OpenSite),
+-      ]));
+-   }
+    if let Some(status) = phoenix_runtime::update::status().filter(|_| !busy) {
+       kids.push(line(&status, Color::Warn.argb()));
+    }
+@@ -202,67 +159,6 @@ fn summary(plugins: &[String]) -> Option<String> {
+    }
+ }
+ 
+-/// Discord's own update, with its progress while it runs.
+-fn discord_item() -> Option<Tree> {
+-   #[cfg(target_os = "android")]
+-   {
+-      use crate::discord_update::State;
+-      let (title, subtitle, progress, pill_text) = match crate::discord_update::state() {
+-         State::Current => return None,
+-         State::Available(build) => {
+-            (
+-               format!("Discord {}", build.version_name),
+-               format!(
+-                  "Checked for Sunbird \u{00B7} {} MB",
+-                  crate::discord_update::download_size(&build) >> 20
+-               ),
+-               None,
+-               "View",
+-            )
+-         },
+-         State::Running(build, progress) => {
+-            let step = progress
+-               .steps
+-               .get(progress.at)
+-               .map_or_default(|step| step.label.clone());
+-            (
+-               format!("Discord {}", build.version_name),
+-               format!("{step} \u{00B7} {}%", progress.percent()),
+-               Some(progress.fraction()),
+-               "View",
+-            )
+-         },
+-         State::Failed { build, .. } => {
+-            (
+-               format!("Discord {}", build.version_name),
+-               "The update failed".to_owned(),
+-               None,
+-               "Retry",
+-            )
+-         },
+-         State::Handed(build) => {
+-            (
+-               format!("Discord {}", build.version_name),
+-               "Ready to install".to_owned(),
+-               None,
+-               "Install",
+-            )
+-         },
+-      };
+-      let mut kids = vec![heading(
+-         badge(BLURPLE, 44.0, ICON_RELOAD),
+-         &title,
+-         &subtitle,
+-         Some(pill(pill_text, Press::OpenDiscordUpdate)),
+-      )];
+-      kids.extend(progress.map(|fraction| bar(fraction, 6.0, BLURPLE)));
+-      Some(column(12.0, kids))
+-   }
+-   #[cfg(not(target_os = "android"))]
+-   None
+-}
+-
+-/// The site's plugins, each with a switch that installs or uninstalls it.
+ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+    let listed = match phoenix_runtime::update::catalog() {
+       Catalog::Unfetched | Catalog::Loading => {
+diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
+index f2a5814..c2bfd45 100644
+--- a/crates/runtime-mobile/src/settings/render.rs
++++ b/crates/runtime-mobile/src/settings/render.rs
+@@ -240,15 +240,10 @@ impl Settings {
+             ops.extend(self.clear_ops(Field::Eval));
+             ops
+          },
+-         Job::Submit(Field::Code(_))
+-         | Job::Press(Press::PickFile | Press::OpenSite | Press::Measure) => Vec::new(),
++         Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile) => Vec::new(),
+          Job::Refresh
+          | Job::Press(
+-            Press::SaveCode(_)
+-            | Press::Reload(_)
+-            | Press::ApplyUpdate
+-            | Press::Listed(_)
+-            | Press::StartDiscordUpdate,
++            Press::SaveCode(_) | Press::Reload(_) | Press::ApplyUpdate | Press::Listed(_),
+          )
+          | Job::Picked(_)
+          | Job::Submit(Field::Install | Field::Setting(..)) => self.rerender_all(None),
+@@ -264,7 +259,6 @@ impl Settings {
+             self.open_page(PageKind::Install)
+          },
+          Job::Press(Press::EditCode(index)) => self.open_page(PageKind::Code(index)),
+-         Job::Press(Press::OpenDiscordUpdate) => self.open_page(PageKind::DiscordUpdate),
+          Job::Press(
+             press @ (Press::Toggle(_)
+             | Press::Setting(..)
+@@ -317,13 +311,6 @@ impl Settings {
+                |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
+             )
+          },
+-         PageKind::DiscordUpdate => {
+-            #[cfg(target_os = "android")]
+-            let sections = super::updater::sections();
+-            #[cfg(not(target_os = "android"))]
+-            let sections = Vec::new();
+-            ("Discord update".to_owned(), sections)
+-         },
+       }
+    }
+ 
+diff --git a/crates/runtime-mobile/src/settings/updater.rs b/crates/runtime-mobile/src/settings/updater.rs
+deleted file mode 100644
+index ba12b29..0000000
+--- a/crates/runtime-mobile/src/settings/updater.rs
++++ /dev/null
+@@ -1,280 +0,0 @@
+-//! The Discord update page: what the update brings and what Sunbird checked,
+-//! then the overall progress over a list of steps that grows as each starts,
+-//! each with its own bar as on the site's patcher, and the failure or the
+-//! hand-off to Android's installer.
+-
+-use phoenix_ui_mobile::{
+-   Prop,
+-   ViewKind,
+-   prop,
+-};
+-use phoenix_wire::Value;
+-
+-use crate::{
+-   discord_update::{
+-      self,
+-      Build,
+-      Progress,
+-      State,
+-   },
+-   settings::{
+-      ICON_RELOAD,
+-      Press,
+-      cards::{
+-         BLURPLE,
+-         GREEN,
+-         badge,
+-         bar,
+-         button,
+-         card,
+-         column,
+-         fixed,
+-         grow,
+-         heading,
+-         label,
+-         line,
+-         node,
+-         row,
+-      },
+-      theme::{
+-         Color,
+-         template_color,
+-      },
+-      tree::Tree,
+-   },
+-};
+-
+-pub fn sections() -> Vec<Tree> {
+-   let installed = discord_update::installed_name();
+-   let card = match discord_update::state() {
+-      State::Current => {
+-         card(vec![heading(
+-            badge(GREEN, 52.0, "\u{2713}"),
+-            "Discord is up to date",
+-            &installed,
+-            None,
+-         )])
+-      },
+-      State::Available(build) => offer(&build, &installed),
+-      State::Running(build, progress) => running(&build, &progress, &installed),
+-      State::Failed {
+-         build,
+-         error,
+-         progress,
+-      } => {
+-         let mut kids = vec![
+-            heading(
+-               badge(Color::Error.argb(), 52.0, "!"),
+-               "Update failed",
+-               &format!("Discord {}", build.version_name),
+-               None,
+-            ),
+-            line(&error, Color::Muted.argb()),
+-         ];
+-         kids.extend(progress.map(|progress| steps(&progress, true)));
+-         kids.push(button("Try again", Press::StartDiscordUpdate));
+-         card(kids)
+-      },
+-      State::Handed(build) => {
+-         card(vec![
+-            heading(
+-               badge(GREEN, 52.0, "\u{2713}"),
+-               "Ready to install",
+-               &format!("Discord {}", build.version_name),
+-               None,
+-            ),
+-            line(
+-               "Android's installer has the update. Tap Update there, and Discord restarts on the \
+-                new version.",
+-               Color::Muted.argb(),
+-            ),
+-            button("Open the installer", Press::StartDiscordUpdate),
+-         ])
+-      },
+-   };
+-   vec![card]
+-}
+-
+-fn offer(build: &Build, installed: &str) -> Tree {
+-   let size = discord_update::download_size(build) >> 20;
+-   let subtitle = if installed.is_empty() {
+-      "A newer Discord is ready".to_owned()
+-   } else {
+-      format!("You have {installed}")
+-   };
+-   card(vec![
+-      heading(
+-         badge(BLURPLE, 52.0, ICON_RELOAD),
+-         &format!("Discord {}", build.version_name),
+-         &subtitle,
+-         None,
+-      ),
+-      row(8.0, vec![
+-         chip(&format!("{size} MB")),
+-         chip("Signed by Discord"),
+-         chip("Login kept"),
+-      ]),
+-      column(10.0, vec![
+-         label("What Sunbird checked", 13.0, 700, Color::Muted.argb()),
+-         check("Discord's own signature on every file"),
+-         check("Sunbird's patches and plugin hooks fit this build"),
+-         check("Each download matches before it installs"),
+-      ]),
+-      button(
+-         &format!("Download and install \u{00B7} {size} MB"),
+-         Press::StartDiscordUpdate,
+-      ),
+-   ])
+-}
+-
+-fn running(build: &Build, progress: &Progress, installed: &str) -> Tree {
+-   let versions = if installed.is_empty() {
+-      build.version_name.clone()
+-   } else {
+-      format!("{installed}  \u{2192}  {}", build.version_name)
+-   };
+-   let pace = progress.pace().map_or_else(String::new, |(speed, left)| {
+-      let left = if left < 60 {
+-         format!("{left} s left")
+-      } else {
+-         format!("{} min left", left.div_ceil(60))
+-      };
+-      format!("{:.1} MB/s \u{00B7} {left}", speed / f64::from(1 << 20))
+-   });
+-   card(vec![
+-      heading(
+-         badge(BLURPLE, 52.0, ICON_RELOAD),
+-         "Updating Discord",
+-         &versions,
+-         Some(label(
+-            &format!("{}%", progress.percent()),
+-            22.0,
+-            700,
+-            BLURPLE,
+-         )),
+-      ),
+-      column(8.0, vec![
+-         bar(progress.fraction(), 8.0, BLURPLE),
+-         row(8.0, vec![
+-            grow(label(
+-               &format!(
+-                  "{} of {}",
+-                  megabytes(progress.done),
+-                  megabytes(progress.total)
+-               ),
+-               13.0,
+-               400,
+-               Color::Muted.argb(),
+-            )),
+-            label(&pace, 13.0, 400, Color::Muted.argb()),
+-         ]),
+-      ]),
+-      steps(progress, false),
+-      line(
+-         "Keep Discord open, the installer opens when it is ready.",
+-         Color::Muted.argb(),
+-      ),
+-   ])
+-}
+-
+-/// The steps begun so far, each with its own bar and state: done in green,
+-/// the current one with its bytes or at work, or failed in red.
+-fn steps(progress: &Progress, failed: bool) -> Tree {
+-   let rows = progress
+-      .steps
+-      .iter()
+-      .enumerate()
+-      .take(progress.at + 1)
+-      .map(|(index, step)| {
+-         let (fraction, state, color) = if index < progress.at {
+-            let state = step.size.map_or_else(|| "done".to_owned(), tenths);
+-            (1.0, state, GREEN)
+-         } else if failed {
+-            (
+-               fraction_of(progress, index),
+-               "failed".to_owned(),
+-               Color::Error.argb(),
+-            )
+-         } else if let Some(size) = step.size {
+-            let fetched = progress.fetched(index);
+-            (
+-               fraction_of(progress, index),
+-               format!("{} / {}", tenths(fetched), tenths(size)),
+-               BLURPLE,
+-            )
+-         } else {
+-            (0.5, "working\u{2026}".to_owned(), BLURPLE)
+-         };
+-         let state_color = if color == BLURPLE {
+-            Color::Muted.argb()
+-         } else {
+-            color
+-         };
+-         column(6.0, vec![
+-            row(12.0, vec![
+-               grow(label(&step.label, 15.0, 600, Color::Text.argb())),
+-               label(&state, 13.0, 400, state_color),
+-            ]),
+-            bar(fraction, 4.0, color),
+-         ])
+-      })
+-      .collect();
+-   column(14.0, rows)
+-}
+-
+-/// How much of download step `index` has arrived, from 0 to 1.
+-fn fraction_of(progress: &Progress, index: usize) -> f64 {
+-   let size = progress
+-      .steps
+-      .get(index)
+-      .and_then(|step| step.size)
+-      .unwrap_or(0);
+-   if size == 0 {
+-      return 0.0;
+-   }
+-   #[expect(
+-      clippy::cast_precision_loss,
+-      reason = "a bar's width needs no byte precision"
+-   )]
+-   let fraction = progress.fetched(index) as f64 / size as f64;
+-   fraction.clamp(0.0, 1.0)
+-}
+-
+-/// `bytes` in MB to a tenth, as the site shows them.
+-fn tenths(bytes: usize) -> String {
+-   #[expect(
+-      clippy::cast_precision_loss,
+-      reason = "megabytes to a tenth need no byte precision"
+-   )]
+-   let megabytes = bytes as f64 / f64::from(1 << 20);
+-   format!("{megabytes:.1} MB")
+-}
+-
+-/// `bytes` in MB, or KB under one.
+-fn megabytes(bytes: usize) -> String {
+-   if bytes < 1 << 20 {
+-      format!("{} KB", bytes.div_ceil(1 << 10))
+-   } else {
+-      format!("{} MB", bytes >> 20)
+-   }
+-}
+-
+-fn check(text_value: &str) -> Tree {
+-   row(10.0, vec![
+-      fixed(label("\u{2713}", 14.0, 700, GREEN), 16.0),
+-      grow(label(text_value, 14.0, 400, Color::Text.argb())),
+-   ])
+-}
+-
+-/// A small tinted tag.
+-fn chip(text_value: &str) -> Tree {
+-   node(
+-      ViewKind::View,
+-      vec![
+-         (Prop::PADDING, Value::Rect([10.0, 4.0, 10.0, 4.0])),
+-         (Prop::RADIUS, Value::F64(12.0)),
+-         (prop!("background"), Value::I64(template_color(0x1F97_979F))),
+-      ],
+-      vec![label(text_value, 12.0, 600, Color::Text.argb())],
+-   )
+-}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 2a36509..276af6b 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -101,8 +101,6 @@ pub enum Error {
+    NotUtf8 { url: String },
+    #[error(transparent)]
+    Fetch(#[from] fetch::FetchError),
+-   #[error("update Sunbird to {version} first, the site's plugins need it")]
+-   LoaderOutdated { version: String },
+ }
+ 
+ pub struct State {
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 3c7b1b1..8ab7718 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -30,15 +30,12 @@ use crate::{
+       Rows,
+       StoreError,
+    },
+-   update::{
+-      Slot,
+-      Update,
+-   },
++   update::Update,
+ };
+ 
+ /// Something the user should hear about outside the settings page.
+ pub enum Notice<'a> {
+-   /// The site has a newer loader or newer plugins.
++   /// The site has newer plugins.
+    UpdateAvailable(&'a Update),
+    /// Plugins updated in place.
+    PluginsUpdated(&'a [String]),
+@@ -112,21 +109,6 @@ pub trait Platform: Sync {
+ 
+    fn notify(&self, notice: Notice<'_>);
+ 
+-   /// Whether the site's loader updates this install, so site plugins wait
+-   /// for it.
+-   fn updates_loader(&self) -> bool {
+-      false
+-   }
+-
+-   /// How the user gets a newer loader when [`Self::updates_loader`] is false.
+-   fn loader_update_hint(&self) -> &'static str {
+-      "restart Sunbird to update"
+-   }
+-
+-   /// Installs the site's loader `version`, with `update`'s plugins, and
+-   /// releases `slot` when done.
+-   fn update_loader(&self, _slot: Slot, _version: &str, _update: &Update) {}
+-
+    /// Answers a debug shell request the core does not know.
+    fn route(&self, _request: &remote::Request) -> Option<remote::Reply> {
+       None
+diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
+index 70ab934..6f2678f 100644
+--- a/crates/runtime/src/remote.rs
++++ b/crates/runtime/src/remote.rs
+@@ -818,7 +818,6 @@ pub enum Done<'a> {
+ fn update_state() -> Reply {
+    #[derive(Serialize)]
+    struct Found {
+-      loader:  Option<String>,
+       plugins: Vec<String>,
+    }
+ 
+@@ -836,7 +835,6 @@ fn update_state() -> Reply {
+       status:  crate::update::status(),
+       found:   crate::update::found().map(|found| {
+          Found {
+-            loader:  found.loader,
+             plugins: found.plugins,
+          }
+       }),
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index 720309a..9b8c782 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -1,18 +1,11 @@
+-//! Tells the user when the site ships a newer Phoenix Unlock: a newer loader,
+-//! or plugin bundles that differ from the installed ones. The site publishes
+-//! both in `version.json` (`web/tools/bundle-plugins.ts`).
+-//!
+-//! Plugin updates download each changed `plugins/<name>.js`, verify its CRC-32
+-//! against `version.json` and hot-reload it. A loader update is the platform's
+-//! ([`crate::Platform::update_loader`]).
++//! Checks for updates to installed plugins and verifies each download against
++//! the site catalog.
+ 
+ use std::{
+    collections::{
+       BTreeMap,
+       BTreeSet,
+    },
+-   fs,
+-   path::Path,
+    sync::{
+       Mutex,
+       MutexGuard,
+@@ -30,7 +23,6 @@ use crate::{
+ };
+ /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
+ pub const VERSION: &str = env!("PHOENIX_VERSION");
+-pub const SITE: &str = "https://sunbird.tools/";
+ pub const ASSETS: &str = "https://assets.sunbird.tools/";
+ 
+ /// Where `bundle-plugins.ts` reads the version from the loader the site ships.
+@@ -39,27 +31,16 @@ static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
+ 
+ #[derive(serde::Deserialize)]
+ struct Site {
+-   loader:        String,
+-   #[serde(default)]
+-   loader_crcs:   BTreeMap<String, u32>,
+-   #[serde(default)]
+-   launcher_crcs: BTreeMap<String, u32>,
+-   plugins:       BTreeMap<String, u32>,
++   plugins: BTreeMap<String, u32>,
+ }
+ 
+ /// What the site has that this install lacks.
+ #[derive(Clone)]
+ pub struct Update {
+-   /// The site's version, when it is newer than [`VERSION`].
+-   pub loader:        Option<String>,
+-   /// Expected CRC-32 for each loader binary listed in `version.json`.
+-   pub loader_crcs:   BTreeMap<String, u32>,
+-   /// Expected CRC-32 for each desktop launcher listed in `version.json`.
+-   pub launcher_crcs: BTreeMap<String, u32>,
+    /// Installed plugins whose code differs from the site's.
+-   pub plugins:       Vec<String>,
++   pub plugins:     Vec<String>,
+    /// Expected CRC-32 for each plugin in [`Self::plugins`].
+-   pub plugin_crcs:   BTreeMap<String, u32>,
++   pub plugin_crcs: BTreeMap<String, u32>,
+ }
+ 
+ /// A plugin the site offers, as `plugins/index.json` lists it.
+@@ -82,9 +63,6 @@ pub enum Catalog {
+ 
+ static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::Unfetched);
+ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
+-/// The launchers' CRC-32s from the last `version.json`, kept apart from
+-/// [`FOUND`] since a launcher refresh alone is no update to tell anyone about.
+-static LAUNCHERS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
+ static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
+ 
+ /// What the one update slot is doing. Only a [`Slot`] leaves `Idle`.
+@@ -194,12 +172,8 @@ pub fn fetch_catalog() {
+    });
+ }
+ 
+-/// Installs a plugin the site lists. Site plugins can call API an older loader
+-/// lacks, so they wait until the loader is current.
++/// Installs a plugin the site lists.
+ pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::Error> {
+-   if let Some(version) = found().and_then(|update| update.loader) {
+-      return Err(crate::Error::LoaderOutdated { version });
+-   }
+    crate::install(&format!("{ASSETS}plugins/{name}.js"))
+ }
+ 
+@@ -216,16 +190,10 @@ fn query() -> Result<Option<Update>, String> {
+    let body = crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
+    let site =
+       serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
+-   let loader = (site.loader.as_str() > VERSION).then_some(site.loader);
+-   let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
+-   // Plugins come along with an in-app loader update, so one tap brings both. Elsewhere the
+-   // site's plugins would run on this older loader, so they wait for the new one.
+-   let plugins_wait = loader.is_some() && !updates_loader;
+    let mut plugins = Vec::new();
+    let mut plugin_crcs = BTreeMap::new();
+    for plugin in crate::plugins() {
+-      if !plugins_wait
+-         && let Some(&crc) = site.plugins.get(&plugin.name)
++      if let Some(&crc) = site.plugins.get(&plugin.name)
+          && crate::source(&plugin.name)
+             .is_some_and(|source| crc32fast::hash(source.as_bytes()) != crc)
+       {
+@@ -233,14 +201,7 @@ fn query() -> Result<Option<Update>, String> {
+          plugins.push(plugin.name);
+       }
+    }
+-   LAUNCHERS
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .clone_from(&site.launcher_crcs);
+-   let update = (loader.is_some() || !plugins.is_empty()).then_some(Update {
+-      loader,
+-      loader_crcs: site.loader_crcs,
+-      launcher_crcs: site.launcher_crcs,
++   let update = (!plugins.is_empty()).then_some(Update {
+       plugins,
+       plugin_crcs,
+    });
+@@ -252,61 +213,6 @@ fn query() -> Result<Option<Update>, String> {
+    Ok(update)
+ }
+ 
+-/// Asks the site on this thread, for callers that act on the answer right
+-/// away. `Ok(None)` means up to date.
+-pub fn check_blocking() -> Result<Option<Update>, String> {
+-   query()
+-}
+-
+-/// The desktop launchers' CRC-32s from the last check, empty before one.
+-#[must_use]
+-pub fn launcher_crcs() -> BTreeMap<String, u32> {
+-   LAUNCHERS
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .clone()
+-}
+-
+-/// Downloads `plugins/<asset>` and checks that it starts with `magic` and
+-/// has CRC-32 `expected_crc`, for files `version.json` lists without a
+-/// version marker (the desktop launchers).
+-pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
+-   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
+-      .map_err(|err| format!("download {asset}: {err}"))?;
+-   verify_asset(asset, magic, expected_crc, &bytes)?;
+-   Ok(bytes)
+-}
+-
+-fn verify_asset(asset: &str, magic: &[u8], expected: u32, bytes: &[u8]) -> Result<(), String> {
+-   if !bytes.starts_with(magic) {
+-      return Err(format!("the downloaded {asset} is not what the site lists"));
+-   }
+-   let actual = crc32fast::hash(bytes);
+-   if actual != expected {
+-      return Err(format!(
+-         "CRC mismatch for {asset} (got {actual:#x}, expected {expected:#x})"
+-      ));
+-   }
+-   Ok(())
+-}
+-
+-/// Downloads loader `asset` for `version` and checks that it starts with
+-/// `magic` (the platform's executable header) and passes [`verify_loader`].
+-pub fn download_loader(
+-   asset: &str,
+-   magic: &[u8],
+-   version: &str,
+-   update: &Update,
+-) -> Result<Vec<u8>, String> {
+-   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
+-      .map_err(|err| format!("download {asset}: {err}"))?;
+-   if !bytes.starts_with(magic) {
+-      return Err(format!("the downloaded {asset} is not a loader binary"));
+-   }
+-   verify_loader(asset, version, &bytes, update)?;
+-   Ok(bytes)
+-}
+-
+ /// Asks the site in the background. Failures (offline) are only logged.
+ pub fn check() {
+    thread::spawn(check_and_notify);
+@@ -336,11 +242,7 @@ pub fn check_and_notify() {
+    let Some(update) = found() else {
+       return;
+    };
+-   log::info!(
+-      "update available: loader {:?}, plugins {:?}",
+-      update.loader,
+-      update.plugins
+-   );
++   log::info!("plugin updates available: {:?}", update.plugins);
+    if let Some(platform) = crate::platform() {
+       platform.notify(Notice::UpdateAvailable(&update));
+    }
+@@ -357,11 +259,7 @@ pub fn check_now() {
+    thread::spawn(move || {
+       match query() {
+          Ok(Some(update)) => {
+-            log::info!(
+-               "update available: loader {:?}, plugins {:?}",
+-               update.loader,
+-               update.plugins
+-            );
++            log::info!("plugin updates available: {:?}", update.plugins);
+             drop(slot);
+             if let Some(platform) = crate::platform() {
+                platform.notify(Notice::UpdateAvailable(&update));
+@@ -382,10 +280,7 @@ pub fn check_now() {
+    });
+ }
+ 
+-/// Checks the site again and applies what this install lacks.
+-///
+-/// Updates changed plugins over-the-air first (hot-reloading them live), then
+-/// runs the in-app APK self-updater if a newer loader is available.
++/// Checks the site again and updates the installed plugins.
+ pub fn apply() {
+    let Some(slot) = begin("Checking for updates...") else {
+       log::info!("update apply: already running");
+@@ -405,50 +300,28 @@ pub fn apply() {
+          crate::toast("Sunbird is up to date");
+          return;
+       };
+-      // The site's plugins are built against its loader and can call API this
+-      // one lacks, so with a loader update they wait in `plugins.next/` for it.
+-      if let Some(version) = &update.loader
+-         && let Some(platform) = crate::platform()
+-      {
+-         if platform.updates_loader() {
+-            platform.update_loader(slot, version, &update);
+-            return;
+-         }
+-         let msg = format!(
+-            "Sunbird {version} is available, {}.",
+-            platform.loader_update_hint()
+-         );
+-         slot.finish(Some(msg.clone()));
+-         crate::toast(&msg);
+-         return;
+-      }
+       let mut updated_plugins = Vec::new();
+       let mut failed = Vec::new();
+-      if !update.plugins.is_empty() {
+-         slot.step(format!(
+-            "Updating {} plugin{}...",
+-            update.plugins.len(),
+-            if update.plugins.len() == 1 { "" } else { "s" }
+-         ));
+-         for name in &update.plugins {
+-            let expected_crc = update.plugin_crcs.get(name).copied();
+-            match update_plugin(name, expected_crc) {
+-               Ok(()) => {
+-                  log::info!("ota updated plugin {name}");
+-                  updated_plugins.push(name.clone());
+-               },
+-               Err(err) => {
+-                  log::error!("ota update {name} failed: {err}");
+-                  failed.push(format!("{name}: {err}"));
+-               },
+-            }
++      slot.step(format!(
++         "Updating {} plugin{}...",
++         update.plugins.len(),
++         if update.plugins.len() == 1 { "" } else { "s" }
++      ));
++      for name in &update.plugins {
++         let expected_crc = update.plugin_crcs.get(name).copied();
++         match update_plugin(name, expected_crc) {
++            Ok(()) => {
++               log::info!("ota updated plugin {name}");
++               updated_plugins.push(name.clone());
++            },
++            Err(err) => {
++               log::error!("ota update {name} failed: {err}");
++               failed.push(format!("{name}: {err}"));
++            },
+          }
+-         forget_updated(&updated_plugins);
+       }
++      forget_updated(&updated_plugins);
+ 
+-      // A failed plugin used to go unreported whenever the loader update below
+-      // still had to run, since only `update.loader.is_none()` printed it.
+-      // The slot is released either way, and the failure keeps its line.
+       if failed.is_empty() {
+          drop(slot);
+       } else {
+@@ -473,7 +346,7 @@ fn forget_updated(updated: &[String]) {
+       pending
+          .plugin_crcs
+          .retain(|name, _| !updated.contains(name));
+-      if pending.loader.is_none() && pending.plugins.is_empty() {
++      if pending.plugins.is_empty() {
+          *guard = None;
+       }
+    }
+@@ -482,9 +355,6 @@ fn forget_updated(updated: &[String]) {
+ /// Copies from before the `@permissions` line load with no permissions, so an
+ /// update that declares some installs at launch instead of waiting for a tap.
+ fn restore_permissions(update: &Update) -> Vec<String> {
+-   if update.loader.is_some() {
+-      return Vec::new();
+-   }
+    let declares = |source: &str| {
+       source
+          .parse::<Permissions>()
+@@ -563,35 +433,6 @@ fn same_reach(name: &str, source: &str) -> Result<(), String> {
+    ))
+ }
+ 
+-/// Verifies a downloaded loader binary against its exact embedded version
+-/// marker and the CRC-32 published for `asset` in `version.json`.
+-pub fn verify_loader(
+-   asset: &str,
+-   version: &str,
+-   bytes: &[u8],
+-   update: &Update,
+-) -> Result<(), String> {
+-   let marker = format!("phoenix-version:{version};");
+-   if !bytes
+-      .windows(marker.len())
+-      .any(|window| window == marker.as_bytes())
+-   {
+-      return Err(format!("missing version marker for {version}"));
+-   }
+-   let expected = update
+-      .loader_crcs
+-      .get(asset)
+-      .copied()
+-      .ok_or_else(|| format!("missing CRC-32 for {asset} in version.json"))?;
+-   let actual = crc32fast::hash(bytes);
+-   if actual != expected {
+-      return Err(format!(
+-         "CRC mismatch for {asset} (got {actual:#x}, expected {expected:#x})"
+-      ));
+-   }
+-   Ok(())
+-}
+-
+ /// The site's `plugins/<name>.js`, checked against its CRC-32.
+ pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, String> {
+    let url = format!("{ASSETS}plugins/{name}.js");
+@@ -606,121 +447,3 @@ pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String,
+    }
+    String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
+ }
+-
+-/// Where plugins for a loader not installed yet wait, with that loader's
+-/// version in [`STAGED_FOR`].
+-const STAGED: &str = "plugins.next";
+-const STAGED_FOR: &str = "loader";
+-
+-/// Downloads `update`'s plugins into [`STAGED`] for loader `version`, and
+-/// returns the ones that failed. A failed one stays as it is, and the next
+-/// check offers it again.
+-#[must_use]
+-pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
+-   let Some(state) = crate::state() else {
+-      return vec!["runtime not started".to_owned()];
+-   };
+-   let dir = state.home.join(STAGED);
+-   let _ = fs::remove_dir_all(&dir);
+-   if let Err(err) = fs::create_dir_all(&dir) {
+-      log::error!("staging plugins: {}: {err}", dir.display());
+-      return vec![format!("create {}: {err}", dir.display())];
+-   }
+-   let mut failed = Vec::new();
+-   for name in &update.plugins {
+-      let staged =
+-         download_plugin(name, update.plugin_crcs.get(name).copied()).and_then(|source| {
+-            same_reach(name, &source)?;
+-            fs::write(dir.join(format!("{name}.js")), source).map_err(|err| err.to_string())
+-         });
+-      match staged {
+-         Ok(()) => log::info!("staged plugin {name} for {version}"),
+-         Err(err) => {
+-            log::error!("staging {name} failed: {err}");
+-            failed.push(format!("{name}: {err}"));
+-         },
+-      }
+-   }
+-   if let Err(err) = fs::write(dir.join(STAGED_FOR), version) {
+-      log::error!("staging plugins: {err}");
+-      failed.push(format!("write stage marker: {err}"));
+-   }
+-   failed
+-}
+-
+-/// Moves the plugins staged for this loader, or an older one, into `plugins`.
+-/// Plugins staged for a newer loader, whose install was not finished, wait.
+-pub fn adopt_staged(home: &Path, plugins: &Path) {
+-   let dir = home.join(STAGED);
+-   let Ok(version) = fs::read_to_string(dir.join(STAGED_FOR)) else {
+-      return;
+-   };
+-   if version.trim() > VERSION {
+-      return;
+-   }
+-   if let Err(err) = fs::create_dir_all(plugins) {
+-      log::error!("staged plugins: {}: {err}", plugins.display());
+-      return;
+-   }
+-   for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+-      let path = entry.path();
+-      if path.extension().is_some_and(|extension| extension == "js")
+-         && let Some(name) = path.file_name()
+-         && let Err(err) = fs::rename(&path, plugins.join(name))
+-      {
+-         log::error!("staged plugin {}: {err}", path.display());
+-      }
+-   }
+-   let _ = fs::remove_dir_all(&dir);
+-   log::info!("moved in the plugins staged for {}", version.trim());
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-   use super::*;
+-
+-   fn update(loader_crcs: &[(&str, u32)]) -> Update {
+-      Update {
+-         loader:        None,
+-         loader_crcs:   loader_crcs
+-            .iter()
+-            .map(|&(name, crc)| (name.to_owned(), crc))
+-            .collect(),
+-         launcher_crcs: BTreeMap::new(),
+-         plugins:       Vec::new(),
+-         plugin_crcs:   BTreeMap::new(),
+-      }
+-   }
+-
+-   #[test]
+-   fn reads_launcher_crcs() {
+-      let site = serde_json::from_str::<Site>(
+-         r#"{"loader": "1", "launcher_crcs": {"sunbird-linux.sh": 42}, "plugins": {}}"#,
+-      )
+-      .unwrap();
+-      assert_eq!(site.launcher_crcs.get("sunbird-linux.sh"), Some(&42));
+-      let old = serde_json::from_str::<Site>(r#"{"loader": "1", "plugins": {}}"#).unwrap();
+-      assert!(old.launcher_crcs.is_empty() && old.loader_crcs.is_empty());
+-   }
+-
+-   #[test]
+-   fn verifies_assets() {
+-      let script = b"#!/bin/sh\necho hi\n";
+-      let crc = crc32fast::hash(script);
+-      assert!(verify_asset("a.sh", b"#!/bin/sh", crc, script).is_ok());
+-      assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
+-      assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
+-   }
+-
+-   #[test]
+-   fn verifies_loaders() {
+-      let dll = b"MZ...phoenix-version:2026.1-abc;...";
+-      let crc = crc32fast::hash(dll);
+-      let listed = update(&[("phoenix-windows-x86_64.dll", crc)]);
+-      assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.1-abc", dll, &listed).is_ok());
+-      assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.2-def", dll, &listed).is_err());
+-      assert!(verify_loader("libphoenix-linux-x86_64.so", "2026.1-abc", dll, &listed).is_err());
+-      let wrong = update(&[("phoenix-windows-x86_64.dll", crc ^ 1)]);
+-      assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.1-abc", dll, &wrong).is_err());
+-   }
+-}

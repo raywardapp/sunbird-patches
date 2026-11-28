@@ -1,0 +1,45 @@
+From 9c218f955787a23a1ac3d8d042fa6d6908a7b223 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:13:25 +0000
+Subject: [PATCH 25/34] patcher: merge takes any writable split bytes, such as
+ a file mapping
+
+The in-app rebuild maps each split file into memory so that it does not copy all the splits onto the heap. The merge function accepts any value that gives it writable bytes, so the rebuild can pass the mappings directly.
+---
+ crates/patcher/src/lib.rs | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
+index b797f63..577de85 100644
+--- a/crates/patcher/src/lib.rs
++++ b/crates/patcher/src/lib.rs
+@@ -520,9 +520,10 @@ fn role(records: &[Record]) -> Role {
+ /// resources.
+ ///
+ /// It installs as `package` and, with `label`, shows under that name. The
+-/// splits come in any order, told apart by their contents.
+-pub fn merge<'a>(
+-   apks: &'a mut [Vec<u8>],
++/// splits come in any order, told apart by their contents, and may be any
++/// writable bytes, such as a private file mapping.
++pub fn merge<'a, Split: AsMut<[u8]>>(
++   apks: &'a mut [Split],
+    prepared: &'a Prepared,
+    package: &PackageName,
+    label: Option<&str>,
+@@ -531,13 +532,14 @@ pub fn merge<'a>(
+ ) -> Result<Apk<'a>, Error> {
+    let (mut base, mut abi, mut configs) = (None, None, Vec::new());
+    for apk in apks.iter_mut() {
++      let apk = apk.as_mut();
+       match role(&zip::read(apk)?) {
+          Role::Base if base.is_none() => base = Some(apk),
+          Role::Abi if abi.is_none() => abi = Some(apk),
+          Role::Base | Role::Abi => {
+             return Err(Error::Input("pass one base and one ABI split".into()));
+          },
+-         Role::Config => configs.push(&**apk),
++         Role::Config => configs.push(&*apk),
+          Role::Other => log("skipped a file that is not a Discord split"),
+       }
+    }

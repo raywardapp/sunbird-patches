@@ -1,0 +1,246 @@
+From 9ea8b29f52e267ab896a64853b6d262fe55a74c7 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 09:15:14 +0000
+Subject: [PATCH 07/34] runtime: phoenix.installFromUrl for a plugin that
+ updates itself
+
+A plugin can download a new version of its own code from an https URL. The runtime saves it and reloads the plugin. The runtime refuses a URL whose file names another plugin. It also refuses a download whose sha256 is not the value that the plugin gives.
+
+The plugin needs the http permission to download its update. The runtime checks the permissions of the new code as it does for an update from the plugin list. The runtime also refuses the update when the plugin was removed or replaced before the download finished.
+---
+ Cargo.lock                          |  1 +
+ crates/runtime/Cargo.toml           |  1 +
+ crates/runtime/phoenix.d.ts         |  5 ++
+ crates/runtime/src/js/background.rs |  4 +-
+ crates/runtime/src/js/mod.rs        | 30 +++++++++++-
+ crates/runtime/src/lib.rs           | 72 +++++++++++++++++++++++++++++
+ crates/runtime/src/update.rs        |  2 +-
+ 7 files changed, 111 insertions(+), 4 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 2b534ca..ddb83d4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -768,6 +768,7 @@ dependencies = [
+  "rusqlite",
+  "serde",
+  "serde_json",
++ "sha2",
+ ]
+ 
+ [[package]]
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index e703a21..42f0cca 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -16,6 +16,7 @@ rquickjs     = { workspace = true }
+ rusqlite     = { optional = true, workspace = true }
+ serde        = { workspace = true }
+ serde_json   = { workspace = true }
++sha2         = { default-features = false, version = "0.11" }
+ 
+ [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+ # rquickjs-sys ships pregenerated bindings for desktop triples only.
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index cdc658c..f28df0c 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1050,6 +1050,11 @@ declare namespace Phoenix {
+     readonly spotify?: Spotify;
+     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
+     readonly fonts?: Fonts;
++    /// Downloads this plugin's new code from an https URL whose file is named like the plugin
++    /// (`rayward.js` for `rayward`), saves it and reloads the plugin. It cannot replace
++    /// another plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that
++    /// declares a permission the running copy lacks. Needs `http`.
++    installFromUrl(url: string, sha256: string): Promise<void>;
+     /// The app's theme. Ash, Dark and Onyx are all `"dark"`.
+     readonly theme: Theme;
+   }
+diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
+index f834141..6292a3d 100644
+--- a/crates/runtime/src/js/background.rs
++++ b/crates/runtime/src/js/background.rs
+@@ -45,7 +45,8 @@ impl Engine {
+                response_object(&ctx, response).map(|object| Ok(object.into_value()))
+             },
+             Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
+-            Settlement::Int(Err(err)) => Ok(Err(err)),
++            Settlement::Int(Err(err)) | Settlement::Done(Err(err)) => Ok(Err(err)),
++            Settlement::Done(Ok(())) => Ok(Ok(Value::new_undefined(ctx.clone()))),
+             Settlement::Text(Ok(text)) => {
+                rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
+             },
+@@ -84,6 +85,7 @@ pub enum Settlement {
+    Int(Result<i32, String>),
+    Rows(Result<store::Rows, store::StoreError>),
+    Json(Result<Option<String>, store::StoreError>),
++   Done(Result<(), String>),
+ }
+ 
+ /// Runs `work` on its own thread and returns a promise it settles. The
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index f6480c8..bcb424c 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -494,7 +494,7 @@ impl Engine {
+             let permissions = Arc::new(permissions);
+             self.with(|ctx| {
+                let run = || -> rquickjs::Result<()> {
+-                  let phoenix = api(&ctx, name, &permissions)?;
++                  let phoenix = api(&ctx, name, source, &permissions)?;
+                   compile(&ctx, source)?.call((phoenix,))
+                };
+                run().catch(&ctx).map_err(js_error)
+@@ -712,7 +712,7 @@ impl Engine {
+       let result = self.console.with(|ctx| {
+          let run = || -> rquickjs::Result<String> {
+             if !ctx.globals().contains_key("phoenix")? {
+-               let phoenix = api(&ctx, CONSOLE, &Arc::new(Permissions::Console))?;
++               let phoenix = api(&ctx, CONSOLE, "", &Arc::new(Permissions::Console))?;
+                if let Some(platform) = crate::platform() {
+                   platform.console(&ctx, &phoenix)?;
+                }
+@@ -886,6 +886,7 @@ fn camel_case(name: &str) -> String {
+ fn api<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
++   source: &str,
+    permissions: &Arc<Permissions>,
+ ) -> rquickjs::Result<Object<'js>> {
+    ctx.userdata::<Registry<'js>>()
+@@ -927,6 +928,31 @@ fn api<'js>(
+    }
+    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
+    let granted = Arc::clone(permissions);
++   let name = plugin.to_owned();
++   let requested = source.to_owned();
++   api.set(
++      "installFromUrl",
++      Function::new(
++         ctx.clone(),
++         move |ctx: Ctx<'js>, url: String, sha256: String| {
++            if !granted.fetch(&url) {
++               return Err(Exception::throw_message(
++                  &ctx,
++                  &format!(
++                     "{}: add http to the plugin's // @permissions line",
++                     url_host(&url).as_deref().unwrap_or("installFromUrl")
++                  ),
++               ));
++            }
++            let name = name.clone();
++            let requested = requested.clone();
++            background::in_background(&ctx, move || {
++               background::Settlement::Done(crate::install_named(&url, &name, &sha256, &requested))
++            })
++         },
++      )?,
++   )?;
++   let granted = Arc::clone(permissions);
+    api.set(
+       "fetch",
+       Function::new(
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 276af6b..ccde120 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -101,6 +101,12 @@ pub enum Error {
+    NotUtf8 { url: String },
+    #[error(transparent)]
+    Fetch(#[from] fetch::FetchError),
++   #[error("{url}: the download's sha256 is {actual}, not {expected}")]
++   Checksum {
++      url:      String,
++      expected: String,
++      actual:   String,
++   },
+ }
+ 
+ pub struct State {
+@@ -428,6 +434,72 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+    add(name, source)
+ }
+ 
++/// [`install`] for a plugin updating itself.
++///
++/// It can replace only the code that made the request, only with a bundle
++/// that matches the sha256 digest that the plugin gives, and only with code
++/// that passes the permission check of an update from the plugin list.
++pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Result<(), String> {
++   match installer::parse(url).map_err(|err| err.to_string())? {
++      installer::Link::File { url, name: named } if named == name => {
++         let code = verified(&url, sha256).map_err(|err| err.to_string())?;
++         if source(name).as_deref() != Some(requested) {
++            return Err(format!(
++               "{name} was removed or replaced before its update finished"
++            ));
++         }
++         update::install_update(name, code)
++      },
++      _ => {
++         Err(
++            Error::PluginUrl {
++               url: url.to_owned(),
++            }
++            .to_string(),
++         )
++      },
++   }
++}
++
++/// The text at `url`, refused unless its sha256 is `sha256`.
++fn verified(url: &str, sha256: &str) -> Result<String, Error> {
++   let bytes = fetch::get(url)?;
++   let actual = sha256_hex(&bytes);
++   if actual != sha256 {
++      return Err(Error::Checksum {
++         url: url.to_owned(),
++         expected: sha256.to_owned(),
++         actual,
++      });
++   }
++   String::from_utf8(bytes).map_err(|_| {
++      Error::NotUtf8 {
++         url: url.to_owned(),
++      }
++   })
++}
++
++#[must_use]
++pub fn sha256_hex(bytes: &[u8]) -> String {
++   use sha2::Digest;
++   hex(&sha2::Sha256::digest(bytes))
++}
++
++#[must_use]
++pub fn hex(bytes: &[u8]) -> String {
++   const DIGITS: &[u8; 16] = b"0123456789abcdef";
++   bytes
++      .iter()
++      .flat_map(|byte| {
++         [
++            DIGITS[usize::from(byte >> 4)],
++            DIGITS[usize::from(byte & 0xF)],
++         ]
++      })
++      .map(char::from)
++      .collect()
++}
++
+ /// Installs a bundle the user picked from the device, named by its file name.
+ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, Error> {
+    let name = installer::name_of(file, &[file], None).map_err(|err| {
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index 9b8c782..c30a969 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -385,7 +385,7 @@ fn update_plugin(name: &str, expected_crc: Option<u32>) -> Result<(), String> {
+    install_update(name, download_plugin(name, expected_crc)?)
+ }
+ 
+-fn install_update(name: &str, source: String) -> Result<(), String> {
++pub(crate) fn install_update(name: &str, source: String) -> Result<(), String> {
+    if let Some(min) = crate::Header::from(source.as_str()).min_sunbird
+       && outdated(&min)
+    {

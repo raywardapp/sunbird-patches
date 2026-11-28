@@ -1,0 +1,281 @@
+From d0cfcc32c6ab3a2508d91486e28a7db9a554a48b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 06:06:42 +0000
+Subject: [PATCH 18/34] runtime: plugins can open an https URL
+
+phoenix.ui.openUrl gives an https URL to Android, which opens it in the app that handles it or in the browser. Android does not verify Discord's app links for a re-signed app, so the runtime first offers a discord.com link to this app. When no activity in this app takes the link, Android dispatches it as usual. Only a plugin with the http permission gets openUrl.
+
+The first offer uses Sunbird's open_in_app, which the removal of the in-app updaters deleted with its only caller. This patch adds it back with two changes. It gives the URL to Java as UTF-16 text, and it returns false when no activity in this app takes the link.
+---
+ crates/runtime-mobile/src/install.rs     | 117 +++++++++++++++++++++++
+ crates/runtime-mobile/src/js/messages.rs |  10 +-
+ crates/runtime-mobile/src/js/ui.rs       |  25 ++++-
+ crates/runtime-mobile/src/picker.rs      |  18 ++++
+ crates/runtime/phoenix.d.ts              |   5 +
+ 5 files changed, 165 insertions(+), 10 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
+index 9ab7a4f..1ca1777 100644
+--- a/crates/runtime-mobile/src/install.rs
++++ b/crates/runtime-mobile/src/install.rs
+@@ -17,6 +17,7 @@ use jni_sys::{
+    jint,
+    jmethodID,
+    jobject,
++   jsize,
+    jvalue,
+ };
+ 
+@@ -42,6 +43,7 @@ const URI: Class = class!(android::net::Uri);
+ const FILE: Class = class!(java::io::File);
+ const FILE_PROVIDER: Class = class!(androidx::core::content::FileProvider);
+ const METHOD: Class = class!(java::lang::reflect::Method);
++const NOT_FOUND: Class = class!(android::content::ActivityNotFoundException);
+ 
+ const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
+ const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+@@ -107,6 +109,121 @@ pub fn open(apk: &Path) -> Result<(), String> {
+    }
+ }
+ 
++/// Opens `url` in this app itself, so another app that takes the same links
++/// never offers to, or returns false when none of its activities takes it.
++#[expect(clippy::too_many_lines, reason = "one JNI call per step of the intent")]
++pub fn open_in_app(url: &str) -> Result<bool, String> {
++   let env = jvm::env().ok_or("no JNI env")?;
++   let url = url.encode_utf16().collect::<Vec<_>>();
++   let len = jsize::try_from(url.len()).map_err(|err| err.to_string())?;
++   // SAFETY: `env` is this thread's, and every reference made here is local
++   // to the frame popped below. Each call's exception is checked before its
++   // result is used.
++   unsafe {
++      if jni!(env, PushLocalFrame, 16) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = application(env).and_then(|app| {
++         let uri_class = URI.find(env)?;
++         let parse = jvm::static_method(env, uri_class, c"parse", signature!((STRING) -> URI))?;
++         let uri = checked(
++            env,
++            jni!(
++               env,
++               CallStaticObjectMethodA,
++               uri_class,
++               parse,
++               [jvalue {
++                  l: jni!(env, NewString, url.as_ptr(), len),
++               }]
++               .as_ptr()
++            ),
++            "could not parse the link",
++         )?;
++         let app_class = jni!(env, GetObjectClass, app);
++         let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
++         let package = checked(
++            env,
++            jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
++            "no package name",
++         )?;
++         let intent_class = INTENT.find(env)?;
++         let intent_init = method(
++            env,
++            intent_class,
++            c"<init>",
++            signature!((STRING, URI) -> void),
++         )?;
++         let intent = checked(
++            env,
++            jni!(
++               env,
++               NewObjectA,
++               intent_class,
++               intent_init,
++               [
++                  jvalue {
++                     l: jni!(env, NewStringUTF, c"android.intent.action.VIEW".as_ptr()),
++                  },
++                  jvalue { l: uri },
++               ]
++               .as_ptr()
++            ),
++            "could not make an Intent",
++         )?;
++         let set_package = method(
++            env,
++            intent_class,
++            c"setPackage",
++            signature!((STRING) -> INTENT),
++         )?;
++         jni!(
++            env,
++            CallObjectMethodA,
++            intent,
++            set_package,
++            [jvalue { l: package }].as_ptr()
++         );
++         let add_flags = method(env, intent_class, c"addFlags", signature!((int) -> INTENT))?;
++         jni!(
++            env,
++            CallObjectMethodA,
++            intent,
++            add_flags,
++            [jvalue {
++               i: FLAG_ACTIVITY_NEW_TASK,
++            }]
++            .as_ptr()
++         );
++         let start = method(
++            env,
++            app_class,
++            c"startActivity",
++            signature!((INTENT) -> void),
++         )?;
++         jni!(
++            env,
++            CallVoidMethodA,
++            app,
++            start,
++            [jvalue { l: intent }].as_ptr()
++         );
++         let thrown = jni!(env, ExceptionOccurred);
++         if thrown.is_null() {
++            return Ok(true);
++         }
++         jni!(env, ExceptionClear);
++         if jni!(env, IsInstanceOf, thrown, NOT_FOUND.find(env)?) {
++            return Ok(false);
++         }
++         jni!(env, Throw, thrown);
++         Err(failure(env, "the link did not open"))
++      });
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
+ /// The app's `Application`.
+ ///
+ /// # Safety
+diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
+index 2ee3a70..2a25003 100644
+--- a/crates/runtime-mobile/src/js/messages.rs
++++ b/crates/runtime-mobile/src/js/messages.rs
+@@ -9,10 +9,7 @@ use phoenix_runtime::{
+       checked_icon,
+       restart_budget,
+    },
+-   permissions::{
+-      Permission,
+-      Permissions,
+-   },
++   permissions::Permissions,
+ };
+ use rquickjs::{
+    CatchResultExt,
+@@ -212,10 +209,7 @@ pub fn patch_api<'js>(
+          },
+       )?,
+    )?;
+-   api.set(
+-      "ui",
+-      ui_object(ctx, plugin, permissions.allows(Permission::Hooks))?,
+-   )?;
++   api.set("ui", ui_object(ctx, plugin, permissions)?)?;
+    api.set("commands", commands_object(ctx, plugin)?)
+ }
+ 
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index 9b526c3..4a0a4eb 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -14,6 +14,10 @@ use phoenix_runtime::{
+       image_allowed,
+    },
+    local,
++   permissions::{
++      Permission,
++      Permissions,
++   },
+ };
+ use rquickjs::{
+    CatchResultExt,
+@@ -362,8 +366,14 @@ pub fn remover<'js>(
+ }
+ 
+ /// `phoenix.ui`, the UI patch targets.
+-/// `phoenix.ui`, with the raw view tree only when `tree` grants it.
+-pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Result<Object<'js>> {
++/// `phoenix.ui`, with the raw view tree only for `hooks` and `openUrl` only for
++/// `http`.
++pub fn ui_object<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   permissions: &Permissions,
++) -> rquickjs::Result<Object<'js>> {
++   let tree = permissions.allows(Permission::Hooks);
+    let ui = Object::new(ctx.clone())?;
+    for (method, target) in [
+       ("addHeaderButton", Target::Header),
+@@ -416,6 +426,17 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
+          }
+       })?,
+    )?;
++   if permissions.allows(Permission::Http) {
++      ui.set(
++         "openUrl",
++         Function::new(ctx.clone(), |ctx: Ctx<'js>, url: String| {
++            if !url.starts_with("https://") {
++               return Err(Exception::throw_type(&ctx, "openUrl takes an https:// URL"));
++            }
++            crate::picker::open_url(&url).map_err(|err| Exception::throw_message(&ctx, &err))
++         })?,
++      )?;
++   }
+    Ok(ui)
+ }
+ 
+diff --git a/crates/runtime-mobile/src/picker.rs b/crates/runtime-mobile/src/picker.rs
+index d3447d0..7b1d4b7 100644
+--- a/crates/runtime-mobile/src/picker.rs
++++ b/crates/runtime-mobile/src/picker.rs
+@@ -116,6 +116,24 @@ fn pick_file() -> Picked {
+    Ok(Some((name, read.body)))
+ }
+ 
++/// Opens `url` like [`open`], except that a discord.com link goes to this
++/// app. Android does not verify Discord's App Links for a re-signed app, so it
++/// would pick the browser.
++pub fn open_url(url: &str) -> Result<(), String> {
++   #[cfg(target_os = "android")]
++   if on_discord(url) && crate::install::open_in_app(url)? {
++      return Ok(());
++   }
++   open(url)
++}
++
++#[cfg(target_os = "android")]
++fn on_discord(url: &str) -> bool {
++   url.strip_prefix("https://")
++      .and_then(|rest| rest.split(['/', '?', '#']).next())
++      .is_some_and(|host| host.eq_ignore_ascii_case("discord.com"))
++}
++
+ /// Opens `url` in the browser over Phoenix's activity.
+ pub fn open(url: &str) -> Result<(), String> {
+    host::send(
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 874b073..20d9aba 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1660,6 +1660,11 @@ declare namespace Phoenix {
+     /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
+     /// in the bottom right corner on desktop.
+     toast(text: string): void;
++    /// Opens an `https://` URL, a `discord.com` link such as `discord.com/users/<id>` in this app
++    /// and any other in the app Android picks for it. Throws for any other scheme or if the
++    /// runtime cannot pass the URL to the app. Android can still fail to open it after that.
++    /// Present with `http`.
++    openUrl(url: string): void;
+   }
+ 
+   interface CommandInfo {

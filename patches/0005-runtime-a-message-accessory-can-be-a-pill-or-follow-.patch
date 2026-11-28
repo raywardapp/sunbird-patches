@@ -1,0 +1,347 @@
+From 5b2bedc71b67bb80c8298459a7c514e83f9ba13c Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 09:13:31 +0000
+Subject: [PATCH 05/34] runtime: a message accessory can be a pill or follow
+ the author's name
+
+An accessory with a background or an icon draws as a pill. The pill can have a lighter detail text and a label for screen readers. An accessory with only an icon draws as a compact indicator. The author placement draws the accessory directly after the author's name. An icon off Discord's CDN draws only for a plugin with the http permission, as the other icons do.
+---
+ crates/runtime-mobile/src/js/ui.rs           | 37 +++++----
+ crates/runtime-mobile/src/patches/mod.rs     | 18 ++--
+ crates/runtime-mobile/src/patches/targets.rs | 86 +++++++++++++++++---
+ crates/runtime/phoenix.d.ts                  | 23 ++++--
+ 4 files changed, 126 insertions(+), 38 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index c7f3791..8f8c86c 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -232,10 +232,8 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+       }
+       if let Some(text) = value.as_string() {
+          return Some(Rendered {
+-            text:  text.to_string().ok()?,
+-            color: None,
+-            tint:  None,
+-            icons: Vec::new(),
++            text: text.to_string().ok()?,
++            ..Rendered::default()
+          });
+       }
+       if let Some(object) = value.as_object() {
+@@ -251,15 +249,15 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+                })
+          };
+          return Some(Rendered {
+-            text:  object
++            text:       object
+                .get::<_, Option<String>>("text")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+-            color: argb("color"),
+-            tint:  argb("tint"),
++            color:      argb("color"),
++            tint:       argb("tint"),
+             // Phoenix's images take no SVG, so only icons with a `uri` draw.
+-            icons: object
++            icons:      object
+                .get::<_, Option<Vec<Object<'_>>>>("icons")
+                .ok()
+                .flatten()
+@@ -268,13 +266,19 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+                .filter_map(|icon| icon.get::<_, Option<String>>("uri").ok().flatten())
+                .filter(|uri| image_allowed(ctx, plugin, uri))
+                .collect(),
++            background: argb("background"),
++            icon:       object
++               .get::<_, Option<String>>("icon")
++               .ok()
++               .flatten()
++               .filter(|uri| image_allowed(ctx, plugin, uri)),
++            detail:     object.get::<_, Option<String>>("detail").ok().flatten(),
++            label:      object.get::<_, Option<String>>("label").ok().flatten(),
+          });
+       }
+       Some(Rendered {
+-         text:  value.as_number()?.to_string(),
+-         color: None,
+-         tint:  None,
+-         icons: Vec::new(),
++         text: value.as_number()?.to_string(),
++         ..Rendered::default()
+       })
+    });
+    Outcome::Text(rendered)
+@@ -536,6 +540,7 @@ fn add_contribution<'js>(
+    let placement = options.get::<_, Option<String>>("placement")?;
+    let target = match (target, placement.as_deref()) {
+       (Target::Content, Some("header")) => Target::Timestamp,
++      (Target::Content, Some("author")) => Target::AuthorName,
+       _ => target,
+    };
+    let press = options.get::<_, Option<Function<'js>>>("onPress")?;
+@@ -550,9 +555,11 @@ fn add_contribution<'js>(
+    };
+    let needs = match target {
+       Target::Header | Target::Composer | Target::Action => (label.is_some(), "label and onPress"),
+-      Target::Content | Target::Timestamp | Target::Member | Target::Author => {
+-         (evaluate.is_some(), "render")
+-      },
++      Target::Content
++      | Target::Timestamp
++      | Target::Member
++      | Target::Author
++      | Target::AuthorName => (evaluate.is_some(), "render"),
+       Target::Profile | Target::Tab | Target::TabPage => {
+          (label.is_some() && evaluate.is_some(), "title and render")
+       },
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 3e81f8e..82475b9 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -146,15 +146,23 @@ pub enum Place {
+    Channel(String),
+ }
+ 
+-#[derive(Clone)]
++#[derive(Clone, Default)]
+ pub struct Rendered {
+-   pub text:  String,
+-   pub color: Option<i64>,
++   pub text:       String,
++   pub color:      Option<i64>,
+    /// Under a message's content: the color of its author and text (32-bit
+    /// ARGB).
+-   pub tint:  Option<i64>,
++   pub tint:       Option<i64>,
+    /// Images drawn after names by member and header decorations.
+-   pub icons: Vec<String>,
++   pub icons:      Vec<String>,
++   /// Draws the text as a pill on this fill (32-bit ARGB).
++   pub background: Option<i64>,
++   /// An image URL before the text, tinted with `color`.
++   pub icon:       Option<String>,
++   /// A second, lighter text after `text` in a pill.
++   pub detail:     Option<String>,
++   /// What a screen reader announces for a pill, for one drawn without text.
++   pub label:      Option<String>,
+ }
+ 
+ /// A plugin's answer for one place: the text it renders, or whether its row
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index a14dc23..45463fb 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -44,6 +44,8 @@ pub enum Target {
+    Content,
+    /// After a message's timestamp.
+    Timestamp,
++   /// After a message author's name.
++   AuthorName,
+    /// The message long-press menu, above Delete.
+    Action,
+    /// The end of a profile's main tab.
+@@ -60,11 +62,12 @@ pub enum Target {
+ }
+ 
+ impl Target {
+-   pub const ALL: [Self; 10] = [
++   pub const ALL: [Self; 11] = [
+       Self::Header,
+       Self::Composer,
+       Self::Content,
+       Self::Timestamp,
++      Self::AuthorName,
+       Self::Action,
+       Self::Profile,
+       Self::Tab,
+@@ -87,6 +90,7 @@ impl Target {
+          Self::Composer => aid == aids::COMPOSER_EXPRESSIONS,
+          Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
+          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
++         Self::AuthorName => matches!(message_part(aid), Some((MessagePart::Author, _))),
+          Self::Action => aid == aids::MESSAGE_ACTIONS,
+          Self::Profile | Self::Tab | Self::TabPage => aid == aids::PROFILE_TAB_PAGES,
+          Self::Member => {
+@@ -121,6 +125,9 @@ impl Target {
+                place:  Place::Message(message_part(aid)?.1.to_owned()),
+             })
+          },
++         Self::AuthorName | Self::Author => {
++            after(mirror, id, Place::Message(message_part(aid)?.1.to_owned()))
++         },
+          Self::Action => {
+             let groups = *mirror.kids(id).last()?;
+             let delete = mirror.kids(groups).iter().copied().find(|group| {
+@@ -171,7 +178,6 @@ impl Target {
+             };
+             after(mirror, member_name(mirror, id)?.0, place)
+          },
+-         Self::Author => after(mirror, id, Place::Message(message_part(aid)?.1.to_owned())),
+       }
+    }
+ 
+@@ -181,6 +187,7 @@ impl Target {
+          self,
+          Self::Content
+             | Self::Timestamp
++            | Self::AuthorName
+             | Self::Profile
+             | Self::TabPage
+             | Self::Member
+@@ -337,10 +344,8 @@ impl Templates {
+             .and_then(|inner| inner.kids.get(1))
+       {
+          let mut head = text(&sample.props, &Rendered {
+-            text:  title.to_owned(),
+-            color: None,
+-            tint:  None,
+-            icons: Vec::new(),
++            text: title.to_owned(),
++            ..Rendered::default()
+          });
+          head.set(Prop::MARGIN, Some(Value::Rect([4.0, 0.0, 4.0, 8.0])));
+          head.set(prop!("fontWeight"), Some(Value::I32(700)));
+@@ -504,17 +509,19 @@ impl Templates {
+       match target {
+          Target::Header => Self::icon_buttons(self.header.as_ref(), contributions, place),
+          Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
+-         Target::Content | Target::Timestamp => {
++         Target::Content | Target::Timestamp | Target::AuthorName => {
+             contributions
+                .iter()
+                .filter_map(|contribution| {
+                   let Some(Outcome::Text(Some(rendered))) = outcome(contribution) else {
+                      return None;
+                   };
+-                  // A tint alone draws no line.
+-                  if rendered.text.is_empty() {
++                  if rendered.text.is_empty() && rendered.icon.is_none() {
+                      return None;
+                   }
++                  if rendered.background.is_some() || rendered.icon.is_some() {
++                     return Some(pill(&self.accessory_props(), &rendered));
++                  }
+                   let mut node = text(&self.accessory_props(), &rendered);
+                   if target == Target::Content {
+                      node.set(Prop::MARGIN, Some(Value::Rect([0.0, 2.0, 0.0, 0.0])));
+@@ -569,10 +576,8 @@ impl Templates {
+                   };
+                   let mut node = Draft::from_node(section);
+                   let mut head = text(&section.kids[0].props, &Rendered {
+-                     text:  contribution.label.clone(),
+-                     color: None,
+-                     tint:  None,
+-                     icons: Vec::new(),
++                     text: contribution.label.clone(),
++                     ..Rendered::default()
+                   });
+                   head.set(
+                      Prop::ACCESSIBILITY_LABEL,
+@@ -857,6 +862,61 @@ fn decoration(rendered: &Rendered, text: bool) -> Option<Draft> {
+    Some(row)
+ }
+ 
++fn pill(props: &Props, rendered: &Rendered) -> Draft {
++   let mut kids = Vec::new();
++   if let Some(icon) = &rendered.icon {
++      let mut image = vec![
++         (Prop::URI, Value::Str(icon.clone())),
++         (prop!("width"), Value::F64(12.0)),
++         (prop!("height"), Value::F64(12.0)),
++      ];
++      if let Some(color) = rendered.color {
++         image.push((Prop::TINT, Value::I64(color)));
++      }
++      kids.push(Draft {
++         kind:  ViewKind::Image,
++         props: image,
++         kids:  Vec::new(),
++         press: None,
++         src:   None,
++      });
++   }
++   if !rendered.text.is_empty() {
++      let mut label = text(props, rendered);
++      label.set(Prop::FONT_SIZE, Some(Value::F64(11.0)));
++      label.set(prop!("fontWeight"), Some(Value::I32(600)));
++      kids.push(label);
++   }
++   if let Some(detail_text) = &rendered.detail {
++      let mut detail = text(props, rendered);
++      detail.set(Prop::TEXT, Some(Value::Str(detail_text.clone())));
++      detail.set(Prop::FONT_SIZE, Some(Value::F64(11.0)));
++      detail.set(prop!("fontWeight"), Some(Value::I32(500)));
++      kids.push(detail);
++   }
++   let inset = if rendered.text.is_empty() { 4.0 } else { 6.0 };
++   let mut props = vec![
++      (prop!("direction"), Value::Str("row".to_owned())),
++      (prop!("align"), Value::Str("center".to_owned())),
++      (prop!("gap"), Value::F64(4.0)),
++      (Prop::PADDING, Value::Rect([inset, 2.0, inset, 2.0])),
++      (prop!("radius"), Value::F64(4.0)),
++   ];
++   if let Some(background) = rendered.background {
++      props.push((prop!("background"), Value::I64(background)));
++   }
++   if let Some(label) = &rendered.label {
++      props.push((Prop::ACCESSIBILITY_LABEL, Value::Str(label.clone())));
++   }
++   Draft {
++      kind: ViewKind::View,
++      props,
++      kids,
++      press: None,
++      src: None,
++   }
++}
++
+ pub fn text(props: &Props, rendered: &Rendered) -> Draft {
+    let mut node = Draft {
+       kind:  ViewKind::Text,
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index f96fb15..bccc65e 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1358,10 +1358,22 @@ declare namespace Phoenix {
+   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
+   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
+   /// `icons` are drawn in place of `text` where the client can draw them (member and header
+-  /// decorations), and `text` shows everywhere else.
++  /// decorations), and `text` shows everywhere else. `background` or `icon` (an image URL tinted
++  /// with `color`) draw the text as a pill, with `detail` after it in a lighter weight. `label` is
++  /// what a screen reader announces for the pill, which a pill with an icon and no text needs.
+   type Rendered =
+     | string
+-    | { text?: string; color?: number; tint?: number; icons?: RenderedIcon[] }
++    | {
++        text?: string;
++        color?: number;
++        tint?: number;
++        icons?: RenderedIcon[];
++        background?: number;
++        /// Dropped when it is off Discord's CDN and the plugin lacks `http`.
++        icon?: string;
++        detail?: string;
++        label?: string;
++      }
+     | null
+     | undefined
+     | false;
+@@ -1486,10 +1498,11 @@ declare namespace Phoenix {
+     addHeaderButton(options: ButtonOptions): ButtonRemover;
+     /// In the message box, left of the emoji button.
+     addComposerButton(options: ButtonOptions): ButtonRemover;
+-    /// A line under each message's content, or after its timestamp with `placement: "header"`.
+-    /// It runs once per message and place, and the result is kept until `update`.
++    /// A line under each message's content, after its timestamp with `placement: "header"`, or
++    /// after its author's name with `placement: "author"`. It runs once per message and place,
++    /// and the result is kept until `update`.
+     addMessageAccessory(options: {
+-      placement?: "content" | "header";
++      placement?: "content" | "header" | "author";
+       priority?: number;
+       render(ctx: MessageContext): Rendered | Promise<Rendered>;
+     }): Remover;

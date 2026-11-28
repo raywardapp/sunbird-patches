@@ -1,0 +1,1557 @@
+From 521d82023bed7995924c23e5ce82c06c31ba2892 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 22:14:48 +0000
+Subject: [PATCH 02/34] patcher: sign with a key that the caller holds
+
+The patcher signed every APK with Sunbird's key and its proof of rotation, which a Rayward build must not use. SigningKey::generate makes an ECDSA P-256 key with a self-signed certificate, and merge and splits sign with the pair that the caller gives. The CLI makes a key for a build from splits, but --swap must reuse the key of the installed APK, so it never makes one. No build reads Sunbird's old signing files.
+
+The dev.ps1 and phoenix.nu scripts keep the signing pair in dev-key/ at the repository root. Git ignores this directory and cargo clean leaves it in place, so the next APK can install over the last one.
+---
+ AGENTS.md                     |   2 +-
+ Cargo.lock                    | 498 +++++++++++++++++++++-------------
+ README.md                     |   2 +-
+ crates/patcher-web/Cargo.toml |   4 +-
+ crates/patcher-web/src/lib.rs |  32 ++-
+ crates/patcher/Cargo.toml     |   6 +-
+ crates/patcher/keys/README.md |  12 +-
+ crates/patcher/src/lib.rs     |  25 +-
+ crates/patcher/src/main.rs    |  76 ++++--
+ crates/patcher/src/sign.rs    | 226 +++++++++------
+ scripts/dev.ps1               |   3 +
+ scripts/phoenix.nu            |   4 +-
+ 12 files changed, 578 insertions(+), 312 deletions(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index e4a8867..a8181f1 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -10,7 +10,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
+ - Secrets in logs: plugin settings of `type: "secret"` are scrubbed from every console line by `console.rs`. Any new credential-bearing setting must use that type.
+ - Privacy: screenshots and logs from owners' phones show private chats, emails, and accounts. Never quote them in commits or replies, never commit them, and delete them after use.
+ - Real accounts: never send account-mutating requests (friend adds, settings PATCHes, guild joins) to test something. Test `phoenix.discord` writes against paths that return 404, and never inject fake messages into real channels.
+-- Signing: every APK from the patcher CLI, the site, or the in-app updater is signed with `crates/patcher/keys/` (linked by the runtime through patcher), v3 only, with the rotation proof from the old Valenced test key so builds install over each other without losing login. Never add the old private key; read `keys/README.md` before touching signing.
++- Signing: every APK is signed with the key pair that the caller passes (`SigningKey`), v3 only. Builds install over each other and keep the login only when the same key signed them. No build reads Sunbird's old key in `crates/patcher/keys/`.
+ - Plugin API lives in Rust: UI ops, patch targets, settings pages, stores, and HTTP live in the crates and reach plugins through `phoenix`. Plugins stay thin TypeScript with no JS prelude in the runtime.
+ - Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files.
+ - No committed build output: `web/plugins/lib*.so` and `web/pkg/` are built by `scripts/site.nu`, plugin bundles by `web/tools/bundle-plugins.ts`. The Frida gadgets in `web/plugins/frida-*` are the one exception (kept for x86 WSA debugging).
+diff --git a/Cargo.lock b/Cargo.lock
+index 67d0414..2b534ca 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -46,6 +46,12 @@ version = "1.5.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+ 
++[[package]]
++name = "base16ct"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
++
+ [[package]]
+ name = "base64ct"
+ version = "1.8.3"
+@@ -80,11 +86,11 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+ 
+ [[package]]
+ name = "block-buffer"
+-version = "0.10.4"
++version = "0.12.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
++checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
+ dependencies = [
+- "generic-array",
++ "hybrid-array",
+ ]
+ 
+ [[package]]
+@@ -135,11 +141,17 @@ dependencies = [
+  "libloading",
+ ]
+ 
++[[package]]
++name = "cmov"
++version = "0.5.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
++
+ [[package]]
+ name = "const-oid"
+-version = "0.9.6"
++version = "0.10.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
++checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+ 
+ [[package]]
+ name = "constant_time_eq"
+@@ -159,11 +171,17 @@ dependencies = [
+  "unicode-segmentation",
+ ]
+ 
++[[package]]
++name = "cpubits"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
++
+ [[package]]
+ name = "cpufeatures"
+-version = "0.2.17"
++version = "0.3.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
++checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+ dependencies = [
+  "libc",
+ ]
+@@ -177,35 +195,92 @@ dependencies = [
+  "cfg-if",
+ ]
+ 
++[[package]]
++name = "crypto-bigint"
++version = "0.7.11"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
++dependencies = [
++ "cpubits",
++ "ctutils",
++ "getrandom",
++ "hybrid-array",
++ "num-traits",
++ "rand_core",
++ "subtle",
++ "zeroize",
++]
++
+ [[package]]
+ name = "crypto-common"
+-version = "0.1.7"
++version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
++checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+ dependencies = [
+- "generic-array",
+- "typenum",
++ "getrandom",
++ "hybrid-array",
++ "rand_core",
++]
++
++[[package]]
++name = "ctutils"
++version = "0.4.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
++dependencies = [
++ "cmov",
++ "subtle",
+ ]
+ 
+ [[package]]
+ name = "der"
+-version = "0.7.10"
++version = "0.8.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
++checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+ dependencies = [
+  "const-oid",
++ "der_derive",
++ "flagset",
++ "pem-rfc7468",
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "der_derive"
++version = "0.8.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "59600e2c2d636fde9b65e99cc6445ac770c63d3628195ff39932b8d6d7409903"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "digest"
+-version = "0.10.7"
++version = "0.11.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
++checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+ dependencies = [
+  "block-buffer",
+  "const-oid",
+  "crypto-common",
++ "ctutils",
++]
++
++[[package]]
++name = "ecdsa"
++version = "0.17.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
++dependencies = [
++ "der",
++ "digest",
++ "elliptic-curve",
++ "rfc6979",
++ "signature",
++ "spki",
++ "zeroize",
+ ]
+ 
+ [[package]]
+@@ -214,6 +289,26 @@ version = "1.19.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+ 
++[[package]]
++name = "elliptic-curve"
++version = "0.14.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
++dependencies = [
++ "base16ct",
++ "crypto-bigint",
++ "crypto-common",
++ "digest",
++ "ff",
++ "group",
++ "hybrid-array",
++ "pkcs8",
++ "rand_core",
++ "sec1",
++ "subtle",
++ "zeroize",
++]
++
+ [[package]]
+ name = "env_filter"
+ version = "0.1.4"
+@@ -241,12 +336,28 @@ version = "0.1.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+ 
++[[package]]
++name = "ff"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a1f686ab92a9fb0eaf188f6c6c87b89490baa6fdb0db4544ba4dc47f7942489f"
++dependencies = [
++ "rand_core",
++ "subtle",
++]
++
+ [[package]]
+ name = "find-msvc-tools"
+ version = "0.1.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+ 
++[[package]]
++name = "flagset"
++version = "0.4.7"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
++
+ [[package]]
+ name = "flate2"
+ version = "1.1.11"
+@@ -301,29 +412,6 @@ dependencies = [
+  "slab",
+ ]
+ 
+-[[package]]
+-name = "generic-array"
+-version = "0.14.7"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
+-dependencies = [
+- "typenum",
+- "version_check",
+-]
+-
+-[[package]]
+-name = "getrandom"
+-version = "0.2.17"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
+-dependencies = [
+- "cfg-if",
+- "js-sys",
+- "libc",
+- "wasi",
+- "wasm-bindgen",
+-]
+-
+ [[package]]
+ name = "getrandom"
+ version = "0.4.3"
+@@ -334,6 +422,7 @@ dependencies = [
+  "js-sys",
+  "libc",
+  "r-efi",
++ "rand_core",
+  "wasm-bindgen",
+ ]
+ 
+@@ -343,6 +432,17 @@ version = "0.3.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
+ 
++[[package]]
++name = "group"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7fd1a1c7a5206c5b7a3f5a0d7ccd3ff85d0c8f5133d62a02680255b0004af5f4"
++dependencies = [
++ "ff",
++ "rand_core",
++ "subtle",
++]
++
+ [[package]]
+ name = "hashbrown"
+ version = "0.17.2"
+@@ -354,6 +454,15 @@ dependencies = [
+  "foldhash",
+ ]
+ 
++[[package]]
++name = "hmac"
++version = "0.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
++dependencies = [
++ "digest",
++]
++
+ [[package]]
+ name = "hmac-sha1-compact"
+ version = "1.1.9"
+@@ -366,6 +475,17 @@ version = "1.1.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "1ad320b3b96fb2a455a0726d16efe0a5afdbd34b71dea5bc53b05ea057714d4e"
+ 
++[[package]]
++name = "hybrid-array"
++version = "0.4.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
++dependencies = [
++ "subtle",
++ "typenum",
++ "zeroize",
++]
++
+ [[package]]
+ name = "iced-x86"
+ version = "1.22.0"
+@@ -435,9 +555,6 @@ name = "lazy_static"
+ version = "1.5.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+-dependencies = [
+- "spin",
+-]
+ 
+ [[package]]
+ name = "libc"
+@@ -455,12 +572,6 @@ dependencies = [
+  "windows-link",
+ ]
+ 
+-[[package]]
+-name = "libm"
+-version = "0.2.16"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+-
+ [[package]]
+ name = "libpokedex"
+ version = "0.2.0"
+@@ -530,41 +641,6 @@ dependencies = [
+  "minimal-lexical",
+ ]
+ 
+-[[package]]
+-name = "num-bigint-dig"
+-version = "0.8.6"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e661dda6640fad38e827a6d4a310ff4763082116fe217f279885c97f511bb0b7"
+-dependencies = [
+- "lazy_static",
+- "libm",
+- "num-integer",
+- "num-iter",
+- "num-traits",
+- "rand",
+- "smallvec",
+- "zeroize",
+-]
+-
+-[[package]]
+-name = "num-integer"
+-version = "0.1.47"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
+-dependencies = [
+- "num-traits",
+-]
+-
+-[[package]]
+-name = "num-iter"
+-version = "0.1.46"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
+-dependencies = [
+- "num-integer",
+- "num-traits",
+-]
+-
+ [[package]]
+ name = "num-traits"
+ version = "0.2.19"
+@@ -572,7 +648,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
+ dependencies = [
+  "autocfg",
+- "libm",
+ ]
+ 
+ [[package]]
+@@ -584,6 +659,25 @@ dependencies = [
+  "memchr",
+ ]
+ 
++[[package]]
++name = "once_cell"
++version = "1.21.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
++
++[[package]]
++name = "p256"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
++dependencies = [
++ "ecdsa",
++ "elliptic-curve",
++ "primefield",
++ "primeorder",
++ "sha2",
++]
++
+ [[package]]
+ name = "patcher"
+ version = "0.3.1"
+@@ -591,28 +685,39 @@ dependencies = [
+  "crc32fast",
+  "flate2",
+  "flub",
++ "getrandom",
+  "libpokedex",
+  "memchr",
+  "misstep",
+  "object",
++ "p256",
+  "phoenix-sigs",
+  "phoenix-wire",
+- "rsa",
+  "serde_json",
+  "sha2",
++ "x509-cert",
+ ]
+ 
+ [[package]]
+ name = "patcher-web"
+ version = "0.3.1"
+ dependencies = [
+- "getrandom 0.2.17",
++ "getrandom",
+  "js-sys",
+  "patcher",
+  "wasm-bindgen",
+  "web-sys",
+ ]
+ 
++[[package]]
++name = "pem-rfc7468"
++version = "1.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
++dependencies = [
++ "base64ct",
++]
++
+ [[package]]
+ name = "phoenix-hook"
+ version = "0.3.1"
+@@ -744,22 +849,11 @@ version = "0.2.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+ 
+-[[package]]
+-name = "pkcs1"
+-version = "0.7.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
+-dependencies = [
+- "der",
+- "pkcs8",
+- "spki",
+-]
+-
+ [[package]]
+ name = "pkcs8"
+-version = "0.10.2"
++version = "0.11.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
++checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+ dependencies = [
+  "der",
+  "spki",
+@@ -771,15 +865,6 @@ version = "0.3.34"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+ 
+-[[package]]
+-name = "ppv-lite86"
+-version = "0.2.21"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
+-dependencies = [
+- "zerocopy",
+-]
+-
+ [[package]]
+ name = "prettyplease"
+ version = "0.2.37"
+@@ -790,6 +875,33 @@ dependencies = [
+  "syn 2.0.119",
+ ]
+ 
++[[package]]
++name = "primefield"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
++dependencies = [
++ "crypto-bigint",
++ "crypto-common",
++ "ff",
++ "rand_core",
++ "subtle",
++ "zeroize",
++]
++
++[[package]]
++name = "primeorder"
++version = "0.14.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
++dependencies = [
++ "elliptic-curve",
++ "once_cell",
++ "primefield",
++ "serdect",
++ "wnaf",
++]
++
+ [[package]]
+ name = "proc-macro-crate"
+ version = "3.5.0"
+@@ -823,34 +935,11 @@ version = "6.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+ 
+-[[package]]
+-name = "rand"
+-version = "0.8.8"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
+-dependencies = [
+- "rand_chacha",
+- "rand_core",
+-]
+-
+-[[package]]
+-name = "rand_chacha"
+-version = "0.3.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e6c10a63a0fa32252be49d21e7709d4d4baf8d231c2dbce1eaa8141b9b127d88"
+-dependencies = [
+- "ppv-lite86",
+- "rand_core",
+-]
+-
+ [[package]]
+ name = "rand_core"
+-version = "0.6.4"
++version = "0.10.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+-dependencies = [
+- "getrandom 0.2.17",
+-]
++checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+ 
+ [[package]]
+ name = "regex"
+@@ -890,6 +979,16 @@ dependencies = [
+  "serde_core",
+ ]
+ 
++[[package]]
++name = "rfc6979"
++version = "0.6.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
++dependencies = [
++ "crypto-bigint",
++ "hmac",
++]
++
+ [[package]]
+ name = "rquickjs"
+ version = "0.14.0"
+@@ -936,27 +1035,6 @@ dependencies = [
+  "cc",
+ ]
+ 
+-[[package]]
+-name = "rsa"
+-version = "0.9.10"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
+-dependencies = [
+- "const-oid",
+- "digest",
+- "num-bigint-dig",
+- "num-integer",
+- "num-traits",
+- "pkcs1",
+- "pkcs8",
+- "rand_core",
+- "sha2",
+- "signature",
+- "spki",
+- "subtle",
+- "zeroize",
+-]
+-
+ [[package]]
+ name = "rusqlite"
+ version = "0.43.0"
+@@ -982,6 +1060,20 @@ version = "1.0.23"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+ 
++[[package]]
++name = "sec1"
++version = "0.8.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
++dependencies = [
++ "base16ct",
++ "ctutils",
++ "der",
++ "hybrid-array",
++ "subtle",
++ "zeroize",
++]
++
+ [[package]]
+ name = "serde"
+ version = "1.0.229"
+@@ -1025,11 +1117,32 @@ dependencies = [
+  "zmij",
+ ]
+ 
++[[package]]
++name = "serdect"
++version = "0.4.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "66cf8fedced2fcf12406bcb34223dffb92eaf34908ede12fed414c82b7f00b3e"
++dependencies = [
++ "base16ct",
++ "serde",
++]
++
++[[package]]
++name = "sha1"
++version = "0.11.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "digest",
++]
++
+ [[package]]
+ name = "sha2"
+-version = "0.10.9"
++version = "0.11.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
++checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+ dependencies = [
+  "cfg-if",
+  "cpufeatures",
+@@ -1050,9 +1163,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+ 
+ [[package]]
+ name = "signature"
+-version = "2.2.0"
++version = "3.0.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
++checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+ dependencies = [
+  "digest",
+  "rand_core",
+@@ -1079,17 +1192,11 @@ version = "1.16.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+ 
+-[[package]]
+-name = "spin"
+-version = "0.9.9"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
+-
+ [[package]]
+ name = "spki"
+-version = "0.7.3"
++version = "0.8.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
++checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+ dependencies = [
+  "base64ct",
+  "der",
+@@ -1169,6 +1276,27 @@ dependencies = [
+  "syn 3.0.10",
+ ]
+ 
++[[package]]
++name = "tls_codec"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0de2e01245e2bb89d6f05801c564fa27624dbd7b1846859876c7dad82e90bf6b"
++dependencies = [
++ "tls_codec_derive",
++ "zeroize",
++]
++
++[[package]]
++name = "tls_codec_derive"
++version = "0.4.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "2d2e76690929402faae40aebdda620a2c0e25dd6d3b9afe48867dfd95991f4bd"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "toml_datetime"
+ version = "1.1.3+spec-1.1.0"
+@@ -1229,18 +1357,6 @@ version = "0.2.15"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+ 
+-[[package]]
+-name = "version_check"
+-version = "0.9.5"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+-
+-[[package]]
+-name = "wasi"
+-version = "0.11.1+wasi-snapshot-preview1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+-
+ [[package]]
+ name = "wasm-bindgen"
+ version = "0.2.130"
+@@ -1320,23 +1436,29 @@ dependencies = [
+ ]
+ 
+ [[package]]
+-name = "zerocopy"
+-version = "0.8.64"
++name = "wnaf"
++version = "0.14.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "ed43f3060383c64b000f3c630550aebdfa9d3b76d48de32390483dd2cc7e0865"
++checksum = "795ca18b3fdb5e62bf982199278341ddcf7ebf7d32e25e212ad05d496e95f6fa"
+ dependencies = [
+- "zerocopy-derive",
++ "ff",
++ "group",
++ "hybrid-array",
++ "primefield",
+ ]
+ 
+ [[package]]
+-name = "zerocopy-derive"
+-version = "0.8.64"
++name = "x509-cert"
++version = "0.3.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "a5cbd820fe3e35fb38c83b6dc7e6b1618bc46e0cd10073ae94e8d52dc468d8b9"
++checksum = "e9f58ad685a2945c7c063f5d69b5c27105d75bb85c740380d8fc64e79a098417"
+ dependencies = [
+- "proc-macro2",
+- "quote",
+- "syn 2.0.119",
++ "const-oid",
++ "der",
++ "sha1",
++ "signature",
++ "spki",
++ "tls_codec",
+ ]
+ 
+ [[package]]
+@@ -1367,7 +1489,7 @@ checksum = "a9534624d547e3f516ecde0ed9a70d37788f01d340efcfdd03bf3ea8e163c1d0"
+ dependencies = [
+  "constant_time_eq",
+  "crc32fast",
+- "getrandom 0.4.3",
++ "getrandom",
+  "indexmap",
+  "libc",
+  "memchr",
+diff --git a/README.md b/README.md
+index 22195e5..68903ad 100644
+--- a/README.md
++++ b/README.md
+@@ -207,7 +207,7 @@ A few notes from the type file are worth knowing before you start:
+ - **Runtime:** [`crates/runtime`](crates/runtime) starts QuickJS, gives each plugin its permission-scoped `phoenix` object, and evaluates the bundled and installed plugin files. The mobile and desktop runtime crates provide the platform settings, UI, and transport pieces behind that API.
+ - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
+ - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
+-- **Signing:** Android builds are signed with the key in [`crates/patcher/keys/`](crates/patcher/keys/) using APK Signature Scheme v3, so updates install over each other and you stay signed in.
++- **Signing:** Android builds are signed with an ECDSA P-256 key that the user holds, using APK Signature Scheme v3, so a build installs over an earlier one only when the same key signed both.
+ - **Updates:** CI publishes loaders and plugin bundles to assets.sunbird.tools with their checksums. Desktop launchers fetch the current loader before launch, and Settings applies plugin updates in place.
+ 
+ ## Building from source
+diff --git a/crates/patcher-web/Cargo.toml b/crates/patcher-web/Cargo.toml
+index e77dbef..1ceaf54 100644
+--- a/crates/patcher-web/Cargo.toml
++++ b/crates/patcher-web/Cargo.toml
+@@ -9,8 +9,8 @@ version.workspace = true
+ crate-type = [ "cdylib" ]
+ 
+ [dependencies]
+-# rsa pulls it in through num-bigint-dig. Signing never draws from it.
+-getrandom    = { features = [ "js" ], version = "0.2" }
++# The patcher draws signing keys and certificate serials from it.
++getrandom    = { features = [ "wasm_js" ], version = "0.4" }
+ js-sys       = "0.3"
+ patcher      = { path = "../patcher" }
+ wasm-bindgen = "=0.2.130"
+diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
+index ca1ace5..88b210e 100644
+--- a/crates/patcher-web/src/lib.rs
++++ b/crates/patcher-web/src/lib.rs
+@@ -11,7 +11,10 @@ use std::{
+ 
+ use js_sys::{
+    Array,
++   Date,
+    Function,
++   Object,
++   Reflect,
+    Uint8Array,
+ };
+ use patcher::{
+@@ -22,6 +25,7 @@ use patcher::{
+    Payload,
+    Prepared,
+    Runtime,
++   SigningKey,
+    ios::Part,
+    zip::Source,
+ };
+@@ -88,8 +92,9 @@ impl Build {
+       Ok(())
+    }
+ 
+-   /// Patches and merges the splits into one signed APK. `log` gets each
+-   /// step. The returned views stay valid until the next call into wasm.
++   /// Patches and merges the splits into one APK signed with `pkcs8` and
++   /// `certificate` from [`generate_signing_key`]. `log` gets each step. The
++   /// returned views stay valid until the next call into wasm.
+    #[expect(
+       clippy::needless_pass_by_value,
+       reason = "wasm-bindgen hands strings over owned"
+@@ -98,8 +103,11 @@ impl Build {
+       &mut self,
+       package: Option<String>,
+       label: Option<String>,
++      pkcs8: &[u8],
++      certificate: Vec<u8>,
+       log: &Function,
+    ) -> Result<Array, JsError> {
++      let key = SigningKey::new(pkcs8, certificate)?;
+       let package = match package {
+          Some(name) => name.parse::<PackageName>()?,
+          None => PackageName::default(),
+@@ -123,6 +131,7 @@ impl Build {
+          prepared,
+          &package,
+          label.as_deref(),
++         &key,
+          &mut log,
+       )?;
+       Ok(apk
+@@ -249,3 +258,22 @@ impl Source for PageBlob<'_> {
+ fn page_error(what: &str, err: &JsValue) -> Error {
+    Error::Input(format!("{what}: {err:?}"))
+ }
++
++/// A new signing key as `{ pkcs8, certificate }`: a PKCS#8 DER P-256 private
++/// key and its self-signed DER certificate. Every build of one install must be
++/// signed with the same pair.
++#[wasm_bindgen(js_name = generateSigningKey)]
++pub fn generate_signing_key() -> Result<Object, JsError> {
++   let now = std::time::Duration::from_secs_f64(Date::now() / 1000.0);
++   let (pkcs8, certificate) = SigningKey::generate(now)?;
++   let pair = Object::new();
++   Reflect::set(&pair, &"pkcs8".into(), &Uint8Array::from(&pkcs8[..]))
++      .expect("a plain object takes any key");
++   Reflect::set(
++      &pair,
++      &"certificate".into(),
++      &Uint8Array::from(&certificate[..]),
++   )
++   .expect("a plain object takes any key");
++   Ok(pair)
++}
+diff --git a/crates/patcher/Cargo.toml b/crates/patcher/Cargo.toml
+index 013c2c0..38e3e95 100644
+--- a/crates/patcher/Cargo.toml
++++ b/crates/patcher/Cargo.toml
+@@ -9,15 +9,17 @@ version.workspace = true
+ crc32fast    = { workspace = true }
+ flate2       = { default-features = false, features = [ "zlib-rs" ], version = "1" }
+ flub         = { workspace = true }
++getrandom    = "0.4"
+ libpokedex   = { default-features = false, version = "0.2" }
+ memchr       = { workspace = true }
+ misstep      = { workspace = true }
+ object       = { workspace = true }
++p256         = { default-features = false, features = [ "ecdsa", "pkcs8", "std" ], version = "0.14" }
+ phoenix-sigs = { features = [ "file" ], workspace = true }
+ phoenix-wire = { workspace = true }
+-rsa          = { default-features = false, features = [ "sha2", "std" ], version = "0.9" }
+ serde_json   = { workspace = true }
+-sha2         = { default-features = false, version = "0.10" }
++sha2         = { default-features = false, features = [ "oid" ], version = "0.11" }
++x509-cert    = { features = [ "builder" ], version = "0.3" }
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/patcher/keys/README.md b/crates/patcher/keys/README.md
+index b037c29..62993fa 100644
+--- a/crates/patcher/keys/README.md
++++ b/crates/patcher/keys/README.md
+@@ -1,10 +1,2 @@
+-The patcher's signing identity. Keep these: every patched APK must be signed by them to install
+-over an earlier one.
+-
+-- `phoenix.pk8`, `phoenix.der`: phoenix's key (`CN=phoenix-unlock`), the one APKs are signed with.
+-- `lineage`: the v3 proof of rotation from the key earlier builds used (`CN=Valenced Test`, the
+-  Valenced test keystore) to phoenix's, so installs signed with either update in place. It holds
+-  certificates and signatures only, no private key; the old key is not in this repo.
+-
+-APKs carry only a v3 signature (v1/v2 would need the old private key), so they install on Android 9+.
+-The key is public: it only keeps patched installs updatable, it does not vouch for anything.
++These are Sunbird's historical APK signing files. No build reads them. Each build signs the APK
++with the key and certificate that the caller supplies.
+diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
+index 6e3fee5..b797f63 100644
+--- a/crates/patcher/src/lib.rs
++++ b/crates/patcher/src/lib.rs
+@@ -6,9 +6,9 @@
+ //!   `liblog.so` becomes the loader.
+ //! - The loader, the libraries it needs and the plugin bundle land next to the
+ //!   host library in its ABI split.
+-//! - Output is signed with phoenix's key, either split by split for `adb
+-//!   install-multiple` or merged into one APK, which is what a browser download
+-//!   can install.
++//! - Output is signed with the caller's [`SigningKey`], either split by split
++//!   for `adb install-multiple` or merged into one APK, which is what a browser
++//!   download can install.
+ 
+ mod arsc;
+ mod bytes;
+@@ -42,6 +42,7 @@ use phoenix_sigs::{
+       Machine,
+    },
+ };
++pub use sign::SigningKey;
+ 
+ use crate::zip::{
+    Entry,
+@@ -427,7 +428,11 @@ impl<'a> Apk<'a> {
+ 
+ /// Swaps the loader of an APK this patcher made, one merged from the splits,
+ /// for `loader` and signs it again, so the install updates in place.
+-pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Error> {
++pub fn swap_loader<'a>(
++   apk: &'a [u8],
++   loader: &'a Library,
++   key: &SigningKey,
++) -> Result<Apk<'a>, Error> {
+    let mut swapped = false;
+    let mut entries = Vec::new();
+    for record in zip::read(apk)? {
+@@ -448,12 +453,12 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
+          "no {LOADER} for this machine in the APK"
+       )));
+    }
+-   signed(entries)
++   signed(entries, key)
+ }
+ 
+-fn signed(entries: Vec<Entry<'_>>) -> Result<Apk<'_>, Error> {
++fn signed<'a>(entries: Vec<Entry<'a>>, key: &SigningKey) -> Result<Apk<'a>, Error> {
+    let mut archive = zip::write(entries)?;
+-   sign::sign(&mut archive)?;
++   sign::sign(&mut archive, key)?;
+    Ok(Apk(archive.parts))
+ }
+ 
+@@ -462,6 +467,7 @@ fn signed(entries: Vec<Entry<'_>>) -> Result<Apk<'_>, Error> {
+ pub fn splits<'a>(
+    apks: &'a mut [(String, Vec<u8>)],
+    prepared: &'a Prepared,
++   key: &SigningKey,
+    log: &mut dyn FnMut(&str),
+ ) -> Result<Vec<(&'a str, Apk<'a>)>, Error> {
+    let mut progress = Progress::default();
+@@ -483,7 +489,7 @@ pub fn splits<'a>(
+    patched
+       .into_iter()
+       .map(|(name, entries)| {
+-         let apk = signed(entries)?;
++         let apk = signed(entries, key)?;
+          log(&format!("signed {name}"));
+          Ok((name, apk))
+       })
+@@ -520,6 +526,7 @@ pub fn merge<'a>(
+    prepared: &'a Prepared,
+    package: &PackageName,
+    label: Option<&str>,
++   key: &SigningKey,
+    log: &mut dyn FnMut(&str),
+ ) -> Result<Apk<'a>, Error> {
+    let (mut base, mut abi, mut configs) = (None, None, Vec::new());
+@@ -617,5 +624,5 @@ pub fn merge<'a>(
+    ));
+ 
+    log("signing");
+-   signed(out)
++   signed(out, key)
+ }
+diff --git a/crates/patcher/src/main.rs b/crates/patcher/src/main.rs
+index 06ff3a5..d1c550d 100644
+--- a/crates/patcher/src/main.rs
++++ b/crates/patcher/src/main.rs
+@@ -1,16 +1,19 @@
+-//! `patcher --out <dir> [--loader <libphoenix.so> [--lib
+-//! [<name>=]<extra.so>]... [--plugin <name.js>]...] [--frida <gadget.so[.gz]>
+-//! --frida-bootstrap <bootstrap.js> [--frida-script <x.js>]...] <split.apk>...`
++//! `patcher --out <dir> --key <key.pk8> --certificate <certificate.der>
++//! [--loader <libphoenix.so> [--lib [<name>=]<extra.so>]... [--plugin
++//! <name.js>]...] [--frida <gadget.so[.gz]> --frida-bootstrap <bootstrap.js>
++//! [--frida-script <x.js>]...] <split.apk>...`
+ //!
+ //! Writes the signed splits to `<dir>`, for `adb install-multiple <dir>/*.apk`.
+ //! With `--merge`, `--out` names one APK merged from the splits instead, which
+ //! `--package` and `--label` install next to Discord. Without `--loader` only
+-//! the access patches go in.
++//! the access patches go in. `--key` and `--certificate` are created on first
++//! use, and every later build must reuse them to install as an update.
+ //!
+-//! `patcher --swap --loader <libphoenix.so> --out <file.apk> <patched.apk>`
+-//! replaces the loader in an APK this patcher merged, such as the one installed
+-//! on a phone (`adb shell pm path com.discord`), and signs it again, so a new
+-//! loader installs over it without the splits it was made from.
++//! `patcher --swap --key <key.pk8> --certificate <certificate.der> --loader
++//! <libphoenix.so> --out <file.apk> <patched.apk>` replaces the loader in an
++//! APK this patcher merged, such as the one installed on a phone (`adb shell pm
++//! path com.discord`), and signs it again with the same key, so a new loader
++//! installs over it without the splits it was made from.
+ //!
+ //! `patcher --check-host <base.apk>` fails unless the APK's host name table
+ //! numbers every host call, event and field the runtime uses, which CI checks
+@@ -22,6 +25,7 @@ use std::{
+    fs::{
+       self,
+       File,
++      OpenOptions,
+    },
+    io::{
+       BufWriter,
+@@ -31,6 +35,10 @@ use std::{
+       Path,
+       PathBuf,
+    },
++   time::{
++      SystemTime,
++      UNIX_EPOCH,
++   },
+ };
+ 
+ use misstep::{
+@@ -47,18 +55,22 @@ use patcher::{
+    PackageName,
+    Payload,
+    Runtime,
++   SigningKey,
+ };
+ 
+-const USAGE: &str = "usage: patcher --out <dir or file.apk> [--merge [--package <name>] [--label \
+-                     <name>]] [--loader <libphoenix.so> [--lib [<name>=]<extra.so>]... [--plugin \
+-                     <name.js>]...] [--frida <gadget.so[.gz]> --frida-bootstrap <bootstrap.js> \
+-                     [--frida-script <x.js>]...] <split.apk>...\n       patcher --swap --loader \
+-                     <libphoenix.so> --out <file.apk> <patched.apk>\n       patcher --check-host \
+-                     <base.apk>";
++const USAGE: &str = "usage: patcher --out <dir or file.apk> --key <key.pk8> --certificate \
++                     <certificate.der> [--merge [--package <name>] [--label <name>]] [--loader \
++                     <libphoenix.so> [--lib [<name>=]<extra.so>]... [--plugin <name.js>]...] \
++                     [--frida <gadget.so[.gz]> --frida-bootstrap <bootstrap.js> [--frida-script \
++                     <x.js>]...] <split.apk>...\n       patcher --swap --key <key.pk8> \
++                     --certificate <certificate.der> --loader <libphoenix.so> --out <file.apk> \
++                     <patched.apk>\n       patcher --check-host <base.apk>";
+ 
+ #[derive(Default)]
+ struct Args {
+    out:       Option<PathBuf>,
++   key:       Option<PathBuf>,
++   cert:      Option<PathBuf>,
+    merge:     bool,
+    swap:      bool,
+    check:     bool,
+@@ -81,6 +93,8 @@ impl Args {
+          let mut value = || args.next().map(PathBuf::from).context(USAGE);
+          match arg.to_str() {
+             Some("--out") => parsed.out = Some(value()?),
++            Some("--key") => parsed.key = Some(value()?),
++            Some("--certificate") => parsed.cert = Some(value()?),
+             Some("--merge") => parsed.merge = true,
+             Some("--swap") => parsed.swap = true,
+             Some("--check-host") => parsed.check = true,
+@@ -103,7 +117,13 @@ impl Args {
+          );
+          return Ok(parsed);
+       }
+-      ensure!(!parsed.apks.is_empty() && parsed.out.is_some(), "{USAGE}");
++      ensure!(
++         !parsed.apks.is_empty()
++            && parsed.out.is_some()
++            && parsed.key.is_some()
++            && parsed.cert.is_some(),
++         "{USAGE}"
++      );
+       ensure!(
+          parsed.merge || (parsed.package.is_none() && parsed.label.is_none()),
+          "--package and --label need --merge"
+@@ -115,6 +135,26 @@ impl Args {
+       Ok(parsed)
+    }
+ 
++   fn signing_key(&self) -> misstep::Result<SigningKey> {
++      let key = self.key.as_deref().context(USAGE)?;
++      let cert = self.cert.as_deref().context(USAGE)?;
++      if !self.swap && !key.exists() && !cert.exists() {
++         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
++         let (pkcs8, certificate) = SigningKey::generate(now)?;
++         let mut file = OpenOptions::new();
++         file.write(true).create_new(true);
++         #[cfg(unix)]
++         std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
++         file
++            .open(key)
++            .and_then(|mut file| file.write_all(&pkcs8))
++            .with_context(|| format!("writing {}", key.display()))?;
++         fs::write(cert, certificate).with_context(|| format!("writing {}", cert.display()))?;
++         println!("made a new signing key in {}", key.display());
++      }
++      Ok(SigningKey::new(&read(key)?, read(cert)?)?)
++   }
++
+    fn payload(&self) -> misstep::Result<Payload> {
+       let runtime = self
+          .loader
+@@ -192,11 +232,12 @@ fn main() -> misstep::Result<()> {
+    if args.check {
+       return check_host(&args.apks[0]);
+    }
++   let key = args.signing_key()?;
+    let out = args.out.as_deref().context(USAGE)?;
+    if args.swap {
+       let loader = Library::new(LOADER, read(args.loader.as_deref().context(USAGE)?)?)?;
+       let apk = read(&args.apks[0])?;
+-      save(out, &patcher::swap_loader(&apk, &loader)?)?;
++      save(out, &patcher::swap_loader(&apk, &loader, &key)?)?;
+       println!("wrote {}", out.display());
+       return Ok(());
+    }
+@@ -218,6 +259,7 @@ fn main() -> misstep::Result<()> {
+          &prepared,
+          &package,
+          args.label.as_deref(),
++         &key,
+          &mut log,
+       )?;
+       save(out, &apk)?;
+@@ -230,7 +272,7 @@ fn main() -> misstep::Result<()> {
+       .iter()
+       .map(|path| Ok((file_name(path)?, read(path)?)))
+       .collect::<misstep::Result<Vec<(String, Vec<u8>)>>>()?;
+-   let signed = patcher::splits(&mut apks, &prepared, &mut log)?;
++   let signed = patcher::splits(&mut apks, &prepared, &key, &mut log)?;
+    fs::create_dir_all(out)?;
+    for (name, apk) in signed {
+       save(&out.join(name), &apk)?;
+diff --git a/crates/patcher/src/sign.rs b/crates/patcher/src/sign.rs
+index fc6db26..e0e37d8 100644
+--- a/crates/patcher/src/sign.rs
++++ b/crates/patcher/src/sign.rs
+@@ -1,27 +1,49 @@
+-//! APK Signature Scheme v3 with phoenix's key and the proof of rotation from
+-//! the key earlier builds used (see `keys/README.md`), so either kind of
+-//! install updates in place. v3 only, since v1 and v2 would need the old
+-//! private key, so Android 9+.
++//! APK Signature Scheme v3 with the caller's ECDSA P-256 key. v3 only, so
++//! Android 9+.
+ 
+-use std::borrow::Cow;
++use std::{
++   borrow::Cow,
++   str::FromStr,
++   time::Duration,
++};
+ 
+-use rsa::{
+-   RsaPrivateKey,
+-   pkcs1v15::SigningKey,
++use p256::{
++   ecdsa::{
++      DerSignature,
++      SigningKey as EcKey,
++      signature::Signer,
++   },
+    pkcs8::{
+       DecodePrivateKey,
++      EncodePrivateKey,
+       EncodePublicKey,
+    },
+-   signature::{
+-      SignatureEncoding,
+-      Signer,
+-   },
+-   traits::PublicKeyParts,
+ };
+ use sha2::{
+    Digest,
+    Sha256,
+-   Sha512,
++};
++use x509_cert::{
++   Certificate,
++   builder::{
++      Builder,
++      CertificateBuilder,
++      profile::BuilderProfile,
++   },
++   certificate::TbsCertificate,
++   der::{
++      DateTime,
++      Decode,
++      Encode,
++   },
++   ext::Extension,
++   name::Name,
++   serial_number::SerialNumber,
++   spki::SubjectPublicKeyInfoRef,
++   time::{
++      Time,
++      Validity,
++   },
+ };
+ 
+ use crate::{
+@@ -30,101 +52,151 @@ use crate::{
+    zip::Archive,
+ };
+ 
+-const KEY: &[u8] = include_bytes!("../keys/phoenix.pk8");
+-const CERTIFICATE: &[u8] = include_bytes!("../keys/phoenix.der");
+-/// apksigner's lineage file, a 12-byte header in front of the proof-of-rotation
+-/// attribute value.
+-const LINEAGE: &[u8] = include_bytes!("../keys/lineage");
+-
+ const V3_BLOCK: u32 = 0xF053_68C0;
+-const PROOF_OF_ROTATION: u32 = 0x3BA0_6F8C;
+-const ROTATION_MIN_SDK: u32 = 28;
++const ECDSA_SHA256: u32 = 0x0201;
++const MIN_SDK: u32 = 28;
+ const MAX_SDK: u32 = 0x7FFF_FFFF;
+ const CHUNK: usize = 1 << 20;
+ const MAGIC: &[u8] = b"APK Sig Block 42";
++const SUBJECT: &str = "CN=Rayward Phoenix";
++const VALIDITY: Duration = Duration::from_hours(50 * 365 * 24);
+ 
+-/// apksigner's choice, SHA-512 for RSA keys over 3072 bits.
+-#[derive(Clone, Copy)]
+-enum Hash {
+-   Sha256,
+-   Sha512,
++/// The key APKs are signed with, held by the user. Android installs an update
++/// only when it is signed by the same certificate.
++pub struct SigningKey {
++   key:         EcKey,
++   public:      Vec<u8>,
++   certificate: Vec<u8>,
+ }
+ 
+-impl Hash {
+-   const fn algorithm(self) -> u32 {
+-      match self {
+-         Self::Sha256 => 0x0103,
+-         Self::Sha512 => 0x0104,
++impl SigningKey {
++   /// `pkcs8` is a PKCS#8 DER P-256 private key and `certificate` the DER
++   /// X.509 certificate of its public key.
++   pub fn new(pkcs8: &[u8], certificate: Vec<u8>) -> Result<Self, Error> {
++      let key = EcKey::from_pkcs8_der(pkcs8).map_err(key_error)?;
++      let public = key
++         .verifying_key()
++         .to_public_key_der()
++         .map_err(key_error)?
++         .into_vec();
++      let parsed = Certificate::from_der(&certificate).map_err(key_error)?;
++      let certified = parsed
++         .tbs_certificate()
++         .subject_public_key_info()
++         .to_der()
++         .map_err(key_error)?;
++      if certified != public {
++         return Err(Error::Key("the certificate is for another key".to_owned()));
+       }
++      Ok(Self {
++         key,
++         public,
++         certificate,
++      })
+    }
+ 
+-   fn digest(self, parts: &[&[u8]]) -> Vec<u8> {
+-      fn run<D: Digest>(parts: &[&[u8]]) -> Vec<u8> {
+-         let mut hasher = D::new();
+-         for part in parts {
+-            hasher.update(part);
++   /// A new key as PKCS#8 DER and its self-signed DER certificate, subject
++   /// `CN=Rayward Phoenix`, valid for 50 years from `now` since the Unix epoch.
++   pub fn generate(now: Duration) -> Result<(Vec<u8>, Vec<u8>), Error> {
++      let key = loop {
++         if let Ok(key) = EcKey::from_slice(&random::<32>()?) {
++            break key;
+          }
+-         hasher.finalize().to_vec()
+-      }
+-      match self {
+-         Self::Sha256 => run::<Sha256>(parts),
+-         Self::Sha512 => run::<Sha512>(parts),
+-      }
++      };
++      let pkcs8 = key.to_pkcs8_der().map_err(key_error)?.as_bytes().to_vec();
++      let time = |at: Duration| {
++         DateTime::from_unix_duration(at)
++            .map(Time::from)
++            .map_err(key_error)
++      };
++      let validity = Validity::new(time(now)?, time(now + VALIDITY)?);
++      let mut serial = random::<16>()?;
++      serial[0] &= 0x7F;
++      let serial = SerialNumber::new(&serial).map_err(key_error)?;
++      let spki = x509_cert::spki::SubjectPublicKeyInfoOwned::from_key(key.verifying_key())
++         .map_err(key_error)?;
++      let certificate = CertificateBuilder::new(SelfSigned, serial, validity, spki)
++         .map_err(key_error)?
++         .build::<_, DerSignature>(&key)
++         .map_err(key_error)?
++         .to_der()
++         .map_err(key_error)?;
++      Ok((pkcs8, certificate))
+    }
+ }
+ 
+-/// Signs `archive`: the signing block goes in front of the central directory
+-/// and the end record points past it.
+-pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
+-   let key = RsaPrivateKey::from_pkcs8_der(KEY).map_err(|source| Error::Key(source.to_string()))?;
+-   let public = key
+-      .to_public_key()
+-      .to_public_key_der()
+-      .map_err(|source| Error::Key(source.to_string()))?;
+-   let hash = if key.size() * 8 > 3072 {
+-      Hash::Sha512
+-   } else {
+-      Hash::Sha256
+-   };
+-   let lineage = LINEAGE
+-      .get(12..)
+-      .ok_or_else(|| Error::Key("lineage file truncated".into()))?;
++struct SelfSigned;
+ 
++impl BuilderProfile for SelfSigned {
++   fn get_issuer(&self, subject: &Name) -> Name {
++      subject.clone()
++   }
++
++   fn get_subject(&self) -> Name {
++      Name::from_str(SUBJECT).expect("SUBJECT is a valid name")
++   }
++
++   fn build_extensions(
++      &self,
++      _: SubjectPublicKeyInfoRef<'_>,
++      _: SubjectPublicKeyInfoRef<'_>,
++      _: &TbsCertificate,
++   ) -> x509_cert::builder::Result<Vec<Extension>> {
++      Ok(Vec::new())
++   }
++}
++
++fn key_error(source: impl std::fmt::Display) -> Error {
++   Error::Key(source.to_string())
++}
++
++fn random<const N: usize>() -> Result<[u8; N], Error> {
++   let mut bytes = [0; N];
++   getrandom::fill(&mut bytes).map_err(key_error)?;
++   Ok(bytes)
++}
++
++fn digest(parts: &[&[u8]]) -> Vec<u8> {
++   let mut hasher = Sha256::new();
++   for part in parts {
++      hasher.update(part);
++   }
++   hasher.finalize().to_vec()
++}
++
++/// Signs `archive` with `key`: the signing block goes in front of the
++/// central directory and the end record points past it.
++pub fn sign(archive: &mut Archive<'_>, key: &SigningKey) -> Result<(), Error> {
+    let directory = archive.directory;
+    let (entries, rest) = archive.parts.split_at(directory);
+    let mut chunks = Vec::new();
+    for section in [entries, &rest[..1], &rest[1..]] {
+-      digest_section(hash, section, &mut chunks)?;
++      digest_section(section, &mut chunks)?;
+    }
+    let count = le32(chunks.len())?;
+    let mut top = vec![&[0x5A][..], &count];
+    top.extend(chunks.iter().map(Vec::as_slice));
+-   let digest = hash.digest(&top);
++   let digest = digest(&top);
+ 
+-   let algorithm = hash.algorithm().to_le_bytes();
+-   let sdk = [ROTATION_MIN_SDK.to_le_bytes(), MAX_SDK.to_le_bytes()].concat();
+-   let attributes = prefixed(&prefixed(
+-      &[&PROOF_OF_ROTATION.to_le_bytes()[..], lineage].concat(),
+-   )?)?;
++   let algorithm = ECDSA_SHA256.to_le_bytes();
++   let sdk = [MIN_SDK.to_le_bytes(), MAX_SDK.to_le_bytes()].concat();
++   let attributes = prefixed(&[])?;
+    let signed_data = [
+       prefixed(&prefixed(&[&algorithm[..], &prefixed(&digest)?].concat())?)?,
+-      prefixed(&prefixed(CERTIFICATE)?)?,
++      prefixed(&prefixed(&key.certificate)?)?,
+       sdk.clone(),
+       attributes,
+    ]
+    .concat();
+-   let signature = match hash {
+-      Hash::Sha256 => SigningKey::<Sha256>::new(key).sign(&signed_data).to_vec(),
+-      Hash::Sha512 => SigningKey::<Sha512>::new(key).sign(&signed_data).to_vec(),
+-   };
++   let signature: DerSignature = key.key.sign(&signed_data);
+    let signers = prefixed(&prefixed(
+       &[
+          prefixed(&signed_data)?,
+          sdk,
+          prefixed(&prefixed(
+-            &[&algorithm[..], &prefixed(&signature)?].concat(),
++            &[&algorithm[..], &prefixed(signature.as_bytes())?].concat(),
+          )?)?,
+-         prefixed(public.as_bytes())?,
++         prefixed(&key.public)?,
+       ]
+       .concat(),
+    )?)?;
+@@ -147,13 +219,9 @@ pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
+ 
+ /// Digests of the 1 MiB chunks of one section, which may span parts but never
+ /// another section.
+-fn digest_section(
+-   hash: Hash,
+-   parts: &[Cow<'_, [u8]>],
+-   out: &mut Vec<Vec<u8>>,
+-) -> Result<(), Error> {
++fn digest_section(parts: &[Cow<'_, [u8]>], out: &mut Vec<Vec<u8>>) -> Result<(), Error> {
+    let chunk = |out: &mut Vec<Vec<u8>>, bytes: &[u8]| -> Result<(), Error> {
+-      out.push(hash.digest(&[&[0xA5], &le32(bytes.len())?, bytes]));
++      out.push(digest(&[&[0xA5], &le32(bytes.len())?, bytes]));
+       Ok(())
+    };
+    let mut pending = Vec::with_capacity(CHUNK);
+diff --git a/scripts/dev.ps1 b/scripts/dev.ps1
+index bd6d4cb..d47426d 100644
+--- a/scripts/dev.ps1
++++ b/scripts/dev.ps1
+@@ -290,7 +290,10 @@ try {
+       (Join-Path $SplitDir "config.xxhdpi.apk"),
+       (Join-Path $SplitDir "config.en.apk")
+    ) | Where-Object { Test-Path $_ }
++   $keyDir = Join-Path $RepoRoot "dev-key"
++   New-Item -ItemType Directory -Force $keyDir | Out-Null
+    & cargo +stable-x86_64-pc-windows-gnu run --release -p patcher -- --merge --out $OutApk `
++      --key (Join-Path $keyDir "phoenix.pk8") --certificate (Join-Path $keyDir "phoenix.der") `
+       --loader $loader --lib "libshadowhook_nothing.so=$(Join-Path $RepoRoot "web\plugins\libshadowhook_nothing-arm64.so")" `
+       @plugins @splits
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+diff --git a/scripts/phoenix.nu b/scripts/phoenix.nu
+index 7f0f6a3..b5d181c 100644
+--- a/scripts/phoenix.nu
++++ b/scripts/phoenix.nu
+@@ -34,7 +34,9 @@ def main [--fast, ...apks: path] {
+    rm -rf $plugins
+    ^node web/tools/bundle-plugins.ts --out $plugins
+    let bundled = glob $"($plugins)/*.js" | each {|plugin| [--plugin $plugin] } | flatten
+-   ^($root | path join target release patcher) --out $out --loader ($built | path join libphoenix.so) --lib $probe ...$bundled ...$apks
++   let key = $root | path join dev-key
++   mkdir $key
++   ^($root | path join target release patcher) --out $out --key ($key | path join phoenix.pk8) --certificate ($key | path join phoenix.der) --loader ($built | path join libphoenix.so) --lib $probe ...$bundled ...$apks
+ 
+    ^adb install-multiple -r --abi $abi.android ...(glob $"($out)/*.apk")
+    ^adb shell am force-stop $PACKAGE

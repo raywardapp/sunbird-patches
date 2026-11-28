@@ -1,0 +1,75 @@
+From 48ab0f4ed7449816eb951ed42c74c297ef7e84ae Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 06:51:42 +0000
+Subject: [PATCH 19/34] runtime: a mounted node's onDismiss fires
+
+A node that phoenix.ui.mount draws now asks Phoenix for the dismiss event as well as the press event. When the user closes a mounted sheet, its onDismiss callback runs.
+---
+ crates/runtime-mobile/src/js/mount.rs | 43 ++++++++++++---------------
+ 1 file changed, 19 insertions(+), 24 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
+index 746a69e..10e8094 100644
+--- a/crates/runtime-mobile/src/js/mount.rs
++++ b/crates/runtime-mobile/src/js/mount.rs
+@@ -134,30 +134,7 @@ pub(super) fn parse_mount_node<'js>(
+          )]
+          let idx = handlers.len() as u32;
+          handlers.push(cb);
+-         // Automatically wire `on: ["press"]` if the caller didn't add it
+-         // manually.
+-         let has_press = props.iter().any(|(k, v)| {
+-            *k == phoenix_ui_mobile::Prop::ON
+-               && matches!(v, phoenix_wire::Value::Arr(arr) if arr.iter().any(|x| x.as_str() == Some("press")))
+-         });
+-         if !has_press {
+-            let mut on = props
+-               .iter()
+-               .find(|(k, _)| *k == phoenix_ui_mobile::Prop::ON)
+-               .and_then(|(_, v)| {
+-                  match v {
+-                     phoenix_wire::Value::Arr(arr) => Some(arr.clone()),
+-                     _ => None,
+-                  }
+-               })
+-               .unwrap_or_default();
+-            on.push(phoenix_wire::Value::Str("press".to_owned()));
+-            phoenix_ui_mobile::set_prop(
+-               &mut props,
+-               phoenix_ui_mobile::Prop::ON,
+-               Some(phoenix_wire::Value::Arr(on)),
+-            );
+-         }
++         wire_event(&mut props, "press");
+          idx
+       });
+    let on_dismiss = object
+@@ -169,6 +146,7 @@ pub(super) fn parse_mount_node<'js>(
+          )]
+          let idx = handlers.len() as u32;
+          handlers.push(cb);
++         wire_event(&mut props, "dismiss");
+          idx
+       });
+    let kids = match object.get::<_, Option<Vec<Object<'js>>>>("children")? {
+@@ -188,3 +166,20 @@ pub(super) fn parse_mount_node<'js>(
+       on_dismiss,
+    })
+ }
++
++/// Adds `event` to the node's `on` list, which is what makes Phoenix send it.
++fn wire_event(props: &mut phoenix_ui_mobile::Props, event: &str) {
++   let mut on = match phoenix_ui_mobile::get_prop(props, phoenix_ui_mobile::Prop::ON) {
++      Some(phoenix_wire::Value::Arr(on)) => on.clone(),
++      _ => Vec::new(),
++   };
++   if on.iter().any(|wired| wired.as_str() == Some(event)) {
++      return;
++   }
++   on.push(phoenix_wire::Value::Str(event.to_owned()));
++   phoenix_ui_mobile::set_prop(
++      props,
++      phoenix_ui_mobile::Prop::ON,
++      Some(phoenix_wire::Value::Arr(on)),
++   );
++}

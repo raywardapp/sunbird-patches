@@ -1,0 +1,1791 @@
+From 348e64c95d6af5496357fe569dcb73104edbb657 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:06:47 +0000
+Subject: [PATCH 30/34] settings: a plugin's settings page has sections,
+ values, sub-pages and views
+
+A setting now takes a section. Consecutive switches, buttons, selects, pages and views with the same section draw as one group under it. Text, secret and number fields keep their own groups. A setting with no section keeps its old place.
+
+A page setting draws as a row with a value and a chevron. The row opens the settings whose page is its key. The open pages redraw in place when the plugin defines its settings again. An open sub-page closes when its page setting is gone. Pages are one level deep, so a page setting cannot set page.
+
+A press names its setting by key and kind. A field names its setting by key. A choice names its option by value. Presses, fields and open pages name their plugin by name, so an install or an uninstall of another plugin does not move them.
+
+A plugin can define its settings again between a render and a press. A press or a field that names a plugin or a setting that is gone does nothing. When the plugins change, the runtime drops the unsubmitted text of a field whose plugin no longer defines its setting.
+
+A button can show a value, and a button without onPress is plain text that wraps. A view setting draws a ui.mount tree as a full-width row in the colors that its plugin gave it. On mobile, settings.define throws a TypeError for a prop or a view kind that phoenix does not know. Desktop does not draw page settings, the settings on their pages or view settings. It draws a button without onPress as text. A view setting needs the hooks permission, as phoenix.ui.mount does.
+---
+ crates/runtime-desktop/src/gpui.rs            |  27 +-
+ crates/runtime-desktop/src/lib.rs             |   6 +
+ crates/runtime-mobile/src/js/mount.rs         |  41 ++-
+ crates/runtime-mobile/src/lib.rs              |   5 +
+ crates/runtime-mobile/src/settings/actions.rs | 126 +++++-----
+ crates/runtime-mobile/src/settings/batch.rs   |   4 +-
+ crates/runtime-mobile/src/settings/code.rs    |  12 +-
+ crates/runtime-mobile/src/settings/mod.rs     |  73 +++---
+ crates/runtime-mobile/src/settings/pages.rs   |  16 +-
+ crates/runtime-mobile/src/settings/plugin.rs  | 233 ++++++++++++------
+ crates/runtime-mobile/src/settings/render.rs  | 141 ++++++++---
+ crates/runtime-mobile/src/settings/rows.rs    |  58 +++--
+ crates/runtime-mobile/src/settings/tree.rs    |  30 ++-
+ crates/runtime/phoenix.d.ts                   |  32 ++-
+ crates/runtime/src/js/mod.rs                  |   2 +
+ crates/runtime/src/js/settings.rs             | 109 +++++++-
+ crates/runtime/src/lib.rs                     |  27 +-
+ crates/runtime/src/platform.rs                |  11 +
+ crates/runtime/src/remote.rs                  |   6 +-
+ 19 files changed, 674 insertions(+), 285 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 5010205..30ff383 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -24,6 +24,7 @@ use phoenix_hook::image::Image;
+ use phoenix_runtime::{
+    Chosen,
+    Control,
++   Setting,
+    update::{
+       self,
+       Catalog,
+@@ -1866,13 +1867,17 @@ fn render_plugins_tab(
+          ),
+       );
+ 
+-      let has_settings = plugin.state.is_on() && !plugin.settings.is_empty();
++      let drawn = |setting: &&Setting| {
++         setting.page.is_none() && !matches!(setting.control, Control::Page(_) | Control::View(_))
++      };
++      let drawn_count = plugin.settings.iter().filter(drawn).count();
++      let has_settings = plugin.state.is_on() && drawn_count > 0;
+       let mut buttons = b.h_row(8.0, false);
+       if has_settings {
+          let lbl = if is_open {
+-            format!("▾ Hide Settings ({})", plugin.settings.len())
++            format!("▾ Hide Settings ({drawn_count})")
+          } else {
+-            format!("▸ Settings ({})", plugin.settings.len())
++            format!("▸ Settings ({drawn_count})")
+          };
+          buttons = b.push_button(
+             buttons,
+@@ -1928,7 +1933,7 @@ fn render_plugins_tab(
+       if has_settings && is_open {
+          card = b.push_div(card, b.divider());
+          let mut drawer = b.card(10.0, 12.0, 6.0, 0.14);
+-         for setting in &plugin.settings {
++         for setting in plugin.settings.iter().filter(drawn) {
+             let sid = format!("sunbird-set-{}-{}", plugin.name, setting.key);
+             let sdesc = setting.description.as_deref().unwrap_or("");
+             // A text, number or secret setting: its value, and Edit for an
+@@ -2031,13 +2036,23 @@ fn render_plugins_tab(
+                      drawer = b.push_div(drawer, menu);
+                   }
+                },
+-               Control::Button => {
++               Control::Page(_) | Control::View(_) => {},
++               Control::Button {
++                  value,
++                  pressable: false,
++               } => {
++                  drawer = b.push_div(
++                     drawer,
++                     b.text_block(&setting.title, value.as_deref().unwrap_or(sdesc)),
++                  );
++               },
++               Control::Button { value, .. } => {
+                   drawer = b.push_div(
+                      drawer,
+                      b.action_row(
+                         &sid,
+                         &setting.title,
+-                        sdesc,
++                        value.as_deref().unwrap_or(sdesc),
+                         &setting.title,
+                         BtnVariant::Secondary,
+                         BtnSize::Small,
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index a61f392..28e2149 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -67,6 +67,7 @@ use phoenix_runtime::{
+    Platform,
+    Plugin,
+    Started,
++   View,
+    discord::{
+       Authorization,
+       DiscordError,
+@@ -513,6 +514,11 @@ impl Platform for Desktop {
+       phoenix.set("native", js::native::object(ctx)?)
+    }
+ 
++   fn setting_view<'js>(&self, _ctx: &Ctx<'js>, _view: &Object<'js>) -> rquickjs::Result<View> {
++      // Desktop does not draw view settings, so it keeps nothing of the tree.
++      Ok(View(Arc::new(())))
++   }
++
+    fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
+       js::unload(ctx, plugin);
+    }
+diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
+index 754f948..88efa30 100644
+--- a/crates/runtime-mobile/src/js/mount.rs
++++ b/crates/runtime-mobile/src/js/mount.rs
+@@ -1,11 +1,18 @@
+ //! `phoenix.ui.mount`, subtrees plugins build and attach to the view tree.
+ 
+-use std::collections::{
+-   HashMap,
+-   HashSet,
++use std::{
++   collections::{
++      HashMap,
++      HashSet,
++   },
++   sync::Arc,
+ };
+ 
+-use phoenix_runtime::js::Engine;
++use phoenix_runtime::{
++   View,
++   js::Engine,
++};
++use phoenix_ui_mobile::ViewKind;
+ use rquickjs::{
+    CatchResultExt,
+    Ctx,
+@@ -276,6 +283,32 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
+    Ok(())
+ }
+ 
++/// A "view" setting's tree. The settings page draws it as it is, so it takes
++/// no callbacks and only the view kinds phoenix knows.
++pub fn setting_view<'js>(ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result<View> {
++   fn unknown_kind(node: &patches::mount::MountNode) -> Option<&str> {
++      match &node.kind {
++         ViewKind::Other(kind) => Some(kind),
++         _ => node.kids.iter().find_map(unknown_kind),
++      }
++   }
++   let mut handlers = Vec::new();
++   let node = parse_mount_node(ctx, view, &mut handlers)?;
++   if !handlers.is_empty() {
++      return Err(Exception::throw_type(
++         ctx,
++         "a view setting takes no onPress or onDismiss",
++      ));
++   }
++   if let Some(kind) = unknown_kind(&node) {
++      return Err(Exception::throw_type(
++         ctx,
++         &format!("unknown Phoenix view kind {kind:?}"),
++      ));
++   }
++   Ok(View(Arc::new(node)))
++}
++
+ pub(super) fn parse_mount_node<'js>(
+    ctx: &Ctx<'js>,
+    object: &Object<'js>,
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index c31b653..69ad491 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -45,6 +45,7 @@ use phoenix_runtime::{
+    Platform,
+    Plugin,
+    Started,
++   View,
+    discord::{
+       Authorization,
+       DiscordError,
+@@ -153,6 +154,10 @@ impl Platform for Mobile {
+       Ok(())
+    }
+ 
++   fn setting_view<'js>(&self, ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result<View> {
++      js::mount::setting_view(ctx, view)
++   }
++
+    fn api<'js>(
+       &self,
+       ctx: &Ctx<'js>,
+diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
+index c39bb1a..5796937 100644
+--- a/crates/runtime-mobile/src/settings/actions.rs
++++ b/crates/runtime-mobile/src/settings/actions.rs
+@@ -20,8 +20,19 @@ use crate::settings::{
+    theme::Color,
+ };
+ 
+-fn plugin(index: usize) -> Option<PluginInfo> {
+-   settings().plugins.get(index).cloned()
++/// The plugin named `name`, as the runtime has it now.
++fn plugin(name: &str) -> Option<PluginInfo> {
++   phoenix_runtime::plugins()
++      .into_iter()
++      .find(|plugin| plugin.name == name)
++}
++
++fn control<'a>(plugin: &'a PluginInfo, key: &str) -> Option<&'a Control> {
++   plugin
++      .settings
++      .iter()
++      .find(|setting| setting.key == key)
++      .map(|setting| &setting.control)
+ }
+ 
+ /// Makes the runtime calls `job` asks for. They take the engine lock, so they
+@@ -35,7 +46,7 @@ pub fn act(job: &Job) {
+       | Job::Draft(..)
+       | Job::Refresh
+       | Job::ThemeChanged => {},
+-      Job::Submit(field) => submit(field),
++      Job::Submit(ref field) => submit(field),
+       Job::Picked(ref picked) => {
+          match picked {
+             Ok(Some((file, bytes))) => {
+@@ -51,12 +62,12 @@ pub fn act(job: &Job) {
+             },
+          }
+       },
+-      Job::Press(pressed) => press(pressed),
++      Job::Press(ref pressed) => press(pressed),
+    }
+ }
+ 
+-fn submit(field: Field) {
+-   let Some(draft) = settings().drafts.remove(&field) else {
++fn submit(field: &Field) {
++   let Some(draft) = settings().drafts.remove(field) else {
+       return;
+    };
+    let input = draft.trim();
+@@ -65,48 +76,46 @@ fn submit(field: Field) {
+       Field::Install if !input.is_empty() => {
+          installed(phoenix_runtime::install(input), input);
+       },
+-      Field::Setting(index, at) => {
+-         let Some(plugin) = plugin(index) else {
++      Field::Setting(name, key) => {
++         let Some(plugin) = plugin(name) else {
+             return;
+          };
+-         let Some(setting) = plugin.settings.get(at) else {
++         let Some(control) = control(&plugin, key) else {
+             return;
+          };
+-         let value = match setting.control {
++         let value = match control {
+             Control::Text(_) | Control::Secret(_) => Chosen::Text(draft.clone()),
+             Control::Number(_) => {
+                let Ok(number) = input.parse::<f64>() else {
+-                  log::error!(
+-                     "[{}] {}: {input:?} is not a number",
+-                     plugin.name,
+-                     setting.key
+-                  );
++                  log::error!("[{}] {key}: {input:?} is not a number", plugin.name);
+                   return;
+                };
+                Chosen::Number(number)
+             },
+-            Control::Switch(_) | Control::Select { .. } | Control::Button => return,
++            Control::Switch(_)
++            | Control::Select { .. }
++            | Control::Button { .. }
++            | Control::Page(_)
++            | Control::View(_) => return,
+          };
+-         phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
++         phoenix_runtime::set_setting(&plugin.name, key, value);
+       },
+       Field::Eval | Field::Install | Field::Code(_) => {},
+    }
+ }
+ 
+-fn press(pressed: Press) {
++fn press(pressed: &Press) {
+    match pressed {
+       Press::PickFile => crate::picker::pick(),
+       // The editor starts from the plugin's code, kept as the field's draft.
+-      Press::EditCode(index) => {
+-         if let Some(plugin) = plugin(index)
+-            && let Some(source) = phoenix_runtime::source(&plugin.name)
+-         {
+-            settings().drafts.insert(Field::Code(index), source);
++      Press::EditCode(name) => {
++         if let Some(source) = phoenix_runtime::source(name) {
++            settings().drafts.insert(Field::Code(name.clone()), source);
+          }
+       },
+-      Press::SaveCode(index) => {
+-         let draft = settings().drafts.get(&Field::Code(index)).cloned();
+-         if let (Some(plugin), Some(source)) = (plugin(index), draft) {
++      Press::SaveCode(name) => {
++         let draft = settings().drafts.get(&Field::Code(name.clone())).cloned();
++         if let (Some(plugin), Some(source)) = (plugin(name), draft) {
+             match phoenix_runtime::save_source(&plugin.name, source) {
+                Ok(()) => log::info!("saved {} and restarted it", plugin.name),
+                Err(err) => {
+@@ -116,56 +125,45 @@ fn press(pressed: Press) {
+             }
+          }
+       },
+-      Press::Toggle(index) => {
+-         if let Some(plugin) = plugin(index) {
++      Press::Toggle(name) => {
++         if let Some(plugin) = plugin(name) {
+             phoenix_runtime::set_enabled(&plugin.name, !plugin.state.is_on());
+          }
+       },
+-      Press::Reload(index) => {
+-         if let Some(plugin) = plugin(index) {
+-            phoenix_runtime::reload(&plugin.name);
+-         }
+-      },
+-      Press::Uninstall(index) => {
+-         if let Some(plugin) = plugin(index) {
++      Press::Reload(name) => phoenix_runtime::reload(name),
++      Press::Uninstall(name) => {
++         if let Some(plugin) = plugin(name) {
+             match phoenix_runtime::uninstall(&plugin.name) {
+                Ok(outcome) => log::info!("{}", uninstalled(&plugin.name, outcome)),
+                Err(err) => log::error!("uninstall failed: {err}"),
+             }
+          }
+       },
+-      Press::Setting(index, at) => {
+-         let Some(plugin) = plugin(index) else {
+-            return;
+-         };
+-         match plugin
+-            .settings
+-            .get(at)
+-            .map(|setting| (&setting.key, &setting.control))
++      Press::Switch(name, key) => {
++         if let Some(plugin) = plugin(name)
++            && let Some(Control::Switch(on)) = control(&plugin, key)
+          {
+-            Some((key, Control::Switch(on))) => {
+-               phoenix_runtime::set_setting(&plugin.name, key, Chosen::Switch(!on));
+-            },
+-            Some((key, Control::Button)) => phoenix_runtime::press(&plugin.name, key),
+-            _ => {},
++            phoenix_runtime::set_setting(&plugin.name, key, Chosen::Switch(!on));
+          }
+       },
+-      Press::Choose(index, at, option) => {
+-         let Some(plugin) = plugin(index) else {
+-            return;
+-         };
+-         if let Some(setting) = plugin.settings.get(at)
+-            && let Control::Select { options, .. } = &setting.control
+-            && let Some(choice) = options.get(option)
++      Press::Button(name, key) => {
++         if let Some(plugin) = plugin(name)
++            && let Some(Control::Button {
++               pressable: true, ..
++            }) = control(&plugin, key)
++         {
++            phoenix_runtime::press(&plugin.name, key);
++         }
++      },
++      Press::Choose(name, key, value) => {
++         if let Some(plugin) = plugin(name)
++            && let Some(Control::Select { options, .. }) = control(&plugin, key)
++            && options.iter().any(|choice| choice.value == *value)
+          {
+-            phoenix_runtime::set_setting(
+-               &plugin.name,
+-               &setting.key,
+-               Chosen::Text(choice.value.clone()),
+-            );
++            phoenix_runtime::set_setting(&plugin.name, key, Chosen::Text(value.clone()));
+          }
+       },
+-      Press::Listed(index) => listed(index),
++      Press::Listed(index) => listed(*index),
+       Press::ApplyUpdate => {
+          phoenix_runtime::update::apply();
+       },
+@@ -176,7 +174,11 @@ fn press(pressed: Press) {
+          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
+       },
+       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
+-      Press::OpenMain | Press::OpenConsole | Press::OpenPlugin(_) | Press::Back => {},
++      Press::OpenMain
++      | Press::OpenConsole
++      | Press::OpenPlugin(_)
++      | Press::OpenPage(..)
++      | Press::Back => {},
+    }
+ }
+ 
+diff --git a/crates/runtime-mobile/src/settings/batch.rs b/crates/runtime-mobile/src/settings/batch.rs
+index 0bfe851..06cc430 100644
+--- a/crates/runtime-mobile/src/settings/batch.rs
++++ b/crates/runtime-mobile/src/settings/batch.rs
+@@ -114,8 +114,8 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
+             } else {
+                (*event == Prop::SUBMIT.key()).then_some(Job::Submit(field))
+             }
+-         } else if let Some(&press) = state.handlers.get(node) {
+-            (*event == Prop::PRESS.key()).then_some(Job::Press(press))
++         } else if let Some(press) = state.handlers.get(node) {
++            (*event == Prop::PRESS.key()).then_some(Job::Press(press.clone()))
+          } else {
+             continue;
+          };
+diff --git a/crates/runtime-mobile/src/settings/code.rs b/crates/runtime-mobile/src/settings/code.rs
+index 96270bb..125e470 100644
+--- a/crates/runtime-mobile/src/settings/code.rs
++++ b/crates/runtime-mobile/src/settings/code.rs
+@@ -55,7 +55,7 @@ pub fn code_spans(source: &str) -> Value {
+ }
+ 
+ /// The plugin's code in a multiline monospace field, and Save.
+-pub fn code_sections(index: usize, name: &str, source: Option<&str>) -> Vec<Tree> {
++pub fn code_sections(name: &str, source: Option<&str>) -> Vec<Tree> {
+    let Some(source) = source.filter(|source| source.len() <= MAX_EDIT) else {
+       let why = source.map_or_else(
+          || "This plugin's code is not available".to_owned(),
+@@ -73,7 +73,13 @@ pub fn code_sections(index: usize, name: &str, source: Option<&str>) -> Vec<Tree
+          false,
+       )])];
+    };
+-   let mut editor = text_field(Field::Code(index), None, "", source, InputKind::Text);
++   let mut editor = text_field(
++      Field::Code(name.to_owned()),
++      None,
++      "",
++      source,
++      InputKind::Text,
++   );
+    if let Some(input) = editor
+       .kids
+       .first_mut()
+@@ -93,7 +99,7 @@ pub fn code_sections(index: usize, name: &str, source: Option<&str>) -> Vec<Tree
+       section("", vec![button_row(
+          "Save and restart",
+          ICON_RELOAD,
+-         Some(Press::SaveCode(index)),
++         Some(Press::SaveCode(name.to_owned())),
+          false,
+       )]),
+    ]
+diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
+index b93fc7a..695dede 100644
+--- a/crates/runtime-mobile/src/settings/mod.rs
++++ b/crates/runtime-mobile/src/settings/mod.rs
+@@ -79,41 +79,49 @@ const ICON_RELOAD: &str = "res://ic_mana_puzzle_piece_retry";
+ const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
+ const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
+ const ICON_FILE: &str = "res://ic_mana_image_file_up";
+-/// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
+-/// last render, which every install follows with a fresh one.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++/// A press names its plugin by name, because an install or an uninstall
++/// moves the indexes in [`phoenix_runtime::plugins`]. A press whose plugin
++/// is gone does nothing.
++#[derive(Clone, Debug, PartialEq, Eq)]
+ enum Press {
+    OpenMain,
+    OpenConsole,
+    OpenInstall,
+-   OpenPlugin(usize),
++   OpenPlugin(String),
+    /// A plugin's code page, and saving what it holds.
+-   EditCode(usize),
+-   SaveCode(usize),
++   EditCode(String),
++   SaveCode(String),
+    PickFile,
+    /// Installs or uninstalls a plugin the site lists, by its index in
+    /// [`phoenix_runtime::update::catalog`].
+    Listed(usize),
+-   Toggle(usize),
+-   Reload(usize),
+-   Uninstall(usize),
+-   /// A plugin's switch or button, by its index in [`PluginInfo::settings`].
+-   Setting(usize, usize),
+-   /// Option `option` of a plugin's select setting.
+-   Choose(usize, usize, usize),
++   Toggle(String),
++   Reload(String),
++   Uninstall(String),
++   /// A plugin's switch, by its key. Presses name what was drawn, because a
++   /// redefine can change a setting between a render and a press.
++   Switch(String, String),
++   /// A plugin's button, named like [`Press::Switch`].
++   Button(String, String),
++   /// The option with value `value` of a plugin's select setting.
++   Choose(String, String, String),
++   /// The sub-page of a plugin's page setting, named like [`Press::Switch`].
++   OpenPage(String, String),
+    ApplyUpdate,
+    ToggleStaff,
+    ToggleRemoteShell,
+    Back,
+ }
+ 
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, PartialEq, Eq)]
+ enum PageKind {
+    Main,
+    Console,
+    Install,
+-   Plugin(usize),
+-   Code(usize),
++   Plugin(String),
++   /// The settings on a plugin's page setting, by its key.
++   PluginPage(String, String),
++   Code(String),
+ }
+ 
+ /// What the UI thread hands to the worker. UI ops must not be sent from the
+@@ -133,18 +141,18 @@ enum Job {
+    ThemeChanged,
+ }
+ 
+-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++#[derive(Clone, PartialEq, Eq, Hash)]
+ enum Field {
+    Eval,
+    Install,
+-   /// A text or number setting, indexed like [`Press::Setting`].
+-   Setting(usize, usize),
+-   /// A plugin's code, by its index in [`phoenix_runtime::plugins`].
+-   Code(usize),
++   /// A text or number setting, named like [`Press::Switch`].
++   Setting(String, String),
++   /// A plugin's code.
++   Code(String),
+ }
+ 
+ /// Nodes updated in place, so typing is not interrupted.
+-#[derive(Clone, Copy, PartialEq, Eq)]
++#[derive(Clone, PartialEq, Eq)]
+ enum Slot {
+    Input(Field),
+    Log,
+@@ -277,26 +285,7 @@ pub fn start() {
+          let ops = {
+             let mut state = settings();
+             if let Some(plugins) = plugins {
+-               let old = state
+-                  .plugins
+-                  .iter()
+-                  .map(|plugin| plugin.name.clone())
+-                  .collect::<Vec<_>>();
+-               state.plugins = plugins;
+-               let names = state
+-                  .plugins
+-                  .iter()
+-                  .map(|plugin| plugin.name.clone())
+-                  .collect::<Vec<_>>();
+-               state.drafts.retain(|field, _| {
+-                  match *field {
+-                     Field::Eval | Field::Install => true,
+-                     Field::Setting(index, _) | Field::Code(index) => {
+-                        old.get(index)
+-                           .is_some_and(|name| names.get(index).is_some_and(|new| new == name))
+-                     },
+-                  }
+-               });
++               state.set_plugins(plugins);
+             }
+             let mut ops = state.run(job);
+             if !state.motion.is_empty() {
+diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
+index db660bf..ad83521 100644
+--- a/crates/runtime-mobile/src/settings/pages.rs
++++ b/crates/runtime-mobile/src/settings/pages.rs
+@@ -50,8 +50,7 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+    } else {
+       plugins
+          .iter()
+-         .enumerate()
+-         .map(|(index, plugin)| {
++         .map(|plugin| {
+             let subtitle = plugin
+                .state
+                .error()
+@@ -62,8 +61,8 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+                &plugin.name,
+                subtitle.as_deref(),
+                plugin.state.is_on(),
+-               Press::OpenPlugin(index),
+-               Press::Toggle(index),
++               Press::OpenPlugin(plugin.name.clone()),
++               Press::Toggle(plugin.name.clone()),
+             )
+          })
+          .collect()
+@@ -79,9 +78,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+          ]),
+          debug_section(),
+          section("About", vec![
+-            value_row("Version", phoenix_runtime::update::VERSION),
+-            value_row("Runtime", "rquickjs"),
+-            value_row("Gateway hooks", "registry pointer swap"),
++            value_row("Version", phoenix_runtime::update::VERSION, None),
++            value_row("Runtime", "rquickjs", None),
++            value_row("Gateway hooks", "registry pointer swap", None),
+             // iOS hooks nothing inline: it swaps the bridge's vtable slots.
+             value_row(
+                "Hook library",
+@@ -90,8 +89,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+                } else {
+                   "ShadowHook"
+                },
++               None,
+             ),
+-            value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
++            value_row("Enabled", &format!("{enabled} of {}", plugins.len()), None),
+          ]),
+       ])
+       .collect()
+diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
+index 66ea451..4553159 100644
+--- a/crates/runtime-mobile/src/settings/plugin.rs
++++ b/crates/runtime-mobile/src/settings/plugin.rs
+@@ -4,63 +4,70 @@ use phoenix_runtime::{
+    Control,
+    PluginInfo,
+    PluginState,
++   Setting,
+ };
+ use phoenix_ui_mobile::Prop;
+ use phoenix_wire::Value;
+ 
+-use crate::settings::{
+-   Field,
+-   ICON_CONSOLE,
+-   ICON_PLUGIN,
+-   ICON_RELOAD,
+-   ICON_UNINSTALL,
+-   Press,
+-   rows::{
+-      InputKind,
+-      button_row,
+-      section,
+-      select_row,
+-      switch_row,
+-      text_field,
+-      value_row,
++use crate::{
++   patches::mount::MountNode,
++   settings::{
++      Field,
++      ICON_CONSOLE,
++      ICON_PLUGIN,
++      ICON_RELOAD,
++      ICON_UNINSTALL,
++      Press,
++      rows::{
++         InputKind,
++         button_row,
++         section,
++         select_row,
++         switch_row,
++         text_field,
++         value_row,
++         view_row,
++      },
++      theme::Color,
++      tree::Tree,
+    },
+-   theme::Color,
+-   tree::Tree,
+ };
+ 
+-pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
++pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
++   let name = &plugin.name;
+    let (subtitle, status) = match &plugin.state {
+       PluginState::Failed(error) => (Some(format!("Failed: {error}")), "failed"),
+       PluginState::On => (None, "running"),
+       PluginState::Off => (None, "off"),
+    };
+-   let (rows, fields) = setting_controls(index, plugin);
+    let mut sections = vec![section("", vec![switch_row(
+       Some(ICON_PLUGIN),
+       "Enabled",
+       subtitle.as_deref(),
+       plugin.state.is_on(),
+-      Press::Toggle(index),
+-      Press::Toggle(index),
++      Press::Toggle(name.clone()),
++      Press::Toggle(name.clone()),
+    )])];
+-   if !rows.is_empty() {
+-      sections.push(section("Settings", rows));
+-   }
+-   sections.extend(fields);
++   sections.extend(setting_sections(plugin, None));
+    let mut actions = vec![
+       button_row(
+          "Edit code",
+          ICON_CONSOLE,
+-         Some(Press::EditCode(index)),
++         Some(Press::EditCode(name.clone())),
+          true,
+       ),
+-      button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false),
++      button_row(
++         "Reload",
++         ICON_RELOAD,
++         Some(Press::Reload(name.clone())),
++         false,
++      ),
+    ];
+    if plugin.installed {
+       let mut uninstall = button_row(
+          "Uninstall",
+          ICON_UNINSTALL,
+-         Some(Press::Uninstall(index)),
++         Some(Press::Uninstall(name.clone())),
+          false,
+       );
+       // `root > row > [icon, label]`, both in the danger color.
+@@ -75,23 +82,27 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
+       actions.push(uninstall);
+    }
+    sections.push(section("", actions));
+-   let mut info = vec![value_row("Name", &plugin.name)];
++   let mut info = vec![value_row("Name", &plugin.name, None)];
+    for (label, value) in [
+       ("Version", &plugin.header.version),
+       ("Author", &plugin.header.author),
+    ] {
+       if let Some(value) = value {
+-         info.push(value_row(label, value));
++         info.push(value_row(label, value, None));
+       }
+    }
+-   info.push(value_row("Status", status));
++   info.push(value_row("Status", status, None));
+    let permissions = if plugin.permissions.is_empty() {
+-      vec![value_row("Reaches", "its own settings and storage only")]
++      vec![value_row(
++         "Reaches",
++         "its own settings and storage only",
++         None,
++      )]
+    } else {
+       plugin
+          .permissions
+          .iter()
+-         .map(|permission| value_row(permission.label(), permission.summary()))
++         .map(|permission| value_row(permission.label(), permission.summary(), None))
+          .collect()
+    };
+    sections.push(section("Permissions", permissions));
+@@ -99,57 +110,117 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
+    sections
+ }
+ 
+-fn setting_controls(index: usize, plugin: &PluginInfo) -> (Vec<Tree>, Vec<Tree>) {
+-   let mut rows = Vec::new();
+-   let mut fields = Vec::new();
+-   for (at, setting) in plugin.settings.iter().enumerate() {
+-      let press = Press::Setting(index, at);
+-      let description = setting.description.as_deref();
+-      let field = |value: &str, entry| {
+-         let input = text_field(
+-            Field::Setting(index, at),
+-            None,
+-            description.unwrap_or(""),
+-            value,
+-            entry,
+-         );
+-         section(&setting.title, vec![input])
+-      };
+-      match &setting.control {
+-         Control::Switch(on) => {
+-            rows.push(switch_row(
+-               None,
+-               &setting.title,
+-               description,
+-               *on,
+-               press,
+-               press,
+-            ));
++/// The settings on page setting `page`, or on the plugin's page for `None`.
++/// Switches, buttons, pages and views without a section share one "Settings"
++/// group above the rest. A run of settings with the same section is one group
++/// under it, and every text, secret and number field and every select without
++/// a section is a section of its own.
++pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
++   let mut loose = Vec::new();
++   let mut sections = Vec::new();
++   let mut group: Option<(&str, Vec<Tree>)> = None;
++   for setting in &plugin.settings {
++      if setting.page.as_deref() != page {
++         continue;
++      }
++      let rows = setting_rows(&plugin.name, setting);
++      let is_field = matches!(
++         setting.control,
++         Control::Text(_) | Control::Secret(_) | Control::Number(_)
++      );
++      let alone = is_field || matches!(setting.control, Control::Select { .. });
++      let joined = setting.section.as_deref().filter(|_| !is_field);
++      if group.as_ref().map(|(title, _)| *title) != joined
++         && let Some((title, rows)) = group.take()
++      {
++         sections.push(section(title, rows));
++      }
++      match joined {
++         Some(title) => {
++            group
++               .get_or_insert_with(|| (title, Vec::new()))
++               .1
++               .extend(rows);
+          },
+-         Control::Button => {
+-            let mut row = button_row(&setting.title, ICON_PLUGIN, Some(press), false);
++         None if alone => sections.push(section(&setting.title, rows)),
++         None => loose.extend(rows),
++      }
++   }
++   if let Some((title, rows)) = group {
++      sections.push(section(title, rows));
++   }
++   if !loose.is_empty() {
++      sections.insert(0, section("Settings", loose));
++   }
++   sections
++}
++
++/// The rows a setting of plugin `name` draws as.
++fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
++   let description = setting.description.as_deref();
++   let field = |value: &str, entry| {
++      vec![text_field(
++         Field::Setting(name.to_owned(), setting.key.clone()),
++         None,
++         description.unwrap_or(""),
++         value,
++         entry,
++      )]
++   };
++   match &setting.control {
++      Control::Switch(on) => {
++         let press = Press::Switch(name.to_owned(), setting.key.clone());
++         vec![switch_row(
++            None,
++            &setting.title,
++            description,
++            *on,
++            press.clone(),
++            press,
++         )]
++      },
++      Control::Button { value, pressable } => {
++         let press = pressable.then(|| Press::Button(name.to_owned(), setting.key.clone()));
++         let row = if let Some(value) = value {
++            value_row(&setting.title, value, press)
++         } else {
++            let mut row = button_row(&setting.title, ICON_PLUGIN, press, false);
+             if let Some(inner) = row.kids.first_mut() {
+                inner.kids.remove(0);
+             }
+-            rows.push(row);
+-         },
+-         Control::Text(current) => fields.push(field(current, InputKind::Text)),
+-         Control::Secret(current) => fields.push(field(current, InputKind::Secret)),
+-         Control::Number(number) => fields.push(field(&number.to_string(), InputKind::Number)),
+-         Control::Select { options, chosen } => {
+-            let rows = (0..)
+-               .zip(options)
+-               .map(|(option, choice)| {
+-                  select_row(
+-                     &choice.label,
+-                     choice.value == *chosen,
+-                     Press::Choose(index, at, option),
+-                  )
+-               })
+-               .collect();
+-            fields.push(section(&setting.title, rows));
+-         },
+-      }
++            row
++         };
++         vec![row]
++      },
++      Control::Page(value) => {
++         vec![value_row(
++            &setting.title,
++            value.as_deref().unwrap_or(""),
++            Some(Press::OpenPage(name.to_owned(), setting.key.clone())),
++         )]
++      },
++      Control::View(view) => {
++         vec![view_row(
++            view
++               .0
++               .downcast_ref::<MountNode>()
++               .expect("mobile parses every view setting"),
++         )]
++      },
++      Control::Select { options, chosen } => {
++         options
++            .iter()
++            .map(|choice| {
++               select_row(
++                  &choice.label,
++                  choice.value == *chosen,
++                  Press::Choose(name.to_owned(), setting.key.clone(), choice.value.clone()),
++               )
++            })
++            .collect()
++      },
++      Control::Text(current) => field(current, InputKind::Text),
++      Control::Secret(current) => field(current, InputKind::Secret),
++      Control::Number(number) => field(&number.to_string(), InputKind::Number),
+    }
+-   (rows, fields)
+ }
+diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
+index c2bfd45..a2e137f 100644
+--- a/crates/runtime-mobile/src/settings/render.rs
++++ b/crates/runtime-mobile/src/settings/render.rs
+@@ -2,6 +2,10 @@
+ 
+ use std::collections::HashMap;
+ 
++use phoenix_runtime::{
++   Control,
++   PluginInfo,
++};
+ use phoenix_ui_mobile::{
+    Op,
+    Prop,
+@@ -33,7 +37,10 @@ use crate::settings::{
+       install_sections,
+       main_sections,
+    },
+-   plugin::plugin_sections,
++   plugin::{
++      plugin_sections,
++      setting_sections,
++   },
+    tree::{
+       Tree,
+       same_shape,
+@@ -56,11 +63,11 @@ impl Settings {
+    }
+ 
+    pub fn build(&mut self, tree: &mut Tree, inherited: Option<Press>, ops: &mut Vec<Op>) -> i32 {
+-      let press = tree.press.or(inherited);
++      let press = tree.press.clone().or(inherited);
+       let kids = tree
+          .kids
+          .iter_mut()
+-         .map(|kid| self.build(kid, press, ops))
++         .map(|kid| self.build(kid, press.clone(), ops))
+          .collect::<Vec<i32>>();
+       tree.id = self.next_id;
+       self.next_id += 1;
+@@ -134,7 +141,7 @@ impl Settings {
+          .screen
+          .iter()
+          .flat_map(|screen| &screen.stack)
+-         .flat_map(|page| page.slots.iter().copied())
++         .flat_map(|page| page.slots.iter().cloned())
+    }
+ 
+    pub fn field(&self, node: i32) -> Option<Field> {
+@@ -187,9 +194,10 @@ impl Settings {
+    /// Empties the inputs that hold `field`. `forceValue` rather than `value`,
+    /// which the host ignores while the keyboard has edits in flight.
+    fn clear_ops(&mut self, field: Field) -> Vec<Op> {
++      let input = Slot::Input(field);
+       let inputs = self
+          .slots()
+-         .filter(|(_, slot)| *slot == Slot::Input(field))
++         .filter(|(_, slot)| *slot == input)
+          .map(|(id, _)| id)
+          .collect::<Vec<i32>>();
+       inputs
+@@ -212,6 +220,23 @@ impl Settings {
+          .collect()
+    }
+ 
++   /// Takes the plugins' current state. Drops the drafts of a plugin that is
++   /// gone and of a setting that its plugin no longer defines.
++   pub fn set_plugins(&mut self, plugins: Vec<PluginInfo>) {
++      self.drafts.retain(|field, _| {
++         match field {
++            Field::Eval | Field::Install => true,
++            Field::Setting(name, key) => {
++               plugins.iter().any(|plugin| {
++                  plugin.name == *name && plugin.settings.iter().any(|setting| setting.key == *key)
++               })
++            },
++            Field::Code(name) => plugins.iter().any(|plugin| plugin.name == *name),
++         }
++      });
++      self.plugins = plugins;
++   }
++
+    pub fn run(&mut self, job: Job) -> Vec<Op> {
+       match job {
+          Job::Draft(field, draft) => {
+@@ -219,7 +244,7 @@ impl Settings {
+                Field::Code(_) => {
+                   self
+                      .slots()
+-                     .filter(|(_, slot)| *slot == Slot::Input(field))
++                     .filter(|(_, slot)| matches!(slot, Slot::Input(input) if *input == field))
+                      .map(|(id, _)| {
+                         Op::Update {
+                            id,
+@@ -243,7 +268,11 @@ impl Settings {
+          Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile) => Vec::new(),
+          Job::Refresh
+          | Job::Press(
+-            Press::SaveCode(_) | Press::Reload(_) | Press::ApplyUpdate | Press::Listed(_),
++            Press::SaveCode(_)
++            | Press::Reload(_)
++            | Press::Uninstall(_)
++            | Press::ApplyUpdate
++            | Press::Listed(_),
+          )
+          | Job::Picked(_)
+          | Job::Submit(Field::Install | Field::Setting(..)) => self.rerender_all(None),
+@@ -253,25 +282,22 @@ impl Settings {
+             ops.extend(self.log_ops());
+             ops
+          },
+-         Job::Press(Press::OpenPlugin(index)) => self.open_page(PageKind::Plugin(index)),
++         Job::Press(Press::OpenPlugin(name)) => self.open_page(PageKind::Plugin(name)),
++         Job::Press(Press::OpenPage(name, key)) => self.open_page(PageKind::PluginPage(name, key)),
+          Job::Press(Press::OpenInstall) => {
+             self.install_status = None;
+             self.open_page(PageKind::Install)
+          },
+-         Job::Press(Press::EditCode(index)) => self.open_page(PageKind::Code(index)),
++         Job::Press(Press::EditCode(name)) => self.open_page(PageKind::Code(name)),
+          Job::Press(
+             press @ (Press::Toggle(_)
+-            | Press::Setting(..)
++            | Press::Switch(..)
++            | Press::Button(..)
+             | Press::Choose(..)
+             | Press::ToggleStaff
+             | Press::ToggleRemoteShell),
+-         ) => self.rerender_all(Some(press)),
++         ) => self.rerender_all(Some(&press)),
+          Job::Press(Press::Back) => self.close_top(),
+-         Job::Press(Press::Uninstall(_)) => {
+-            let mut ops = self.close_top();
+-            ops.extend(self.rerender_all(None));
+-            ops
+-         },
+          Job::NavigateTo(index) => {
+             let mut ops = Vec::new();
+             while self
+@@ -287,7 +313,7 @@ impl Settings {
+       }
+    }
+ 
+-   fn render(&self, kind: PageKind) -> (String, Vec<Tree>) {
++   fn render(&self, kind: &PageKind) -> (String, Vec<Tree>) {
+       match kind {
+          PageKind::Main => (TITLE.to_owned(), main_sections(&self.plugins)),
+          PageKind::Console => ("Console".to_owned(), console_sections()),
+@@ -297,20 +323,50 @@ impl Settings {
+                install_sections(self.install_status.as_ref(), &self.plugins),
+             )
+          },
+-         PageKind::Code(index) => {
+-            let source = self.drafts.get(&Field::Code(index)).map(String::as_str);
+-            let name = self
+-               .plugins
+-               .get(index)
+-               .map_or("plugin", |plugin| plugin.name.as_str());
+-            ("Edit code".to_owned(), code_sections(index, name, source))
++         PageKind::Code(name) => {
++            let source = self
++               .drafts
++               .get(&Field::Code(name.clone()))
++               .map(String::as_str);
++            ("Edit code".to_owned(), code_sections(name, source))
+          },
+-         PageKind::Plugin(index) => {
+-            self.plugins.get(index).map_or_else(
++         PageKind::Plugin(name) => {
++            self.plugin(name).map_or_else(
+                || ("Plugin".to_owned(), Vec::new()),
+-               |plugin| (plugin.name.clone(), plugin_sections(index, plugin)),
++               |plugin| (plugin.name.clone(), plugin_sections(plugin)),
+             )
+          },
++         PageKind::PluginPage(name, key) => {
++            self
++               .plugin(name)
++               .and_then(|plugin| {
++                  let page = plugin.settings.iter().find(|setting| setting.key == *key)?;
++                  Some((page.title.clone(), setting_sections(plugin, Some(key))))
++               })
++               .unwrap_or_else(|| ("Plugin".to_owned(), Vec::new()))
++         },
++      }
++   }
++
++   fn plugin(&self, name: &str) -> Option<&PluginInfo> {
++      self.plugins.iter().find(|plugin| plugin.name == name)
++   }
++
++   /// Whether the page `kind` shows still exists. A plugin's pages go with
++   /// it, and its sub-page goes when it redefines its settings without that
++   /// page.
++   fn exists(&self, kind: &PageKind) -> bool {
++      match kind {
++         PageKind::Plugin(name) | PageKind::Code(name) => self.plugin(name).is_some(),
++         PageKind::PluginPage(name, key) => {
++            self.plugin(name).is_some_and(|plugin| {
++               plugin
++                  .settings
++                  .iter()
++                  .any(|setting| setting.key == *key && matches!(setting.control, Control::Page(_)))
++            })
++         },
++         _ => true,
+       }
+    }
+ 
+@@ -325,21 +381,35 @@ impl Settings {
+ 
+    /// Rebuilds every open page. The switches `flipped` targets spring from
+    /// their old state.
+-   fn rerender_all(&mut self, flipped: Option<Press>) -> Vec<Op> {
++   fn rerender_all(&mut self, flipped: Option<&Press>) -> Vec<Op> {
++      let mut ops = Vec::new();
++      if let Some(gone) = self.screen.as_ref().and_then(|screen| {
++         screen
++            .stack
++            .iter()
++            .position(|page| !self.exists(&page.kind))
++      }) {
++         while self
++            .screen
++            .as_ref()
++            .is_some_and(|screen| screen.stack.len() > gone)
++         {
++            ops.extend(self.close_top());
++         }
++      }
+       let kinds = self.screen.as_ref().map_or_default(|screen| {
+          screen
+             .stack
+             .iter()
+-            .map(|page| page.kind)
++            .map(|page| page.kind.clone())
+             .collect::<Vec<PageKind>>()
+       });
+-      let mut ops = Vec::new();
+       for (position, kind) in kinds.into_iter().enumerate() {
+          // Rebuilding these would drop what is being typed into them.
+          if matches!(kind, PageKind::Console | PageKind::Code(_)) {
+             continue;
+          }
+-         let (_, mut sections) = self.render(kind);
++         let (_, mut sections) = self.render(&kind);
+          self.apply_drafts(&mut sections);
+          // Same layout: update the changed nodes and spring the flipped switch,
+          // so the other rows are not rebuilt (and do not flicker).
+@@ -426,7 +496,7 @@ impl Settings {
+    /// Restores unsubmitted text when a page with inputs is rebuilt.
+    fn apply_drafts(&self, trees: &mut [Tree]) {
+       fn apply(tree: &mut Tree, drafts: &HashMap<Field, String>) {
+-         if let Some(Slot::Input(field)) = tree.slot
++         if let Some(Slot::Input(field)) = tree.slot.clone()
+             && let Some(draft) = drafts.get(&field)
+          {
+             tree.set(Prop::VALUE, Some(text(draft)));
+@@ -445,6 +515,9 @@ impl Settings {
+    }
+ 
+    fn open_page(&mut self, kind: PageKind) -> Vec<Op> {
++      if !self.exists(&kind) {
++         return Vec::new();
++      }
+       let Some(screen) = &self.screen else {
+          return Vec::new();
+       };
+@@ -453,7 +526,7 @@ impl Settings {
+          return Vec::new();
+       }
+       let header = screen.header.clone();
+-      let (title, mut sections) = self.render(kind);
++      let (title, mut sections) = self.render(&kind);
+       self.apply_drafts(&mut sections);
+       let title = title.as_str();
+ 
+@@ -523,7 +596,7 @@ impl Settings {
+          screen
+             .stack
+             .iter()
+-            .map(|page| page.kind)
++            .map(|page| page.kind.clone())
+             .collect::<Vec<PageKind>>()
+       });
+       while self
+diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
+index 733f31f..9743dbb 100644
+--- a/crates/runtime-mobile/src/settings/rows.rs
++++ b/crates/runtime-mobile/src/settings/rows.rs
+@@ -11,17 +11,20 @@ use phoenix_ui_mobile::{
+ };
+ use phoenix_wire::Value;
+ 
+-use crate::settings::{
+-   Field,
+-   ICON_CHECK,
+-   ICON_PLUGIN,
+-   Press,
+-   Slot,
+-   theme::template_props,
+-   tree::{
+-      Animate,
+-      Tree,
+-      text,
++use crate::{
++   patches::mount::MountNode,
++   settings::{
++      Field,
++      ICON_CHECK,
++      ICON_PLUGIN,
++      Press,
++      Slot,
++      theme::template_props,
++      tree::{
++         Animate,
++         Tree,
++         text,
++      },
+    },
+ };
+ 
+@@ -100,15 +103,22 @@ pub fn select_row(label: &str, selected: bool, press: Press) -> Tree {
+    root
+ }
+ 
+-/// `root > row > [label, value wrap > value, chevron]`
+-pub fn value_row(label: &str, value: &str) -> Tree {
++/// `root > row > [label, value wrap > value, chevron]`, with the chevron when
++/// it has a `press`.
++pub fn value_row(label: &str, value: &str, press: Option<Press>) -> Tree {
+    let mut root = Tree::from_template(&templates().value_row);
+    root.props.retain(|(key, _)| !is_radius(*key));
+-   root.set(Prop::ON, None);
+-   root.set(Prop::ROLE, None);
++   if press.is_none() {
++      root.set(Prop::ON, None);
++      root.set(Prop::ROLE, None);
++   }
+    root.set(
+       Prop::ACCESSIBILITY_LABEL,
+-      Some(text(&format!("{label}, {value}"))),
++      Some(if value.is_empty() {
++         text(label)
++      } else {
++         text(&format!("{label}, {value}"))
++      }),
+    );
+    if let Some(row) = root.kids.first_mut() {
+       if let Some(label_node) = row.kids.get_mut(0) {
+@@ -122,8 +132,22 @@ pub fn value_row(label: &str, value: &str) -> Tree {
+       {
+          value_node.set(Prop::TEXT, Some(text(value)));
+       }
+-      row.kids.truncate(2);
++      if press.is_none() {
++         row.kids.truncate(2);
++      }
+    }
++   root.press = press;
++   root
++}
++
++/// A plugin's own view tree as a full-width row.
++pub fn view_row(view: &MountNode) -> Tree {
++   let mut root = Tree::from_template(&templates().button_row);
++   root.props.retain(|(key, _)| !is_radius(*key));
++   root.set(Prop::ON, None);
++   root.set(Prop::ROLE, None);
++   root.set(Prop::ACCESSIBILITY_ID, None);
++   root.kids = vec![Tree::from_mount(view)];
+    root
+ }
+ 
+diff --git a/crates/runtime-mobile/src/settings/tree.rs b/crates/runtime-mobile/src/settings/tree.rs
+index 6a86cd7..05a82c1 100644
+--- a/crates/runtime-mobile/src/settings/tree.rs
++++ b/crates/runtime-mobile/src/settings/tree.rs
+@@ -15,10 +15,13 @@ use phoenix_ui_mobile::{
+ };
+ use phoenix_wire::Value;
+ 
+-use crate::settings::{
+-   Press,
+-   Slot,
+-   theme::template_props,
++use crate::{
++   patches::mount::MountNode,
++   settings::{
++      Press,
++      Slot,
++      theme::template_props,
++   },
+ };
+ 
+ pub struct Tree {
+@@ -58,6 +61,20 @@ impl Tree {
+       }
+    }
+ 
++   /// A plugin's view, in the colors the plugin gave it.
++   pub fn from_mount(node: &MountNode) -> Self {
++      Self {
++         id:      0,
++         kind:    node.kind.clone(),
++         props:   node.props.clone(),
++         kids:    node.kids.iter().map(Self::from_mount).collect(),
++         src:     None,
++         press:   None,
++         slot:    None,
++         animate: None,
++      }
++   }
++
+    pub fn set(&mut self, key: Prop, value: Option<Value>) {
+       set_prop(&mut self.props, key, value);
+    }
+@@ -72,6 +89,7 @@ impl Tree {
+    pub fn slots(&self) -> Vec<(i32, Slot)> {
+       let mut slots = self
+          .slot
++         .clone()
+          .map(|slot| (self.id, slot))
+          .into_iter()
+          .collect::<Vec<_>>();
+@@ -80,8 +98,8 @@ impl Tree {
+    }
+ 
+    /// Marks the animated nodes under the one `press` targets as just flipped.
+-   pub fn flip(&mut self, press: Press, inside: bool) {
+-      let inside = inside || (self.press == Some(press) && self.animate.is_some());
++   pub fn flip(&mut self, press: &Press, inside: bool) {
++      let inside = inside || (self.press.as_ref() == Some(press) && self.animate.is_some());
+       if inside && let Some(animate) = &mut self.animate {
+          animate.flipped = true;
+       }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 133f52a..9c7e9d4 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -964,6 +964,14 @@ declare namespace Phoenix {
+   interface SpecBase {
+     title: string;
+     description?: string;
++    /// Consecutive settings with the same section draw as one group under it, in definition
++    /// order, and a select's options join that group. Switches, buttons, pages and views
++    /// without one share the "Settings" group. Text, secret and number fields always draw as
++    /// their own group under their title. For switches, buttons, selects, pages and views, an
++    /// empty section draws the group without a header.
++    section?: string;
++    /// The key of the page setting this one draws on instead of the plugin's page.
++    page?: string;
+   }
+ 
+   type SettingSpec =
+@@ -985,9 +993,16 @@ declare namespace Phoenix {
+         onChange?(value: string): void;
+       })
+     | (SpecBase & { type: "number"; default?: number; onChange?(value: number): void })
+-    | (SpecBase & { type: "button"; onPress(): void });
+-
+-  /// The value a setting reads as. Buttons have none.
++    /// A row with `value` on its right when set. Without `onPress` it is plain text that wraps.
++    | (SpecBase & { type: "button"; value?: string; onPress?(): void })
++    /// A row with `value` on its right that opens a page titled `title` with the settings whose
++    /// `page` is this setting's key. Pages are one level deep, so it cannot set `page` itself.
++    | (SpecBase & { type: "page"; value?: string; page?: never })
++    /// A full-width row that draws `view` like `ui.mount`. Define the settings again to
++    /// redraw it, for example on `theme.onChange`. Needs `hooks`.
++    | { type: "view"; view: SettingViewNode; section?: string; page?: string };
++
++  /// The value a setting reads as. Buttons, pages and views have none.
+   type SettingValue<S> = S extends { type: "switch" }
+     ? boolean
+     : S extends { type: "select"; options: readonly { value: infer V }[] }
+@@ -999,7 +1014,9 @@ declare namespace Phoenix {
+         : never;
+ 
+   type SettingValues<S> = {
+-    readonly [K in keyof S as S[K] extends { type: "button" } ? never : K]: SettingValue<S[K]>;
++    readonly [K in keyof S as S[K] extends { type: "button" | "page" | "view" }
++      ? never
++      : K]: SettingValue<S[K]>;
+   };
+ 
+   interface Settings {
+@@ -1358,6 +1375,13 @@ declare namespace Phoenix {
+     key?: string;
+   }
+ 
++  /// A view setting's tree: a `MountNode` without callbacks. On mobile, `settings.define` throws for one.
++  interface SettingViewNode {
++    kind?: string;
++    props?: Record<string, unknown>;
++    children?: SettingViewNode[];
++  }
++
+   interface MountOptions {
+     before?: "start" | "end" | number;
+   }
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index bd4ad94..3e567a2 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -452,6 +452,8 @@ impl Engine {
+                         description: definition.description.clone(),
+                         control:     definition.kind.current(picked),
+                         multiline:   definition.multiline,
++                        section:     definition.section.clone(),
++                        page:        definition.page.clone(),
+                      }
+                   })
+                   .collect();
+diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
+index 696a381..1854f09 100644
+--- a/crates/runtime/src/js/settings.rs
++++ b/crates/runtime/src/js/settings.rs
+@@ -15,10 +15,14 @@ use crate::{
+    Choice,
+    Chosen,
+    Control,
++   View,
+    js::{
+       Engine,
+       Registry,
++      granted,
+    },
++   permissions::Permission,
++   platform,
+ };
+ 
+ impl Engine {
+@@ -67,7 +71,10 @@ impl Engine {
+                .find(|definition| definition.key == key)
+                .and_then(|definition| {
+                   match &definition.kind {
+-                     Kind::Button(handler) => Some(handler.clone()),
++                     Kind::Button {
++                        on_press: Some(handler),
++                        ..
++                     } => Some(handler.clone()),
+                      _ => None,
+                   }
+                })
+@@ -89,10 +96,12 @@ pub struct Definition<'js> {
+    pub kind:        Kind<'js>,
+    /// A text setting edited over several lines.
+    pub multiline:   bool,
++   pub section:     Option<String>,
++   pub page:        Option<String>,
+    on_change:       Option<Function<'js>>,
+ }
+ 
+-/// A setting's type with its default, or a button's handler.
++/// A setting's type with its default, or what a button, page or view shows.
+ pub enum Kind<'js> {
+    Switch(bool),
+    Text(String),
+@@ -102,7 +111,12 @@ pub enum Kind<'js> {
+       default: String,
+    },
+    Number(f64),
+-   Button(Function<'js>),
++   Button {
++      on_press: Option<Function<'js>>,
++      value:    Option<String>,
++   },
++   Page(Option<String>),
++   View(View),
+ }
+ 
+ impl Kind<'_> {
+@@ -129,7 +143,14 @@ impl Kind<'_> {
+          },
+          (Self::Number(_), Some(Chosen::Number(number))) => Control::Number(*number),
+          (Self::Number(default), _) => Control::Number(*default),
+-         (Self::Button(_), _) => Control::Button,
++         (Self::Button { on_press, value }, _) => {
++            Control::Button {
++               value:     value.clone(),
++               pressable: on_press.is_some(),
++            }
++         },
++         (Self::Page(value), _) => Control::Page(value.clone()),
++         (Self::View(view), _) => Control::View(view.clone()),
+       }
+    }
+ }
+@@ -170,7 +191,12 @@ fn redact_secrets(registry: &Registry<'_>) {
+ }
+ 
+ /// The kind of setting `key` that `spec` describes.
+-fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs::Result<Kind<'js>> {
++fn setting_kind<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   key: &str,
++   spec: &Object<'js>,
++) -> rquickjs::Result<Kind<'js>> {
+    Ok(match spec.get::<_, String>("type")?.as_str() {
+       "switch" => Kind::Switch(spec.get::<_, Option<bool>>("default")?.unwrap_or_default()),
+       "text" => {
+@@ -212,13 +238,31 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
+          Kind::Select { options, default }
+       },
+       "number" => Kind::Number(spec.get::<_, Option<f64>>("default")?.unwrap_or_default()),
+-      "button" => Kind::Button(spec.get("onPress")?),
++      "button" => {
++         Kind::Button {
++            on_press: spec.get("onPress")?,
++            value:    spec.get("value")?,
++         }
++      },
++      "page" => Kind::Page(spec.get("value")?),
++      "view" => {
++         if !granted(ctx, plugin).is_some_and(|permissions| permissions.allows(Permission::Hooks)) {
++            return Err(Exception::throw_type(
++               ctx,
++               &format!(
++                  "setting {key}: a view setting needs hooks on the plugin's // @permissions line"
++               ),
++            ));
++         }
++         let platform = platform().ok_or_else(|| Exception::throw_internal(ctx, "no platform"))?;
++         Kind::View(platform.setting_view(ctx, &spec.get("view")?)?)
++      },
+       other => {
+          return Err(Exception::throw_type(
+             ctx,
+             &format!(
+                "setting {key}: unknown type {other:?}, expected switch, text, secret, select, \
+-                number or button"
++                number, button, page or view"
+             ),
+          ));
+       },
+@@ -226,7 +270,7 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
+ }
+ 
+ /// Records `schema` as the plugin's settings and returns an object with one
+-/// getter per non-button key that reads the user's current choice.
++/// getter per key with a value that reads the user's current choice.
+ fn define<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
+@@ -235,20 +279,56 @@ fn define<'js>(
+    let mut definitions = Vec::new();
+    for entry in schema.props::<String, Object<'js>>() {
+       let (key, spec) = entry?;
+-      let kind = setting_kind(ctx, &key, &spec)?;
++      let kind = setting_kind(ctx, plugin, &key, &spec)?;
+       definitions.push(Definition {
+-         title: spec.get("title")?,
++         title: match kind {
++            Kind::View(_) => String::new(),
++            _ => spec.get("title")?,
++         },
+          description: spec.get("description")?,
+-         multiline: spec.get::<_, Option<bool>>("multiline")?.unwrap_or_default(),
++         multiline: spec
++            .get::<_, Option<bool>>("multiline")?
++            .unwrap_or_default(),
++         section: spec.get("section")?,
++         page: spec.get("page")?,
+          on_change: spec.get("onChange")?,
+          kind,
+          key,
+       });
+    }
++   for definition in &definitions {
++      let Some(page) = &definition.page else {
++         continue;
++      };
++      if matches!(definition.kind, Kind::Page(_)) {
++         return Err(Exception::throw_type(
++            ctx,
++            &format!(
++               "setting {}: a page setting cannot be on a page",
++               definition.key
++            ),
++         ));
++      }
++      if !definitions
++         .iter()
++         .any(|other| other.key == *page && matches!(other.kind, Kind::Page(_)))
++      {
++         return Err(Exception::throw_type(
++            ctx,
++            &format!(
++               "setting {}: page {page:?} is not a page setting",
++               definition.key
++            ),
++         ));
++      }
++   }
+ 
+    let values = Object::new(ctx.clone())?;
+    for definition in &definitions {
+-      if matches!(definition.kind, Kind::Button(_)) {
++      if matches!(
++         definition.kind,
++         Kind::Button { .. } | Kind::Page(_) | Kind::View(_)
++      ) {
+          continue;
+       }
+       let (plugin, key) = (plugin.to_owned(), definition.key.clone());
+@@ -270,7 +350,9 @@ fn define<'js>(
+             Control::Text(text) | Control::Secret(text) => text.into_js(&ctx),
+             Control::Select { chosen, .. } => chosen.into_js(&ctx),
+             Control::Number(number) => number.into_js(&ctx),
+-            Control::Button => Ok(Value::new_undefined(ctx.clone())),
++            Control::Button { .. } | Control::Page(_) | Control::View(_) => {
++               Ok(Value::new_undefined(ctx.clone()))
++            },
+          }
+       };
+       values.prop(
+@@ -286,5 +368,6 @@ fn define<'js>(
+    if let Some(registry) = ctx.userdata::<Registry<'js>>() {
+       redact_secrets(&registry);
+    }
++   crate::refresh_settings();
+    Ok(values)
+ }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 3d2a2e2..987df74 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -6,11 +6,14 @@
+ //! a plugin's hook turns its event on.
+ 
+ use std::{
++   any::Any,
++   fmt,
+    path::{
+       Path,
+       PathBuf,
+    },
+    sync::{
++      Arc,
+       Mutex,
+       OnceLock,
+       atomic::{
+@@ -248,9 +251,13 @@ pub struct Setting {
+    pub control:     Control,
+    /// A text setting edited over several lines.
+    pub multiline:   bool,
++   /// The header of the group it draws in.
++   pub section:     Option<String>,
++   /// The key of the page setting it draws on, instead of the plugin's page.
++   pub page:        Option<String>,
+ }
+ 
+-#[derive(Clone, Debug, PartialEq)]
++#[derive(Clone, Debug)]
+ pub enum Control {
+    Switch(bool),
+    Text(String),
+@@ -261,7 +268,23 @@ pub enum Control {
+       chosen:  String,
+    },
+    Number(f64),
+-   Button,
++   Button {
++      value:     Option<String>,
++      pressable: bool,
++   },
++   /// A row that opens the settings whose `page` is this one's key.
++   Page(Option<String>),
++   View(View),
++}
++
++/// A "view" setting's tree, as [`Platform::setting_view`] parsed it.
++#[derive(Clone)]
++pub struct View(pub Arc<dyn Any + Send + Sync>);
++
++impl fmt::Debug for View {
++   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++      f.write_str("View")
++   }
+ }
+ 
+ /// One option of a select setting.
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 8ab7718..39cf318 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -11,10 +11,12 @@ use std::{
+ use phoenix_hook::image::Image;
+ use rquickjs::{
+    Ctx,
++   Exception,
+    Object,
+ };
+ 
+ use crate::{
++   View,
+    discord::{
+       Authorization,
+       DiscordError,
+@@ -75,6 +77,15 @@ pub trait Platform: Sync {
+       messages: &Object<'js>,
+    ) -> rquickjs::Result<()>;
+ 
++   /// Parses a "view" setting's tree, or throws a `TypeError` naming what it
++   /// cannot draw.
++   fn setting_view<'js>(&self, ctx: &Ctx<'js>, _view: &Object<'js>) -> rquickjs::Result<View> {
++      Err(Exception::throw_type(
++         ctx,
++         "view settings are not drawn on this platform",
++      ))
++   }
++
+    /// Adds what only the console prompt's `phoenix` object gets.
+    fn console<'js>(&self, _ctx: &Ctx<'js>, _phoenix: &Object<'js>) -> rquickjs::Result<()> {
+       Ok(())
+diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
+index a2280d3..bcbab30 100644
+--- a/crates/runtime/src/remote.rs
++++ b/crates/runtime/src/remote.rs
+@@ -723,6 +723,8 @@ enum ControlJson<'a> {
+       value: f64,
+    },
+    Button,
++   Page,
++   View,
+ }
+ 
+ #[derive(Serialize)]
+@@ -761,7 +763,9 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
+             }
+          },
+          Control::Number(value) => ControlJson::Number { value: *value },
+-         Control::Button => ControlJson::Button,
++         Control::Button { .. } => ControlJson::Button,
++         Control::Page(_) => ControlJson::Page,
++         Control::View(_) => ControlJson::View,
+       };
+       Self {
+          key: &setting.key,

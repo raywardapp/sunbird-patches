@@ -1,0 +1,265 @@
+From bdb8ca3d81fa3d7ece4154838e5c963d464a03d6 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 09:14:27 +0000
+Subject: [PATCH 06/34] runtime: response headers on phoenix.fetch
+
+A plugin must read headers such as Retry-After to obey a rate limit, so the response of phoenix.fetch now has headers.get. The function finds a header by name in any letter case. Only the Android transport fills the headers, from HttpURLConnection.
+---
+ crates/runtime-desktop/src/fetch/curl.rs    |  5 +-
+ crates/runtime-desktop/src/fetch/winhttp.rs |  1 +
+ crates/runtime-mobile/src/discord.rs        |  5 +-
+ crates/runtime-mobile/src/fetch.rs          | 80 ++++++++++++++++++---
+ crates/runtime-mobile/src/foundation.rs     |  6 +-
+ crates/runtime/phoenix.d.ts                 |  3 +
+ crates/runtime/src/fetch.rs                 |  6 +-
+ crates/runtime/src/js/background.rs         |  4 +-
+ crates/runtime/src/js/http.rs               | 17 ++++-
+ 9 files changed, 107 insertions(+), 20 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/fetch/curl.rs b/crates/runtime-desktop/src/fetch/curl.rs
+index a3081b0..b8e57b0 100644
+--- a/crates/runtime-desktop/src/fetch/curl.rs
++++ b/crates/runtime-desktop/src/fetch/curl.rs
+@@ -303,7 +303,8 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+       return Err(curl_err(code));
+    }
+    Ok(Response {
+-      status: i32::try_from(status).unwrap_or(0),
+-      body:   sink.body,
++      status:  i32::try_from(status).unwrap_or(0),
++      headers: Vec::new(),
++      body:    sink.body,
+    })
+ }
+diff --git a/crates/runtime-desktop/src/fetch/winhttp.rs b/crates/runtime-desktop/src/fetch/winhttp.rs
+index 7d4ded1..e023f36 100644
+--- a/crates/runtime-desktop/src/fetch/winhttp.rs
++++ b/crates/runtime-desktop/src/fetch/winhttp.rs
+@@ -341,6 +341,7 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+ 
+    Ok(Response {
+       status: i32::try_from(status).unwrap_or(0),
++      headers: Vec::new(),
+       body,
+    })
+ }
+diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
+index 39285e4..8d0cea6 100644
+--- a/crates/runtime-mobile/src/discord.rs
++++ b/crates/runtime-mobile/src/discord.rs
+@@ -400,8 +400,9 @@ pub fn send(
+       });
+    }
+    Ok(Response {
+-      status: reply.status,
+-      body:   reply.body,
++      status:  reply.status,
++      headers: Vec::new(),
++      body:    reply.body,
+    })
+ }
+ 
+diff --git a/crates/runtime-mobile/src/fetch.rs b/crates/runtime-mobile/src/fetch.rs
+index 73a0571..1a35e67 100644
+--- a/crates/runtime-mobile/src/fetch.rs
++++ b/crates/runtime-mobile/src/fetch.rs
+@@ -30,6 +30,7 @@ use crate::jvm::{
+    method,
+    new_bytes,
+    read_bytes,
++   read_string,
+    signature,
+    take_exception,
+ };
+@@ -84,19 +85,80 @@ unsafe fn exchange(env: *mut JNIEnv, request: &Request) -> Result<Response, Fetc
+       if jni!(env, ExceptionCheck) {
+          return Err(java_error(env, url));
+       }
+-      let body = if stream.is_null() {
+-         Ok(Vec::new())
+-      } else {
+-         read_all(env, stream, url)
+-      };
++      let response = read_headers(env, connection, http_class, url).and_then(|headers| {
++         let body = if stream.is_null() {
++            Vec::new()
++         } else {
++            read_all(env, stream, url)?
++         };
++         Ok(Response {
++            status,
++            headers,
++            body,
++         })
++      });
+ 
+       let disconnect = method(env, http_class, c"disconnect", signature!(() -> void))?;
+       jni!(env, CallVoidMethodA, connection, disconnect, ptr::null());
+       jni!(env, ExceptionClear);
+-      Ok(Response {
+-         status,
+-         body: body?,
+-      })
++      response
++   }
++}
++
++/// # Safety
++///
++/// `env` is the current thread's `JNIEnv` inside a local frame, and
++/// `connection` a connected `HttpURLConnection`.
++unsafe fn read_headers(
++   env: *mut JNIEnv,
++   connection: jobject,
++   http_class: jclass,
++   url: &str,
++) -> Result<Vec<(String, String)>, FetchError> {
++   // SAFETY: forwarded from the caller.
++   unsafe {
++      let key_at = method(
++         env,
++         http_class,
++         c"getHeaderFieldKey",
++         signature!((int) -> STRING),
++      )?;
++      let value_at = method(
++         env,
++         http_class,
++         c"getHeaderField",
++         signature!((int) -> STRING),
++      )?;
++      let mut headers = Vec::new();
++      // A field with a null key, like the status line, is skipped.
++      for index in 0.. {
++         let args = [jvalue { i: index }];
++         let key = jni!(env, CallObjectMethodA, connection, key_at, args.as_ptr());
++         if jni!(env, ExceptionCheck) {
++            return Err(java_error(env, url));
++         }
++         let value = jni!(env, CallObjectMethodA, connection, value_at, args.as_ptr());
++         if jni!(env, ExceptionCheck) {
++            return Err(java_error(env, url));
++         }
++         if value.is_null() {
++            break;
++         }
++         if !key.is_null() {
++            let unreadable = || {
++               FetchError::Platform {
++                  url:     url.to_owned(),
++                  message: "could not read a response header".to_owned(),
++               }
++            };
++            let name = read_string(env, key).ok_or_else(unreadable)?;
++            let field = read_string(env, value).ok_or_else(unreadable)?;
++            headers.push((name.to_ascii_lowercase(), field));
++         }
++         jni!(env, DeleteLocalRef, key);
++         jni!(env, DeleteLocalRef, value);
++      }
++      Ok(headers)
+    }
+ }
+ 
+diff --git a/crates/runtime-mobile/src/foundation.rs b/crates/runtime-mobile/src/foundation.rs
+index 7ce10cf..3389d56 100644
+--- a/crates/runtime-mobile/src/foundation.rs
++++ b/crates/runtime-mobile/src/foundation.rs
+@@ -171,5 +171,9 @@ fn exchange(request: &Request) -> Result<Response, FetchError> {
+       // SAFETY: `NSData` holds `length` bytes at `bytes` while the pool lives.
+       unsafe { slice::from_raw_parts(bytes, length) }.to_vec()
+    };
+-   Ok(Response { status, body })
++   Ok(Response {
++      status,
++      headers: Vec::new(),
++      body,
++   })
+ }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index bccc65e..cdc658c 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1674,6 +1674,9 @@ declare namespace Phoenix {
+   interface FetchResponse {
+     readonly status: number;
+     readonly ok: boolean;
++    /// Filled only by `phoenix.fetch` on Android. Empty elsewhere and for `phoenix.discord` requests.
++    /// `get` gives the first value of a repeated header.
++    readonly headers: { get(name: string): string | undefined };
+     text(): string;
+     json<T = unknown>(): T;
+   }
+diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
+index 0bb860a..89e36d3 100644
+--- a/crates/runtime/src/fetch.rs
++++ b/crates/runtime/src/fetch.rs
+@@ -29,8 +29,10 @@ pub struct Request {
+ }
+ 
+ pub struct Response {
+-   pub status: i32,
+-   pub body:   Vec<u8>,
++   pub status:  i32,
++   /// Names in lowercase.
++   pub headers: Vec<(String, String)>,
++   pub body:    Vec<u8>,
+ }
+ 
+ /// The body of a 2xx answer to a GET.
+diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
+index f4a27ae..f834141 100644
+--- a/crates/runtime/src/js/background.rs
++++ b/crates/runtime/src/js/background.rs
+@@ -33,7 +33,7 @@ impl Engine {
+          };
+          let value: rquickjs::Result<Result<Value<'_>, String>> = match settlement {
+             Settlement::Fetch(Ok(response)) => {
+-               response_object(&ctx, &response).map(|object| Ok(object.into_value()))
++               response_object(&ctx, response).map(|object| Ok(object.into_value()))
+             },
+             Settlement::Discord(Ok(response)) => {
+                // Discord's reply, so its URLs vouch for a plugin's rewrites as the
+@@ -42,7 +42,7 @@ impl Engine {
+                if (200..300).contains(&response.status) {
+                   saw(&ctx, &Links::scan(&String::from_utf8_lossy(&response.body)));
+                }
+-               response_object(&ctx, &response).map(|object| Ok(object.into_value()))
++               response_object(&ctx, response).map(|object| Ok(object.into_value()))
+             },
+             Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
+             Settlement::Int(Err(err)) => Ok(Err(err)),
+diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
+index 6dac2b1..eaec369 100644
+--- a/crates/runtime/src/js/http.rs
++++ b/crates/runtime/src/js/http.rs
+@@ -29,14 +29,27 @@ use crate::{
+    store,
+ };
+ 
+-/// `{status, ok, text(), json()}`, a subset of the web's `Response`.
++/// `{status, ok, headers, text(), json()}`, a subset of the web's `Response`.
+ pub fn response_object<'js>(
+    ctx: &Ctx<'js>,
+-   response: &fetch::Response,
++   response: fetch::Response,
+ ) -> rquickjs::Result<Object<'js>> {
+    let object = Object::new(ctx.clone())?;
+    object.set("status", response.status)?;
+    object.set("ok", (200..300).contains(&response.status))?;
++   let headers = Object::new(ctx.clone())?;
++   let fields = response.headers;
++   headers.set(
++      "get",
++      Function::new(ctx.clone(), move |mut name: String| {
++         name.make_ascii_lowercase();
++         fields
++            .iter()
++            .find(|(key, _)| key == &name)
++            .map(|(_, value)| value.clone())
++      })?,
++   )?;
++   object.set("headers", headers)?;
+    let text = String::from_utf8_lossy(&response.body).into_owned();
+    let json_text = text.clone();
+    object.set("text", Function::new(ctx.clone(), move || text.clone())?)?;

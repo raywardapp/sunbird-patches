@@ -1,0 +1,815 @@
+From 30799951dd8314e3fa91c91e14ffe24acf9643f2 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 06:57:33 +0000
+Subject: [PATCH 28/34] runtime: a recycled row's slots follow the message it
+ now shows
+
+A virtualized list reuses the nodes of a row and only renames them, so a slot on them kept drawing the previous message. The runtime now anchors a renamed node again. A slot whose anchor names another message drops its old nodes and draws the new message. The text of a renamed row moves to the new message without the marks of the old one. Both messages keep their mention answers.
+
+A slot also goes when its anchor is deleted. Discord can delete a message's author line and keep its column for another row. A slot that stayed in that column then drew the old message's indicator under the new row's text. Discord can also delete the author line of a reply, or the row with the name in its preview, and keep the preview text. The runtime then gives the preview text back the first line indent that Phoenix set.
+---
+ crates/runtime-mobile/src/patches/mentions.rs |   2 +-
+ crates/runtime-mobile/src/patches/mod.rs      |   5 +-
+ crates/runtime-mobile/src/patches/mount.rs    |   2 +-
+ crates/runtime-mobile/src/patches/sink.rs     | 558 +++++++++++++++++-
+ crates/runtime-mobile/src/patches/slots.rs    |  68 ++-
+ 5 files changed, 608 insertions(+), 27 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/mentions.rs b/crates/runtime-mobile/src/patches/mentions.rs
+index 5831630..53b0b05 100644
+--- a/crates/runtime-mobile/src/patches/mentions.rs
++++ b/crates/runtime-mobile/src/patches/mentions.rs
+@@ -86,7 +86,7 @@ impl Patches {
+       let mut marked = self
+          .marks_of(id)
+          .map_or_else(|| props.clone(), |marks| marked(props, marks));
+-      if let Some(icons) = self.indents.get(&id)
++      if let Some((_, icons)) = self.indents.get(&id)
+          && let Some((_, Value::F64(indent))) = marked
+             .iter_mut()
+             .find(|(key, _)| *key == super::slots::FIRST_LINE_INDENT)
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index b8ab63b..e772c3b 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -460,8 +460,9 @@ struct Patches {
+    tints:          HashMap<String, i64>,
+    /// What plugins draw after each mention, by message id and mention name.
+    marks:          HashMap<String, HashMap<String, Rendered>>,
+-   /// Reply preview texts with plugin icons after the name, by how many.
+-   indents:        HashMap<i32, usize>,
++   /// The reply slot parent and the icon count of each reply preview text
++   /// with plugin icons after the name.
++   indents:        HashMap<i32, (i32, usize)>,
+    /// The first line indent Phoenix set on each text that has one.
+    line_indents:   HashMap<i32, f64>,
+    /// Phoenix's author and content text nodes: their message and props as
+diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
+index 7d21cf0..92b044b 100644
+--- a/crates/runtime-mobile/src/patches/mount.rs
++++ b/crates/runtime-mobile/src/patches/mount.rs
+@@ -363,7 +363,7 @@ mod tests {
+       let opened = patches.open_mount(7, Some(1), MountBefore::End, node(Some("body"), Vec::new()));
+       assert_eq!(children(&opened), [(1, vec![100])]);
+       let (_, deleted) = patches.mirror.apply(&[Op::Delete { ids: vec![1] }], false);
+-      assert_eq!(patches.drop_deleted(&deleted), [100]);
++      assert_eq!(patches.drop_deleted(&deleted, &mut Vec::new()), [100]);
+       assert_eq!(
+          patches.replace_mount(7, "body", vec![node(None, Vec::new())]),
+          []
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index 68631e5..466077f 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -229,10 +229,9 @@ impl Patches {
+             ROOT_ID.store(found, Ordering::Release);
+             self.note_root_ready();
+          }
+-         extra_deletes = self.drop_deleted(&deleted);
+-         for message in self.track_texts(&ops, &created, &deleted) {
+-            self.remark(&message, &mut mine);
+-         }
++         extra_deletes = self.drop_deleted(&deleted, &mut mine);
++         let renamed_ids = renamed(&ops, &created);
++         self.update_texts(&ops, &created, &deleted, !renamed_ids.is_empty(), &mut mine);
+ 
+          let mut named = created
+             .keys()
+@@ -245,6 +244,7 @@ impl Patches {
+             self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
+          self.notify_watchers(&named);
+          self.learn(&named, &ops, &created);
++         named.extend(renamed_ids);
+          self.anchor(
+             named,
+             skip_action_placement,
+@@ -324,19 +324,22 @@ impl Patches {
+    /// Keeps the props of message texts, and returns the messages whose text
+    /// was respanned or replaced in this batch, since either can change which
+    /// account a shown mention stands for. A text that only scrolls out or
+-   /// back in keeps its answers.
++   /// back in keeps its answers, and so does a `moved` text respanned for the
++   /// message its recycled row now shows.
+    fn track_texts(
+       &mut self,
+       ops: &[Op],
+       created: &Created<'_>,
+       deleted: &[i32],
++      moved: &[i32],
+    ) -> HashSet<String> {
+       let mut changed = ops
+          .iter()
+          .filter_map(|op| {
+             match op {
+                Op::Update { id, props }
+-                  if props.iter().any(|(key, _)| *key == super::mentions::SPANS) =>
++                  if !moved.contains(id)
++                     && props.iter().any(|(key, _)| *key == super::mentions::SPANS) =>
+                {
+                   self.texts.get(id).map(|(message, _)| message.clone())
+                },
+@@ -389,6 +392,69 @@ impl Patches {
+       changed
+    }
+ 
++   /// Moves each text whose row was renamed to the message it now shows, and
++   /// returns those texts and both messages of each. A recycled row changes
++   /// neither message, so their answers are kept.
++   fn rebind_texts(&mut self) -> (Vec<i32>, HashSet<String>) {
++      let moved = self
++         .texts
++         .iter()
++         .filter_map(|(id, (owner, _))| {
++            self
++               .text_message(*id)
++               .filter(|message| message != owner)
++               .map(|message| (*id, message))
++         })
++         .collect::<Vec<_>>();
++      let mut messages = HashSet::new();
++      for (id, message) in &moved {
++         if let Some((owner, _)) = self.texts.get_mut(id) {
++            messages.insert(std::mem::replace(owner, message.clone()));
++            messages.insert(message.clone());
++         }
++      }
++      (moved.into_iter().map(|(id, _)| id).collect(), messages)
++   }
++
++   /// Moves each text in a renamed row to its new message, tracks the batch's
++   /// texts and asks again about each message whose texts changed. Then it
++   /// redraws the moved texts from Discord's props to clear their old marks and
++   /// draws the marks of both messages of each moved text from their answers.
++   fn update_texts(
++      &mut self,
++      ops: &[Op],
++      created: &Created<'_>,
++      deleted: &[i32],
++      rows_renamed: bool,
++      out: &mut Vec<Op>,
++   ) {
++      let (moved, messages) = if rows_renamed {
++         self.rebind_texts()
++      } else {
++         (Vec::new(), HashSet::new())
++      };
++      for message in self.track_texts(ops, created, deleted, &moved) {
++         self.remark(&message, out);
++      }
++      for id in &moved {
++         let Some((_, props)) = self.texts.get(id) else {
++            continue;
++         };
++         let props = props
++            .iter()
++            .filter(|(key, _)| *key == Prop::COLOR || *key == super::mentions::SPANS)
++            .cloned()
++            .collect::<Props>();
++         out.push(Op::Update {
++            id:    *id,
++            props: self.decorated(*id, &props, true),
++         });
++      }
++      for message in messages {
++         self.mark(&message, out);
++      }
++   }
++
+    fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
+       for id in named {
+          let aid = self
+@@ -581,6 +647,25 @@ impl Patches {
+    }
+ }
+ 
++/// The existing nodes `ops` give a new accessibility id. A recycled row keeps
++/// its nodes and only renames them, so these are anchored again for the
++/// message they now show.
++fn renamed(ops: &[Op], created: &Created<'_>) -> Vec<i32> {
++   ops.iter()
++      .filter_map(|op| {
++         match op {
++            Op::Update { id, props }
++               if !created.contains_key(id)
++                  && matches!(get_prop(props, Prop::ACCESSIBILITY_ID), Some(Value::Str(_))) =>
++            {
++               Some(*id)
++            },
++            _ => None,
++         }
++      })
++      .collect()
++}
++
+ struct Splice {
+    patch_ops:     HashMap<i32, (Props, Vec<String>)>,
+    list_updates:  HashSet<i32>,
+@@ -593,17 +678,383 @@ struct Splice {
+ 
+ #[cfg(test)]
+ mod tests {
++   use std::collections::HashMap;
++
+    use phoenix_ui_mobile::{
+       Op,
++      Prop,
++      ViewKind,
+       mirror::Created,
+    };
+    use phoenix_wire::Value;
+ 
+    use crate::patches::{
++      Before,
++      Contribution,
++      ContributionId,
++      Handler,
++      Outcome,
+       Patches,
++      Place,
++      Rendered,
++      Slot,
++      SlotKind,
+       mentions::SPANS,
++      slots::FIRST_LINE_INDENT,
++      targets::Target,
+    };
+ 
++   fn named(id: i32, aid: &str) -> Op {
++      Op::Update {
++         id,
++         props: vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))],
++      }
++   }
++
++   fn row(patches: &mut Patches, aid: &str, spans: Vec<Value>) {
++      patches.rewrite(
++         vec![
++            Op::Create {
++               id:    1,
++               kind:  ViewKind::View,
++               props: Vec::new(),
++            },
++            Op::Create {
++               id:    2,
++               kind:  ViewKind::Text,
++               props: vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))],
++            },
++            Op::Create {
++               id:    3,
++               kind:  ViewKind::Text,
++               props: vec![(SPANS, Value::Arr(spans))],
++            },
++            Op::Children {
++               id:  2,
++               ids: vec![3],
++            },
++            Op::Children {
++               id:  1,
++               ids: vec![2],
++            },
++            Op::Root { id: 1 },
++         ],
++         false,
++      );
++   }
++
++   fn flag(icon: Option<&str>) -> Rendered {
++      Rendered {
++         text:       "Flagged".to_owned(),
++         color:      None,
++         tint:       None,
++         icons:      Vec::new(),
++         background: None,
++         icon:       icon.map(str::to_owned),
++         detail:     None,
++         label:      None,
++      }
++   }
++
++   fn author_name(patches: &mut Patches, flagged: &str, unflagged: &str) {
++      let id = ContributionId::next();
++      patches.contributions.push(Contribution {
++         id,
++         plugin: "p".to_owned(),
++         target: Target::AuthorName,
++         label: String::new(),
++         icon: None,
++         tint: None,
++         danger: false,
++         priority: 0,
++         conditional: false,
++         pressable: false,
++      });
++      patches.results.insert(
++         (id, Place::Message(flagged.to_owned())),
++         Outcome::Text(Some(flag(None))),
++      );
++      patches.results.insert(
++         (id, Place::Message(unflagged.to_owned())),
++         Outcome::Text(None),
++      );
++   }
++
++   #[test]
++   fn a_recycled_row_drops_the_old_message_s_pill() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      author_name(&mut patches, "111", "222");
++      row(&mut patches, "message.author:111", Vec::new());
++      let pill = patches.slots[0].all.clone();
++      assert_ne!(pill, Vec::<i32>::new());
++
++      let ops = patches
++         .rewrite(vec![named(2, "message.author:222")], false)
++         .unwrap_or_default();
++      assert_eq!(patches.slots[0].place, Place::Message("222".to_owned()));
++      assert_eq!(patches.slots[0].all, Vec::<i32>::new());
++      assert!(
++         ops.iter()
++            .any(|op| matches!(op, Op::Delete { ids } if *ids == pill))
++      );
++   }
++
++   #[test]
++   fn a_new_author_line_for_the_same_message_keeps_the_slot() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      author_name(&mut patches, "111", "222");
++      row(&mut patches, "message.author:111", Vec::new());
++      let pill = patches.slots[0].all.clone();
++
++      patches.rewrite(
++         vec![
++            Op::Create {
++               id:    4,
++               kind:  ViewKind::Text,
++               props: vec![(
++                  Prop::ACCESSIBILITY_ID,
++                  Value::Str("message.author:111".to_owned()),
++               )],
++            },
++            Op::Children {
++               id:  1,
++               ids: vec![2, 4],
++            },
++         ],
++         false,
++      );
++      let ops = patches
++         .rewrite(
++            vec![Op::Delete { ids: vec![2, 3] }, Op::Children {
++               id:  1,
++               ids: vec![4],
++            }],
++            false,
++         )
++         .unwrap_or_default();
++      assert!(patches.slots.len() == 1 && patches.slots[0].all == pill);
++      assert!(!ops.iter().any(|op| {
++         matches!(op, Op::Delete { ids } if pill.iter().any(|node| ids.contains(node)))
++      }));
++   }
++
++   #[test]
++   fn a_slot_whose_anchor_is_deleted_leaves_the_parent_that_stays() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      author_name(&mut patches, "111", "222");
++      row(&mut patches, "message.author:111", Vec::new());
++      let pill = patches.slots[0].all.clone();
++      let root = patches.slots[0].roots[0];
++
++      let ops = patches
++         .rewrite(
++            vec![Op::Delete { ids: vec![2, 3] }, Op::Children {
++               id:  1,
++               ids: Vec::new(),
++            }],
++            false,
++         )
++         .unwrap_or_default();
++      assert!(patches.slots.is_empty());
++      assert!(ops.iter().any(|op| {
++         matches!(op, Op::Delete { ids } if pill.iter().all(|node| ids.contains(node)))
++      }));
++      assert!(
++         ops.iter()
++            .any(|op| matches!(op, Op::Children { id: 1, ids } if !ids.contains(&root)))
++      );
++      assert!(
++         !ops
++            .iter()
++            .any(|op| matches!(op, Op::Children { id: 1, ids } if ids.contains(&root)))
++      );
++   }
++
++   #[test]
++   fn a_row_recycled_to_a_flagged_message_draws_its_pill() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      author_name(&mut patches, "222", "111");
++      row(&mut patches, "message.author:111", Vec::new());
++      assert_eq!(patches.slots[0].all, Vec::<i32>::new());
++
++      let ops = patches
++         .rewrite(vec![named(2, "message.author:222")], false)
++         .unwrap_or_default();
++      let root = patches.slots[0].roots[0];
++      assert!(
++         ops.iter()
++            .any(|op| matches!(op, Op::Children { id: 1, ids } if ids.contains(&root)))
++      );
++   }
++
++   #[test]
++   fn a_recycled_row_s_pill_opens_the_new_message_when_pressed() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      let id = ContributionId::next();
++      patches.contributions.push(Contribution {
++         id,
++         plugin: "p".to_owned(),
++         target: Target::AuthorName,
++         label: String::new(),
++         icon: None,
++         tint: None,
++         danger: false,
++         priority: 0,
++         conditional: false,
++         pressable: true,
++      });
++      for message in ["111", "222"] {
++         patches.results.insert(
++            (id, Place::Message(message.to_owned())),
++            Outcome::Text(Some(flag(None))),
++         );
++      }
++      row(&mut patches, "message.author:111", Vec::new());
++      let old = patches.slots[0].all.clone();
++
++      patches.rewrite(vec![named(2, "message.author:222")], false);
++      assert!(old.iter().all(|node| !patches.handlers.contains_key(node)));
++      let pressed = patches.slots[0]
++         .all
++         .iter()
++         .filter_map(|node| patches.handlers.get(node))
++         .collect::<Vec<_>>();
++      assert!(!pressed.is_empty());
++      assert!(pressed.iter().all(|handler| {
++         matches!(handler, Handler::Press { place: Place::Message(message), .. } if message == "222")
++      }));
++   }
++
++   #[test]
++   fn a_recycled_row_s_text_drops_the_old_message_s_marks_and_keeps_answers() {
++      let mention = Value::Obj(vec![
++         (
++            Prop::TEXT.key(),
++            Value::Str("\u{2068}@Poster\u{2069}".to_owned()),
++         ),
++         (Prop::named("link").key(), Value::Str("0".to_owned())),
++         (Prop::named("bg").key(), Value::I64(0x3358_65F2)),
++      ]);
++      let mut patches = Patches::default();
++      row(&mut patches, "message.content:111", vec![mention]);
++      patches.marks.insert(
++         "111".to_owned(),
++         HashMap::from([(
++            "Poster".to_owned(),
++            flag(Some("https://example.test/f.png")),
++         )]),
++      );
++      let answer = (ContributionId::next(), Place::Mention {
++         message: "222".to_owned(),
++         name:    "Poster".to_owned(),
++      });
++      patches.results.insert(answer.clone(), Outcome::Text(None));
++
++      let ops = patches
++         .rewrite(vec![named(2, "message.content:222")], false)
++         .unwrap_or_default();
++      assert_eq!(patches.texts[&3].0, "222");
++      assert!(!patches.marks.contains_key("111"));
++      assert!(patches.results.contains_key(&answer));
++      let redrawn = ops.iter().find_map(|op| {
++         match op {
++            Op::Update { id: 3, props } => props.iter().find(|(key, _)| *key == SPANS).cloned(),
++            _ => None,
++         }
++      });
++      let Some((_, Value::Arr(spans))) = redrawn else {
++         panic!("text 3 was not redrawn");
++      };
++      assert_eq!(spans.len(), 1);
++      assert!(spans[0].field(Prop::named("image").key()).is_none());
++   }
++
++   #[test]
++   fn a_recycled_row_s_own_respan_keeps_the_new_message_s_answers() {
++      let mut patches = Patches::default();
++      row(&mut patches, "message.content:111", Vec::new());
++      let answer = (ContributionId::next(), Place::Mention {
++         message: "222".to_owned(),
++         name:    "Poster".to_owned(),
++      });
++      patches.results.insert(answer.clone(), Outcome::Text(None));
++
++      patches.rewrite(
++         vec![named(2, "message.content:222"), Op::Update {
++            id:    3,
++            props: vec![(SPANS, Value::Arr(Vec::new()))],
++         }],
++         false,
++      );
++      assert!(patches.results.contains_key(&answer));
++   }
++
++   #[test]
++   fn a_respan_in_the_same_batch_as_a_recycled_row_still_asks_again() {
++      let mut patches = Patches::default();
++      row(&mut patches, "message.content:111", Vec::new());
++      patches.rewrite(
++         vec![
++            Op::Create {
++               id:    5,
++               kind:  ViewKind::Text,
++               props: vec![(
++                  Prop::ACCESSIBILITY_ID,
++                  Value::Str("message.content:222".to_owned()),
++               )],
++            },
++            Op::Create {
++               id:    6,
++               kind:  ViewKind::Text,
++               props: vec![(SPANS, Value::Arr(Vec::new()))],
++            },
++            Op::Children {
++               id:  5,
++               ids: vec![6],
++            },
++            Op::Children {
++               id:  1,
++               ids: vec![2, 5],
++            },
++         ],
++         false,
++      );
++      let answer = |message: &str| {
++         (ContributionId::next(), Place::Mention {
++            message: message.to_owned(),
++            name:    "Poster".to_owned(),
++         })
++      };
++      let (kept, asked) = (answer("111"), answer("222"));
++      patches.results.insert(kept.clone(), Outcome::Text(None));
++      patches.results.insert(asked.clone(), Outcome::Text(None));
++
++      patches.rewrite(
++         vec![named(2, "message.content:222"), Op::Update {
++            id:    6,
++            props: vec![(SPANS, Value::Arr(Vec::new()))],
++         }],
++         false,
++      );
++      assert!(patches.results.contains_key(&kept));
++      assert!(!patches.results.contains_key(&asked));
++   }
++
+    #[test]
+    fn a_respanned_text_asks_about_its_message_again_but_a_deleted_one_does_not() {
+       let mut patches = Patches::default();
+@@ -616,9 +1067,100 @@ mod tests {
+       };
+       assert!(
+          patches
+-            .track_texts(&[respanned], &Created::new(), &[])
++            .track_texts(&[respanned], &Created::new(), &[], &[])
+             .contains("m")
+       );
+-      assert!(patches.track_texts(&[], &Created::new(), &[1]).is_empty());
++      assert!(
++         patches
++            .track_texts(&[], &Created::new(), &[1], &[])
++            .is_empty()
++      );
++   }
++
++   #[test]
++   fn a_reply_preview_that_loses_its_icons_gets_phoenix_s_indent_back() {
++      let node = |id: i32, kind: ViewKind| {
++         Op::Create {
++            id,
++            kind,
++            props: Vec::new(),
++         }
++      };
++      let children = |id: i32, ids: Vec<i32>| Op::Children { id, ids };
++      let preview_indents = |anchor: i32, deleted: Vec<i32>, update: Option<f64>| {
++         let mut patches = Patches::default();
++         // 1 > [10 > [11, 12 > [5, 6]], 13 > [14, 15 > 16 > [4, 7]]]
++         patches.rewrite(
++            vec![
++               node(1, ViewKind::View),
++               node(10, ViewKind::View),
++               node(11, ViewKind::View),
++               node(12, ViewKind::View),
++               Op::Create {
++                  id:    5,
++                  kind:  ViewKind::Text,
++                  props: vec![(FIRST_LINE_INDENT, Value::F64(12.0))],
++               },
++               node(6, ViewKind::View),
++               node(13, ViewKind::View),
++               node(14, ViewKind::View),
++               node(15, ViewKind::View),
++               node(16, ViewKind::View),
++               node(4, ViewKind::Text),
++               node(7, ViewKind::Text),
++               children(12, vec![5, 6]),
++               children(10, vec![11, 12]),
++               children(16, vec![4, 7]),
++               children(15, vec![16]),
++               children(13, vec![14, 15]),
++               children(1, vec![10, 13]),
++               Op::Root { id: 1 },
++            ],
++            false,
++         );
++         patches.slots.push(Slot {
++            kind:   SlotKind::Target(Target::Reply),
++            anchor: 4,
++            parent: 6,
++            before: Before::End,
++            place:  Place::Message("m".to_owned()),
++            roots:  Vec::new(),
++            all:    Vec::new(),
++         });
++         patches.indent_reply(0, 1, &mut Vec::new());
++         patches.slots[0].anchor = anchor;
++         let kept = |ids: Vec<i32>| ids.into_iter().filter(|id| !deleted.contains(id)).collect();
++         let mut ops = vec![
++            children(12, kept(vec![5, 6])),
++            children(16, kept(vec![4, 7])),
++            Op::Delete { ids: deleted },
++         ];
++         ops.extend(update.map(|indent| {
++            Op::Update {
++               id:    5,
++               props: vec![(FIRST_LINE_INDENT, Value::F64(indent))],
++            }
++         }));
++         let out = patches.rewrite(ops.clone(), false).unwrap_or(ops);
++         assert!(patches.indents.is_empty());
++         out.into_iter()
++            .filter_map(|op| {
++               match op {
++                  Op::Update { id: 5, props } => {
++                     super::get_prop(&props, FIRST_LINE_INDENT).cloned()
++                  },
++                  _ => None,
++               }
++            })
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(preview_indents(4, vec![4], None), [Value::F64(12.0)]);
++      assert_eq!(preview_indents(4, vec![6], None), [Value::F64(12.0)]);
++      assert_eq!(preview_indents(7, vec![4, 6], None), [Value::F64(12.0)]);
++      assert_eq!(
++         preview_indents(4, vec![4], Some(30.0)).last(),
++         Some(&Value::F64(30.0))
++      );
++      assert_eq!(preview_indents(4, vec![4, 5], None), [] as [Value; 0]);
+    }
+ }
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index 76877ca..cf120ac 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -42,16 +42,23 @@ pub(super) fn indent(icons: usize) -> f64 {
+ }
+ 
+ impl Patches {
+-   /// Forgets the slots and anchors under `deleted` nodes and returns the
+-   /// plugin nodes that go with them.
+-   pub fn drop_deleted(&mut self, deleted: &[i32]) -> Vec<i32> {
++   /// Forgets the slots under or anchored to `deleted` nodes and the anchors
++   /// among them, and returns the plugin nodes that go with them. A reply
++   /// preview text that survives the author or reply slot it was indented for
++   /// gets Phoenix's indent back in `out`, ahead of the batch's own ops.
++   pub fn drop_deleted(&mut self, deleted: &[i32], out: &mut Vec<Op>) -> Vec<i32> {
+       let mut orphans = Vec::new();
+       for id in deleted {
+          let (gone, kept) = std::mem::take(&mut self.slots)
+             .into_iter()
+-            .partition::<Vec<_>, _>(|slot| slot.parent == *id);
++            .partition::<Vec<_>, _>(|slot| slot.parent == *id || slot.anchor == *id);
+          self.slots = kept;
+          self.grown.remove(id);
++         let replies = gone
++            .iter()
++            .filter(|slot| slot.kind == SlotKind::Target(Target::Reply))
++            .map(|slot| slot.parent)
++            .collect::<Vec<_>>();
+          for slot in gone {
+             if let SlotKind::Mounted(mount) = slot.kind {
+                self.keyed.retain(|(owner, _), _| *owner != mount);
+@@ -72,6 +79,22 @@ impl Patches {
+          for anchors in self.anchors.values_mut() {
+             anchors.remove(id);
+          }
++         let line_indents = &self.line_indents;
++         self.indents.retain(|text, (parent, _)| {
++            if !replies.contains(parent) {
++               return true;
++            }
++            if !deleted.contains(text) {
++               out.push(Op::Update {
++                  id:    *text,
++                  props: vec![(
++                     FIRST_LINE_INDENT,
++                     Value::F64(line_indents.get(text).copied().unwrap_or_default()),
++                  )],
++               });
++            }
++            false
++         });
+          self.shown.remove(id);
+          self.static_tabs.remove(id);
+          self.rust_heights.remove(id);
+@@ -99,13 +122,27 @@ impl Patches {
+       let aid = self.mirror.accessibility_id(id)?.to_owned();
+       let placement = target.place(&self.mirror, id, &aid, &self.seen)?;
+       let before = placement.before.map_or(Before::End, Before::Node);
+-      if let Some(slot) = self
++      if let Some(index) = self
+          .slots
+-         .iter_mut()
+-         .find(|slot| slot.parent == placement.parent && slot.kind == SlotKind::Target(target))
++         .iter()
++         .position(|slot| slot.parent == placement.parent && slot.kind == SlotKind::Target(target))
+       {
++         let slot = &mut self.slots[index];
+          slot.before = before;
+-         return None;
++         slot.anchor = id;
++         if slot.place == placement.place {
++            return None;
++         }
++         // A recycled row keeps its container, so the slot follows the
++         // message its new anchor names instead of showing the old one's.
++         slot.place = placement.place;
++         let old = std::mem::take(&mut slot.all);
++         self.forget_ids(&old);
++         if !old.is_empty() {
++            self.late.push(Op::Delete { ids: old });
++         }
++         self.fill(index, out);
++         return Some(placement.parent);
+       }
+       if target == Target::Member
+          && let Some(name) = Target::stretched_name(&self.mirror, id, &aid)
+@@ -214,7 +251,7 @@ impl Patches {
+          roots.push(root);
+       }
+       if target == Target::Reply {
+-         self.indent_reply(self.slots[index].anchor, roots.len(), out);
++         self.indent_reply(index, roots.len(), out);
+       }
+       self.slots[index].roots = roots;
+       self.slots[index].all = all;
+@@ -239,18 +276,19 @@ impl Patches {
+       }
+    }
+ 
+-   /// Moves the reply preview's first line over by the `icons` drawn after
+-   /// its name, since Phoenix indents it by the name's width alone.
+-   fn indent_reply(&mut self, author: i32, icons: usize, out: &mut Vec<Op>) {
+-      let Some(text) = super::targets::reply_text(&self.mirror, author) else {
++   /// Moves the first line of reply slot `index`'s preview over by the `icons`
++   /// drawn after its name, since Phoenix indents it by the name's width alone.
++   pub(super) fn indent_reply(&mut self, index: usize, icons: usize, out: &mut Vec<Op>) {
++      let Slot { anchor, parent, .. } = self.slots[index];
++      let Some(text) = super::targets::reply_text(&self.mirror, anchor) else {
+          return;
+       };
+       let old = if icons == 0 {
+          self.indents.remove(&text)
+       } else {
+-         self.indents.insert(text, icons)
++         self.indents.insert(text, (parent, icons))
+       };
+-      if old.unwrap_or(0) == icons {
++      if old.map_or(0, |(_, icons)| icons) == icons {
+          return;
+       }
+       let base = self.line_indents.get(&text).copied().unwrap_or_default();

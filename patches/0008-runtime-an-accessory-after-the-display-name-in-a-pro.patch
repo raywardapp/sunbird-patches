@@ -1,0 +1,247 @@
+From 0e6186be391b2226c9ac993cfcc0ebbc5f3b0ac7 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 09:16:33 +0000
+Subject: [PATCH 08/34] runtime: an accessory after the display name in a
+ profile header
+
+phoenix.ui.addProfileNameAccessory draws text or a pill after the display name in a profile sheet, and update(userId) draws it again for that user. The runtime finds the name from the avatar node and skips the stack siblings, such as the status bubble that Discord draws over the avatar. The mirror now keeps the kind of every node, so this search also works when the debug shell is off.
+---
+ crates/runtime-mobile/src/js/ui.rs           |  6 +-
+ crates/runtime-mobile/src/patches/aids.rs    |  1 +
+ crates/runtime-mobile/src/patches/targets.rs | 59 +++++++++++++++++++-
+ crates/runtime/phoenix.d.ts                  | 10 +++-
+ crates/ui-mobile/src/mirror.rs               | 10 ++--
+ 5 files changed, 74 insertions(+), 12 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index 8f8c86c..e5493ae 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -334,7 +334,7 @@ pub fn remover<'js>(
+                   return;
+                }
+                let place = at.map(|at| {
+-                  if target == Target::Tab {
++                  if matches!(target, Target::Tab | Target::ProfileName) {
+                      Place::User(Some(at))
+                   } else {
+                      Place::Message(at)
+@@ -357,6 +357,7 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
+       ("addComposerButton", Target::Composer),
+       ("addMessageAccessory", Target::Content),
+       ("addMessageAction", Target::Action),
++      ("addProfileNameAccessory", Target::ProfileName),
+       ("addProfileSection", Target::Profile),
+       ("addProfileTab", Target::Tab),
+       ("addMemberDecoration", Target::Member),
+@@ -559,7 +560,8 @@ fn add_contribution<'js>(
+       | Target::Timestamp
+       | Target::Member
+       | Target::Author
+-      | Target::AuthorName => (evaluate.is_some(), "render"),
++      | Target::AuthorName
++      | Target::ProfileName => (evaluate.is_some(), "render"),
+       Target::Profile | Target::Tab | Target::TabPage => {
+          (label.is_some() && evaluate.is_some(), "title and render")
+       },
+diff --git a/crates/runtime-mobile/src/patches/aids.rs b/crates/runtime-mobile/src/patches/aids.rs
+index f967918..732c9c4 100644
+--- a/crates/runtime-mobile/src/patches/aids.rs
++++ b/crates/runtime-mobile/src/patches/aids.rs
+@@ -9,6 +9,7 @@ pub const MESSAGE_ROW: &str = "message-row";
+ pub const PROFILE_TAB_PAGES: &str = "profile-tab-pages";
+ pub const SUGGESTIONS: &str = "suggestions";
+ pub const AVATAR: &str = "Avatar";
++pub const PROFILE_SCROLL: &str = "profile-scroll";
+ /// The emoji picker under the message box. Reactions open a sheet of their own.
+ pub const EMOJI_SHEET: &str = "xp-sheet";
+ pub const MESSAGE_ROW_PREFIX: &str = "message.actions.";
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 45463fb..727f137 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -46,6 +46,8 @@ pub enum Target {
+    Timestamp,
+    /// After a message author's name.
+    AuthorName,
++   /// After the display name in a profile's header.
++   ProfileName,
+    /// The message long-press menu, above Delete.
+    Action,
+    /// The end of a profile's main tab.
+@@ -62,12 +64,13 @@ pub enum Target {
+ }
+ 
+ impl Target {
+-   pub const ALL: [Self; 11] = [
++   pub const ALL: [Self; 12] = [
+       Self::Header,
+       Self::Composer,
+       Self::Content,
+       Self::Timestamp,
+       Self::AuthorName,
++      Self::ProfileName,
+       Self::Action,
+       Self::Profile,
+       Self::Tab,
+@@ -91,6 +94,7 @@ impl Target {
+          Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
+          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
+          Self::AuthorName => matches!(message_part(aid), Some((MessagePart::Author, _))),
++         Self::ProfileName => aid == aids::AVATAR,
+          Self::Action => aid == aids::MESSAGE_ACTIONS,
+          Self::Profile | Self::Tab | Self::TabPage => aid == aids::PROFILE_TAB_PAGES,
+          Self::Member => {
+@@ -128,6 +132,13 @@ impl Target {
+          Self::AuthorName | Self::Author => {
+             after(mirror, id, Place::Message(message_part(aid)?.1.to_owned()))
+          },
++         Self::ProfileName => {
++            after(
++               mirror,
++               profile_name(mirror, id)?,
++               Place::User(seen.profile_user.clone()),
++            )
++         },
+          Self::Action => {
+             let groups = *mirror.kids(id).last()?;
+             let delete = mirror.kids(groups).iter().copied().find(|group| {
+@@ -188,6 +199,7 @@ impl Target {
+          Self::Content
+             | Self::Timestamp
+             | Self::AuthorName
++            | Self::ProfileName
+             | Self::Profile
+             | Self::TabPage
+             | Self::Member
+@@ -241,6 +253,43 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
+    })
+ }
+ 
++/// The display name in the profile header whose avatar is `avatar`: the first
++/// text after the avatar's column, in a sheet's `profile-scroll`. Siblings in
++/// a stack draw over the avatar, like the status bubble, so they are skipped.
++///
++/// `column > [stack > [stack > … > Avatar, bubble], view > [view > name, flow >
++/// username]]`
++fn profile_name(mirror: &Mirror, avatar: i32) -> Option<i32> {
++   let mut node = avatar;
++   let mut header = None;
++   for _ in 0..=12 {
++      let parent = mirror.parent(node)?;
++      if mirror.accessibility_id(parent) == Some(aids::PROFILE_SCROLL) {
++         return first_text(mirror, header?, 3);
++      }
++      if header.is_none() && mirror.kind(parent) != Some(&ViewKind::Stack) {
++         let kids = mirror.kids(parent);
++         let at = kids.iter().position(|kid| *kid == node)?;
++         header = kids.get(at + 1).copied();
++      }
++      node = parent;
++   }
++   None
++}
++
++fn first_text(mirror: &Mirror, id: i32, depth: usize) -> Option<i32> {
++   if mirror.kind(id) == Some(&ViewKind::Text) {
++      return Some(id);
++   }
++   if depth == 0 {
++      return None;
++   }
++   mirror
++      .kids(id)
++      .iter()
++      .find_map(|kid| first_text(mirror, *kid, depth - 1))
++}
++
+ /// The row holding the tabs of the profile whose pages are `pager`, and its
+ /// last child, the sliding indicator.
+ ///
+@@ -509,7 +558,7 @@ impl Templates {
+       match target {
+          Target::Header => Self::icon_buttons(self.header.as_ref(), contributions, place),
+          Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
+-         Target::Content | Target::Timestamp | Target::AuthorName => {
++         Target::Content | Target::Timestamp | Target::AuthorName | Target::ProfileName => {
+             contributions
+                .iter()
+                .filter_map(|contribution| {
+@@ -520,7 +569,11 @@ impl Templates {
+                      return None;
+                   }
+                   if rendered.background.is_some() || rendered.icon.is_some() {
+-                     return Some(pill(&self.accessory_props(), &rendered));
++                     let mut node = pill(&self.accessory_props(), &rendered);
++                     if target == Target::ProfileName {
++                        node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
++                     }
++                     return Some(node);
+                   }
+                   let mut node = text(&self.accessory_props(), &rendered);
+                   if target == Target::Content {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index f28df0c..3847046 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1384,8 +1384,8 @@ declare namespace Phoenix {
+     | false;
+ 
+   /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
+-  /// accessory, `update(messageId)` redraws only that message, and for a profile tab or a member
+-  /// decoration, `update(userId)` only that user's.
++  /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
++  /// name accessory or a member decoration, `update(userId)` only that user's.
+   interface Remover {
+     (): void;
+     update?(id?: string): void;
+@@ -1525,6 +1525,12 @@ declare namespace Phoenix {
+       priority?: number;
+       render(ctx: { userId: string }): Rendered;
+     }): Remover;
++    /// Text or a pill after the display name in a profile's header. Drawn the same way as a
++    /// message accessory, and nothing when Phoenix's header has no name where it is expected.
++    addProfileNameAccessory(options: {
++      priority?: number;
++      render(ctx: ProfileContext): Rendered | Promise<Rendered>;
++    }): Remover;
+     /// A row in the message long-press menu, above Delete. The menu closes on press.
+     addMessageAction(options: {
+       label: string;
+diff --git a/crates/ui-mobile/src/mirror.rs b/crates/ui-mobile/src/mirror.rs
+index 6965655..add716e 100644
+--- a/crates/ui-mobile/src/mirror.rs
++++ b/crates/ui-mobile/src/mirror.rs
+@@ -39,9 +39,9 @@ pub struct Mirror {
+    kids:         HashMap<i32, Vec<i32>>,
+    parent:       HashMap<i32, i32>,
+    ids:          HashMap<i32, String>,
+-   /// Debug-only node kind & prop snapshots, populated only when `capture` is
+-   /// enabled (e.g. when the remote debug shell is active or in unit tests).
+    kinds:        HashMap<i32, ViewKind>,
++   /// Debug-only prop snapshots, populated only when `capture` is enabled
++   /// (e.g. when the remote debug shell is active or in unit tests).
+    props:        HashMap<i32, Props>,
+    sheets:       HashSet<i32>,
+    navigators:   Vec<i32>,
+@@ -59,8 +59,8 @@ pub type Created<'ops> = HashMap<i32, (&'ops ViewKind, &'ops Props)>;
+ 
+ impl Mirror {
+    /// Applies `ops` and returns the nodes they created, plus the nodes they
+-   /// deleted. When `capture` is true, also keeps each node's `ViewKind` and
+-   /// full `Props` for live tree inspection.
++   /// deleted. When `capture` is true, also keeps each node's full `Props` for
++   /// live tree inspection.
+    pub fn apply<'ops>(&mut self, ops: &'ops [Op], capture: bool) -> (Created<'ops>, Vec<i32>) {
+       let mut created = HashMap::new();
+       let mut deleted = Vec::new();
+@@ -101,8 +101,8 @@ impl Mirror {
+    }
+ 
+    fn create(&mut self, id: i32, kind: &ViewKind, props: &Props, capture: bool) {
++      self.kinds.insert(id, kind.clone());
+       if capture {
+-         self.kinds.insert(id, kind.clone());
+          self.props.insert(id, props.clone());
+       }
+       let is_list = get_prop(props, FIRST).is_some();

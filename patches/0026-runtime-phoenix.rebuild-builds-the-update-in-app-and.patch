@@ -1,0 +1,1659 @@
+From f5a8440078c951144721e7ef28b1667987a822c4 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 09:53:04 +0000
+Subject: [PATCH 26/34] runtime: phoenix.rebuild builds the update in-app and
+ opens Android's installer
+
+On Android, a plugin can rebuild the app with the same inputs as the patcher page. The runtime checks Discord's splits, the runtime files and the plugin against their release pins. It fetches the account's signing key and refuses a key whose certificate did not sign this install. It merges the result under this package, signs it with that key and wipes the decoded key after it signs. Android's installer opens when the app is in the foreground, and the runtime deletes the APK at the next start. The installer intent clears the installer's earlier task, so the screen of an earlier update does not stay in front. When a plugin unloads, the runtime stops sending its `onProgress` events, and the rebuild continues. Only a plugin with the hooks permission gets phoenix.rebuild.
+
+The runtime keeps each split in a folder in the app's cache, in a file named `<sha256>.apk`. Android can delete these files when it needs space. The next rebuild checks the size and hash of each kept split. If both match the pin, the runtime does not download the split again. `onProgress` gets a `check` event while the runtime hashes a kept split.
+
+Before the build, the runtime deletes every file in that folder that the release does not pin. When the download of a split fails, the runtime deletes the partial file, and the error does not show the URL of the download. At each start, the runtime also deletes the `phoenix-rebuild` folder under the app's files, where an earlier runtime kept the splits.
+
+Before it opens the installer, the runtime asks Android for space for two copies of the APK. Android can delete cached files to make that space. If Android reports that space is missing, the runtime deletes the kept splits and asks again. If space is still missing, the runtime deletes the APK and tells the user how much space to free.
+---
+ Cargo.lock                               |   3 +
+ crates/runtime-mobile/Cargo.toml         |   7 +-
+ crates/runtime-mobile/src/fetch.rs       | 175 ++++-
+ crates/runtime-mobile/src/install.rs     | 279 ++++++-
+ crates/runtime-mobile/src/js/messages.rs |   9 +-
+ crates/runtime-mobile/src/js/mod.rs      |   7 +
+ crates/runtime-mobile/src/lib.rs         |   3 +
+ crates/runtime-mobile/src/rebuild.rs     | 921 +++++++++++++++++++++++
+ crates/runtime/phoenix.d.ts              |  32 +
+ 9 files changed, 1396 insertions(+), 40 deletions(-)
+ create mode 100644 crates/runtime-mobile/src/rebuild.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 3e466c4..f2e7124 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -790,6 +790,7 @@ dependencies = [
+ name = "phoenix-runtime-mobile"
+ version = "0.3.1"
+ dependencies = [
++ "base64ct",
+  "flub",
+  "jni-sys",
+  "libc",
+@@ -804,6 +805,8 @@ dependencies = [
+  "rquickjs",
+  "serde",
+  "serde_json",
++ "sha2",
++ "zeroize",
+ ]
+ 
+ [[package]]
+diff --git a/crates/runtime-mobile/Cargo.toml b/crates/runtime-mobile/Cargo.toml
+index fd5f48e..da64dce 100644
+--- a/crates/runtime-mobile/Cargo.toml
++++ b/crates/runtime-mobile/Cargo.toml
+@@ -20,8 +20,11 @@ serde_json        = { workspace = true }
+ libc              = { workspace = true }
+ 
+ [target.'cfg(target_os = "android")'.dependencies]
+-jni-sys = { workspace = true }
+-patcher = { workspace = true }
++base64ct = { features = [ "alloc" ], version = "1.8" }
++jni-sys  = { workspace = true }
++patcher  = { workspace = true }
++sha2     = { default-features = false, version = "0.11" }
++zeroize  = "1"
+ 
+ [target.'cfg(target_os = "ios")'.dependencies]
+ phoenix-runtime = { features = [ "sqlite" ], workspace = true }
+diff --git a/crates/runtime-mobile/src/fetch.rs b/crates/runtime-mobile/src/fetch.rs
+index 1a35e67..30f8824 100644
+--- a/crates/runtime-mobile/src/fetch.rs
++++ b/crates/runtime-mobile/src/fetch.rs
+@@ -3,6 +3,7 @@
+ 
+ use std::{
+    ffi::CString,
++   ops::ControlFlow,
+    ptr,
+ };
+ 
+@@ -59,6 +60,135 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+    }
+ }
+ 
++/// What a GET answered: its status, and where a redirect points.
++pub struct Head {
++   pub status:   i32,
++   pub location: Option<String>,
++}
++
++/// GETs `url` without following redirects, handing a 2xx body to `chunk` as
++/// it arrives, for files too large to hold twice. A `Break` from `chunk` stops
++/// the download and comes back as it is.
++pub fn stream<E>(
++   url: &str,
++   chunk: &mut dyn FnMut(&[u8]) -> ControlFlow<E>,
++) -> Result<ControlFlow<E, Head>, FetchError> {
++   let env = env().ok_or(JniError::NoVm)?;
++   let request = Request {
++      url:     url.to_owned(),
++      method:  "GET".to_owned(),
++      headers: vec![("Accept-Encoding".to_owned(), "identity".to_owned())],
++      body:    None,
++   };
++   // SAFETY: as in `send`, every reference lives in the frame popped below.
++   unsafe {
++      if jni!(env, PushLocalFrame, 32) != 0 {
++         return Err(java_error(env, url));
++      }
++      let result = stream_in_frame(env, &request, chunk);
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
++/// # Safety
++///
++/// `env` is the current thread's `JNIEnv` inside a local frame.
++unsafe fn stream_in_frame<E>(
++   env: *mut JNIEnv,
++   request: &Request,
++   chunk: &mut dyn FnMut(&[u8]) -> ControlFlow<E>,
++) -> Result<ControlFlow<E, Head>, FetchError> {
++   let url = request.url.as_str();
++   // SAFETY: forwarded from the caller.
++   unsafe {
++      let (connection, http_class) = connect(env, request)?;
++      let outcome = (|| {
++         let follow = method(
++            env,
++            http_class,
++            c"setInstanceFollowRedirects",
++            signature!((boolean) -> void),
++         )?;
++         jni!(
++            env,
++            CallVoidMethodA,
++            connection,
++            follow,
++            [jvalue { z: false }].as_ptr()
++         );
++         let code = method(env, http_class, c"getResponseCode", signature!(() -> int))?;
++         let status = jni!(env, CallIntMethodA, connection, code, ptr::null());
++         if jni!(env, ExceptionCheck) {
++            return Err(java_error(env, url));
++         }
++         let location = read_headers(env, connection, http_class, url)?
++            .into_iter()
++            .find_map(|(name, value)| (name == "location").then_some(value));
++         let flow = if (200..300).contains(&status) {
++            let input = method(
++               env,
++               http_class,
++               c"getInputStream",
++               signature!(() -> INPUT_STREAM),
++            )?;
++            let stream = jni!(env, CallObjectMethodA, connection, input, ptr::null());
++            if stream.is_null() || jni!(env, ExceptionCheck) {
++               return Err(java_error(env, url));
++            }
++            read_chunks(env, stream, url, chunk)?
++         } else {
++            ControlFlow::Continue(())
++         };
++         Ok(flow.map_continue(|()| Head { status, location }))
++      })();
++      let disconnect = method(env, http_class, c"disconnect", signature!(() -> void))?;
++      jni!(env, CallVoidMethodA, connection, disconnect, ptr::null());
++      jni!(env, ExceptionClear);
++      outcome
++   }
++}
++
++/// # Safety
++///
++/// `env` is the current thread's `JNIEnv` inside a local frame, and `stream`
++/// a live `InputStream`.
++unsafe fn read_chunks<E>(
++   env: *mut JNIEnv,
++   stream: jobject,
++   url: &str,
++   chunk: &mut dyn FnMut(&[u8]) -> ControlFlow<E>,
++) -> Result<ControlFlow<E>, FetchError> {
++   // SAFETY: forwarded from the caller.
++   unsafe {
++      let stream_class = jni!(env, GetObjectClass, stream);
++      let read = method(env, stream_class, c"read", signature!(([byte]) -> int))?;
++      let buffer = jni!(env, NewByteArray, CHUNK);
++      let outcome = loop {
++         let count = jni!(
++            env,
++            CallIntMethodA,
++            stream,
++            read,
++            [jvalue { l: buffer }].as_ptr()
++         );
++         if jni!(env, ExceptionCheck) {
++            break Err(java_error(env, url));
++         }
++         if count < 0 {
++            break Ok(ControlFlow::Continue(()));
++         }
++         if let ControlFlow::Break(reason) = chunk(&read_bytes(env, buffer, Some(count))) {
++            break Ok(ControlFlow::Break(reason));
++         }
++      };
++      let close = method(env, stream_class, c"close", signature!(() -> void))?;
++      jni!(env, CallVoidMethodA, stream, close, ptr::null());
++      jni!(env, ExceptionClear);
++      outcome
++   }
++}
++
+ /// # Safety
+ ///
+ /// `env` is the current thread's `JNIEnv` inside a local frame.
+@@ -167,37 +297,24 @@ unsafe fn read_headers(
+ /// `env` is the current thread's `JNIEnv` inside a local frame, and `stream`
+ /// a live `InputStream`.
+ unsafe fn read_all(env: *mut JNIEnv, stream: jobject, url: &str) -> Result<Vec<u8>, FetchError> {
++   let mut body = Vec::new();
+    // SAFETY: forwarded from the caller.
+-   unsafe {
+-      let stream_class = jni!(env, GetObjectClass, stream);
+-      let read = method(env, stream_class, c"read", signature!(([byte]) -> int))?;
+-      let buffer = jni!(env, NewByteArray, CHUNK);
+-      let mut body = Vec::new();
+-      let outcome = loop {
+-         let count = jni!(
+-            env,
+-            CallIntMethodA,
+-            stream,
+-            read,
+-            [jvalue { l: buffer }].as_ptr()
+-         );
+-         if jni!(env, ExceptionCheck) {
+-            break Err(java_error(env, url));
+-         }
+-         if count < 0 {
+-            break Ok(());
+-         }
+-         body.extend(read_bytes(env, buffer, Some(count)));
+-         if body.len() > LIMIT {
+-            break Err(FetchError::TooLarge {
+-               url: url.to_owned(),
+-            });
++   let flow = unsafe {
++      read_chunks(env, stream, url, &mut |chunk| {
++         if chunk.len() > LIMIT - body.len() {
++            return ControlFlow::Break(());
+          }
+-      };
+-      let close = method(env, stream_class, c"close", signature!(() -> void))?;
+-      jni!(env, CallVoidMethodA, stream, close, ptr::null());
+-      jni!(env, ExceptionClear);
+-      outcome.map(|()| body)
++         body.extend_from_slice(chunk);
++         ControlFlow::Continue(())
++      })
++   }?;
++   match flow {
++      ControlFlow::Continue(()) => Ok(body),
++      ControlFlow::Break(()) => {
++         Err(FetchError::TooLarge {
++            url: url.to_owned(),
++         })
++      },
+    }
+ }
+ 
+diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
+index 1ca1777..35c6d3a 100644
+--- a/crates/runtime-mobile/src/install.rs
++++ b/crates/runtime-mobile/src/install.rs
+@@ -3,7 +3,10 @@
+ //! a name the patcher's package rename keeps.
+ 
+ use std::{
+-   ffi::CString,
++   ffi::{
++      CStr,
++      CString,
++   },
+    path::{
+       Path,
+       PathBuf,
+@@ -44,14 +47,35 @@ const FILE: Class = class!(java::io::File);
+ const FILE_PROVIDER: Class = class!(androidx::core::content::FileProvider);
+ const METHOD: Class = class!(java::lang::reflect::Method);
+ const NOT_FOUND: Class = class!(android::content::ActivityNotFoundException);
++const PACKAGE_MANAGER: Class = class!(android::content::pm::PackageManager);
++const PACKAGE_INFO: Class = class!(android::content::pm::PackageInfo);
++const SIGNATURE: Class = class!(android::content::pm::Signature);
++const ACTIVITY_MANAGER: Class = class!(android::app::ActivityManager);
++const PROCESS_INFO: Class = class!(android::app::ActivityManager.RunningAppProcessInfo);
++const OBJECT: Class = class!(java::lang::Object);
++const STORAGE_MANAGER: Class = class!(android::os::storage::StorageManager);
++const UUID: Class = class!(java::util::UUID);
++const IO_EXCEPTION: Class = class!(java::io::IOException);
+ 
+ const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
+ const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
++const FLAG_ACTIVITY_CLEAR_TASK: i32 = 0x0000_8000;
+ 
+ /// The app's real `files` directory from `Application.getFilesDir()`, which
+ /// matches Android's `FileProvider` `<files-path>` root on both internal
+ /// storage and adopted SD cards (`/mnt/expand/<uuid>/user/<uid>/<pkg>/files`).
+ pub fn files_dir() -> Option<PathBuf> {
++   app_dir(c"getFilesDir")
++}
++
++/// The app's cache directory from `Application.getCacheDir()`, which Android
++/// clears when it runs low on storage.
++pub fn cache_dir() -> Option<PathBuf> {
++   app_dir(c"getCacheDir")
++}
++
++/// The path of the `File` that the `Application` method `getter` returns.
++fn app_dir(getter: &CStr) -> Option<PathBuf> {
+    let env = jvm::env()?;
+    // SAFETY: `env` is this thread's, and every local ref is popped below.
+    unsafe {
+@@ -60,11 +84,11 @@ pub fn files_dir() -> Option<PathBuf> {
+       }
+       let result = application(env).and_then(|app| {
+          let app_class = jni!(env, GetObjectClass, app);
+-         let get_files = method(env, app_class, c"getFilesDir", signature!(() -> FILE))?;
++         let get_dir = method(env, app_class, getter, signature!(() -> FILE))?;
+          let dir = checked(
+             env,
+-            jni!(env, CallObjectMethodA, app, get_files, ptr::null()),
+-            "no files dir",
++            jni!(env, CallObjectMethodA, app, get_dir, ptr::null()),
++            "returned no directory",
+          )?;
+          let file_class = FILE.find(env)?;
+          let get_path = method(
+@@ -76,16 +100,16 @@ pub fn files_dir() -> Option<PathBuf> {
+          let path = checked(
+             env,
+             jni!(env, CallObjectMethodA, dir, get_path, ptr::null()),
+-            "no files dir path",
++            "directory has no path",
+          )?;
+          jvm::read_string(env, path)
+             .filter(|path| !path.is_empty())
+             .map(PathBuf::from)
+-            .ok_or_else(|| "empty files dir path".to_owned())
++            .ok_or_else(|| "directory path is empty".to_owned())
+       });
+       jni!(env, PopLocalFrame, ptr::null_mut());
+       result
+-         .inspect_err(|err| log::warn!("install: getFilesDir failed: {err}"))
++         .inspect_err(|err| log::warn!("install: {} failed: {err}", getter.to_string_lossy()))
+          .ok()
+    }
+ }
+@@ -224,6 +248,245 @@ pub fn open_in_app(url: &str) -> Result<bool, String> {
+    }
+ }
+ 
++/// The certificate Android holds for this install's signer, DER. It reads
++/// `PackageInfo.signatures`, which every Android Discord runs on still fills.
++pub fn signer() -> Result<Vec<u8>, String> {
++   const GET_SIGNATURES: i32 = 0x0000_0040;
++   let env = jvm::env().ok_or("no JNI env")?;
++   // SAFETY: `env` is this thread's, and every reference made here is local
++   // to the frame popped below.
++   unsafe {
++      if jni!(env, PushLocalFrame, 16) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = application(env).and_then(|app| {
++         let app_class = jni!(env, GetObjectClass, app);
++         let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
++         let package = checked(
++            env,
++            jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
++            "no package name",
++         )?;
++         let get_manager = method(
++            env,
++            app_class,
++            c"getPackageManager",
++            signature!(() -> PACKAGE_MANAGER),
++         )?;
++         let manager = checked(
++            env,
++            jni!(env, CallObjectMethodA, app, get_manager, ptr::null()),
++            "no PackageManager",
++         )?;
++         let get_info = method(
++            env,
++            jni!(env, GetObjectClass, manager),
++            c"getPackageInfo",
++            signature!((STRING, int) -> PACKAGE_INFO),
++         )?;
++         let info = checked(
++            env,
++            jni!(
++               env,
++               CallObjectMethodA,
++               manager,
++               get_info,
++               [jvalue { l: package }, jvalue { i: GET_SIGNATURES }].as_ptr()
++            ),
++            "no PackageInfo",
++         )?;
++         let field = jni!(
++            env,
++            GetFieldID,
++            PACKAGE_INFO.find(env)?,
++            c"signatures".as_ptr(),
++            c"[Landroid/content/pm/Signature;".as_ptr()
++         );
++         if field.is_null() {
++            return Err(failure(env, "PackageInfo has no signatures"));
++         }
++         let signers = checked(
++            env,
++            jni!(env, GetObjectField, info, field),
++            "the install has no signers",
++         )?;
++         let first = checked(
++            env,
++            jni!(env, GetObjectArrayElement, signers, 0),
++            "the install has no signer",
++         )?;
++         let to_bytes = method(
++            env,
++            SIGNATURE.find(env)?,
++            c"toByteArray",
++            signature!(() -> [byte]),
++         )?;
++         let bytes = checked(
++            env,
++            jni!(env, CallObjectMethodA, first, to_bytes, ptr::null()),
++            "the signer has no bytes",
++         )?;
++         Ok(jvm::read_bytes(env, bytes, None))
++      });
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
++/// Whether the app is in the foreground, where Android lets it open the
++/// installer.
++pub fn foreground() -> Result<bool, String> {
++   const IMPORTANCE_FOREGROUND: i32 = 100;
++   let env = jvm::env().ok_or("no JNI env")?;
++   // SAFETY: `env` is this thread's, and every reference made here is local
++   // to the frame popped below.
++   unsafe {
++      if jni!(env, PushLocalFrame, 8) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = (|| {
++         let info_class = PROCESS_INFO.find(env)?;
++         let init = method(env, info_class, c"<init>", signature!(() -> void))?;
++         let info = checked(
++            env,
++            jni!(env, NewObjectA, info_class, init, ptr::null()),
++            "could not make a RunningAppProcessInfo",
++         )?;
++         let field = jni!(
++            env,
++            GetFieldID,
++            info_class,
++            c"importance".as_ptr(),
++            c"I".as_ptr()
++         );
++         if field.is_null() {
++            return Err(failure(env, "no process importance"));
++         }
++         let manager = ACTIVITY_MANAGER.find(env)?;
++         let state = jvm::static_method(
++            env,
++            manager,
++            c"getMyMemoryState",
++            signature!((PROCESS_INFO) -> void),
++         )?;
++         jni!(
++            env,
++            CallStaticVoidMethodA,
++            manager,
++            state,
++            [jvalue { l: info }].as_ptr()
++         );
++         if jni!(env, ExceptionCheck) {
++            return Err(failure(env, "getMyMemoryState failed"));
++         }
++         Ok(jni!(env, GetIntField, info, field) == IMPORTANCE_FOREGROUND)
++      })();
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
++/// Asks Android for `bytes` of free space on the volume of the app's `files`
++/// directory. Android can delete cached files, this app's included, to make
++/// that space. Returns 0 when Android made the space, or the number of bytes
++/// that are missing.
++pub fn allocate(bytes: u64) -> Result<u64, String> {
++   let env = jvm::env().ok_or("no JNI env")?;
++   // SAFETY: `env` is this thread's, and every reference made here is local
++   // to the frame popped below.
++   unsafe {
++      if jni!(env, PushLocalFrame, 16) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = application(env).and_then(|app| {
++         let app_class = jni!(env, GetObjectClass, app);
++         let get_files = method(env, app_class, c"getFilesDir", signature!(() -> FILE))?;
++         let files = checked(
++            env,
++            jni!(env, CallObjectMethodA, app, get_files, ptr::null()),
++            "no files directory",
++         )?;
++         let storage = STORAGE_MANAGER.find(env)?;
++         let get_service = method(
++            env,
++            app_class,
++            c"getSystemService",
++            signature!((CLASS) -> OBJECT),
++         )?;
++         let manager = checked(
++            env,
++            jni!(
++               env,
++               CallObjectMethodA,
++               app,
++               get_service,
++               [jvalue { l: storage }].as_ptr()
++            ),
++            "no StorageManager",
++         )?;
++         let uuid_for_path = method(env, storage, c"getUuidForPath", signature!((FILE) -> UUID))?;
++         let uuid = checked(
++            env,
++            jni!(
++               env,
++               CallObjectMethodA,
++               manager,
++               uuid_for_path,
++               [jvalue { l: files }].as_ptr()
++            ),
++            "the files directory has no volume",
++         )?;
++         let allocate_bytes = method(
++            env,
++            storage,
++            c"allocateBytes",
++            signature!((UUID, long) -> void),
++         )?;
++         jni!(
++            env,
++            CallVoidMethodA,
++            manager,
++            allocate_bytes,
++            [jvalue { l: uuid }, jvalue {
++               j: bytes.cast_signed(),
++            }]
++            .as_ptr()
++         );
++         let thrown = jni!(env, ExceptionOccurred);
++         if thrown.is_null() {
++            return Ok(0);
++         }
++         jni!(env, ExceptionClear);
++         if jni!(env, IsInstanceOf, thrown, IO_EXCEPTION.find(env)?) {
++            let get_allocatable = method(
++               env,
++               storage,
++               c"getAllocatableBytes",
++               signature!((UUID) -> long),
++            )?;
++            let allocatable = jni!(
++               env,
++               CallLongMethodA,
++               manager,
++               get_allocatable,
++               [jvalue { l: uuid }].as_ptr()
++            );
++            if jni!(env, ExceptionCheck) {
++               return Err(failure(env, "getAllocatableBytes failed"));
++            }
++            let allocatable = allocatable.cast_unsigned();
++            if allocatable < bytes {
++               return Ok(bytes - allocatable);
++            }
++         }
++         jni!(env, Throw, thrown);
++         Err(failure(env, "allocateBytes failed"))
++      });
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
+ /// The app's `Application`.
+ ///
+ /// # Safety
+@@ -431,7 +694,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
+          intent,
+          add_flags,
+          [jvalue {
+-            i: FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK,
++            i: FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK | FLAG_ACTIVITY_CLEAR_TASK,
+          }]
+          .as_ptr()
+       );
+diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
+index 2a25003..f791a7f 100644
+--- a/crates/runtime-mobile/src/js/messages.rs
++++ b/crates/runtime-mobile/src/js/messages.rs
+@@ -9,7 +9,10 @@ use phoenix_runtime::{
+       checked_icon,
+       restart_budget,
+    },
+-   permissions::Permissions,
++   permissions::{
++      Permission,
++      Permissions,
++   },
+ };
+ use rquickjs::{
+    CatchResultExt,
+@@ -210,6 +213,10 @@ pub fn patch_api<'js>(
+       )?,
+    )?;
+    api.set("ui", ui_object(ctx, plugin, permissions)?)?;
++   #[cfg(target_os = "android")]
++   if permissions.allows(Permission::Hooks) {
++      api.set("rebuild", crate::rebuild::function(ctx, plugin)?)?;
++   }
+    api.set("commands", commands_object(ctx, plugin)?)
+ }
+ 
+diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
+index 3a0b2c0..22eb661 100644
+--- a/crates/runtime-mobile/src/js/mod.rs
++++ b/crates/runtime-mobile/src/js/mod.rs
+@@ -59,6 +59,9 @@ pub struct Mobile<'js> {
+    /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
+    /// by mount id.
+    pub mounts:         RefCell<HashMap<u32, (String, mount::Callbacks<'js>)>>,
++   /// The plugin that started the running `phoenix.rebuild`, and its
++   /// `onProgress`.
++   pub rebuild:        RefCell<Option<(String, Function<'js>)>>,
+ }
+ 
+ // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+@@ -99,6 +102,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+       .theme_watchers
+       .borrow_mut()
+       .retain(|(_, plugin, _)| plugin != name);
++   registry
++      .rebuild
++      .borrow_mut()
++      .take_if(|(owner, _)| owner == name);
+    for id in take_owned(&registry.open_pages, name) {
+       patches::pages::close_page(id);
+    }
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 155b2fc..c31b653 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -15,6 +15,7 @@ mod js;
+ #[cfg(target_os = "android")] mod jvm;
+ mod patches;
+ mod picker;
++#[cfg(target_os = "android")] mod rebuild;
+ mod settings;
+ mod socket;
+ #[cfg(target_os = "android")] mod staff;
+@@ -205,6 +206,8 @@ impl Platform for Mobile {
+    fn started(&self, _first_run: bool, _plugins: &[String]) {
+       // The shell is a saved setting here, so it comes back on at launch.
+       phoenix_runtime::remote::ensure_started();
++      #[cfg(target_os = "android")]
++      rebuild::forget();
+       std::thread::spawn(|| {
+          if let Err(err) = host::load() {
+             log::error!("host names: {err}");
+diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
+new file mode 100644
+index 0000000..6110130
+--- /dev/null
++++ b/crates/runtime-mobile/src/rebuild.rs
+@@ -0,0 +1,921 @@
++//! Rebuilds this install in-app, as the patcher page does: Discord's splits
++//! from Google Play, the runtime files and the plugin from their pinned URLs,
++//! merged and signed with the account's key, then handed to Android's
++//! installer. Every download is checked against its pin, so nothing unpinned
++//! reaches the APK. Discord's splits stay for the next rebuild, which hashes
++//! them again before it uses them. The runtime fetches the key itself and does
++//! not give the decoded key to the plugin. It holds the key in memory from the
++//! start of the rebuild until the APK is signed, then wipes it.
++
++use std::{
++   collections::BTreeMap,
++   fs::{
++      self,
++      File,
++   },
++   io::{
++      BufWriter,
++      Read,
++      Write,
++   },
++   ops::ControlFlow,
++   os::fd::AsRawFd,
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::atomic::{
++      AtomicBool,
++      Ordering,
++   },
++   thread,
++   time::{
++      Duration,
++      Instant,
++   },
++};
++
++use base64ct::{
++   Base64,
++   Encoding,
++};
++use patcher::{
++   Library,
++   PackageName,
++   Payload,
++   Runtime,
++   SigningKey,
++};
++use phoenix_runtime::{
++   fetch::{
++      FetchError,
++      Request,
++   },
++   js::background::{
++      Settlement,
++      in_background,
++   },
++   update::SITE,
++};
++use rquickjs::{
++   CatchResultExt,
++   Ctx,
++   Exception,
++   Function,
++   Object,
++};
++use serde::{
++   Deserialize,
++   Deserializer,
++};
++use sha2::{
++   Digest,
++   Sha256,
++};
++use zeroize::Zeroizing;
++
++use crate::{
++   fetch,
++   js::Mobile,
++};
++
++/// Google Play's split download, which redirects to its download hosts.
++const TRACKER: &str = "https://tracker.vendetta.rocks/tracker/download";
++const HOPS: usize = 5;
++/// Runtime files and the plugin are a few MiB, so anything larger is wrong.
++const FILE_LIMIT: usize = 64 << 20;
++/// Where the signed APK waits for Android's installer, under the `files`
++/// directory Discord's `FileProvider` shares.
++const UPDATE_APK: &str = "phoenix-update.apk";
++/// Verified splits, named by their SHA-256 and kept for the next rebuild in the
++/// app's cache, so Android can reclaim them when it needs the space.
++const SPLITS_DIR: &str = "phoenix-rebuild";
++const LABEL: &str = "Rayward Phoenix";
++/// What the patcher logs as it starts adding files, merging and signing.
++const STEP_STARTS: [&str; 3] = ["added ", "manifest:", "signing"];
++/// Hashing a kept split outpaces any download, so its progress is reported by
++/// time rather than per MiB.
++const CHECK_REPORT_INTERVAL: Duration = Duration::from_millis(100);
++
++/// This ABI's Google Play split.
++const ABI_SPLIT: &str = if cfg!(target_arch = "x86_64") {
++   "config.x86_64"
++} else if cfg!(target_arch = "arm") {
++   "config.armeabi_v7a"
++} else {
++   "config.arm64_v8a"
++};
++/// The runtime files the patcher adds, under their APK names.
++const LIBRARIES: &[(&str, &str)] = if cfg!(target_arch = "x86_64") {
++   &[("libplm.so", "libphoenix-x86_64.so")]
++} else if cfg!(target_arch = "arm") {
++   &[
++      ("libplm.so", "libphoenix-armeabi-v7a.so"),
++      (
++         "libshadowhook_nothing.so",
++         "libshadowhook_nothing-armeabi-v7a.so",
++      ),
++   ]
++} else {
++   &[
++      ("libplm.so", "libphoenix-arm64-v8a.so"),
++      (
++         "libshadowhook_nothing.so",
++         "libshadowhook_nothing-arm64-v8a.so",
++      ),
++   ]
++};
++
++static RUNNING: AtomicBool = AtomicBool::new(false);
++
++/// What `phoenix.rebuild` takes, the pinned release from Rayward's API.
++#[derive(Deserialize)]
++struct Plan {
++   /// Runtime file names and their SHA-256.
++   files:   BTreeMap<String, String>,
++   discord: Discord,
++   plugin:  Plugin,
++   key:     KeySource,
++}
++
++/// Where Rayward's API hands out the account's signing key, and the session
++/// that may ask for it.
++#[derive(Deserialize)]
++struct KeySource {
++   url:   String,
++   token: String,
++}
++
++#[derive(Deserialize)]
++#[serde(rename_all = "camelCase")]
++struct Discord {
++   version_code: u64,
++   splits:       BTreeMap<String, Pin>,
++}
++
++#[derive(Deserialize)]
++struct Pin {
++   size:   u64,
++   #[serde(deserialize_with = "digest")]
++   sha256: String,
++}
++
++#[derive(Deserialize)]
++struct Plugin {
++   name:   String,
++   url:    String,
++   sha256: String,
++}
++
++/// The answer from Rayward's API with the account's signing key.
++#[derive(Deserialize)]
++struct KeyAnswer {
++   data: Key,
++}
++
++/// The account's signing key, base64 as Rayward's API sends it.
++#[derive(Deserialize)]
++struct Key {
++   #[serde(deserialize_with = "secret")]
++   pkcs8:       Zeroizing<String>,
++   certificate: String,
++}
++
++/// A split's SHA-256 in the shape `hex` writes, since it names the split's
++/// file.
++fn digest<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
++   let digest = String::deserialize(input)?;
++   if digest.len() != 64
++      || !digest
++         .bytes()
++         .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
++   {
++      return Err(serde::de::Error::custom(
++         "a split's sha256 is not 64 lowercase hex digits",
++      ));
++   }
++   Ok(digest)
++}
++
++/// Wraps the key as it is read, so an answer that fails later still wipes it.
++fn secret<'de, D: Deserializer<'de>>(input: D) -> Result<Zeroizing<String>, D::Error> {
++   String::deserialize(input).map(Zeroizing::new)
++}
++
++enum Progress {
++   Check {
++      split:  String,
++      loaded: u64,
++      size:   u64,
++   },
++   Download {
++      split:  String,
++      loaded: u64,
++      size:   u64,
++   },
++   Verified {
++      split: String,
++   },
++   Patch {
++      step: usize,
++   },
++   Install,
++}
++
++/// Builds the update and opens Android's installer on it once the app is in
++/// the foreground, where Android lets it start the installer.
++fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
++   let files = crate::install::files_dir()
++      .ok_or_else(|| "Discord's files directory could not be found.".to_owned())?;
++   let splits_dir = crate::install::cache_dir()
++      .ok_or_else(|| "Discord's cache directory could not be found.".to_owned())?
++      .join(SPLITS_DIR);
++   prune(&splits_dir, &plan.discord);
++   let apk = build(plan, &files, &splits_dir, progress)?;
++   progress(Progress::Install);
++   let wait_for_foreground = || -> Result<(), String> {
++      while !crate::install::foreground()? {
++         thread::sleep(Duration::from_secs(1));
++      }
++      Ok(())
++   };
++   wait_for_foreground()?;
++   // Through Android 13, Android's installer first copies the APK with a plain
++   // write, which does not make Android clear app caches, and its session then
++   // makes a second copy.
++   let needed = 2
++      * fs::metadata(&apk)
++         .map_err(|err| format!("{}: {err}", apk.display()))?
++         .len();
++   let allocate = || {
++      crate::install::allocate(needed)
++         .map_err(|err| format!("Android could not free space for the update: {err}"))
++   };
++   let mut short = allocate()?;
++   // Android does not count all cached files as free space, so it can refuse
++   // space that deleting the kept splits would free.
++   if short > 0 {
++      let _ = fs::remove_dir_all(&splits_dir);
++      short = allocate()?;
++   }
++   if short > 0 {
++      let _ = fs::remove_file(&apk);
++      return Err(format!(
++         "Free up at least {} MB on this phone, then update again.",
++         short.div_ceil(1_000_000)
++      ));
++   }
++   // `StorageManager.allocateBytes` can block while Android clears caches, and
++   // the user can leave the app in that time.
++   wait_for_foreground()?;
++   crate::install::open(&apk).map_err(|err| format!("Android's installer did not open: {err}"))
++}
++
++fn build(
++   plan: &Plan,
++   files: &Path,
++   splits_dir: &Path,
++   progress: &mut dyn FnMut(Progress),
++) -> Result<PathBuf, String> {
++   let key = signing_key(&plan.key)?;
++   let package = current_package()?;
++   let mut libraries = Vec::new();
++   for (name, file) in LIBRARIES {
++      let sha256 = plan
++         .files
++         .get(*file)
++         .ok_or_else(|| format!("The release has no {file}."))?;
++      let bytes = fetch_pinned(&format!("{SITE}runtime/{sha256}/{file}"), sha256)?;
++      libraries.push(Library::new(*name, bytes).map_err(|err| format!("{file}: {err}"))?);
++   }
++   let source = fetch_pinned(&plan.plugin.url, &plan.plugin.sha256)?;
++   let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
++
++   let mut mapped = Vec::new();
++   for split in ["base", ABI_SPLIT, "config.xxhdpi", "config.en"] {
++      let pin = plan
++         .discord
++         .splits
++         .get(split)
++         .ok_or_else(|| format!("The release has no {split} split."))?;
++      let path = splits_dir.join(format!("{}.apk", pin.sha256));
++      let file = if let Some(file) = kept(split, pin, &path, progress) {
++         file
++      } else {
++         fs::create_dir_all(splits_dir)
++            .map_err(|err| format!("{}: {err}", splits_dir.display()))?;
++         download_split(plan.discord.version_code, split, pin, &path, progress)?
++      };
++      progress(Progress::Verified {
++         split: split.to_owned(),
++      });
++      mapped.push(Split::map(&file).map_err(|err| format!("{split}: {err}"))?);
++   }
++
++   let prepared = Payload {
++      runtime: Some(Runtime {
++         libraries,
++         plugins: BTreeMap::from([(plan.plugin.name.clone(), source)]),
++      }),
++      frida:   None,
++   }
++   .prepare()
++   .map_err(|err| err.to_string())?;
++   let mut step = 0;
++   progress(Progress::Patch { step });
++   let mut log = |line: &str| {
++      let next = STEP_STARTS
++         .iter()
++         .position(|start| line.starts_with(start))
++         .map_or(step, |at| (at + 1).max(step));
++      if next != step {
++         step = next;
++         progress(Progress::Patch { step });
++      }
++   };
++   let apk = patcher::merge(
++      &mut mapped,
++      &prepared,
++      &package,
++      Some(LABEL),
++      &key,
++      &mut log,
++   )
++   .map_err(|err| format!("Patching failed: {err}"))?;
++   drop(key);
++   let path = files.join(UPDATE_APK);
++   let mut out =
++      BufWriter::new(File::create(&path).map_err(|err| format!("{}: {err}", path.display()))?);
++   let written = apk
++      .parts()
++      .try_for_each(|part| out.write_all(part))
++      .and_then(|()| out.flush());
++   if let Err(err) = written {
++      drop(out);
++      let _ = fs::remove_file(&path);
++      return Err(format!("Writing the APK failed: {err}"));
++   }
++   Ok(path)
++}
++
++/// The account's key from Rayward's API, once its certificate is the one this
++/// install is signed with, since Android installs an update only over the
++/// same signer. Its decoded bytes are wiped when dropped, and no error names
++/// them.
++fn signing_key(source: &KeySource) -> Result<SigningKey, String> {
++   if !source.url.starts_with("https://") {
++      return Err("The signing key is not at an https URL.".to_owned());
++   }
++   let response = fetch::send(&Request {
++      url:     source.url.clone(),
++      method:  "GET".to_owned(),
++      headers: vec![
++         ("Accept".to_owned(), "application/json".to_owned()),
++         (
++            "Authorization".to_owned(),
++            format!("Bearer {}", source.token),
++         ),
++      ],
++      body:    None,
++   })
++   .map_err(|_| "The signing key could not be downloaded.".to_owned())?;
++   let body = Zeroizing::new(response.body);
++   if !(200..300).contains(&response.status) {
++      return Err(format!(
++         "Rayward answered {} for the signing key.",
++         response.status
++      ));
++   }
++   let invalid = || "The signing key is not valid.".to_owned();
++   let key = serde_json::from_slice::<KeyAnswer>(&body)
++      .map_err(|_| invalid())?
++      .data;
++   let pkcs8 = secret_base64(&key.pkcs8).ok_or_else(invalid)?;
++   let certificate = Base64::decode_vec(&key.certificate).map_err(|_| invalid())?;
++   let installed = crate::install::signer()
++      .map_err(|err| format!("This install's signer could not be read: {err}"))?;
++   if installed != certificate {
++      return Err(
++         "This install was built for another Rayward account. Sign in with that account to update \
++          it."
++            .to_owned(),
++      );
++   }
++   SigningKey::new(&pkcs8, certificate).map_err(|_| invalid())
++}
++
++/// This install's package, which the update keeps so it installs over it.
++fn current_package() -> Result<PackageName, String> {
++   let cmdline = fs::read("/proc/self/cmdline").map_err(|err| format!("cmdline: {err}"))?;
++   let end = cmdline
++      .iter()
++      .position(|&byte| byte == 0)
++      .unwrap_or(cmdline.len());
++   let name = std::str::from_utf8(&cmdline[..end])
++      .map_err(|_| "The package name is not text.".to_owned())?;
++   let name = name.split_once(':').map_or(name, |(name, _)| name);
++   name.parse().map_err(|err: patcher::Error| err.to_string())
++}
++
++/// The body of `url`, which must be https and hash to `sha256`.
++fn fetch_pinned(url: &str, sha256: &str) -> Result<Vec<u8>, String> {
++   if !url.starts_with("https://") {
++      return Err(format!("{url} is not https."));
++   }
++   let mut body = Vec::new();
++   let flow = fetch::stream(url, &mut |chunk| {
++      if chunk.len() > FILE_LIMIT - body.len() {
++         return ControlFlow::Break(());
++      }
++      body.extend_from_slice(chunk);
++      ControlFlow::Continue(())
++   })
++   .map_err(|err| err.to_string())?;
++   let ControlFlow::Continue(head) = flow else {
++      return Err(format!("{url} is larger than expected."));
++   };
++   if !(200..300).contains(&head.status) {
++      return Err(format!("{url} answered {}.", head.status));
++   }
++   if phoenix_runtime::sha256_hex(&body) != sha256 {
++      return Err(format!("{url} is not the pinned file."));
++   }
++   Ok(body)
++}
++
++/// The file at `path` when it holds the split that `pin` pins. Anything else
++/// there, an unreadable file included, is deleted to free its space before the
++/// download.
++fn kept(split: &str, pin: &Pin, path: &Path, progress: &mut dyn FnMut(Progress)) -> Option<File> {
++   let file = hash_kept(split, pin, path, progress).ok().flatten();
++   if file.is_none() {
++      let _ = fs::remove_file(path);
++   }
++   file
++}
++
++/// The file at `path`, read in full to hash it, when it matches `pin`.
++fn hash_kept(
++   split: &str,
++   pin: &Pin,
++   path: &Path,
++   progress: &mut dyn FnMut(Progress),
++) -> std::io::Result<Option<File>> {
++   let mut file = File::open(path)?;
++   let size = file.metadata()?.len();
++   if size != pin.size {
++      return Ok(None);
++   }
++   let mut hash = Sha256::new();
++   let mut buffer = vec![0; 1 << 20];
++   let mut loaded = 0_u64;
++   let mut reported = Instant::now();
++   progress(Progress::Check {
++      split: split.to_owned(),
++      loaded,
++      size,
++   });
++   loop {
++      let read = file.read(&mut buffer)?;
++      if read == 0 {
++         break;
++      }
++      hash.update(&buffer[..read]);
++      loaded += read as u64;
++      if loaded == size || reported.elapsed() >= CHECK_REPORT_INTERVAL {
++         reported = Instant::now();
++         progress(Progress::Check {
++            split: split.to_owned(),
++            loaded,
++            size,
++         });
++      }
++   }
++   Ok((phoenix_runtime::hex(&hash.finalize()) == pin.sha256).then_some(file))
++}
++
++/// Deletes everything in `dir` but the splits `discord` pins, such as an older
++/// Discord's splits before the new ones need the space, or an unfinished
++/// download.
++fn prune(dir: &Path, discord: &Discord) {
++   let Ok(entries) = fs::read_dir(dir) else {
++      return;
++   };
++   for entry in entries.flatten() {
++      let pinned = entry
++         .file_name()
++         .to_str()
++         .and_then(|name| name.strip_suffix(".apk"))
++         .is_some_and(|sha256| discord.splits.values().any(|pin| pin.sha256 == sha256));
++      if !pinned {
++         let _ = fs::remove_file(entry.path());
++      }
++   }
++}
++
++/// Downloads Discord's `split` from Google Play, following at most [`HOPS`]
++/// https redirects among its known hosts, and checks it against `pin`. It is
++/// written beside `path` and moves there once it matches, so [`prune`] can
++/// delete an unfinished download by its name. The file comes back open, so the
++/// build keeps it even when Android clears the cache before the move. A failed
++/// download deletes its partial file. A 429 fails like any other answer.
++fn download_split(
++   version_code: u64,
++   split: &str,
++   pin: &Pin,
++   path: &Path,
++   progress: &mut dyn FnMut(Progress),
++) -> Result<File, String> {
++   let partial = path.with_extension("part");
++   let downloaded = save_split(version_code, split, pin, &partial, path, progress);
++   if downloaded.is_err() {
++      let _ = fs::remove_file(&partial);
++   }
++   downloaded
++}
++
++/// Downloads the split to `partial` and moves it to `path`, as
++/// [`download_split`] describes.
++fn save_split(
++   version_code: u64,
++   split: &str,
++   pin: &Pin,
++   partial: &Path,
++   path: &Path,
++   progress: &mut dyn FnMut(Progress),
++) -> Result<File, String> {
++   let failed = |what: &str| format!("Discord's {split} split {what}.");
++   let mut url = format!("{TRACKER}/{version_code}/{split}");
++   let file = File::options()
++      .read(true)
++      .write(true)
++      .create(true)
++      .truncate(true)
++      .open(partial)
++      .map_err(|err| format!("{}: {err}", partial.display()))?;
++   let mut writer = BufWriter::new(&file);
++   let mut hash = Sha256::new();
++   let mut loaded = 0_u64;
++   let mut reported = 0_u64;
++   for _ in 0..=HOPS {
++      let flow = fetch::stream(&url, &mut |chunk| {
++         loaded += chunk.len() as u64;
++         if loaded > pin.size {
++            return ControlFlow::Break("is larger than the pinned version".to_owned());
++         }
++         hash.update(chunk);
++         if let Err(err) = writer.write_all(chunk) {
++            return ControlFlow::Break(format!("could not be saved: {err}"));
++         }
++         if loaded - reported >= 1 << 20 || loaded == pin.size {
++            reported = loaded;
++            progress(Progress::Download {
++               split: split.to_owned(),
++               loaded,
++               size: pin.size,
++            });
++         }
++         ControlFlow::Continue(())
++      })
++      .map_err(|err| {
++         failed(&match err {
++            FetchError::Platform { message, .. } => format!("could not be downloaded: {message}"),
++            FetchError::Backend(err) => format!("could not be downloaded: {err}"),
++            _ => "could not be downloaded".to_owned(),
++         })
++      })?;
++      let head = match flow {
++         ControlFlow::Continue(head) => head,
++         ControlFlow::Break(reason) => return Err(failed(&reason)),
++      };
++      if (300..400).contains(&head.status) {
++         let next = head
++            .location
++            .ok_or_else(|| failed("was redirected nowhere"))?;
++         if !allowed(&next) {
++            return Err(failed("came from an unexpected place"));
++         }
++         url = next;
++         continue;
++      }
++      if !(200..300).contains(&head.status) {
++         return Err(failed(&format!("answered {}", head.status)));
++      }
++      writer
++         .flush()
++         .map_err(|err| failed(&format!("could not be saved: {err}")))?;
++      drop(writer);
++      if loaded != pin.size || phoenix_runtime::hex(&hash.finalize()) != pin.sha256 {
++         return Err(failed("is not the pinned version"));
++      }
++      if let Err(err) = fs::rename(partial, path) {
++         log::warn!("rebuild: could not keep {}: {err}", path.display());
++      }
++      return Ok(file);
++   }
++   Err(failed("was redirected too many times"))
++}
++
++/// Whether `url` is https on Google Play's tracker or download hosts.
++fn allowed(url: &str) -> bool {
++   let Some(rest) = url.strip_prefix("https://") else {
++      return false;
++   };
++   let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
++   let host = rest[..end].to_ascii_lowercase();
++   let label = |part: &str| {
++      !part.is_empty()
++         && part
++            .bytes()
++            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
++   };
++   host == "tracker.vendetta.rocks"
++      || host == "play.googleapis.com"
++      || host
++         .strip_suffix(".gvt1.com")
++         .is_some_and(|sub| sub.split('.').all(label))
++}
++
++/// Deletes an update Android's installer has had its chance at, since it is
++/// as large as the app.
++pub fn forget() {
++   if let Some(files) = crate::install::files_dir() {
++      let _ = fs::remove_file(files.join(UPDATE_APK));
++      // A runtime that kept splits under `files` leaves them there if Android
++      // stops it during a rebuild.
++      let _ = fs::remove_dir_all(files.join(SPLITS_DIR));
++   }
++}
++
++/// Standard padded Base64, as Rayward's API sends the key, decoded into memory
++/// that is wiped even when decoding fails.
++fn secret_base64(text: &str) -> Option<Zeroizing<Vec<u8>>> {
++   let mut bytes = Zeroizing::new(vec![0; text.len() / 4 * 3]);
++   let len = Base64::decode(text, &mut bytes).ok()?.len();
++   bytes.truncate(len);
++   Some(bytes)
++}
++
++/// `phoenix.rebuild`: builds and offers the update, settling once Android's
++/// installer is open. `onProgress` hears each download, check and patch step.
++pub fn function<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
++   let plugin = plugin.to_owned();
++   Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
++      let on_progress = options.get::<_, Option<Function<'js>>>("onProgress")?;
++      let json = ctx
++         .json_stringify(options)?
++         .ok_or_else(|| Exception::throw_type(&ctx, "rebuild needs its options"))?
++         .to_string()?;
++      let plan = serde_json::from_str::<Plan>(&json)
++         .map_err(|_| Exception::throw_type(&ctx, "rebuild options are not valid"))?;
++      let Some(mobile) = ctx.userdata::<Mobile<'js>>() else {
++         return Err(Exception::throw_internal(&ctx, "no registry"));
++      };
++      if RUNNING.swap(true, Ordering::SeqCst) {
++         return Err(Exception::throw_type(&ctx, "A rebuild is already running."));
++      }
++      let promise = in_background(&ctx, move || {
++         let outcome = run(&plan, &mut |event| report(Some(&event)));
++         report(None);
++         RUNNING.store(false, Ordering::SeqCst);
++         Settlement::Done(outcome)
++      })
++      .inspect_err(|_| RUNNING.store(false, Ordering::SeqCst))?;
++      *mobile.rebuild.borrow_mut() = on_progress.map(|callback| (plugin.clone(), callback));
++      Ok(promise)
++   })
++}
++
++/// Hands `event` to the running rebuild's `onProgress`, or with none forgets
++/// it.
++fn report(event: Option<&Progress>) {
++   let Some(engine) = phoenix_runtime::engine() else {
++      return;
++   };
++   engine.with(|ctx| {
++      let Some(mobile) = ctx.userdata::<Mobile<'_>>() else {
++         return;
++      };
++      let Some(event) = event else {
++         mobile.rebuild.borrow_mut().take();
++         return;
++      };
++      let Some(callback) = mobile
++         .rebuild
++         .borrow()
++         .as_ref()
++         .map(|(_, callback)| callback.clone())
++      else {
++         return;
++      };
++      let outcome = progress_object(&ctx, event).and_then(|event| callback.call::<_, ()>((event,)));
++      if let Err(err) = outcome.catch(&ctx) {
++         log::warn!("rebuild onProgress: {err}");
++      }
++   });
++}
++
++#[expect(
++   clippy::cast_precision_loss,
++   reason = "split sizes and steps are far below 2^52"
++)]
++fn progress_object<'js>(ctx: &Ctx<'js>, event: &Progress) -> rquickjs::Result<Object<'js>> {
++   let object = Object::new(ctx.clone())?;
++   match event {
++      Progress::Check {
++         split,
++         loaded,
++         size,
++      } => {
++         object.set("kind", "check")?;
++         object.set("split", split.as_str())?;
++         object.set("loaded", *loaded as f64)?;
++         object.set("size", *size as f64)?;
++      },
++      Progress::Download {
++         split,
++         loaded,
++         size,
++      } => {
++         object.set("kind", "download")?;
++         object.set("split", split.as_str())?;
++         object.set("loaded", *loaded as f64)?;
++         object.set("size", *size as f64)?;
++      },
++      Progress::Verified { split } => {
++         object.set("kind", "verified")?;
++         object.set("split", split.as_str())?;
++      },
++      Progress::Patch { step } => {
++         object.set("kind", "patch")?;
++         object.set("step", *step as f64)?;
++      },
++      Progress::Install => object.set("kind", "install")?,
++   }
++   Ok(object)
++}
++
++/// A split mapped copy-on-write, so the patcher edits it in place and only
++/// the pages it touches take memory.
++struct Split {
++   at:  *mut libc::c_void,
++   len: usize,
++}
++
++impl Split {
++   fn map(file: &File) -> std::io::Result<Self> {
++      let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
++      // SAFETY: a fresh private mapping of an open file, released in `Drop`.
++      let at = unsafe {
++         libc::mmap(
++            std::ptr::null_mut(),
++            len,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE,
++            file.as_raw_fd(),
++            0,
++         )
++      };
++      if at == libc::MAP_FAILED {
++         return Err(std::io::Error::last_os_error());
++      }
++      Ok(Self { at, len })
++   }
++}
++
++impl AsMut<[u8]> for Split {
++   fn as_mut(&mut self) -> &mut [u8] {
++      // SAFETY: `at` maps `len` writable bytes until `self` drops, and the
++      // `&mut self` borrow makes this the only view.
++      unsafe { std::slice::from_raw_parts_mut(self.at.cast(), self.len) }
++   }
++}
++
++impl Drop for Split {
++   fn drop(&mut self) {
++      // SAFETY: `at` and `len` came from the `mmap` in `map`.
++      unsafe { libc::munmap(self.at, self.len) };
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      collections::BTreeMap,
++      fs,
++      path::PathBuf,
++   };
++
++   use super::{
++      Discord,
++      Pin,
++      Progress,
++      allowed,
++      kept,
++      prune,
++      secret_base64,
++   };
++
++   const SPLIT: &[u8] = b"split bytes";
++
++   fn fixture(name: &str) -> (PathBuf, Pin) {
++      let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&dir);
++      fs::create_dir_all(&dir).expect("fixture folder");
++      let pin = Pin {
++         size:   SPLIT.len() as u64,
++         sha256: phoenix_runtime::sha256_hex(SPLIT),
++      };
++      (dir, pin)
++   }
++
++   #[test]
++   fn a_kept_split_is_used_only_when_its_hash_matches() {
++      let (dir, pin) = fixture("phoenix-kept");
++      let path = dir.join(format!("{}.apk", pin.sha256));
++      fs::write(&path, SPLIT).expect("kept split");
++      let mut events = Vec::new();
++      assert!(kept("base", &pin, &path, &mut |event| events.push(event)).is_some());
++      assert!(matches!(
++         events.first(),
++         Some(Progress::Check { split, loaded: 0, .. }) if split == "base"
++      ));
++      assert!(matches!(
++         events.last(),
++         Some(Progress::Check { split, loaded, .. }) if split == "base" && *loaded == pin.size
++      ));
++      fs::write(&path, b"split bytez").expect("corrupt split");
++      assert!(kept("base", &pin, &path, &mut |_| {}).is_none());
++      assert!(!path.exists());
++      assert!(kept("base", &pin, &path, &mut |_| {}).is_none());
++      fs::remove_dir_all(dir).expect("fixture cleanup");
++   }
++
++   #[test]
++   fn a_pin_digest_must_be_64_lowercase_hex_digits() {
++      let pin = |sha256: &str| {
++         serde_json::from_value::<Pin>(serde_json::json!({ "size": 1, "sha256": sha256 }))
++      };
++      assert!(pin(&"a".repeat(64)).is_ok());
++      assert!(pin("abc").is_err());
++      assert!(pin(&"A".repeat(64)).is_err());
++      assert!(pin(&format!("{}/{}", "a".repeat(31), "a".repeat(32))).is_err());
++   }
++
++   #[test]
++   fn prune_keeps_only_the_pinned_splits() {
++      let (dir, pin) = fixture("phoenix-prune");
++      let pinned = format!("{}.apk", pin.sha256);
++      for name in [pinned.as_str(), "0123.apk", &format!("{}.part", pin.sha256)] {
++         fs::write(dir.join(name), SPLIT).expect("fixture file");
++      }
++      prune(&dir, &Discord {
++         version_code: 1,
++         splits:       BTreeMap::from([("base".to_owned(), pin)]),
++      });
++      let left = fs::read_dir(&dir)
++         .expect("fixture folder")
++         .map(|entry| entry.expect("entry").file_name())
++         .collect::<Vec<_>>();
++      assert_eq!(left, [pinned.as_str()]);
++      fs::remove_dir_all(dir).expect("fixture cleanup");
++   }
++
++   #[test]
++   fn downloads_stay_on_https_play_hosts() {
++      for url in [
++         "https://tracker.vendetta.rocks/tracker/download/1/base",
++         "https://play.googleapis.com/download/by-token/x",
++         "https://r1---sn-abc.gvt1.com/edgedl/x.apk",
++      ] {
++         assert!(allowed(url), "{url}");
++      }
++      for url in [
++         "http://play.googleapis.com/x",
++         "https://play.googleapis.com.evil.example/x",
++         "https://evil.example/play.googleapis.com",
++         "https://gvt1.com/x",
++         "https://a..gvt1.com/x",
++         "https://user@evil.example/.gvt1.com",
++      ] {
++         assert!(!allowed(url), "{url}");
++      }
++   }
++
++   #[test]
++   fn secret_base64_decodes_padded_and_rejects_junk() {
++      assert_eq!(
++         secret_base64("aGk=").as_deref().map(Vec::as_slice),
++         Some(&b"hi"[..])
++      );
++      assert_eq!(
++         secret_base64("aGVsbG8gd29ybGQ=")
++            .as_deref()
++            .map(Vec::as_slice),
++         Some(&b"hello world"[..])
++      );
++      assert_eq!(secret_base64("a"), None);
++      assert_eq!(secret_base64("a*b="), None);
++      assert_eq!(secret_base64("aGk===="), None);
++   }
++}
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 188bca3..7a18017 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1009,6 +1009,30 @@ declare namespace Phoenix {
+     define<const S extends Record<string, SettingSpec>>(schema: S): SettingValues<S>;
+   }
+ 
++  interface RebuildOptions {
++    /// Runtime file names and their SHA-256 (hex), read from `runtime/<sha256>/<file>` under this
++    /// runtime's public base.
++    files: Record<string, string>;
++    /// Discord's release on Google Play and its splits by name (`base`, `config.arm64_v8a`, ...).
++    /// Each `sha256` is 64 lowercase hex digits.
++    discord: { versionCode: number; splits: Record<string, { size: number; sha256: string }> };
++    plugin: { name: string; url: string; sha256: string };
++    /// Where the runtime fetches the account's signing key, with the session's bearer token. The key
++    /// never reaches plugin code, and a key whose certificate did not sign this install is refused.
++    key: { url: string; token: string };
++    onProgress?(event: RebuildProgress): void;
++  }
++
++  /// `check` reports how much of a kept split the runtime has hashed. `download` reports a split
++  /// that was not kept or whose kept file did not match its pin. A patch `step` goes 0 to 3:
++  /// preparing, adding files, merging the manifest, signing.
++  type RebuildProgress =
++    | { kind: "check"; split: string; loaded: number; size: number }
++    | { kind: "download"; split: string; loaded: number; size: number }
++    | { kind: "verified"; split: string }
++    | { kind: "patch"; step: number }
++    | { kind: "install" };
++
+   interface Api {
+     /// This runtime's version, which goes up when its plugin API grows.
+     readonly runtimeVersion: number;
+@@ -1059,6 +1083,14 @@ declare namespace Phoenix {
+     /// another plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that
+     /// declares a permission the running copy lacks. Needs `http`.
+     installFromUrl(url: string, sha256: string): Promise<void>;
++    /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google
++    /// Play or the last rebuild's copies, the runtime files and the plugin from their URLs, each
++    /// checked against its pin, merged under this install's package and signed with the account's
++    /// key. The splits stay in the app's cache for the next rebuild, and Android can delete them
++    /// when it needs space. Settles once Android's installer is open on the update, which waits
++    /// until the app is in the foreground, and rejects with what failed. One runs at a time, and
++    /// the key is never saved. Present with `hooks`.
++    rebuild?(options: RebuildOptions): Promise<void>;
+     /// The app's theme. Ash, Dark and Onyx are all `"dark"`.
+     readonly theme: Theme;
+   }

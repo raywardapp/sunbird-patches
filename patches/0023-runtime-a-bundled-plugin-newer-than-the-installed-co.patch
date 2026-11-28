@@ -1,0 +1,74 @@
+From 8f76873fc2ff6a38cdacaf6ed3a2696bc2d074f7 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 04:05:52 +0000
+Subject: [PATCH 23/34] runtime: a bundled plugin newer than the installed copy
+ wins
+
+After an APK update, a plugin that the user installed from a URL could hide the newer copy that the APK bundles. When both copies have dotted @version numbers and the bundled one is newer, the runtime loads it and keeps the older file on disk.
+---
+ crates/runtime/src/js/mod.rs | 39 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index cfd0583..bd4ad94 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -1037,8 +1037,29 @@ fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {
+    Ok(found)
+ }
+ 
++/// Whether `bundled` has a strictly newer `@version` than `installed`, compared
++/// part by part as numbers. False unless both versions are dotted numbers.
++fn bundled_is_newer(bundled: &str, installed: &str) -> bool {
++   let dotted = |source: &str| -> Option<Vec<u64>> {
++      let mut parts = Header::from(source)
++         .version?
++         .split('.')
++         .map(|part| part.parse().ok())
++         .collect::<Option<Vec<u64>>>()?;
++      while parts.last() == Some(&0) {
++         parts.pop();
++      }
++      Some(parts)
++   };
++   let (Some(bundled), Some(installed)) = (dotted(bundled), dotted(installed)) else {
++      return false;
++   };
++   bundled > installed
++}
++
+ /// Evaluates `bundled` plus every `*.js` file in the plugins directory, in name
+-/// order, skipping the ones the user turned off.
++/// order, skipping the ones the user turned off. A file replaces the bundled
++/// plugin of its name unless [`bundled_is_newer`].
+ #[expect(
+    clippy::significant_drop_tightening,
+    reason = "plugins load under one engine lock so no gateway event sees a half-loaded set"
+@@ -1069,6 +1090,9 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
+       .collect::<BTreeMap<String, Loaded>>();
+    for (name, source) in installed(&state.plugins_dir())? {
+       match plugins.get_mut(&name) {
++         Some(loaded) if bundled_is_newer(&loaded.source, &source) => {
++            log::info!("{name}: the bundled plugin is newer than the installed copy");
++         },
+          Some(loaded) => loaded.install(source),
+          None => {
+             plugins.insert(name, Loaded::new(source, Origin::Installed));
+@@ -1159,4 +1183,17 @@ mod tests {
+          Some(PluginState::Off)
+       ));
+    }
++
++   #[test]
++   fn a_bundled_plugin_replaces_only_an_older_installed_copy() {
++      let plugin = |version: &str| format!("// @version {version}\nphoenix;\n");
++      assert!(bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1")));
++      assert!(bundled_is_newer(&plugin("0.10.0"), &plugin("0.9.9")));
++      assert!(bundled_is_newer(&plugin("1.0.1"), &plugin("1.0")));
++      assert!(!bundled_is_newer(&plugin("0.3.1"), &plugin("0.3.2")));
++      assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.2")));
++      assert!(!bundled_is_newer(&plugin("1.0"), &plugin("1.0.0")));
++      assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1-dev")));
++      assert!(!bundled_is_newer(&plugin("0.3.2"), "phoenix;\n"));
++   }
+ }

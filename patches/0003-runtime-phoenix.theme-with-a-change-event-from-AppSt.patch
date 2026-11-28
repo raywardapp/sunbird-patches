@@ -1,0 +1,373 @@
+From a50018c11d36c30a02aa8c5ef5ac84c732702895 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 22:18:33 +0000
+Subject: [PATCH 03/34] runtime: phoenix.theme, with a change event from
+ AppState.setTheme
+
+A plugin that draws its own views needs the app theme, so phoenix.theme.get returns light or dark and phoenix.theme.onChange reports each change. The runtime reads the theme from the AppState.setTheme calls that pass the bridge, and before the first call it reads the cached user settings. A theme change also drops every cached plugin answer, so the accessories draw again in the new colors.
+---
+ crates/runtime-mobile/src/js/mod.rs         | 25 ++++--
+ crates/runtime-mobile/src/js/theme.rs       | 77 +++++++++++++++++
+ crates/runtime-mobile/src/lib.rs            |  2 +
+ crates/runtime-mobile/src/patches/mod.rs    | 17 ++++
+ crates/runtime-mobile/src/patches/worker.rs |  4 +
+ crates/runtime-mobile/src/settings/theme.rs |  1 +
+ crates/runtime-mobile/src/theme.rs          | 94 +++++++++++++++++++++
+ crates/runtime/phoenix.d.ts                 |  9 ++
+ 8 files changed, 220 insertions(+), 9 deletions(-)
+ create mode 100644 crates/runtime-mobile/src/js/theme.rs
+ create mode 100644 crates/runtime-mobile/src/theme.rs
+
+diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
+index e5250d7..efa1a9e 100644
+--- a/crates/runtime-mobile/src/js/mod.rs
++++ b/crates/runtime-mobile/src/js/mod.rs
+@@ -5,6 +5,7 @@ pub mod bridge;
+ pub mod messages;
+ pub mod mount;
+ pub mod page;
++pub mod theme;
+ pub mod ui;
+ pub mod view;
+ pub mod wire;
+@@ -36,26 +37,28 @@ use crate::{
+ /// next to the core's registry.
+ #[derive(Default)]
+ pub struct Mobile<'js> {
+-   pub ui:            RefCell<HashMap<ContributionId, Callbacks<'js>>>,
++   pub ui:             RefCell<HashMap<ContributionId, Callbacks<'js>>>,
+    /// Slash commands by lowercase name, with the plugin that registered each.
+-   pub commands:      RefCell<HashMap<String, (String, Function<'js>)>>,
++   pub commands:       RefCell<HashMap<String, (String, Function<'js>)>>,
+    /// `phoenix.messages.onEmojiPick` handlers in registration order, by id.
+-   pub pickers:       RefCell<Vec<(u64, String, Function<'js>)>>,
++   pub pickers:        RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.messages.onStickerPick` handlers in registration order, by id.
+-   pub sticker_picks: RefCell<Vec<(u64, String, Function<'js>)>>,
++   pub sticker_picks:  RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.onEvent` handlers, by id.
+-   pub event_hooks:   RefCell<Vec<EventHook<'js>>>,
++   pub event_hooks:    RefCell<Vec<EventHook<'js>>>,
+    /// `phoenix.ui.onNode` watchers, by id.
+-   pub node_watchers: RefCell<HashMap<u64, (String, Function<'js>)>>,
++   pub node_watchers:  RefCell<HashMap<u64, (String, Function<'js>)>>,
++   /// `phoenix.theme.onChange` handlers in registration order, by id.
++   pub theme_watchers: RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// Open full-screen plugin pages (`phoenix.ui.openPage`) and their button
+    /// callbacks, by page id.
+-   pub open_pages:    RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
++   pub open_pages:     RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
+    /// Active in-app notification banner tap callbacks (`phoenix.ui.notify`), by
+    /// banner id.
+-   pub banners:       RefCell<HashMap<u32, (String, Function<'js>)>>,
++   pub banners:        RefCell<HashMap<u32, (String, Function<'js>)>>,
+    /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
+    /// by mount id.
+-   pub mounts:        RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
++   pub mounts:         RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
+ }
+ 
+ // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+@@ -92,6 +95,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+       .node_watchers
+       .borrow_mut()
+       .retain(|_, (plugin, _)| plugin != name);
++   registry
++      .theme_watchers
++      .borrow_mut()
++      .retain(|(_, plugin, _)| plugin != name);
+    for id in take_owned(&registry.open_pages, name) {
+       patches::pages::close_page(id);
+    }
+diff --git a/crates/runtime-mobile/src/js/theme.rs b/crates/runtime-mobile/src/js/theme.rs
+new file mode 100644
+index 0000000..af720db
+--- /dev/null
++++ b/crates/runtime-mobile/src/js/theme.rs
+@@ -0,0 +1,77 @@
++//! `phoenix.theme`, the app's light or dark theme and a change event.
++
++use phoenix_runtime::js::Engine;
++use rquickjs::{
++   CatchResultExt,
++   Ctx,
++   Exception,
++   Function,
++   Object,
++   Value,
++};
++
++use crate::js::{
++   Mobile,
++   ui::remover,
++};
++
++const fn name(dark: bool) -> &'static str {
++   if dark { "dark" } else { "light" }
++}
++
++pub fn theme_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
++   let obj = Object::new(ctx.clone())?;
++   obj.set(
++      "get",
++      Function::new(ctx.clone(), || name(crate::theme::dark()))?,
++   )?;
++   let plugin = plugin.to_owned();
++   obj.set(
++      "onChange",
++      Function::new(
++         ctx.clone(),
++         move |ctx: Ctx<'js>, function: Function<'js>| {
++            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++            ctx.userdata::<Mobile<'js>>()
++               .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
++               .theme_watchers
++               .borrow_mut()
++               .push((id, plugin.clone(), function));
++            remover(
++               &ctx,
++               move |ctx| {
++                  if let Some(registry) = ctx.userdata::<Mobile<'js>>() {
++                     registry
++                        .theme_watchers
++                        .borrow_mut()
++                        .retain(|(existing, ..)| *existing != id);
++                  }
++               },
++               None,
++            )
++         },
++      )?,
++   )?;
++   Ok(obj)
++}
++
++pub fn theme_changed(engine: &Engine, dark: bool) {
++   engine.with(|ctx| {
++      let Some(registry) = ctx.userdata::<Mobile<'_>>() else {
++         return;
++      };
++      let handlers = registry
++         .theme_watchers
++         .borrow()
++         .iter()
++         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
++         .collect::<Vec<_>>();
++      drop(registry);
++      for (plugin, function) in handlers {
++         if let Err(err) = function.call::<_, Value<'_>>((name(dark),)).catch(&ctx) {
++            log::error!("[{plugin}] theme.onChange: {err}");
++         }
++      }
++   });
++}
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 667ba64..2153321 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -19,6 +19,7 @@ mod settings;
+ mod socket;
+ #[cfg(target_os = "android")] mod staff;
+ #[cfg(target_os = "android")] mod store;
++mod theme;
+ 
+ pub(crate) use phoenix_runtime::highlight;
+ 
+@@ -160,6 +161,7 @@ impl Platform for Mobile {
+       messages: &Object<'js>,
+    ) -> rquickjs::Result<()> {
+       js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
++      api.set("theme", js::theme::theme_object(ctx, plugin)?)?;
+       if permissions.allows(Permission::Hooks) {
+          api.set("bridge", js::bridge::bridge_object(ctx)?)?;
+       }
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 472bfa2..fc6f3fb 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -612,6 +612,23 @@ pub fn update_user(id: ContributionId, user: &str) {
+    }
+ }
+ 
++/// Tells plugins about a new theme, then draws everything again in it.
++pub fn theme_changed(dark: bool) {
++   let mut state = patches();
++   state.results.clear();
++   let mut targets = Vec::new();
++   for contribution in &state.contributions {
++      if !targets.contains(&contribution.target) {
++         targets.push(contribution.target);
++      }
++   }
++   drop(state);
++   queue(Job::Theme(dark));
++   for target in targets {
++      queue(Job::Refresh(target));
++   }
++}
++
+ /// What [`update_button`] does to a button's tint.
+ #[derive(Clone, Copy)]
+ pub enum TintChange {
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index 3ec55df..600abe3 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -30,6 +30,7 @@ use crate::{
+    js::{
+       mount::mount_callback,
+       page::page_press,
++      theme,
+       ui::{
+          ui_evaluate,
+          ui_press,
+@@ -68,6 +69,8 @@ use crate::{
+ 
+ pub enum Job {
+    Refresh(Target),
++   /// The app switched to a dark theme (`true`) or the light one.
++   Theme(bool),
+    Evaluate(ContributionId, Place),
+    Evaluated(ContributionId, Place, Outcome),
+    Press(ContributionId, Place),
+@@ -232,6 +235,7 @@ pub fn queue(job: Job) {
+ pub fn run(job: Job) -> Vec<Op> {
+    match job {
+       Job::Refresh(target) => patches().redraw(target),
++      Job::Theme(dark) => callback(|engine| theme::theme_changed(engine, dark)),
+       Job::Select {
+          pager,
+          contribution,
+diff --git a/crates/runtime-mobile/src/settings/theme.rs b/crates/runtime-mobile/src/settings/theme.rs
+index 1e0f61e..ca3ef72 100644
+--- a/crates/runtime-mobile/src/settings/theme.rs
++++ b/crates/runtime-mobile/src/settings/theme.rs
+@@ -66,6 +66,7 @@ pub fn set_theme(frame: &[u8]) {
+    let Some(&Value::Bool(dark)) = host::field(&call.args, Field::Dark) else {
+       return;
+    };
++   crate::theme::set(dark);
+    let color = |field| {
+       host::field(&call.args, field)
+          .and_then(color_value)
+diff --git a/crates/runtime-mobile/src/theme.rs b/crates/runtime-mobile/src/theme.rs
+new file mode 100644
+index 0000000..fa9eb60
+--- /dev/null
++++ b/crates/runtime-mobile/src/theme.rs
+@@ -0,0 +1,94 @@
++//! The app's light or dark theme, from `AppState.setTheme`, or from the cached
++//! user settings before the first call.
++
++use std::sync::atomic::{
++   AtomicU8,
++   Ordering,
++};
++
++use phoenix_runtime::store;
++
++use crate::patches;
++
++const UNKNOWN: u8 = 0;
++const LIGHT: u8 = 1;
++const DARK: u8 = 2;
++
++static THEME: AtomicU8 = AtomicU8::new(UNKNOWN);
++
++/// Keeps the theme that an `AppState.setTheme` call carries.
++pub fn set(dark: bool) {
++   let theme = if dark { DARK } else { LIGHT };
++   if THEME.swap(theme, Ordering::AcqRel) == theme {
++      return;
++   }
++   patches::theme_changed(dark);
++}
++
++pub fn dark() -> bool {
++   match THEME.load(Ordering::Acquire) {
++      LIGHT => false,
++      DARK => true,
++      _ => {
++         let dark = cached_theme() != Some(2);
++         let theme = if dark { DARK } else { LIGHT };
++         let _ = THEME.compare_exchange(UNKNOWN, theme, Ordering::AcqRel, Ordering::Acquire);
++         THEME.load(Ordering::Acquire) == DARK
++      },
++   }
++}
++
++/// `PreloadedUserSettings.appearance.theme`: 1 ash, 2 light, 3 dark, 4 onyx,
++/// absent when the account never picked one.
++fn cached_theme() -> Option<u64> {
++   let database = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
++   let rows = store::query(
++      &database,
++      "SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'",
++      &[],
++   )
++   .ok()?;
++   let store::Cell::Blob(settings) = rows.first("v")? else {
++      return None;
++   };
++   let appearance = proto_field(settings, 13)?;
++   let theme = proto_field(appearance, 1)?;
++   Some(varint(theme)?.0)
++}
++
++/// The bytes of field `number`: a length-delimited payload, or a varint's own
++/// bytes.
++fn proto_field(mut bytes: &[u8], number: u64) -> Option<&[u8]> {
++   while !bytes.is_empty() {
++      let (tag, used) = varint(bytes)?;
++      bytes = &bytes[used..];
++      let len = match tag & 7 {
++         0 => varint(bytes)?.1,
++         1 => 8,
++         2 => {
++            let (len, used) = varint(bytes)?;
++            bytes = &bytes[used..];
++            usize::try_from(len).ok()?
++         },
++         5 => 4,
++         _ => return None,
++      };
++      let value = bytes.get(..len)?;
++      if tag >> 3 == number {
++         return Some(value);
++      }
++      bytes = &bytes[len..];
++   }
++   None
++}
++
++fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
++   let mut value = 0u64;
++   for (index, byte) in bytes.iter().take(10).enumerate() {
++      value |= u64::from(byte & 0x7F) << (7 * index);
++      if byte & 0x80 == 0 {
++         return Some((value, index + 1));
++      }
++   }
++   None
++}
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index d90a790..a76fc59 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1050,6 +1050,15 @@ declare namespace Phoenix {
+     readonly spotify?: Spotify;
+     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
+     readonly fonts?: Fonts;
++    /// The app's theme. Ash, Dark and Onyx are all `"dark"`.
++    readonly theme: Theme;
++  }
++
++  interface Theme {
++    get(): "light" | "dark";
++    /// Runs `handler` after each switch between light and dark, before
++    /// contributions are drawn again. Returns a function that removes it.
++    onChange(handler: (theme: "light" | "dark") => void): () => void;
+   }
+ 
+   /// Each method is absent when this build's code for it was not found. The change applies while

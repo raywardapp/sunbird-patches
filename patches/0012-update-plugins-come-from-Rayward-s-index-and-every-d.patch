@@ -1,0 +1,621 @@
+From b468460ce8e2aaedcece18b89e2d16b8ef716287 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 10:30:42 +0000
+Subject: [PATCH 12/34] update: plugins come from Rayward's index, and every
+ download is checked by sha256
+
+The update check and the install page read the plugin list from Rayward's index.json, which gives each bundle a title, a path and a sha256. The runtime refuses a bundle whose sha256 is not the value in the index, and it offers updates only from an index for this runtime. A newer runtime needs a new APK, so the update check never applies one.
+---
+ Cargo.lock                                    |   2 -
+ crates/runtime-desktop/Cargo.toml             |   1 -
+ crates/runtime-desktop/src/gpui.rs            |  22 +--
+ crates/runtime-desktop/src/lib.rs             |   2 +-
+ crates/runtime-mobile/src/lib.rs              |   2 +-
+ crates/runtime-mobile/src/settings/actions.rs |   2 +-
+ crates/runtime-mobile/src/settings/pages.rs   |  10 +-
+ crates/runtime/Cargo.toml                     |   1 -
+ crates/runtime/build.rs                       |   5 +
+ crates/runtime/src/lib.rs                     |  20 ++
+ crates/runtime/src/remote.rs                  |  19 +-
+ crates/runtime/src/update.rs                  | 174 ++++++++++--------
+ 12 files changed, 159 insertions(+), 101 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index ddb83d4..3e466c4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -757,7 +757,6 @@ dependencies = [
+ name = "phoenix-runtime"
+ version = "0.3.1"
+ dependencies = [
+- "crc32fast",
+  "flub",
+  "libc",
+  "log",
+@@ -775,7 +774,6 @@ dependencies = [
+ name = "phoenix-runtime-desktop"
+ version = "0.3.1"
+ dependencies = [
+- "crc32fast",
+  "flub",
+  "libc",
+  "log",
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index 33774fa..e8c2ae9 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -6,7 +6,6 @@ license.workspace = true
+ version.workspace = true
+ 
+ [target.'cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+-crc32fast          = { workspace = true }
+ flub               = { workspace = true }
+ log                = { workspace = true }
+ phoenix-hook       = { workspace = true }
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 3cd83ff..5010205 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -368,7 +368,7 @@ enum Action {
+       plugin: String,
+       key:    String,
+    },
+-   InstallCatalog(String),
++   InstallCatalog(Listed),
+ }
+ 
+ static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+@@ -530,15 +530,15 @@ unsafe extern "C" fn button_callback(
+             }
+          },
+          Action::PressButton { plugin, key } => phoenix_runtime::press(&plugin, &key),
+-         Action::InstallCatalog(name) => {
++         Action::InstallCatalog(listed) => {
+             std::thread::spawn(move || {
+-               match update::install_listed(&name) {
++               match update::install_listed(&listed) {
+                   Ok(installed) => {
+                      log::info!("sunbird settings: {installed}");
+                      phoenix_ui_desktop::toast(&installed.to_string());
+                   },
+                   Err(err) => {
+-                     log::warn!("sunbird settings: install {name}: {err}");
++                     log::warn!("sunbird settings: install {}: {err}", listed.name);
+                      phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+                   },
+                }
+@@ -2117,10 +2117,10 @@ fn render_catalog_group(
+    if open {
+       section = b.push_div(section, b.divider());
+       let mut list = b.v_stack(8.0);
+-      for item in items {
++      for &item in items {
+          let is_installed = installed.contains(&item.name);
+          let compat = DesktopCompat::of(&item.name);
+-         let sub = match &item.warning {
++         let sub = match &item.disclosure {
+             Some(w) if !w.is_empty() => format!("{} · Note: {w}", item.description),
+             _ => item.description.clone(),
+          };
+@@ -2138,7 +2138,7 @@ fn render_catalog_group(
+                   BtnVariant::Primary
+                },
+                BtnSize::Small,
+-               Action::InstallCatalog(item.name.clone()),
++               Action::InstallCatalog(item.clone()),
+             ),
+          );
+          if let Some(badge) = b.compat_badge(compat) {
+@@ -2168,7 +2168,7 @@ fn render_catalog_tab(
+       b.action_row(
+          "sunbird-catalog-refresh",
+          "Official Plugin Catalog",
+-         "Install plugins directly from assets.sunbird.tools.",
++         "Install plugins from Rayward's catalog.",
+          "Refresh",
+          BtnVariant::Secondary,
+          BtnSize::Small,
+@@ -2185,7 +2185,7 @@ fn render_catalog_tab(
+             box_div,
+             b.text_block(
+                "Fetching catalog...",
+-               "Loading official plugins from assets.sunbird.tools.",
++               "Loading plugins from Rayward's catalog.",
+             ),
+          );
+          root = b.push_div(root, box_div);
+@@ -2196,7 +2196,7 @@ fn render_catalog_tab(
+             box_div,
+             b.text_block(
+                "Fetching catalog...",
+-               "Loading official plugins from assets.sunbird.tools.",
++               "Loading plugins from Rayward's catalog.",
+             ),
+          );
+          root = b.push_div(root, box_div);
+@@ -2391,7 +2391,7 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+    }
+    if let Some(found) = update::found() {
+       return (
+-         format!("Plugin updates ready: {}", found.plugins.join(", ")),
++         format!("Plugin updates ready: {}", found.plugin_names().join(", ")),
+          "Apply Updates",
+          BtnVariant::Primary,
+          Action::ApplyUpdates,
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 9b748dc..a61f392 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -572,7 +572,7 @@ impl Platform for Desktop {
+    fn notify(&self, notice: Notice<'_>) {
+       match notice {
+          Notice::UpdateAvailable(update) => {
+-            let body = format!("plugins: {}", update.plugins.join(", "));
++            let body = format!("plugins: {}", update.plugin_names().join(", "));
+             phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
+          },
+          Notice::PluginsUpdated(names) if !names.is_empty() => {
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 2153321..155b2fc 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -235,7 +235,7 @@ impl Platform for Mobile {
+          Notice::UpdateAvailable(update) => {
+             let body = format!(
+                "Updated plugins: {}, tap to update now",
+-               update.plugins.join(", ")
++               update.plugin_names().join(", ")
+             );
+             banners::show_banner(
+                "Sunbird update available".to_owned(),
+diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
+index 63cec75..d63fe61 100644
+--- a/crates/runtime-mobile/src/settings/actions.rs
++++ b/crates/runtime-mobile/src/settings/actions.rs
+@@ -197,7 +197,7 @@ fn listed(index: usize) {
+    match present {
+       None => {
+          installed(
+-            phoenix_runtime::update::install_listed(&plugin.name),
++            phoenix_runtime::update::install_listed(plugin),
+             &plugin.name,
+          );
+       },
+diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
+index 3cdffea..db660bf 100644
+--- a/crates/runtime-mobile/src/settings/pages.rs
++++ b/crates/runtime-mobile/src/settings/pages.rs
+@@ -125,7 +125,7 @@ fn sunbird_item() -> Option<Tree> {
+    let subtitle = if busy {
+       status.unwrap_or_else(|| "Updating...".to_owned())
+    } else {
+-      summary(&update.plugins)?
++      summary(&update.plugin_names())?
+    };
+    let trailing = if busy {
+       label("Updating", 14.0, 700, BLURPLE)
+@@ -145,7 +145,7 @@ fn sunbird_item() -> Option<Tree> {
+ }
+ 
+ /// "a, b and 3 more have updates".
+-fn summary(plugins: &[String]) -> Option<String> {
++fn summary(plugins: &[&str]) -> Option<String> {
+    match plugins {
+       [] => None,
+       [one] => Some(format!("{one} has an update")),
+@@ -186,13 +186,13 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+          let on = plugins
+             .iter()
+             .any(|other| other.name == plugin.name && (other.installed || other.state.is_on()));
+-         let subtitle = plugin.warning.as_ref().map_or_else(
++         let subtitle = plugin.disclosure.as_ref().map_or_else(
+             || plugin.description.clone(),
+-            |warning| format!("{} \u{26A0} {warning}", plugin.description),
++            |disclosure| format!("{} \u{26A0} {disclosure}", plugin.description),
+          );
+          switch_row(
+             Some(ICON_PLUGIN),
+-            &plugin.name,
++            &plugin.title,
+             Some(&subtitle),
+             on,
+             Press::Listed(index),
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index 42f0cca..c9cfd91 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -6,7 +6,6 @@ license.workspace = true
+ version.workspace = true
+ 
+ [dependencies]
+-crc32fast    = { workspace = true }
+ flub         = { workspace = true }
+ log          = { workspace = true }
+ memchr       = { workspace = true }
+diff --git a/crates/runtime/build.rs b/crates/runtime/build.rs
+index b2dd5f7..46e31f3 100644
+--- a/crates/runtime/build.rs
++++ b/crates/runtime/build.rs
+@@ -24,4 +24,9 @@ fn main() {
+       .filter(|version| !version.is_empty())
+       .unwrap_or_else(|| "0".to_owned());
+    println!("cargo:rustc-env=PHOENIX_VERSION={version}");
++   println!("cargo:rerun-if-env-changed=RAYWARD_PUBLIC_BASE");
++   let public_base = std::env::var("RAYWARD_PUBLIC_BASE").expect(
++      "set RAYWARD_PUBLIC_BASE to the plugin site URL in sunbird/PUBLIC_BASE in raywardapp/plugin",
++   );
++   println!("cargo:rustc-env=RAYWARD_PUBLIC_BASE={public_base}");
+ }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index ccde120..016184c 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -101,6 +101,16 @@ pub enum Error {
+    NotUtf8 { url: String },
+    #[error(transparent)]
+    Fetch(#[from] fetch::FetchError),
++   #[error("index.json: {0}")]
++   PluginIndex(#[source] serde_json::Error),
++   #[error(
++      "the plugin list is for runtime {index}, and this is runtime {runtime}. Rebuild Rayward \
++       Phoenix on rayward.app/access/discord to get runtime {index}"
++   )]
++   RuntimeMismatch {
++      index:   String,
++      runtime: &'static str,
++   },
+    #[error("{url}: the download's sha256 is {actual}, not {expected}")]
+    Checksum {
+       url:      String,
+@@ -461,6 +471,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+    }
+ }
+ 
++/// Downloads `name`'s bundle from `url`, refuses it unless its sha256 is
++/// `sha256`, and installs it.
++pub fn install_verified(
++   url: &str,
++   name: &str,
++   sha256: &str,
++) -> Result<installer::Installed, Error> {
++   add(name.to_owned(), verified(url, sha256)?)
++}
++
+ /// The text at `url`, refused unless its sha256 is `sha256`.
+ fn verified(url: &str, sha256: &str) -> Result<String, Error> {
+    let bytes = fetch::get(url)?;
+diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
+index 6f2678f..a2280d3 100644
+--- a/crates/runtime/src/remote.rs
++++ b/crates/runtime/src/remote.rs
+@@ -835,7 +835,11 @@ fn update_state() -> Reply {
+       status:  crate::update::status(),
+       found:   crate::update::found().map(|found| {
+          Found {
+-            plugins: found.plugins,
++            plugins: found
++               .plugins
++               .into_iter()
++               .map(|listed| listed.name)
++               .collect(),
+          }
+       }),
+    })
+@@ -970,7 +974,18 @@ fn catalog_install(body: &[u8]) -> Reply {
+       return err("400 Bad Request", "expected JSON with a name or a url");
+    };
+    let outcome = match (req.name, req.url) {
+-      (Some(name), _) => update::install_listed(&name),
++      (Some(name), _) => {
++         let update::Catalog::Loaded(listed) = update::catalog() else {
++            return err("409 Conflict", "the plugin list has not loaded");
++         };
++         let Some(listed) = listed.iter().find(|listed| listed.name == name) else {
++            return err(
++               "404 Not Found",
++               "the plugin list has no plugin by that name",
++            );
++         };
++         update::install_listed(listed)
++      },
+       (None, Some(url)) => crate::install(&url),
+       (None, None) => return err("400 Bad Request", "provide either name or url"),
+    };
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index c30a969..d5adca5 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -1,11 +1,12 @@
+-//! Checks for updates to installed plugins and verifies each download against
+-//! the site catalog.
++//! Tells the user when Rayward's index lists plugin bundles that differ from
++//! the installed ones.
++//!
++//! Plugin updates download each changed bundle, verify its sha256 against
++//! `index.json` and hot-reload it. A newer runtime needs a new APK, so it is
++//! never applied here.
+ 
+ use std::{
+-   collections::{
+-      BTreeMap,
+-      BTreeSet,
+-   },
++   collections::BTreeSet,
+    sync::{
+       Mutex,
+       MutexGuard,
+@@ -23,33 +24,49 @@ use crate::{
+ };
+ /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
+ pub const VERSION: &str = env!("PHOENIX_VERSION");
+-pub const ASSETS: &str = "https://assets.sunbird.tools/";
++/// Rayward's mirror of the Sunbird plugins built from the same commit as this
++/// runtime, `sunbird/PUBLIC_BASE` in raywardapp/plugin.
++pub const SITE: &str = env!("RAYWARD_PUBLIC_BASE");
+ 
+ /// Where `bundle-plugins.ts` reads the version from the loader the site ships.
+ #[used]
+ static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
+ 
+ #[derive(serde::Deserialize)]
+-struct Site {
+-   plugins: BTreeMap<String, u32>,
++struct Index {
++   #[serde(rename = "loader")]
++   runtime: String,
++   plugins: Vec<Listed>,
+ }
+ 
+ /// What the site has that this install lacks.
+ #[derive(Clone)]
+ pub struct Update {
+    /// Installed plugins whose code differs from the site's.
+-   pub plugins:     Vec<String>,
+-   /// Expected CRC-32 for each plugin in [`Self::plugins`].
+-   pub plugin_crcs: BTreeMap<String, u32>,
++   pub plugins: Vec<Listed>,
++}
++
++impl Update {
++   #[must_use]
++   pub fn plugin_names(&self) -> Vec<&str> {
++      self
++         .plugins
++         .iter()
++         .map(|listed| listed.name.as_str())
++         .collect()
++   }
+ }
+ 
+-/// A plugin the site offers, as `plugins/index.json` lists it.
++/// A plugin the site offers, as `index.json` lists it.
+ #[derive(Clone, serde::Deserialize, serde::Serialize)]
+ pub struct Listed {
+    pub name:        String,
++   pub title:       String,
+    pub description: String,
+-   #[serde(default)]
+-   pub warning:     Option<String>,
++   pub disclosure:  Option<String>,
++   /// The bundle's path under [`SITE`].
++   pub path:        String,
++   pub sha256:      String,
+ }
+ 
+ /// The site's plugin list, fetched when the install page first opens.
+@@ -156,16 +173,12 @@ pub fn fetch_catalog() {
+       *catalog = Catalog::Loading;
+    }
+    thread::spawn(|| {
+-      let fetched = crate::fetch::get(&format!("{ASSETS}plugins/index.json"))
+-         .map_err(|err| err.to_string())
+-         .and_then(|body| {
+-            serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string())
+-         });
++      let fetched = fetch_plugins();
+       *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = match fetched {
+          Ok(listed) => Catalog::Loaded(listed),
+          Err(err) => {
+             log::info!("plugin list: {err}");
+-            Catalog::Failed(err)
++            Catalog::Failed(err.to_string())
+          },
+       };
+       crate::refresh_settings();
+@@ -173,8 +186,26 @@ pub fn fetch_catalog() {
+ }
+ 
+ /// Installs a plugin the site lists.
+-pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::Error> {
+-   crate::install(&format!("{ASSETS}plugins/{name}.js"))
++pub fn install_listed(listed: &Listed) -> Result<crate::installer::Installed, crate::Error> {
++   crate::install_verified(
++      &format!("{SITE}{}", listed.path),
++      &listed.name,
++      &listed.sha256,
++   )
++}
++
++fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
++   let body = crate::fetch::get(&format!("{SITE}index.json"))?;
++   let index: Index = serde_json::from_slice(&body).map_err(crate::Error::PluginIndex)?;
++   // The index's plugins can call API that another runtime version lacks.
++   if index.runtime != VERSION {
++      *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = None;
++      return Err(crate::Error::RuntimeMismatch {
++         index:   index.runtime,
++         runtime: VERSION,
++      });
++   }
++   Ok(index.plugins)
+ }
+ 
+ /// Whether a plugin that needs loader `min_sunbird` is held back on this one.
+@@ -186,25 +217,18 @@ pub fn outdated(min_sunbird: &str) -> bool {
+ 
+ /// Asks the site what this install lacks, and remembers it for [`found`].
+ /// `None` means up to date.
+-fn query() -> Result<Option<Update>, String> {
+-   let body = crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
+-   let site =
+-      serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
++fn query() -> Result<Option<Update>, crate::Error> {
++   let listed = fetch_plugins()?;
+    let mut plugins = Vec::new();
+-   let mut plugin_crcs = BTreeMap::new();
+    for plugin in crate::plugins() {
+-      if let Some(&crc) = site.plugins.get(&plugin.name)
++      if let Some(entry) = listed.iter().find(|entry| entry.name == plugin.name)
+          && crate::source(&plugin.name)
+-            .is_some_and(|source| crc32fast::hash(source.as_bytes()) != crc)
++            .is_some_and(|source| crate::sha256_hex(source.as_bytes()) != entry.sha256)
+       {
+-         plugin_crcs.insert(plugin.name.clone(), crc);
+-         plugins.push(plugin.name);
++         plugins.push(entry.clone());
+       }
+    }
+-   let update = (!plugins.is_empty()).then_some(Update {
+-      plugins,
+-      plugin_crcs,
+-   });
++   let update = (!plugins.is_empty()).then_some(Update { plugins });
+    FOUND
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -242,7 +266,7 @@ pub fn check_and_notify() {
+    let Some(update) = found() else {
+       return;
+    };
+-   log::info!("plugin updates available: {:?}", update.plugins);
++   log::info!("plugin updates available: {:?}", update.plugin_names());
+    if let Some(platform) = crate::platform() {
+       platform.notify(Notice::UpdateAvailable(&update));
+    }
+@@ -259,7 +283,7 @@ pub fn check_now() {
+    thread::spawn(move || {
+       match query() {
+          Ok(Some(update)) => {
+-            log::info!("plugin updates available: {:?}", update.plugins);
++            log::info!("plugin updates available: {:?}", update.plugin_names());
+             drop(slot);
+             if let Some(platform) = crate::platform() {
+                platform.notify(Notice::UpdateAvailable(&update));
+@@ -290,15 +314,24 @@ pub fn apply() {
+    thread::spawn(move || {
+       // The last check ran when Discord started, and the site may have shipped
+       // since, so what it found can be out of date by the time this runs.
+-      let update = query().unwrap_or_else(|err| {
+-         log::info!("update apply: {err}, using the last check");
+-         found()
+-      });
+-      let Some(update) = update else {
+-         log::info!("update apply: up to date ({VERSION})");
+-         drop(slot);
+-         crate::toast("Sunbird is up to date");
+-         return;
++      let update = match query() {
++         Ok(Some(update)) => update,
++         Ok(None) => {
++            log::info!("update apply: up to date ({VERSION})");
++            drop(slot);
++            crate::toast("Sunbird is up to date");
++            return;
++         },
++         Err(err) => {
++            let Some(update) = found() else {
++               let msg = format!("Update failed: {err}");
++               slot.finish(Some(msg.clone()));
++               crate::toast(&msg);
++               return;
++            };
++            log::info!("update apply: {err}, using the last check");
++            update
++         },
+       };
+       let mut updated_plugins = Vec::new();
+       let mut failed = Vec::new();
+@@ -307,9 +340,9 @@ pub fn apply() {
+          update.plugins.len(),
+          if update.plugins.len() == 1 { "" } else { "s" }
+       ));
+-      for name in &update.plugins {
+-         let expected_crc = update.plugin_crcs.get(name).copied();
+-         match update_plugin(name, expected_crc) {
++      for listed in &update.plugins {
++         let name = &listed.name;
++         match update_plugin(listed) {
+             Ok(()) => {
+                log::info!("ota updated plugin {name}");
+                updated_plugins.push(name.clone());
+@@ -342,10 +375,9 @@ pub fn apply() {
+ fn forget_updated(updated: &[String]) {
+    let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(pending) = guard.as_mut() {
+-      pending.plugins.retain(|name| !updated.contains(name));
+       pending
+-         .plugin_crcs
+-         .retain(|name, _| !updated.contains(name));
++         .plugins
++         .retain(|listed| !updated.contains(&listed.name));
+       if pending.plugins.is_empty() {
+          *guard = None;
+       }
+@@ -361,17 +393,17 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+          .is_ok_and(|permissions| !permissions.declared().is_empty())
+    };
+    let mut restored = Vec::new();
+-   for name in &update.plugins {
++   for listed in &update.plugins {
++      let name = &listed.name;
+       if crate::source(name).is_none_or(|source| declares(&source)) {
+          continue;
+       }
+-      let installed =
+-         download_plugin(name, update.plugin_crcs.get(name).copied()).and_then(|source| {
+-            if !declares(&source) {
+-               return Ok(false);
+-            }
+-            install_update(name, source).map(|()| true)
+-         });
++      let installed = download_plugin(listed).and_then(|source| {
++         if !declares(&source) {
++            return Ok(false);
++         }
++         install_update(name, source).map(|()| true)
++      });
+       match installed {
+          Ok(true) => restored.push(name.clone()),
+          Ok(false) => {},
+@@ -381,8 +413,8 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+    restored
+ }
+ 
+-fn update_plugin(name: &str, expected_crc: Option<u32>) -> Result<(), String> {
+-   install_update(name, download_plugin(name, expected_crc)?)
++fn update_plugin(listed: &Listed) -> Result<(), String> {
++   install_update(&listed.name, download_plugin(listed)?)
+ }
+ 
+ pub(crate) fn install_update(name: &str, source: String) -> Result<(), String> {
+@@ -433,17 +465,7 @@ fn same_reach(name: &str, source: &str) -> Result<(), String> {
+    ))
+ }
+ 
+-/// The site's `plugins/<name>.js`, checked against its CRC-32.
+-pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, String> {
+-   let url = format!("{ASSETS}plugins/{name}.js");
+-   let bytes = crate::fetch::get(&url).map_err(|err| format!("fetch: {err}"))?;
+-   if let Some(expected) = expected_crc {
+-      let actual = crc32fast::hash(&bytes);
+-      if actual != expected {
+-         return Err(format!(
+-            "CRC mismatch (got {actual:#x}, expected {expected:#x})"
+-         ));
+-      }
+-   }
+-   String::from_utf8(bytes).map_err(|err| format!("invalid UTF-8: {err}"))
++/// A bundle the index lists, checked against its sha256.
++pub fn download_plugin(listed: &Listed) -> Result<String, String> {
++   crate::verified(&format!("{SITE}{}", listed.path), &listed.sha256).map_err(|err| err.to_string())
+ }

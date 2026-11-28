@@ -1,0 +1,115 @@
+From 2f93cc8980d5cf9584493680ef39568a5c6a0213 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 09:51:20 +0000
+Subject: [PATCH 09/34] runtime: pressable message and profile-name accessories
+
+An accessory with onPress becomes a button, and a press calls onPress with the context of the pressed accessory. An accessory without onPress stays plain text, so a screen reader does not announce a button that does nothing.
+---
+ crates/runtime-mobile/src/js/ui.rs           |  2 ++
+ crates/runtime-mobile/src/patches/mod.rs     |  2 ++
+ crates/runtime-mobile/src/patches/tabs.rs    |  2 +-
+ crates/runtime-mobile/src/patches/targets.rs | 16 ++++++++++++----
+ crates/runtime/phoenix.d.ts                  |  3 +++
+ 5 files changed, 20 insertions(+), 5 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index e5493ae..fcfcac0 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -577,6 +577,7 @@ fn add_contribution<'js>(
+ 
+    let id = ContributionId::next();
+    let conditional = target == Target::Action && evaluate.is_some();
++   let pressable = press.is_some();
+    ctx.userdata::<Mobile<'js>>()
+       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+       .ui
+@@ -602,6 +603,7 @@ fn add_contribution<'js>(
+          .get::<_, Option<i32>>("priority")?
+          .unwrap_or_default(),
+       conditional,
++      pressable,
+    });
+    remover(
+       ctx,
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 82475b9..6547b44 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -129,6 +129,8 @@ pub struct Contribution {
+    pub priority:    i32,
+    /// Shown only where the plugin's `visible` says so.
+    pub conditional: bool,
++   /// An accessory the plugin's `onPress` answers.
++   pub pressable:   bool,
+ }
+ 
+ /// What a contribution's nodes are about.
+diff --git a/crates/runtime-mobile/src/patches/tabs.rs b/crates/runtime-mobile/src/patches/tabs.rs
+index 23861d5..5a24ca7 100644
+--- a/crates/runtime-mobile/src/patches/tabs.rs
++++ b/crates/runtime-mobile/src/patches/tabs.rs
+@@ -92,7 +92,7 @@ fn label(text: &str, size: f64, weight: i32, color: i64) -> Draft {
+    ])
+ }
+ 
+-fn pressable(mut draft: Draft, press: Handler) -> Draft {
++pub fn pressable(mut draft: Draft, press: Handler) -> Draft {
+    draft.set(Prop::ROLE, Some(str("button")));
+    draft.set(Prop::ON, Some(Value::Arr(vec![str("press")])));
+    draft.press = Some(press);
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 727f137..0440c8c 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -568,17 +568,25 @@ impl Templates {
+                   if rendered.text.is_empty() && rendered.icon.is_none() {
+                      return None;
+                   }
+-                  if rendered.background.is_some() || rendered.icon.is_some() {
++                  let mut node = if rendered.background.is_some() || rendered.icon.is_some() {
+                      let mut node = pill(&self.accessory_props(), &rendered);
+                      if target == Target::ProfileName {
+                         node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
+                      }
+-                     return Some(node);
+-                  }
+-                  let mut node = text(&self.accessory_props(), &rendered);
++                     node
++                  } else {
++                     text(&self.accessory_props(), &rendered)
++                  };
+                   if target == Target::Content {
+                      node.set(Prop::MARGIN, Some(Value::Rect([0.0, 2.0, 0.0, 0.0])));
+                   }
++                  if contribution.pressable {
++                     node = tabs::pressable(node, Handler::Press {
++                        contribution: contribution.id,
++                        place:        place.clone(),
++                        dismiss:      false,
++                     });
++                  }
+                   Some(node)
+                })
+                .collect()
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 3847046..0f6bb07 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1510,6 +1510,8 @@ declare namespace Phoenix {
+       placement?: "content" | "header" | "author";
+       priority?: number;
+       render(ctx: MessageContext): Rendered | Promise<Rendered>;
++      /// Makes the drawn text or pill pressable.
++      onPress?(ctx: MessageContext): void;
+     }): Remover;
+     /// Text or icons after a user's name in the member list and on their DM in the DM list.
+     /// Absent on runtimes from before it. It runs once per user, and the result is kept until
+@@ -1530,6 +1532,7 @@ declare namespace Phoenix {
+     addProfileNameAccessory(options: {
+       priority?: number;
+       render(ctx: ProfileContext): Rendered | Promise<Rendered>;
++      onPress?(ctx: ProfileContext): void;
+     }): Remover;
+     /// A row in the message long-press menu, above Delete. The menu closes on press.
+     addMessageAction(options: {

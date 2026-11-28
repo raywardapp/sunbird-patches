@@ -1,0 +1,237 @@
+From 15c9a9b0918237ee789492f5b602c544ff004fd2 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 02:19:17 +0000
+Subject: [PATCH 32/34] settings: a switch can draw an image in place of its
+ title
+
+A plugin could name a switch only in text, so a switch for a brand drew the brand's name and not its logo. A switch setting now takes an image, which is a URI and an aspect ratio. On mobile, the switch draws the image in place of its title, at the title's line height. The row's accessible label does not change.
+
+settings.define throws a TypeError for an image on a setting that is not a switch. It also throws for an aspect ratio that is not a finite positive number. It throws for an image off Discord's CDN when the plugin lacks the http permission.
+---
+ crates/runtime-mobile/src/settings/plugin.rs | 14 +++----
+ crates/runtime-mobile/src/settings/rows.rs   | 30 ++++++++++++++
+ crates/runtime/phoenix.d.ts                  | 10 ++++-
+ crates/runtime/src/js/mod.rs                 |  1 +
+ crates/runtime/src/js/settings.rs            | 43 ++++++++++++++++++++
+ crates/runtime/src/lib.rs                    |  9 ++++
+ 6 files changed, 98 insertions(+), 9 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
+index 4553159..9db005f 100644
+--- a/crates/runtime-mobile/src/settings/plugin.rs
++++ b/crates/runtime-mobile/src/settings/plugin.rs
+@@ -25,6 +25,7 @@ use crate::{
+          select_row,
+          switch_row,
+          text_field,
++         title_image,
+          value_row,
+          view_row,
+       },
+@@ -170,14 +171,11 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+    match &setting.control {
+       Control::Switch(on) => {
+          let press = Press::Switch(name.to_owned(), setting.key.clone());
+-         vec![switch_row(
+-            None,
+-            &setting.title,
+-            description,
+-            *on,
+-            press.clone(),
+-            press,
+-         )]
++         let mut row = switch_row(None, &setting.title, description, *on, press.clone(), press);
++         if let Some(image) = &setting.image {
++            title_image(&mut row, image);
++         }
++         vec![row]
+       },
+       Control::Button { value, pressable } => {
+          let press = pressable.then(|| Press::Button(name.to_owned(), setting.key.clone()));
+diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
+index 9743dbb..065109d 100644
+--- a/crates/runtime-mobile/src/settings/rows.rs
++++ b/crates/runtime-mobile/src/settings/rows.rs
+@@ -1,12 +1,16 @@
+ //! Sections, rows and text fields built from Phoenix's captured layouts.
+ 
++use phoenix_runtime::SettingImage;
+ use phoenix_ui_mobile::{
+    Prop,
+    Props,
++   ViewKind,
++   get_prop,
+    motion::{
+       Spring,
+       Worklet,
+    },
++   prop,
+    templates,
+ };
+ use phoenix_wire::Value;
+@@ -207,6 +211,32 @@ pub fn switch_row(
+    root
+ }
+ 
++/// Draws `image` in place of the title of a switch row without an icon,
++/// `root > row > [column > [title, ..], ..]`, at the title's line height. The
++/// row's accessible label does not change.
++pub fn title_image(root: &mut Tree, image: &SettingImage) {
++   let Some(title) = root
++      .kids
++      .first_mut()
++      .and_then(|row| row.kids.first_mut())
++      .and_then(|column| column.kids.first_mut())
++   else {
++      log::error!("settings: the switch row template has no title for {}", image.uri);
++      return;
++   };
++   let Some(&Value::F64(height)) = get_prop(&title.props, Prop::LINE_HEIGHT) else {
++      log::error!("settings: the switch title has no line height for {}", image.uri);
++      return;
++   };
++   title.kind = ViewKind::Image;
++   title.props = vec![
++      (Prop::URI, text(&image.uri)),
++      (prop!("width"), Value::F64(height * image.aspect_ratio)),
++      (Prop::HEIGHT, Value::F64(height)),
++      (prop!("scale"), text("fit")),
++   ];
++}
++
+ /// Gives a switch part built from the "on" template the props for `on` and a
+ /// worklet to spring between both states.
+ fn animate(node: &mut Tree, worklet: &'static Worklet, off: &Props, on: bool) {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 9c7e9d4..96d9e40 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -975,7 +975,15 @@ declare namespace Phoenix {
+   }
+ 
+   type SettingSpec =
+-    | (SpecBase & { type: "switch"; default?: boolean; onChange?(value: boolean): void })
++    | (SpecBase & {
++        type: "switch";
++        default?: boolean;
++        /// On mobile, the switch draws this image in place of its title at the title's line height.
++        /// The row's accessible label does not change. `aspectRatio` is the width divided by the
++        /// height and must be a finite positive number. A `uri` off Discord's CDN needs `http`.
++        image?: { uri: string; aspectRatio: number };
++        onChange?(value: boolean): void;
++      })
+     | (SpecBase & {
+         type: "text";
+         default?: string;
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 3e567a2..ec36d8f 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -454,6 +454,7 @@ impl Engine {
+                         multiline:   definition.multiline,
+                         section:     definition.section.clone(),
+                         page:        definition.page.clone(),
++                        image:       definition.image.clone(),
+                      }
+                   })
+                   .collect();
+diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
+index 1854f09..fb912f7 100644
+--- a/crates/runtime/src/js/settings.rs
++++ b/crates/runtime/src/js/settings.rs
+@@ -15,11 +15,13 @@ use crate::{
+    Choice,
+    Chosen,
+    Control,
++   SettingImage,
+    View,
+    js::{
+       Engine,
+       Registry,
+       granted,
++      image_allowed,
+    },
+    permissions::Permission,
+    platform,
+@@ -98,6 +100,7 @@ pub struct Definition<'js> {
+    pub multiline:   bool,
+    pub section:     Option<String>,
+    pub page:        Option<String>,
++   pub image:       Option<SettingImage>,
+    on_change:       Option<Function<'js>>,
+ }
+ 
+@@ -269,6 +272,45 @@ fn setting_kind<'js>(
+    })
+ }
+ 
++/// A switch's `image`, refused unless its aspect ratio is a finite positive
++/// number and the plugin may draw its URI.
++fn setting_image<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   key: &str,
++   spec: &Object<'js>,
++) -> rquickjs::Result<Option<SettingImage>> {
++   let Some(image) = spec.get::<_, Option<Object<'js>>>("image")? else {
++      return Ok(None);
++   };
++   if spec.get::<_, String>("type")? != "switch" {
++      return Err(Exception::throw_type(
++         ctx,
++         &format!("setting {key}: only a switch takes an image"),
++      ));
++   }
++   let aspect_ratio: f64 = image.get("aspectRatio")?;
++   if !(aspect_ratio.is_finite() && aspect_ratio > 0.0) {
++      return Err(Exception::throw_type(
++         ctx,
++         &format!(
++            "setting {key}: image.aspectRatio must be a finite positive number, not {aspect_ratio}"
++         ),
++      ));
++   }
++   let uri: String = image.get("uri")?;
++   if !image_allowed(ctx, plugin, &uri) {
++      return Err(Exception::throw_type(
++         ctx,
++         &format!(
++            "setting {key}: images off Discord's CDN need http on the plugin's // @permissions \
++             line"
++         ),
++      ));
++   }
++   Ok(Some(SettingImage { uri, aspect_ratio }))
++}
++
+ /// Records `schema` as the plugin's settings and returns an object with one
+ /// getter per key with a value that reads the user's current choice.
+ fn define<'js>(
+@@ -291,6 +333,7 @@ fn define<'js>(
+             .unwrap_or_default(),
+          section: spec.get("section")?,
+          page: spec.get("page")?,
++         image: setting_image(ctx, plugin, &key, &spec)?,
+          on_change: spec.get("onChange")?,
+          kind,
+          key,
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 987df74..2802b62 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -255,6 +255,15 @@ pub struct Setting {
+    pub section:     Option<String>,
+    /// The key of the page setting it draws on, instead of the plugin's page.
+    pub page:        Option<String>,
++   /// What a switch draws in place of its title on mobile.
++   pub image:       Option<SettingImage>,
++}
++
++#[derive(Clone, Debug)]
++pub struct SettingImage {
++   pub uri:          String,
++   /// Width over height.
++   pub aspect_ratio: f64,
+ }
+ 
+ #[derive(Clone, Debug)]

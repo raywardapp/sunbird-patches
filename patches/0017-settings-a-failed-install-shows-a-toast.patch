@@ -1,0 +1,50 @@
+From 9cdecdbe6e3c3788f85382618b339996f151fc36 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 04:04:28 +0000
+Subject: [PATCH 17/34] settings: a failed install shows a toast
+
+When a listed plugin fails to install, a toast shows the reason because the install page shows the result below its long list.
+---
+ crates/runtime-mobile/src/settings/actions.rs | 22 +++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
+index d63fe61..c39bb1a 100644
+--- a/crates/runtime-mobile/src/settings/actions.rs
++++ b/crates/runtime-mobile/src/settings/actions.rs
+@@ -196,10 +196,13 @@ fn listed(index: usize) {
+       .cloned();
+    match present {
+       None => {
+-         installed(
+-            phoenix_runtime::update::install_listed(plugin),
+-            &plugin.name,
+-         );
++         let result = phoenix_runtime::update::install_listed(plugin);
++         if let Err(err) = &result
++            && let Err(toast) = crate::picker::toast(&refusal(&plugin.title, err))
++         {
++            log::warn!("toast: {toast}");
++         }
++         installed(result, &plugin.name);
+       },
+       Some(info) if !info.installed => {
+          phoenix_runtime::set_enabled(&info.name, !info.state.is_on());
+@@ -225,6 +228,17 @@ fn uninstalled(name: &str, outcome: phoenix_runtime::Uninstalled) -> String {
+    }
+ }
+ 
++/// The install page shows the outcome below its long list, out of sight of the
++/// switch that was pressed, so a refused listed plugin also gets a toast.
++fn refusal(title: &str, err: &phoenix_runtime::Error) -> String {
++   match err {
++      phoenix_runtime::Error::Checksum { .. } => {
++         format!("{title} was not installed because its download does not match the plugin list.")
++      },
++      _ => format!("{title} was not installed: {err}"),
++   }
++}
++
+ /// Logs an install's outcome and keeps it for the install page.
+ fn installed(result: Result<Installed, phoenix_runtime::Error>, from: &str) {
+    let status = match result {

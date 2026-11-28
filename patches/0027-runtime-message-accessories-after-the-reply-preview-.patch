@@ -1,0 +1,1166 @@
+From 9758346fbe3eaf3e75939fba5199137f52efbd21 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 14:11:15 +0000
+Subject: [PATCH 27/34] runtime: message accessories after the reply preview's
+ name and inline after each user mention
+
+The reply placement draws the accessory icon after the name in the reply preview, and it moves the first preview line to make space. The mention placement asks the plugin once for each user name in the message text, and draws the icon after each mention of that name. A mention in a hidden spoiler gets no icon, and the runtime does not ask the plugin about its name. A message tint does not reveal a hidden spoiler. For each name, the runtime draws the icon of the highest-priority contribution that gives one.
+---
+ crates/runtime-mobile/src/js/ui.rs            |   7 +
+ crates/runtime-mobile/src/patches/mentions.rs | 356 ++++++++++++++++++
+ crates/runtime-mobile/src/patches/mod.rs      |  46 ++-
+ crates/runtime-mobile/src/patches/sink.rs     |  95 ++++-
+ crates/runtime-mobile/src/patches/slots.rs    | 119 +++++-
+ crates/runtime-mobile/src/patches/targets.rs  |  59 ++-
+ crates/runtime-mobile/src/patches/tints.rs    |  32 +-
+ crates/runtime-mobile/src/patches/worker.rs   |  30 +-
+ crates/runtime/phoenix.d.ts                   |  11 +-
+ 9 files changed, 697 insertions(+), 58 deletions(-)
+ create mode 100644 crates/runtime-mobile/src/patches/mentions.rs
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index 735ff33..f8cc5d1 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -204,6 +204,9 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
+    if let Some(id) = &context.user_id {
+       object.set("userId", id.as_str())?;
+    }
++   if let Some(name) = &context.mention {
++      object.set("mention", name.as_str())?;
++   }
+    if let Some(message) = &context.message {
+       object.set("message", ctx.json_parse(message.as_str())?)?;
+    }
+@@ -577,6 +580,8 @@ fn add_contribution<'js>(
+    let target = match (target, placement.as_deref()) {
+       (Target::Content, Some("header")) => Target::Timestamp,
+       (Target::Content, Some("author")) => Target::AuthorName,
++      (Target::Content, Some("reply")) => Target::Reply,
++      (Target::Content, Some("mention")) => Target::Mention,
+       _ => target,
+    };
+    let press = options.get::<_, Option<Function<'js>>>("onPress")?;
+@@ -596,6 +601,8 @@ fn add_contribution<'js>(
+       | Target::Member
+       | Target::Author
+       | Target::AuthorName
++      | Target::Reply
++      | Target::Mention
+       | Target::ProfileName
+       | Target::UserName => (evaluate.is_some(), "render"),
+       Target::Profile | Target::Tab | Target::TabPage => {
+diff --git a/crates/runtime-mobile/src/patches/mentions.rs b/crates/runtime-mobile/src/patches/mentions.rs
+new file mode 100644
+index 0000000..5831630
+--- /dev/null
++++ b/crates/runtime-mobile/src/patches/mentions.rs
+@@ -0,0 +1,356 @@
++//! Plugin images after the user mentions in message text.
++
++use std::collections::HashMap;
++
++use phoenix_ui_mobile::{
++   Op,
++   Prop,
++   Props,
++};
++use phoenix_wire::Value;
++
++use crate::patches::{
++   Patches,
++   Rendered,
++};
++
++pub(super) const SPANS: Prop = Prop::named("spans");
++const LINK: Prop = Prop::named("link");
++const BG: Prop = Prop::named("bg");
++const IMAGE: Prop = Prop::named("image");
++const SIZE: Prop = Prop::named("size");
++/// Phoenix wraps a mention's name in Unicode isolates.
++const ISOLATES: [char; 2] = ['\u{2068}', '\u{2069}'];
++
++impl Patches {
++   /// The names the user mentions in `message`'s text show, each once. A
++   /// mention in a hidden spoiler is left out, so no plugin hears of it.
++   pub fn mention_names(&self, message: &str) -> Vec<String> {
++      let mut names = Vec::new();
++      for (owner, props) in self.texts.values() {
++         if owner != message {
++            continue;
++         }
++         for name in spans(props)
++            .iter()
++            .filter(|span| !hidden(span))
++            .filter_map(mention)
++         {
++            if !names.contains(&name) {
++               names.push(name);
++            }
++         }
++      }
++      names
++   }
++
++   /// Draws `marks` after `message`'s mentions, by the name each shows.
++   pub fn set_marks(&mut self, message: &str, marks: HashMap<String, Rendered>, out: &mut Vec<Op>) {
++      let old = if marks.is_empty() {
++         self.marks.remove(message)
++      } else {
++         self.marks.insert(message.to_owned(), marks)
++      };
++      if old.as_ref() != self.marks.get(message) {
++         self.redecorate(message, out);
++      }
++   }
++
++   /// Draws `message`'s author and text again with their decorations.
++   pub(super) fn redecorate(&self, message: &str, out: &mut Vec<Op>) {
++      for (id, (owner, props)) in &self.texts {
++         if owner != message {
++            continue;
++         }
++         let props = props
++            .iter()
++            .filter(|(key, _)| *key == Prop::COLOR || *key == SPANS)
++            .cloned()
++            .collect::<Props>();
++         out.push(Op::Update {
++            id:    *id,
++            props: self.decorated(*id, &props, true),
++         });
++      }
++   }
++
++   /// Whether Phoenix's text `id` is drawn with plugin marks, a tint or a
++   /// reply indent.
++   pub fn decorates(&self, id: i32) -> bool {
++      self.tint_of(id).is_some() || self.marks_of(id).is_some() || self.indents.contains_key(&id)
++   }
++
++   /// `props` of Phoenix's text `id` with its message's marks, tint and reply
++   /// indent. An update (`all` off) only recolors what it sets.
++   pub fn decorated(&self, id: i32, props: &Props, all: bool) -> Props {
++      let mut marked = self
++         .marks_of(id)
++         .map_or_else(|| props.clone(), |marks| marked(props, marks));
++      if let Some(icons) = self.indents.get(&id)
++         && let Some((_, Value::F64(indent))) = marked
++            .iter_mut()
++            .find(|(key, _)| *key == super::slots::FIRST_LINE_INDENT)
++      {
++         *indent += super::slots::indent(*icons);
++      }
++      match self.tint_of(id) {
++         Some(color) => super::tints::recolored(&marked, color, all),
++         None => marked,
++      }
++   }
++
++   fn marks_of(&self, id: i32) -> Option<&HashMap<String, Rendered>> {
++      let (message, _) = self.texts.get(&id)?;
++      self.marks.get(message)
++   }
++}
++
++fn spans(props: &Props) -> &[Value] {
++   match props.iter().find(|(key, _)| *key == SPANS) {
++      Some((_, Value::Arr(spans))) => spans,
++      _ => &[],
++   }
++}
++
++fn text(span: &Value) -> Option<&str> {
++   match span.field(Prop::TEXT.key())? {
++      Value::Str(text) => Some(text),
++      _ => None,
++   }
++}
++
++/// The name a user mention span shows, without its `@`. Phoenix draws a
++/// mention as one highlighted link span wrapped in isolates, which a link
++/// whose text merely starts with `@` is not.
++fn mention(span: &Value) -> Option<String> {
++   span.field(LINK.key())?;
++   span.field(BG.key())?;
++   let name = text(span)?
++      .strip_prefix(ISOLATES[0])?
++      .strip_suffix(ISOLATES[1])?
++      .strip_prefix('@')?;
++   (!name.is_empty()).then(|| name.to_owned())
++}
++
++/// Whether `span` is inside a spoiler that is still hidden, which Phoenix
++/// draws as text on a fill of the same color.
++pub(super) fn hidden(span: &Value) -> bool {
++   let color = span.field(Prop::COLOR.key());
++   color.is_some() && color == span.field(BG.key())
++}
++
++/// `props` with an image span after each mention `marks` names, unless its
++/// spoiler is hidden.
++fn marked(props: &Props, marks: &HashMap<String, Rendered>) -> Props {
++   let mut props = props.clone();
++   for (prop, value) in &mut props {
++      if *prop != SPANS {
++         continue;
++      }
++      let Value::Arr(spans) = value else {
++         continue;
++      };
++      let mut out = Vec::with_capacity(spans.len());
++      for span in spans.drain(..) {
++         let mark = mention(&span)
++            .filter(|_| !hidden(&span))
++            .and_then(|name| marks.get(&name));
++         out.push(span);
++         let Some(Rendered {
++            icon: Some(icon),
++            text,
++            label,
++            ..
++         }) = mark
++         else {
++            continue;
++         };
++         out.push(Value::Obj(vec![(
++            Prop::TEXT.key(),
++            Value::Str(" ".to_owned()),
++         )]));
++         out.push(Value::Obj(vec![
++            (
++               Prop::TEXT.key(),
++               Value::Str(label.clone().unwrap_or_else(|| text.clone())),
++            ),
++            (
++               IMAGE.key(),
++               Value::Obj(vec![
++                  (Prop::URI.key(), Value::Str(icon.clone())),
++                  (SIZE.key(), Value::F64(16.0)),
++               ]),
++            ),
++         ]));
++      }
++      *spans = out;
++   }
++   props
++}
++
++#[cfg(test)]
++mod tests {
++   use std::collections::HashMap;
++
++   use phoenix_ui_mobile::Prop;
++   use phoenix_wire::Value;
++
++   use super::{
++      BG,
++      IMAGE,
++      LINK,
++      SPANS,
++      marked,
++      mention,
++      spans,
++   };
++   use crate::patches::{
++      Contribution,
++      ContributionId,
++      Outcome,
++      Patches,
++      Place,
++      Rendered,
++      targets::Target,
++   };
++
++   const RED: i64 = 0xFFFF_4444;
++   const HIGHLIGHT: i64 = 0x3358_65F2;
++   const BLUE: i64 = 0xFF44_44FF;
++
++   fn span(text: &str, fields: Vec<(Prop, Value)>) -> Value {
++      let mut entries = vec![(Prop::TEXT.key(), Value::Str(text.to_owned()))];
++      entries.extend(fields.into_iter().map(|(prop, value)| (prop.key(), value)));
++      Value::Obj(entries)
++   }
++
++   fn linked(text: &str, bg: Option<i64>) -> Value {
++      let mut fields = vec![
++         (LINK, Value::Str("0".to_owned())),
++         (Prop::COLOR, Value::I64(RED)),
++      ];
++      fields.extend(bg.map(|bg| (BG, Value::I64(bg))));
++      span(text, fields)
++   }
++
++   fn user(name: &str, bg: i64) -> Value {
++      linked(&format!("\u{2068}@{name}\u{2069}"), Some(bg))
++   }
++
++   fn marks() -> HashMap<String, Rendered> {
++      HashMap::from([("Poster".to_owned(), Rendered {
++         text: "Unsafe".to_owned(),
++         color: Some(RED),
++         icon: Some("https://example.test/unsafe.png".to_owned()),
++         ..Rendered::default()
++      })])
++   }
++
++   fn drawn(plain: Vec<Value>) -> Vec<Value> {
++      spans(&marked(&vec![(SPANS, Value::Arr(plain))], &marks())).to_vec()
++   }
++
++   fn images(spans: &[Value]) -> usize {
++      spans
++         .iter()
++         .filter(|span| span.field(IMAGE.key()).is_some())
++         .count()
++   }
++
++   #[test]
++   fn only_a_highlighted_isolated_link_is_a_mention() {
++      assert_eq!(
++         mention(&user("Poster", HIGHLIGHT)).as_deref(),
++         Some("Poster")
++      );
++      assert_eq!(mention(&linked("@Poster", Some(HIGHLIGHT))), None);
++      assert_eq!(mention(&linked("\u{2068}@Poster\u{2069}", None)), None);
++      assert_eq!(mention(&span("\u{2068}@Poster\u{2069}", Vec::new())), None);
++      assert_eq!(mention(&user("", HIGHLIGHT)), None);
++   }
++
++   #[test]
++   fn a_hidden_spoiler_mention_gets_no_icon_until_revealed() {
++      assert_eq!(images(&drawn(vec![user("Poster", RED)])), 0);
++      assert_eq!(images(&drawn(vec![user("Poster", HIGHLIGHT)])), 1);
++   }
++
++   #[test]
++   fn only_the_marked_names_get_an_icon_after_them() {
++      let spans = drawn(vec![
++         user("Poster", HIGHLIGHT),
++         span(" and ", Vec::new()),
++         user("Someone", HIGHLIGHT),
++         linked("@Poster", None),
++      ]);
++      assert_eq!(images(&spans), 1);
++      assert!(
++         spans
++            .get(2)
++            .and_then(|span| span.field(IMAGE.key()))
++            .is_some()
++      );
++   }
++
++   fn color(span: &Value) -> Option<&Value> {
++      span.field(Prop::COLOR.key())
++   }
++
++   fn shown(spans: Vec<Value>) -> Patches {
++      Patches {
++         texts: HashMap::from([(1, ("m".to_owned(), vec![(SPANS, Value::Arr(spans))]))]),
++         ..Patches::default()
++      }
++   }
++
++   #[test]
++   fn a_tint_keeps_a_hidden_spoiler_mention_hidden() {
++      let mut patches = shown(vec![user("Poster", RED), user("Poster", HIGHLIGHT)]);
++      patches.tints.insert("m".to_owned(), BLUE);
++      patches.marks.insert("m".to_owned(), marks());
++      let decorated = patches.decorated(1, &patches.texts[&1].1, true);
++      let tinted = spans(&decorated);
++      assert_eq!(color(&tinted[0]), Some(&Value::I64(RED)));
++      assert_eq!(color(&tinted[1]), Some(&Value::I64(BLUE)));
++      assert_eq!(images(tinted), 1);
++   }
++
++   fn contribution(priority: i32) -> Contribution {
++      Contribution {
++         id: ContributionId::next(),
++         plugin: format!("plugin{priority}"),
++         target: Target::Mention,
++         label: String::new(),
++         icon: None,
++         tint: None,
++         danger: false,
++         priority,
++         conditional: false,
++         pressable: false,
++      }
++   }
++
++   #[test]
++   fn a_mention_answer_without_an_icon_leaves_the_next_plugin_s_icon() {
++      let mut patches = shown(vec![user("Poster", HIGHLIGHT)]);
++      let (text_only, with_icon) = (contribution(1), contribution(0));
++      let place = Place::Mention {
++         message: "m".to_owned(),
++         name:    "Poster".to_owned(),
++      };
++      patches.results.insert(
++         (text_only.id, place.clone()),
++         Outcome::Text(Some(Rendered {
++            text: "Text only".to_owned(),
++            ..Rendered::default()
++         })),
++      );
++      patches.results.insert(
++         (with_icon.id, place),
++         Outcome::Text(Some(marks()["Poster"].clone())),
++      );
++      patches.contributions = vec![text_only, with_icon];
++      patches.mark("m", &mut Vec::new());
++      assert!(patches.marks["m"]["Poster"].icon.is_some());
++   }
++}
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index c16bd57..b8ab63b 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -16,6 +16,7 @@ pub mod commands;
+ mod emoji;
+ pub mod events;
+ pub mod hidden;
++mod mentions;
+ pub mod menu;
+ pub mod mount;
+ pub mod nodes;
+@@ -146,9 +147,24 @@ pub enum Place {
+    User(Option<String>),
+    /// A DM, for the user it is with, whom member decorations are about.
+    Channel(String),
++   /// A user mention in a message's text, by the name it shows.
++   Mention {
++      message: String,
++      name:    String,
++   },
+ }
+ 
+-#[derive(Clone, Default)]
++impl Place {
++   /// The place of the slot that draws this one.
++   pub fn drawn_at(&self) -> Self {
++      match self {
++         Self::Mention { message, .. } => Self::Message(message.clone()),
++         other => other.clone(),
++      }
++   }
++}
++
++#[derive(Clone, Default, PartialEq, Eq)]
+ pub struct Rendered {
+    pub text:       String,
+    pub color:      Option<i64>,
+@@ -271,6 +287,8 @@ pub struct UiContext {
+    pub current_user_id: Option<String>,
+    /// The message as Phoenix cached it, JSON.
+    pub message:         Option<String>,
++   /// The name a mention in the message shows.
++   pub mention:         Option<String>,
+ }
+ 
+ #[derive(Clone)]
+@@ -440,6 +458,12 @@ struct Patches {
+    late:           Vec<Op>,
+    /// Message text color plugins asked for, by message id.
+    tints:          HashMap<String, i64>,
++   /// What plugins draw after each mention, by message id and mention name.
++   marks:          HashMap<String, HashMap<String, Rendered>>,
++   /// Reply preview texts with plugin icons after the name, by how many.
++   indents:        HashMap<i32, usize>,
++   /// The first line indent Phoenix set on each text that has one.
++   line_indents:   HashMap<i32, f64>,
+    /// Phoenix's author and content text nodes: their message and props as
+    /// Phoenix set them.
+    texts:          HashMap<i32, (String, Props)>,
+@@ -578,12 +602,30 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+    else {
+       return;
+    };
++   if target == Target::Mention
++      && let Some(Place::Message(message)) = &place
++   {
++      let ours = |(contribution, at): &(ContributionId, Place)| {
++         *contribution == id && matches!(at, Place::Mention { message: of, .. } if of == message)
++      };
++      state.results.retain(|key, _| !ours(key));
++      let running = state
++         .pending
++         .iter()
++         .filter(|key| ours(key))
++         .cloned()
++         .collect::<Vec<_>>();
++      state.stale.extend(running);
++      drop(state);
++      queue(Job::Refresh(Target::Mention));
++      return;
++   }
+    if let Some(place) = place {
+       let key = (id, place);
+       if state.pending.contains(&key) {
+          state.stale.insert(key);
+       } else if state.slots.iter().any(|slot| {
+-         slot.place == key.1
++         slot.place == key.1.drawn_at()
+             && matches!(slot.kind, SlotKind::Target(drawn) if drawn.drawn_by() == target)
+       }) {
+          state.pending.insert(key.clone());
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index e099e28..68631e5 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -52,7 +52,6 @@ use crate::{
+          Target,
+          profile_username,
+       },
+-      tints::recolored,
+    },
+ };
+ 
+@@ -231,7 +230,9 @@ impl Patches {
+             self.note_root_ready();
+          }
+          extra_deletes = self.drop_deleted(&deleted);
+-         self.track_texts(&ops, &created, &deleted);
++         for message in self.track_texts(&ops, &created, &deleted) {
++            self.remark(&message, &mut mine);
++         }
+ 
+          let mut named = created
+             .keys()
+@@ -277,6 +278,7 @@ impl Patches {
+          && hidden_ops.is_empty()
+          && patch_ops.is_empty()
+          && list_updates.is_empty()
++         && mine.is_empty()
+          && !restored
+          && !self.rewrites(&ops, &slot_parents)
+       {
+@@ -319,18 +321,54 @@ impl Patches {
+       Some(out)
+    }
+ 
+-   fn track_texts(&mut self, ops: &[Op], created: &Created<'_>, deleted: &[i32]) {
++   /// Keeps the props of message texts, and returns the messages whose text
++   /// was respanned or replaced in this batch, since either can change which
++   /// account a shown mention stands for. A text that only scrolls out or
++   /// back in keeps its answers.
++   fn track_texts(
++      &mut self,
++      ops: &[Op],
++      created: &Created<'_>,
++      deleted: &[i32],
++   ) -> HashSet<String> {
++      let mut changed = ops
++         .iter()
++         .filter_map(|op| {
++            match op {
++               Op::Update { id, props }
++                  if props.iter().any(|(key, _)| *key == super::mentions::SPANS) =>
++               {
++                  self.texts.get(id).map(|(message, _)| message.clone())
++               },
++               _ => None,
++            }
++         })
++         .collect::<HashSet<_>>();
++      let mut removed = HashSet::new();
+       for id in deleted {
+-         self.texts.remove(id);
++         removed.extend(self.texts.remove(id).map(|(message, _)| message));
++         self.indents.remove(id);
++         self.line_indents.remove(id);
+       }
+       for (id, (kind, props)) in created {
++         if let Some(Value::F64(indent)) = get_prop(props, super::slots::FIRST_LINE_INDENT) {
++            self.line_indents.insert(*id, *indent);
++         }
+          if **kind == ViewKind::Text
+             && let Some(message) = self.text_message(*id)
+          {
++            if removed.contains(&message) {
++               changed.insert(message.clone());
++            }
+             self.texts.insert(*id, (message, (*props).clone()));
+          }
+       }
+       for op in ops {
++         if let Op::Update { id, props } = op
++            && let Some(Value::F64(indent)) = get_prop(props, super::slots::FIRST_LINE_INDENT)
++         {
++            self.line_indents.insert(*id, *indent);
++         }
+          if let Op::Update { id, props } = op
+             && let Some(height) = get_prop(props, Prop::HEIGHT)
+             && self
+@@ -348,6 +386,7 @@ impl Patches {
+             }
+          }
+       }
++      changed
+    }
+ 
+    fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
+@@ -428,10 +467,10 @@ impl Patches {
+          matches!(op, Op::Update { id, .. }
+             if self.shown.contains_key(id) || self.static_tabs.contains(id))
+       });
+-      let recolors = !self.tints.is_empty()
+-         && ops.iter().any(|op| {
+-            matches!(op, Op::Create { id, .. } | Op::Update { id, .. } if self.tint_of(*id).is_some())
+-         });
++      let recolors = (!self.tints.is_empty() || !self.marks.is_empty() || !self.indents.is_empty())
++         && ops.iter().any(
++            |op| matches!(op, Op::Create { id, .. } | Op::Update { id, .. } if self.decorates(*id)),
++         );
+       let updates_list_on = !self.patched_lists.is_empty()
+          && ops.iter().any(|op| {
+             matches!(op, Op::Create { id, props, .. } | Op::Update { id, props }
+@@ -524,17 +563,17 @@ impl Patches {
+             ids.append(&mut splice.extra_deletes);
+             out.push(Op::Delete { ids });
+          },
+-         Op::Create { id, kind, props } if let Some(color) = self.tint_of(id) => {
++         Op::Create { id, kind, props } if self.decorates(id) => {
+             out.push(Op::Create {
+                id,
+                kind,
+-               props: recolored(&props, color, true),
++               props: self.decorated(id, &props, true),
+             });
+          },
+-         Op::Update { id, props } if let Some(color) = self.tint_of(id) => {
++         Op::Update { id, props } if self.decorates(id) => {
+             out.push(Op::Update {
+                id,
+-               props: recolored(&props, color, false),
++               props: self.decorated(id, &props, false),
+             });
+          },
+          op => out.push(op),
+@@ -551,3 +590,35 @@ struct Splice {
+    left:          Vec<i32>,
+    recolor:       Vec<(i32, Option<usize>)>,
+ }
++
++#[cfg(test)]
++mod tests {
++   use phoenix_ui_mobile::{
++      Op,
++      mirror::Created,
++   };
++   use phoenix_wire::Value;
++
++   use crate::patches::{
++      Patches,
++      mentions::SPANS,
++   };
++
++   #[test]
++   fn a_respanned_text_asks_about_its_message_again_but_a_deleted_one_does_not() {
++      let mut patches = Patches::default();
++      patches
++         .texts
++         .insert(1, ("m".to_owned(), vec![(SPANS, Value::Arr(Vec::new()))]));
++      let respanned = Op::Update {
++         id:    1,
++         props: vec![(SPANS, Value::Arr(Vec::new()))],
++      };
++      assert!(
++         patches
++            .track_texts(&[respanned], &Created::new(), &[])
++            .contains("m")
++      );
++      assert!(patches.track_texts(&[], &Created::new(), &[1]).is_empty());
++   }
++}
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index 0c773ae..76877ca 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -1,6 +1,9 @@
+ //! Slots: plugin nodes kept under Phoenix's parents, drawn and redrawn.
+ 
+-use std::collections::HashSet;
++use std::collections::{
++   HashMap,
++   HashSet,
++};
+ 
+ use phoenix_ui_mobile::{
+    Op,
+@@ -29,6 +32,15 @@ use crate::patches::{
+    },
+ };
+ 
++pub(super) const FIRST_LINE_INDENT: Prop = Prop::named("firstLineIndent");
++
++/// How far `icons` icon-only pills, each 20 wide after a gap of 4, move a
++/// reply preview's first line over.
++#[expect(clippy::cast_precision_loss, reason = "a handful of icons")]
++pub(super) fn indent(icons: usize) -> f64 {
++   24.0 * icons as f64
++}
++
+ impl Patches {
+    /// Forgets the slots and anchors under `deleted` nodes and returns the
+    /// plugin nodes that go with them.
+@@ -49,6 +61,11 @@ impl Patches {
+             {
+                let _ = answer.send(-1);
+             }
++            if slot.kind == SlotKind::Target(Target::Mention)
++               && let Place::Message(message) = &slot.place
++            {
++               self.marks.remove(message);
++            }
+             self.forget_slot(&slot);
+             orphans.extend(slot.all);
+          }
+@@ -124,6 +141,12 @@ impl Patches {
+          return;
+       };
+       let place = self.slots[index].place.clone();
++      if target == Target::Mention {
++         if let Place::Message(message) = place {
++            self.mark(&message, out);
++         }
++         return;
++      }
+       let contributions = self
+          .contributions
+          .iter()
+@@ -146,11 +169,12 @@ impl Patches {
+          .iter()
+          .map(|contribution| contribution.id)
+          .collect::<Vec<_>>();
+-      let compact = self
+-         .mirror
+-         .accessibility_id(self.slots[index].anchor)
+-         .and_then(aids::user_row)
+-         .is_some_and(|(kind, _)| kind == aids::UserRow::Suggestion);
++      let compact = target == Target::Reply
++         || self
++            .mirror
++            .accessibility_id(self.slots[index].anchor)
++            .and_then(aids::user_row)
++            .is_some_and(|(kind, _)| kind == aids::UserRow::Suggestion);
+       let drafts = self
+          .templates
+          .draw(target, &contributions, &place, compact, &|contribution| {
+@@ -189,6 +213,9 @@ impl Patches {
+          }
+          roots.push(root);
+       }
++      if target == Target::Reply {
++         self.indent_reply(self.slots[index].anchor, roots.len(), out);
++      }
+       self.slots[index].roots = roots;
+       self.slots[index].all = all;
+       if target == Target::Tab {
+@@ -212,6 +239,77 @@ impl Patches {
+       }
+    }
+ 
++   /// Moves the reply preview's first line over by the `icons` drawn after
++   /// its name, since Phoenix indents it by the name's width alone.
++   fn indent_reply(&mut self, author: i32, icons: usize, out: &mut Vec<Op>) {
++      let Some(text) = super::targets::reply_text(&self.mirror, author) else {
++         return;
++      };
++      let old = if icons == 0 {
++         self.indents.remove(&text)
++      } else {
++         self.indents.insert(text, icons)
++      };
++      if old.unwrap_or(0) == icons {
++         return;
++      }
++      let base = self.line_indents.get(&text).copied().unwrap_or_default();
++      out.push(Op::Update {
++         id:    text,
++         props: vec![(FIRST_LINE_INDENT, Value::F64(base + indent(icons)))],
++      });
++   }
++
++   /// Asks plugins about each mention in `message`'s text, and draws what
++   /// they answered, the first by priority with an icon for each name.
++   pub(super) fn mark(&mut self, message: &str, out: &mut Vec<Op>) {
++      let ids = self
++         .contributions
++         .iter()
++         .filter(|contribution| contribution.target == Target::Mention)
++         .map(|contribution| contribution.id)
++         .collect::<Vec<_>>();
++      let mut marks = HashMap::new();
++      for name in self.mention_names(message) {
++         for id in &ids {
++            let key = (*id, Place::Mention {
++               message: message.to_owned(),
++               name:    name.clone(),
++            });
++            match self.results.get(&key) {
++               Some(Outcome::Text(Some(rendered))) if rendered.icon.is_some() => {
++                  marks
++                     .entry(name.clone())
++                     .or_insert_with(|| rendered.clone());
++               },
++               Some(_) => {},
++               None => {
++                  if self.pending.insert(key.clone()) {
++                     queue(Job::Evaluate(key.0, key.1, super::generation()));
++                  }
++               },
++            }
++         }
++      }
++      self.set_marks(message, marks, out);
++   }
++
++   /// Asks again about every mention in `message`, since a renamed or
++   /// revealed mention can stand for another account.
++   pub(super) fn remark(&mut self, message: &str, out: &mut Vec<Op>) {
++      let ours =
++         |place: &Place| matches!(place, Place::Mention { message: of, .. } if of == message);
++      self.results.retain(|(_, place), _| !ours(place));
++      let running = self
++         .pending
++         .iter()
++         .filter(|(_, place)| ours(place))
++         .cloned()
++         .collect::<Vec<_>>();
++      self.stale.extend(running);
++      self.mark(message, out);
++   }
++
+    pub fn emit(
+       &mut self,
+       draft: Draft,
+@@ -329,7 +427,7 @@ impl Patches {
+       };
+       if self.stale.remove(&key) {
+          if !self.slots.iter().any(|slot| {
+-            slot.place == key.1
++            slot.place == key.1.drawn_at()
+                && matches!(slot.kind, SlotKind::Target(drawn) if drawn.drawn_by() == target)
+          }) {
+             self.pending.remove(&key);
+@@ -337,6 +435,11 @@ impl Patches {
+             return Vec::new();
+          }
+          queue(Job::Evaluate(contribution, key.1.clone(), generation));
++         // An edit can give a mention's name to another account, so its old
++         // answer is dropped.
++         if matches!(key.1, Place::Mention { .. }) {
++            return Vec::new();
++         }
+       } else {
+          self.pending.remove(&key);
+       }
+@@ -346,7 +449,7 @@ impl Patches {
+       let shows =
+          |outcome: &Outcome| !matches!(outcome, Outcome::Text(None) | Outcome::Shown(false));
+       let visible = shows(&outcome);
+-      let place = key.1.clone();
++      let place = key.1.drawn_at();
+       let was = self.results.insert(key, outcome);
+       if !visible && !was.as_ref().is_some_and(shows) {
+          return Vec::new();
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 821cb3d..904a036 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -49,6 +49,10 @@ pub enum Target {
+    Timestamp,
+    /// After a message author's name.
+    AuthorName,
++   /// After the name in a message's reply preview.
++   Reply,
++   /// After each user mention in a message's text, as an inline image.
++   Mention,
+    /// After the display name in a profile's header.
+    ProfileName,
+    /// After the name in a row that names a user: member lists, friends, `@`
+@@ -70,12 +74,14 @@ pub enum Target {
+ }
+ 
+ impl Target {
+-   pub const ALL: [Self; 13] = [
++   pub const ALL: [Self; 15] = [
+       Self::Header,
+       Self::Composer,
+       Self::Content,
+       Self::Timestamp,
+       Self::AuthorName,
++      Self::Reply,
++      Self::Mention,
+       Self::ProfileName,
+       Self::UserName,
+       Self::Action,
+@@ -98,9 +104,13 @@ impl Target {
+       match self {
+          Self::Header => aid == aids::SEARCH_ENTRY,
+          Self::Composer => aid == aids::COMPOSER_EXPRESSIONS,
+-         Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
++         Self::Content | Self::Mention => {
++            matches!(message_part(aid), Some((MessagePart::Content, _)))
++         },
+          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
+-         Self::AuthorName => matches!(message_part(aid), Some((MessagePart::Author, _))),
++         Self::AuthorName | Self::Reply => {
++            matches!(message_part(aid), Some((MessagePart::Author, _)))
++         },
+          Self::ProfileName => aid == aids::AVATAR,
+          Self::UserName => user_row(aid).is_some(),
+          Self::Action => aid == aids::MESSAGE_ACTIONS,
+@@ -114,6 +124,7 @@ impl Target {
+    }
+ 
+    /// Where this target's nodes go for the anchor `id`.
++   #[expect(clippy::too_many_lines, reason = "one arm per target")]
+    pub fn place(self, mirror: &Mirror, id: i32, aid: &str, seen: &Seen) -> Option<Placement> {
+       match self {
+          Self::Header | Self::Composer => {
+@@ -123,7 +134,7 @@ impl Target {
+                place:  Place::Screen,
+             })
+          },
+-         Self::Content => {
++         Self::Content | Self::Mention => {
+             Some(Placement {
+                parent: id,
+                before: None,
+@@ -140,6 +151,13 @@ impl Target {
+          Self::AuthorName | Self::Author => {
+             after(mirror, id, Place::Message(message_part(aid)?.1.to_owned()))
+          },
++         Self::Reply => {
++            after(
++               mirror,
++               reply_name(mirror, id)?,
++               Place::Message(message_part(aid)?.1.to_owned()),
++            )
++         },
+          Self::ProfileName => {
+             after(
+                mirror,
+@@ -225,6 +243,8 @@ impl Target {
+          Self::Content
+             | Self::Timestamp
+             | Self::AuthorName
++            | Self::Reply
++            | Self::Mention
+             | Self::ProfileName
+             | Self::UserName
+             | Self::Profile
+@@ -280,6 +300,34 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
+    })
+ }
+ 
++/// The name in the reply preview of the message whose author is `author`.
++///
++/// `column > [preview > [spine, stack > [text, avatar, stack > row > [name,
++/// …]]], row > [avatar, column > [row > [author, …], content]]]`
++fn reply_name(mirror: &Mirror, author: i32) -> Option<i32> {
++   let body = reply_body(mirror, author)?;
++   let named = *mirror.kids(body).last()?;
++   let name = *mirror.kids(*mirror.kids(named).first()?).first()?;
++   (mirror.kind(name) == Some(&ViewKind::Text)).then_some(name)
++}
++
++/// The reply preview's text, which Phoenix indents past the avatar and name
++/// it draws over the text's first line.
++pub fn reply_text(mirror: &Mirror, author: i32) -> Option<i32> {
++   let text = *mirror.kids(reply_body(mirror, author)?).first()?;
++   (mirror.kind(text) == Some(&ViewKind::Text)).then_some(text)
++}
++
++fn reply_body(mirror: &Mirror, author: i32) -> Option<i32> {
++   let header = mirror.parent(mirror.parent(author)?)?;
++   let row = mirror.parent(header)?;
++   let preview = *mirror.kids(mirror.parent(row)?).first()?;
++   if preview == row {
++      return None;
++   }
++   mirror.kids(preview).get(1).copied()
++}
++
+ /// The display name in the profile header whose avatar is `avatar`: the first
+ /// text after the avatar's column, in a sheet's `profile-scroll`. Siblings in
+ /// a stack draw over the avatar, like the status bubble, so they are skipped.
+@@ -603,6 +651,7 @@ impl Templates {
+    /// plugins already evaluated there, `None` while it is pending.
+    /// A `compact` row has no room for text, so it draws only accessories
+    /// with an icon, and their text becomes the label unless one is set.
++   #[expect(clippy::too_many_lines, reason = "one arm per target")]
+    pub fn draw(
+       &self,
+       target: Target,
+@@ -614,9 +663,11 @@ impl Templates {
+       match target {
+          Target::Header => Self::icon_buttons(self.header.as_ref(), contributions, place),
+          Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
++         Target::Mention => Vec::new(),
+          Target::Content
+          | Target::Timestamp
+          | Target::AuthorName
++         | Target::Reply
+          | Target::ProfileName
+          | Target::UserName => {
+             contributions
+diff --git a/crates/runtime-mobile/src/patches/tints.rs b/crates/runtime-mobile/src/patches/tints.rs
+index 32b76f6..cbaa53e 100644
+--- a/crates/runtime-mobile/src/patches/tints.rs
++++ b/crates/runtime-mobile/src/patches/tints.rs
+@@ -14,6 +14,10 @@ use crate::patches::{
+       MessagePart,
+       message_part,
+    },
++   mentions::{
++      SPANS,
++      hidden,
++   },
+ };
+ 
+ impl Patches {
+@@ -24,24 +28,8 @@ impl Patches {
+          Some(color) => self.tints.insert(message.to_owned(), color),
+          None => self.tints.remove(message),
+       };
+-      if old == tint {
+-         return;
+-      }
+-      for (id, (owner, props)) in &self.texts {
+-         if *owner != message {
+-            continue;
+-         }
+-         let props = tint.map_or_else(
+-            || {
+-               props
+-                  .iter()
+-                  .filter(|(key, _)| *key == Prop::COLOR || *key == SPANS)
+-                  .cloned()
+-                  .collect()
+-            },
+-            |color| recolored(props, color, true),
+-         );
+-         out.push(Op::Update { id: *id, props });
++      if old != tint {
++         self.redecorate(message, out);
+       }
+    }
+ 
+@@ -75,10 +63,8 @@ impl Patches {
+    }
+ }
+ 
+-const SPANS: Prop = Prop::named("spans");
+-
+-/// `props` with their text and every span in `color`. An update (`all` off)
+-/// only recolors what it sets.
++/// `props` with their text and every span outside a hidden spoiler in `color`.
++/// An update (`all` off) only recolors what it sets.
+ pub fn recolored(props: &Props, color: i64, all: bool) -> Props {
+    let mut props = props.clone();
+    let key = Prop::COLOR.key();
+@@ -89,7 +75,7 @@ pub fn recolored(props: &Props, color: i64, all: bool) -> Props {
+       let Value::Arr(spans) = value else {
+          continue;
+       };
+-      for span in spans {
++      for span in spans.iter_mut().filter(|span| !hidden(span)) {
+          let Value::Obj(entries) = span else {
+             continue;
+          };
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index ed83707..a247a84 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -375,16 +375,29 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+    if decorates {
+       return decorate(contribution, place, generation);
+    }
+-   let (context, resolved) = place_context(&place);
+-   if !resolved {
+-      let key = (contribution, place);
+-      {
+-         let mut state = patches();
++   let key = (contribution, place);
++   let forget = |resolved: bool| {
++      if resolved && !matches!(&key.1, Place::Mention { .. }) {
++         return false;
++      }
++      let mut state = patches();
++      let gone = !resolved
++         || matches!(&key.1, Place::Mention { message, name }
++            if !state.mention_names(message).contains(name));
++      if gone {
+          state.pending.remove(&key);
+          state.stale.remove(&key);
+       }
++      gone
++   };
++   if forget(true) {
+       return Vec::new();
+    }
++   let (context, resolved) = place_context(&key.1);
++   if forget(resolved) {
++      return Vec::new();
++   }
++   let (_, place) = key;
+    let outcome = phoenix_runtime::engine()
+       .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
+    outcome.map_or_else(Vec::new, |outcome| {
+@@ -401,7 +414,7 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+          Place::User(user) => user.clone(),
+          Place::Message(message) => message_author(message),
+          Place::Channel(channel) => dm_recipient(channel),
+-         Place::MessageNear { .. } | Place::Screen => None,
++         Place::MessageNear { .. } | Place::Screen | Place::Mention { .. } => None,
+       };
+       let mut state = patches();
+       if state.users.len() >= RESULTS_CAP {
+@@ -645,10 +658,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
+       (context.channel_id, context.message) = message(&id);
+       context.message_id = Some(id);
+    }
+-   if let Place::Message(id) = place {
++   if let Place::Message(id) | Place::Mention { message: id, .. } = place {
+       (context.channel_id, context.message) = message(id);
+       context.message_id = Some(id.clone());
+    }
++   if let Place::Mention { name, .. } = place {
++      context.mention = Some(name.clone());
++   }
+    if let Place::User(id) = place {
+       context.user_id.clone_from(id);
+    }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 7a18017..133f52a 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1325,6 +1325,8 @@ declare namespace Phoenix {
+     messageId: string;
+     /// The message as Phoenix cached it, when it did.
+     message?: Message;
++    /// For a `"mention"` accessory, the name the mention shows, without its `@`.
++    mention?: string;
+   }
+ 
+   type NodeMatch = string | { exact: string } | { prefix: string };
+@@ -1558,9 +1560,14 @@ declare namespace Phoenix {
+     addComposerButton(options: ButtonOptions): ButtonRemover;
+     /// A line under each message's content, after its timestamp with `placement: "header"`, or
+     /// after its author's name with `placement: "author"`. It runs once per message and place,
+-    /// and the result is kept until `update`.
++    /// and the result is kept until `update`. With `placement: "reply"` it draws only its icon
++    /// after the name in the message's reply preview, its text becoming the accessibility label
++    /// unless `label` is set. With `placement: "mention"` it runs once for each user name that the
++    /// message's text mentions, given as `ctx.mention`, and draws only its icon inline after each
++    /// mention of that name, except one in a spoiler that is still hidden. An inline icon
++    /// takes no press, so a mention accessory's `onPress` is never called.
+     addMessageAccessory(options: {
+-      placement?: "content" | "header" | "author";
++      placement?: "content" | "header" | "author" | "reply" | "mention";
+       priority?: number;
+       render(ctx: MessageContext): Rendered | Promise<Rendered>;
+       /// Makes the drawn text or pill pressable.

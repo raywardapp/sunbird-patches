@@ -1,0 +1,65 @@
+From 46d1d9bb484898d9fbca086cb401d013ffed0982 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 03:44:22 +0000
+Subject: [PATCH 22/34] runtime: phoenix.build is a digest of the runtime's
+ inputs
+
+A plugin compares phoenix.build with the newest published build to tell the user that a new APK is available. The build fails without RAYWARD_BUILD, so no runtime ships without this value.
+---
+ crates/runtime/build.rs      | 17 +++++++++++++++--
+ crates/runtime/phoenix.d.ts  |  2 ++
+ crates/runtime/src/js/mod.rs |  1 +
+ 3 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime/build.rs b/crates/runtime/build.rs
+index eb1a153..c4ab98b 100644
+--- a/crates/runtime/build.rs
++++ b/crates/runtime/build.rs
+@@ -1,7 +1,20 @@
+-//! The runtime requires `RAYWARD_PUBLIC_BASE` for its plugin site and
+-//! `RAYWARD_RUNTIME_VERSION` for `PHOENIX_VERSION`.
++//! The runtime requires `RAYWARD_PUBLIC_BASE` for its plugin site,
++//! `RAYWARD_RUNTIME_VERSION` for `PHOENIX_VERSION` and `RAYWARD_BUILD`
++//! for the 12-character digest of its inputs.
+ 
+ fn main() {
++   println!("cargo:rerun-if-env-changed=RAYWARD_BUILD");
++   let build = std::env::var("RAYWARD_BUILD").expect(
++      "set RAYWARD_BUILD to the digest from sunbird/applied.ts --build in raywardapp/plugin",
++   );
++   assert!(
++      build.len() == 12
++         && build
++            .bytes()
++            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
++      "RAYWARD_BUILD must be a 12-character digest, not {build:?}"
++   );
++   println!("cargo:rustc-env=RAYWARD_BUILD={build}");
+    println!("cargo:rerun-if-env-changed=RAYWARD_RUNTIME_VERSION");
+    let version = std::env::var("RAYWARD_RUNTIME_VERSION").expect(
+       "set RAYWARD_RUNTIME_VERSION to the number in sunbird/RUNTIME_VERSION in raywardapp/plugin",
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 11a8daa..87bdd6e 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1012,6 +1012,8 @@ declare namespace Phoenix {
+   interface Api {
+     /// This runtime's version, which goes up when its plugin API grows.
+     readonly runtimeVersion: number;
++    /// A 12-character digest of this runtime's inputs, which a plugin-only release keeps.
++    readonly build: string;
+     /// Holds every hook point with `gateway`, and none without.
+     readonly gateway: Gateway;
+     /// Observes a hook point after the client handled it.
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index da4457d..cfd0583 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -928,6 +928,7 @@ fn api<'js>(
+    }
+    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
+    api.set("runtimeVersion", crate::update::NUMBER)?;
++   api.set("build", env!("RAYWARD_BUILD"))?;
+    let granted = Arc::clone(permissions);
+    let name = plugin.to_owned();
+    let requested = source.to_owned();

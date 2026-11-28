@@ -1,0 +1,1191 @@
+From 540a23164f40ffe2a4dd419df7031b5d5c1d9e5c Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 04:27:44 +0000
+Subject: [PATCH 33/34] settings: a page draws again row by row, so a switch
+ keeps its node
+
+A page drew again in place only when every section kept its shape. In all other cases, the runtime built all the sections again, which replaced every native node below the page title. TalkBack lost its focus on the switch that was just toggled, and the springs that still ran on other switches stopped. This happened when a view setting gained or lost nodes, or when a row came or went next to a switch.
+
+Now the runtime matches the nodes of the new page to the old nodes, one parent at a time. A node matches by its key, or by its place when it has no key. Keys of different kinds never match.
+
+A field or a select that is a section of its own has the setting's key. A group or the "Settings" section has the keys of its settings. It matches an old group that shares one of them, so it keeps its node when its title changes. A built-in section has its title. The node that holds a section's rows has a key of its own, so a header that comes or goes cannot take its place.
+
+Each row of a setting has the setting's key. Each option row of a select has the setting's key and the option's value. Each plugin row on the main page has the plugin's name. A node of a plugin's view has the key that the plugin gave it, and the type of a view setting's tree now declares that key.
+
+A node with a key takes the next old node with a matching key, and the runtime deletes the old nodes that it skips. A node without a key, such as a divider, takes the old node in its place only when that node has no key either. If a node cannot update the old node that it takes, the new node replaces the old node. The runtime builds the other nodes and sends the rows that come and go as child edits. A switch keeps its native node and its focus when the runtime matches its row and the nodes above it.
+
+A redraw also gives an open page its new title, for example a sub-page title in another language.
+---
+ crates/runtime-mobile/src/settings/cards.rs  |   1 +
+ crates/runtime-mobile/src/settings/mod.rs    |  48 +-
+ crates/runtime-mobile/src/settings/pages.rs  |   7 +-
+ crates/runtime-mobile/src/settings/plugin.rs |  69 ++-
+ crates/runtime-mobile/src/settings/render.rs | 193 +++++--
+ crates/runtime-mobile/src/settings/rows.rs   |   3 +
+ crates/runtime-mobile/src/settings/tests.rs  | 503 +++++++++++++++++++
+ crates/runtime-mobile/src/settings/tree.rs   |  48 +-
+ crates/runtime/phoenix.d.ts                  |   2 +
+ 9 files changed, 769 insertions(+), 105 deletions(-)
+ create mode 100644 crates/runtime-mobile/src/settings/tests.rs
+
+diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
+index 1f65b40..c465f48 100644
+--- a/crates/runtime-mobile/src/settings/cards.rs
++++ b/crates/runtime-mobile/src/settings/cards.rs
+@@ -181,6 +181,7 @@ pub fn grow(mut tree: Tree) -> Tree {
+ pub const fn node(kind: ViewKind, props: Props, kids: Vec<Tree>) -> Tree {
+    Tree {
+       id: 0,
++      key: None,
+       kind,
+       props,
+       kids,
+diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
+index 695dede..75d85bf 100644
+--- a/crates/runtime-mobile/src/settings/mod.rs
++++ b/crates/runtime-mobile/src/settings/mod.rs
+@@ -15,6 +15,7 @@ mod pages;
+ mod plugin;
+ mod render;
+ mod rows;
++#[cfg(test)] mod tests;
+ pub mod theme;
+ mod tree;
+ 
+@@ -168,10 +169,13 @@ struct Page {
+    root:     i32,
+    ids:      Vec<i32>,
+    kind:     PageKind,
++   title:    String,
++   /// The header's title node, which a rerender gives a changed title.
++   title_id: Option<i32>,
+    content:  i32,
+    sections: Vec<i32>,
+    slots:    Vec<(i32, Slot)>,
+-   /// The built sections, to update in place when a rerender keeps their shape.
++   /// The built sections, which the next rerender matches its nodes to.
+    trees:    Vec<Tree>,
+ }
+ 
+@@ -226,25 +230,29 @@ struct Settings {
+    install_status: Option<(String, i64)>,
+ }
+ 
+-static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
+-   Mutex::new(Settings {
+-      next_id:        FIRST_ID,
+-      slots:          SlotPool {
+-         next:  SLOT_END,
+-         free:  Vec::new(),
+-         owned: HashMap::new(),
+-      },
+-      motion:         Vec::new(),
+-      navigators:     HashSet::new(),
+-      screen:         None,
+-      handlers:       HashMap::new(),
+-      plugins:        Vec::new(),
+-      drafts:         HashMap::new(),
+-      log_rows:       HashMap::new(),
+-      force_seq:      1 << 40,
+-      install_status: None,
+-   })
+-});
++static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(Settings::new()));
++
++impl Settings {
++   fn new() -> Self {
++      Self {
++         next_id:        FIRST_ID,
++         slots:          SlotPool {
++            next:  SLOT_END,
++            free:  Vec::new(),
++            owned: HashMap::new(),
++         },
++         motion:         Vec::new(),
++         navigators:     HashSet::new(),
++         screen:         None,
++         handlers:       HashMap::new(),
++         plugins:        Vec::new(),
++         drafts:         HashMap::new(),
++         log_rows:       HashMap::new(),
++         force_seq:      1 << 40,
++         install_status: None,
++      }
++   }
++}
+ 
+ static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
+ /// Set while a [`Job::Log`] is queued, so a burst of lines costs one update.
+diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
+index ad83521..3dec0eb 100644
+--- a/crates/runtime-mobile/src/settings/pages.rs
++++ b/crates/runtime-mobile/src/settings/pages.rs
+@@ -39,6 +39,7 @@ use crate::settings::{
+    },
+    theme::Color,
+    tree::{
++      Key,
+       Tree,
+       text,
+    },
+@@ -56,14 +57,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+                .error()
+                .map(|error| format!("Failed: {error}"))
+                .or_else(|| plugin.header.description.clone());
+-            switch_row(
++            let mut row = switch_row(
+                Some(ICON_PLUGIN),
+                &plugin.name,
+                subtitle.as_deref(),
+                plugin.state.is_on(),
+                Press::OpenPlugin(plugin.name.clone()),
+                Press::Toggle(plugin.name.clone()),
+-            )
++            );
++            row.key = Some(Key::Plugin(plugin.name.clone()));
++            row
+          })
+          .collect()
+    };
+diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
+index 9db005f..18cac9c 100644
+--- a/crates/runtime-mobile/src/settings/plugin.rs
++++ b/crates/runtime-mobile/src/settings/plugin.rs
+@@ -30,7 +30,10 @@ use crate::{
+          view_row,
+       },
+       theme::Color,
+-      tree::Tree,
++      tree::{
++         Key,
++         Tree,
++      },
+    },
+ };
+ 
+@@ -117,14 +120,18 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+ /// under it, and every text, secret and number field and every select without
+ /// a section is a section of its own.
+ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
+-   let mut loose = Vec::new();
++   let mut loose = Group::default();
+    let mut sections = Vec::new();
+-   let mut group: Option<(&str, Vec<Tree>)> = None;
++   let mut group: Option<(&str, Group)> = None;
+    for setting in &plugin.settings {
+       if setting.page.as_deref() != page {
+          continue;
+       }
+-      let rows = setting_rows(&plugin.name, setting);
++      let mut rows = setting_rows(&plugin.name, setting);
++      for row in &mut rows {
++         row.key
++            .get_or_insert_with(|| Key::Setting(setting.key.clone()));
++      }
+       let is_field = matches!(
+          setting.control,
+          Control::Text(_) | Control::Secret(_) | Control::Number(_)
+@@ -132,30 +139,48 @@ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
+       let alone = is_field || matches!(setting.control, Control::Select { .. });
+       let joined = setting.section.as_deref().filter(|_| !is_field);
+       if group.as_ref().map(|(title, _)| *title) != joined
+-         && let Some((title, rows)) = group.take()
++         && let Some((title, members)) = group.take()
+       {
+-         sections.push(section(title, rows));
++         sections.push(members.section(title));
+       }
+-      match joined {
+-         Some(title) => {
+-            group
+-               .get_or_insert_with(|| (title, Vec::new()))
+-               .1
+-               .extend(rows);
++      let members = match joined {
++         Some(title) => &mut group.get_or_insert_with(|| (title, Group::default())).1,
++         None if alone => {
++            let mut own = section(&setting.title, rows);
++            own.key = Some(Key::Setting(setting.key.clone()));
++            sections.push(own);
++            continue;
+          },
+-         None if alone => sections.push(section(&setting.title, rows)),
+-         None => loose.extend(rows),
+-      }
++         None => &mut loose,
++      };
++      members.rows.extend(rows);
++      members.keys.push(setting.key.clone());
+    }
+-   if let Some((title, rows)) = group {
+-      sections.push(section(title, rows));
++   if let Some((title, members)) = group {
++      sections.push(members.section(title));
+    }
+-   if !loose.is_empty() {
+-      sections.insert(0, section("Settings", loose));
++   if !loose.rows.is_empty() {
++      sections.insert(0, loose.section("Settings"));
+    }
+    sections
+ }
+ 
++/// The rows of a run of settings that draw as one section, and the settings'
++/// keys.
++#[derive(Default)]
++struct Group {
++   rows: Vec<Tree>,
++   keys: Vec<String>,
++}
++
++impl Group {
++   fn section(self, title: &str) -> Tree {
++      let mut group = section(title, self.rows);
++      group.key = Some(Key::Group(self.keys));
++      group
++   }
++}
++
+ /// The rows a setting of plugin `name` draws as.
+ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+    let description = setting.description.as_deref();
+@@ -209,11 +234,13 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+          options
+             .iter()
+             .map(|choice| {
+-               select_row(
++               let mut row = select_row(
+                   &choice.label,
+                   choice.value == *chosen,
+                   Press::Choose(name.to_owned(), setting.key.clone(), choice.value.clone()),
+-               )
++               );
++               row.key = Some(Key::Choice(setting.key.clone(), choice.value.clone()));
++               row
+             })
+             .collect()
+       },
+diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
+index a2e137f..3e84141 100644
+--- a/crates/runtime-mobile/src/settings/render.rs
++++ b/crates/runtime-mobile/src/settings/render.rs
+@@ -1,12 +1,16 @@
+ //! Builds, rerenders and closes phoenix's pages on the navigator.
+ 
+-use std::collections::HashMap;
++use std::collections::{
++   HashMap,
++   HashSet,
++};
+ 
+ use phoenix_runtime::{
+    Control,
+    PluginInfo,
+ };
+ use phoenix_ui_mobile::{
++   ChildEdit,
+    Op,
+    Prop,
+    Props,
+@@ -43,7 +47,8 @@ use crate::settings::{
+    },
+    tree::{
+       Tree,
+-      same_shape,
++      same_key,
++      same_node,
+       text,
+    },
+ };
+@@ -370,17 +375,9 @@ impl Settings {
+       }
+    }
+ 
+-   fn build_sections(&mut self, sections: &mut [Tree], ops: &mut Vec<Op>) -> (Vec<i32>, Vec<i32>) {
+-      let roots = sections
+-         .iter_mut()
+-         .map(|section| self.build(section, None, ops))
+-         .collect();
+-      let ids = sections.iter().flat_map(Tree::ids).collect();
+-      (roots, ids)
+-   }
+-
+-   /// Rebuilds every open page. The switches `flipped` targets spring from
+-   /// their old state.
++   /// Draws every open page again, updating the nodes that keep their place
++   /// and building the rest. The switches `flipped` targets spring from their
++   /// old state.
+    fn rerender_all(&mut self, flipped: Option<&Press>) -> Vec<Op> {
+       let mut ops = Vec::new();
+       if let Some(gone) = self.screen.as_ref().and_then(|screen| {
+@@ -409,35 +406,22 @@ impl Settings {
+          if matches!(kind, PageKind::Console | PageKind::Code(_)) {
+             continue;
+          }
+-         let (_, mut sections) = self.render(&kind);
++         let (title, mut sections) = self.render(&kind);
+          self.apply_drafts(&mut sections);
+-         // Same layout: update the changed nodes and spring the flipped switch,
+-         // so the other rows are not rebuilt (and do not flicker).
+-         let old = self
+-            .screen
+-            .as_mut()
+-            .and_then(|screen| screen.stack.get_mut(position))
+-            .map_or_default(|page| std::mem::take(&mut page.trees));
+-         if old.len() == sections.len() && old.iter().zip(&sections).all(|(a, b)| same_shape(a, b))
+-         {
+-            for (old, new) in old.iter().zip(&mut sections) {
+-               self.patch(old, new, &mut ops);
+-            }
+-            if let Some(page) = self
+-               .screen
+-               .as_mut()
+-               .and_then(|screen| screen.stack.get_mut(position))
+-            {
+-               page.trees = sections;
+-            }
+-            continue;
+-         }
+          if let Some(press) = flipped {
+             for section in &mut sections {
+                section.flip(press, false);
+             }
+          }
+-         let (roots, ids) = self.build_sections(&mut sections, &mut ops);
++         let Some((content, old)) = self
++            .screen
++            .as_mut()
++            .and_then(|screen| screen.stack.get_mut(position))
++            .map(|page| (page.content, std::mem::take(&mut page.trees)))
++         else {
++            continue;
++         };
++         self.reconcile_kids(content, &old, &mut sections, None, &mut ops);
+          let Some(page) = self
+             .screen
+             .as_mut()
+@@ -445,23 +429,127 @@ impl Settings {
+          else {
+             continue;
+          };
+-         page.slots = sections.iter().flat_map(Tree::slots).collect();
+-         page.trees = sections;
+-         let old = std::mem::replace(&mut page.sections, ids.clone());
++         let ids = sections.iter().flat_map(Tree::ids).collect::<Vec<i32>>();
++         let old = std::mem::replace(&mut page.sections, ids.clone())
++            .into_iter()
++            .collect::<HashSet<i32>>();
+          page.ids.retain(|id| !old.contains(id));
+          page.ids.extend(ids);
+-         ops.push(Op::Children {
+-            id:  page.content,
+-            ids: roots,
+-         });
+-         ops.push(Op::Delete { ids: old.clone() });
+-         self.forget(&old);
++         page.slots = sections.iter().flat_map(Tree::slots).collect();
++         page.trees = sections;
++         if page.title != title {
++            ops.push(Op::Update {
++               id:    page.root,
++               props: vec![(Prop::PANE_TITLE, text(&title))],
++            });
++            if let Some(id) = page.title_id {
++               ops.push(Op::Update {
++                  id,
++                  props: vec![(Prop::TEXT, text(&title))],
++               });
++            }
++            page.title = title;
++         }
+       }
+       ops
+    }
+ 
+-   /// Gives `new` the ids of `old` (same shape) and sends what changed.
+-   fn patch(&mut self, old: &Tree, new: &mut Tree, ops: &mut Vec<Op>) {
++   /// Gives `new` the ids of `old`, whose node it can update in place, sends
++   /// what changed, and matches their kids.
++   fn reconcile(
++      &mut self,
++      old: &Tree,
++      new: &mut Tree,
++      inherited: Option<&Press>,
++      ops: &mut Vec<Op>,
++   ) {
++      self.patch_node(old, new, ops);
++      let press = new.press.clone().or_else(|| inherited.cloned());
++      self.reconcile_kids(old.id, &old.kids, &mut new.kids, press.as_ref(), ops);
++   }
++
++   /// Matches `new` to `old`, the kids of node `parent`, in order. A keyed
++   /// kid takes the next old kid with a matching key, and the runtime deletes
++   /// the old kids that it skips. An unkeyed kid, like a divider, takes the
++   /// next old kid only when that kid has no key either, so it cannot take the
++   /// place of a keyed row. A kid updates the old kid it takes when it can and
++   /// replaces it otherwise, so the kids after it stay in step. The runtime
++   /// builds the other kids.
++   fn reconcile_kids(
++      &mut self,
++      parent: i32,
++      old: &[Tree],
++      new: &mut [Tree],
++      inherited: Option<&Press>,
++      ops: &mut Vec<Op>,
++   ) {
++      let mut edits = Vec::new();
++      let mut edit = ChildEdit {
++         keep: 0,
++         del:  0,
++         ins:  Vec::new(),
++      };
++      let mut gone = Vec::new();
++      let mut cursor = 0;
++      for kid in new.iter_mut() {
++         let found = kid.key.as_ref().map_or_else(
++            || {
++               old.get(cursor)
++                  .filter(|tree| tree.key.is_none())
++                  .map(|_| cursor)
++            },
++            |key| {
++               old[cursor..]
++                  .iter()
++                  .position(|tree| tree.key.as_ref().is_some_and(|other| same_key(other, key)))
++                  .map(|at| cursor + at)
++            },
++         );
++         let Some(at) = found else {
++            edit.ins.push(self.build(kid, inherited.cloned(), ops));
++            continue;
++         };
++         for skipped in &old[cursor..at] {
++            gone.extend(skipped.ids());
++            edit.del += 1;
++         }
++         cursor = at + 1;
++         if !same_node(&old[at], kid) {
++            gone.extend(old[at].ids());
++            edit.del += 1;
++            edit.ins.push(self.build(kid, inherited.cloned(), ops));
++            continue;
++         }
++         self.reconcile(&old[at], kid, inherited, ops);
++         if edit.del > 0 || !edit.ins.is_empty() {
++            edits.push(std::mem::replace(&mut edit, ChildEdit {
++               keep: 1,
++               del:  0,
++               ins:  Vec::new(),
++            }));
++         } else {
++            edit.keep += 1;
++         }
++      }
++      for left in &old[cursor..] {
++         gone.extend(left.ids());
++         edit.del += 1;
++      }
++      if edit.del > 0 || !edit.ins.is_empty() {
++         edits.push(edit);
++      }
++      if !edits.is_empty() {
++         ops.push(Op::ChildEdits { id: parent, edits });
++      }
++      if !gone.is_empty() {
++         self.forget(&gone);
++         ops.push(Op::Delete { ids: gone });
++      }
++   }
++
++   /// Gives `new` the id of `old` and sends its changed props, or springs
++   /// its animation.
++   fn patch_node(&mut self, old: &Tree, new: &mut Tree, ops: &mut Vec<Op>) {
+       new.id = old.id;
+       if let Some(animate) = &new.animate {
+          if old.props != new.props
+@@ -488,9 +576,6 @@ impl Settings {
+             });
+          }
+       }
+-      for (old, new) in old.kids.iter().zip(&mut new.kids) {
+-         self.patch(old, new, ops);
+-      }
+    }
+ 
+    /// Restores unsubmitted text when a page with inputs is rebuilt.
+@@ -528,12 +613,11 @@ impl Settings {
+       let header = screen.header.clone();
+       let (title, mut sections) = self.render(&kind);
+       self.apply_drafts(&mut sections);
+-      let title = title.as_str();
+ 
+       let mut page = Tree::from_template(&templates().page);
+-      page.set(Prop::PANE_TITLE, Some(text(title)));
++      page.set(Prop::PANE_TITLE, Some(text(&title)));
+       if let Some(title_node) = page.find(PAGE_TITLE) {
+-         title_node.set(Prop::TEXT, Some(text(title)));
++         title_node.set(Prop::TEXT, Some(text(&title)));
+       }
+       if let Some(header) = header {
+          let value = |key: Prop| {
+@@ -566,6 +650,7 @@ impl Settings {
+       let root = self.build(&mut page, None, &mut ops);
+       let ids = page.ids();
+       let slots = page.slots();
++      let title_id = page.find(PAGE_TITLE).map(|node| node.id);
+       let Some(content) = page.find(PAGE_CONTENT) else {
+          log::warn!("settings: the page layout has no content node");
+          return Vec::new();
+@@ -578,6 +663,8 @@ impl Settings {
+             root,
+             ids,
+             kind,
++            title,
++            title_id,
+             content,
+             sections,
+             slots,
+diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
+index 065109d..e15c146 100644
+--- a/crates/runtime-mobile/src/settings/rows.rs
++++ b/crates/runtime-mobile/src/settings/rows.rs
+@@ -26,6 +26,7 @@ use crate::{
+       theme::template_props,
+       tree::{
+          Animate,
++         Key,
+          Tree,
+          text,
+       },
+@@ -48,6 +49,7 @@ pub fn section(title: &str, rows: Vec<Tree>) -> Tree {
+    let layouts = templates();
+    let mut section = Tree::from_template(&layouts.section);
+    let mut group = Tree::from_template(&layouts.group);
++   group.key = Some(Key::Body);
+    group.kids = rows
+       .into_iter()
+       .enumerate()
+@@ -62,6 +64,7 @@ pub fn section(title: &str, rows: Vec<Tree>) -> Tree {
+       section.kids.push(header);
+    }
+    section.kids.push(group);
++   section.key = Some(Key::Section(title.to_owned()));
+    section
+ }
+ 
+diff --git a/crates/runtime-mobile/src/settings/tests.rs b/crates/runtime-mobile/src/settings/tests.rs
+new file mode 100644
+index 0000000..fa07d53
+--- /dev/null
++++ b/crates/runtime-mobile/src/settings/tests.rs
+@@ -0,0 +1,503 @@
++use std::sync::Arc;
++
++use phoenix_runtime::{
++   Choice,
++   Control,
++   Header,
++   PluginInfo,
++   PluginState,
++   Setting,
++   View,
++};
++use phoenix_ui_mobile::{
++   Op,
++   Prop,
++   ViewKind,
++   mirror::Mirror,
++};
++
++use crate::{
++   patches::mount::MountNode,
++   settings::{
++      Field,
++      Job,
++      Navigator,
++      Page,
++      Press,
++      Screen,
++      Settings,
++      Slot,
++      tree::{
++         Key,
++         Tree,
++         text,
++      },
++   },
++};
++
++/// An open settings page, and the host's view tree as the page's ops left it.
++struct Open {
++   state:  Settings,
++   mirror: Mirror,
++}
++
++impl Open {
++   fn new(settings: Vec<Setting>) -> Self {
++      Self::show(vec![info("p", settings)], Press::OpenPlugin("p".to_owned()))
++   }
++
++   fn show(plugins: Vec<PluginInfo>, press: Press) -> Self {
++      let mut state = Settings::new();
++      state.screen = Some(Screen {
++         list:      1,
++         rows:      None,
++         navigator: Some(Navigator {
++            id:         2,
++            rust_pages: Some(vec![3]),
++         }),
++         header:    None,
++         stack:     Vec::new(),
++      });
++      state.plugins = plugins;
++      let mut open = Self {
++         state,
++         mirror: Mirror::default(),
++      };
++      open.run(Job::Press(press));
++      open
++   }
++
++   fn page(&self) -> &Page {
++      self
++         .state
++         .screen
++         .as_ref()
++         .and_then(|screen| screen.stack.last())
++         .expect("open")
++   }
++
++   /// Runs `job` with the plugin's settings now `settings`.
++   fn redraw(&mut self, settings: Vec<Setting>, job: Job) -> Vec<Op> {
++      self.state.set_plugins(vec![info("p", settings)]);
++      self.run(job)
++   }
++
++   /// Runs `job`, applies its ops to the mirror and checks that the host's
++   /// tree matches the page.
++   fn run(&mut self, job: Job) -> Vec<Op> {
++      let ops = self.state.run(job);
++      self.mirror.apply(&ops, false);
++      let page = self.page();
++      assert_eq!(
++         self.mirror.kids(page.content),
++         page.trees.iter().map(|tree| tree.id).collect::<Vec<i32>>()
++      );
++      for tree in &page.trees {
++         in_step(&self.mirror, tree);
++      }
++      ops
++   }
++
++   /// The ids of the nodes that `press` runs from.
++   fn nodes(&self, press: &Press) -> Vec<i32> {
++      let mut ids = self
++         .state
++         .handlers
++         .iter()
++         .filter(|(_, pressed)| *pressed == press)
++         .map(|(id, _)| *id)
++         .collect::<Vec<i32>>();
++      ids.sort_unstable();
++      assert_ne!(ids, [] as [i32; 0]);
++      ids
++   }
++
++   /// The id of the first node that `test` accepts.
++   fn find(&self, test: &impl Fn(&Tree) -> bool) -> i32 {
++      self
++         .page()
++         .trees
++         .iter()
++         .find_map(|tree| first(tree, test))
++         .expect("node")
++   }
++
++   /// The id of the first node whose key is `key`.
++   fn row(&self, key: &Key) -> i32 {
++      self.find(&|tree| tree.key.as_ref() == Some(key))
++   }
++}
++
++fn in_step(mirror: &Mirror, tree: &Tree) {
++   assert_eq!(mirror.kind(tree.id), Some(&tree.kind), "node {}", tree.id);
++   assert_eq!(
++      mirror.kids(tree.id),
++      tree.kids.iter().map(|kid| kid.id).collect::<Vec<i32>>(),
++      "kids of {}",
++      tree.id
++   );
++   for kid in &tree.kids {
++      in_step(mirror, kid);
++   }
++}
++
++fn first(tree: &Tree, test: &impl Fn(&Tree) -> bool) -> Option<i32> {
++   if test(tree) {
++      return Some(tree.id);
++   }
++   tree.kids.iter().find_map(|kid| first(kid, test))
++}
++
++fn info(name: &str, settings: Vec<Setting>) -> PluginInfo {
++   PluginInfo {
++      name: name.to_owned(),
++      state: PluginState::On,
++      installed: true,
++      header: Header::default(),
++      settings,
++      permissions: Vec::new(),
++   }
++}
++
++fn setting(key: &str, control: Control, section: Option<&str>) -> Setting {
++   Setting {
++      key: key.to_owned(),
++      title: key.to_owned(),
++      description: None,
++      control,
++      multiline: false,
++      section: section.map(str::to_owned),
++      page: None,
++      image: None,
++   }
++}
++
++fn switch(key: &str, on: bool) -> Setting {
++   setting(key, Control::Switch(on), Some("S"))
++}
++
++fn node(kind: ViewKind, kids: Vec<MountNode>) -> MountNode {
++   MountNode {
++      kind,
++      props: Vec::new(),
++      kids,
++      on_press: None,
++      on_dismiss: None,
++      key: None,
++   }
++}
++
++fn view(key: &str, kids: Vec<MountNode>) -> Setting {
++   let root = node(ViewKind::Stack, kids);
++   setting(key, Control::View(View(Arc::new(root))), Some("S"))
++}
++
++fn keyed(kind: ViewKind, key: &str) -> MountNode {
++   MountNode {
++      key: Some(key.to_owned()),
++      ..node(kind, Vec::new())
++   }
++}
++
++fn scroll() -> MountNode {
++   node(ViewKind::Scroll, Vec::new())
++}
++
++fn grouped(section: &str) -> Setting {
++   Setting {
++      section: Some(section.to_owned()),
++      ..switch("s", true)
++   }
++}
++
++fn select(options: &[&str], chosen: &str) -> Setting {
++   let options = options
++      .iter()
++      .map(|value| {
++         Choice {
++            value: (*value).to_owned(),
++            label: (*value).to_owned(),
++         }
++      })
++      .collect();
++   setting(
++      "pick",
++      Control::Select {
++         options,
++         chosen: chosen.to_owned(),
++      },
++      None,
++   )
++}
++
++fn marks(count: usize) -> Vec<MountNode> {
++   (0..count)
++      .map(|_| node(ViewKind::Stack, Vec::new()))
++      .collect()
++}
++
++fn creates(ops: &[Op]) -> Vec<i32> {
++   ops.iter()
++      .filter_map(|op| {
++         match op {
++            Op::Create { id, .. } => Some(*id),
++            _ => None,
++         }
++      })
++      .collect()
++}
++
++fn deletes(ops: &[Op]) -> Vec<i32> {
++   ops.iter()
++      .flat_map(|op| {
++         match op {
++            Op::Delete { ids } => ids.clone(),
++            _ => Vec::new(),
++         }
++      })
++      .collect()
++}
++
++fn toggle(key: &str) -> Press {
++   Press::Switch("p".to_owned(), key.to_owned())
++}
++
++#[test]
++fn a_switch_keeps_its_nodes_when_the_preview_beside_it_changes_shape() {
++   let mut open = Open::new(vec![switch("s", true), view("v", marks(2))]);
++   let before = open.nodes(&toggle("s"));
++   open.state.motion.clear();
++   let ops = open.redraw(
++      vec![switch("s", false), view("v", marks(3))],
++      Job::Press(toggle("s")),
++   );
++   assert_eq!(open.nodes(&toggle("s")), before);
++   assert_ne!(open.state.motion, [] as [i32; 0]);
++   assert_eq!(creates(&ops).len(), 1);
++   assert_eq!(deletes(&ops), [] as [i32; 0]);
++   let ops = open.redraw(
++      vec![switch("s", true), view("v", marks(1))],
++      Job::Press(toggle("s")),
++   );
++   assert_eq!(open.nodes(&toggle("s")), before);
++   assert_eq!(creates(&ops), [] as [i32; 0]);
++   assert_eq!(deletes(&ops).len(), 2);
++}
++
++#[test]
++fn a_switch_keeps_its_nodes_when_a_row_comes_or_goes_beside_it() {
++   let mut open = Open::new(vec![switch("s", true)]);
++   let before = open.nodes(&toggle("s"));
++   for settings in [
++      vec![switch("s", true), view("below", marks(1))],
++      vec![switch("s", true)],
++      vec![view("above", marks(2)), switch("s", true)],
++      vec![
++         view("above", marks(2)),
++         switch("s", true),
++         view("below", marks(1)),
++      ],
++      vec![switch("s", true)],
++   ] {
++      let ops = open.redraw(settings, Job::Refresh);
++      assert_eq!(open.nodes(&toggle("s")), before);
++      assert!(ops.iter().any(|op| matches!(op, Op::ChildEdits { .. })));
++   }
++}
++
++#[test]
++fn a_node_after_a_replaced_one_keeps_its_place() {
++   let first = |kind: ViewKind| [node(kind.clone(), Vec::new()), keyed(kind, "first")];
++   for (before, after) in first(ViewKind::Stack)
++      .into_iter()
++      .zip(first(ViewKind::Text))
++   {
++      let mut open = Open::new(vec![view("v", vec![before, scroll()])]);
++      let id = open.find(&|tree| tree.kind == ViewKind::Scroll);
++      let ops = open.redraw(vec![view("v", vec![after, scroll()])], Job::Refresh);
++      assert_eq!(open.find(&|tree| tree.kind == ViewKind::Scroll), id);
++      assert_eq!(creates(&ops).len(), 1);
++      assert_eq!(deletes(&ops).len(), 1);
++   }
++}
++
++#[test]
++fn rows_in_a_new_order_end_in_that_order() {
++   let mut open = Open::new(vec![switch("a", true), switch("b", true)]);
++   let b = open.nodes(&toggle("b"));
++   open.redraw(vec![switch("b", true), switch("a", true)], Job::Refresh);
++   assert_eq!(open.nodes(&toggle("b")), b);
++}
++
++#[test]
++fn a_view_with_no_kids_keeps_its_node_when_it_gains_some() {
++   let mut open = Open::new(vec![view("v", Vec::new())]);
++   let row = open.row(&Key::Setting("v".to_owned()));
++   let ops = open.redraw(vec![view("v", marks(2))], Job::Refresh);
++   assert_eq!(open.row(&Key::Setting("v".to_owned())), row);
++   assert_eq!(creates(&ops).len(), 2);
++   assert!(ops.iter().any(|op| {
++      let Op::ChildEdits { edits, .. } = op else {
++         return false;
++      };
++      matches!(edits.as_slice(), [edit] if edit.keep == 0 && edit.del == 0 && edit.ins.len() == 2)
++   }));
++}
++
++#[test]
++fn an_install_keeps_the_rows_of_the_other_plugins() {
++   let installed = |names: &[&str]| {
++      names
++         .iter()
++         .map(|name| info(name, Vec::new()))
++         .collect::<Vec<PluginInfo>>()
++   };
++   let mut open = Open::show(installed(&["b", "c"]), Press::OpenMain);
++   let opens = |open: &Open| ["b", "c"].map(|name| open.nodes(&Press::OpenPlugin(name.to_owned())));
++   let before = opens(&open);
++   open.state.plugins = installed(&["a", "b", "c"]);
++   open.run(Job::Refresh);
++   assert_eq!(opens(&open), before);
++   open.state.plugins = installed(&["b", "c"]);
++   open.run(Job::Refresh);
++   assert_eq!(opens(&open), before);
++}
++
++#[test]
++fn choosing_an_option_keeps_every_option_row() {
++   let mut open = Open::new(vec![select(&["x", "y", "z"], "x")]);
++   let choose = |value: &str| Press::Choose("p".to_owned(), "pick".to_owned(), value.to_owned());
++   let rows = |open: &Open| {
++      ["x", "y", "z"].map(|value| open.find(&|tree| tree.press == Some(choose(value))))
++   };
++   let before = rows(&open);
++   open.redraw(vec![select(&["x", "y", "z"], "y")], Job::Press(choose("y")));
++   assert_eq!(rows(&open), before);
++}
++
++#[test]
++fn a_renamed_text_setting_keeps_its_input() {
++   let text = |title: &str| {
++      let mut text = setting("t", Control::Text("saved".to_owned()), None);
++      text.title = title.to_owned();
++      text
++   };
++   let input = |open: &Open| open.find(&|tree| matches!(tree.slot, Some(Slot::Input(_))));
++   let mut open = Open::new(vec![text("Name")]);
++   let before = input(&open);
++   let ops = open.redraw(vec![text("Your name")], Job::Refresh);
++   assert_eq!(input(&open), before);
++   assert_eq!(creates(&ops), [] as [i32; 0]);
++}
++
++#[test]
++fn a_removed_text_setting_drops_its_draft() {
++   let field = Field::Setting("p".to_owned(), "t".to_owned());
++   let text = || setting("t", Control::Text("saved".to_owned()), None);
++   let mut open = Open::new(vec![text()]);
++   open.run(Job::Draft(field.clone(), "typed".to_owned()));
++   open.redraw(vec![switch("s", true)], Job::Refresh);
++   open.redraw(vec![text()], Job::Refresh);
++   assert!(!open.state.drafts.contains_key(&field));
++}
++
++#[test]
++fn a_text_setting_keeps_its_draft_while_its_plugin_defines_it() {
++   let field = Field::Setting("p".to_owned(), "t".to_owned());
++   let text = || setting("t", Control::Text("saved".to_owned()), None);
++   let mut open = Open::new(vec![text(), switch("s", true)]);
++   open.run(Job::Draft(field.clone(), "typed".to_owned()));
++   open.redraw(vec![text(), switch("s", false)], Job::Refresh);
++   assert_eq!(
++      open.state.drafts.get(&field).map(String::as_str),
++      Some("typed")
++   );
++}
++
++#[test]
++fn a_keyed_node_replaces_its_old_node_past_a_removed_one() {
++   let mut open = Open::new(vec![view("v", vec![
++      keyed(ViewKind::Stack, "banner"),
++      keyed(ViewKind::Stack, "preview"),
++      scroll(),
++   ])]);
++   let id = open.find(&|tree| tree.kind == ViewKind::Scroll);
++   let ops = open.redraw(
++      vec![view("v", vec![keyed(ViewKind::Text, "preview"), scroll()])],
++      Job::Refresh,
++   );
++   assert_eq!(open.find(&|tree| tree.kind == ViewKind::Scroll), id);
++   assert_eq!(creates(&ops).len(), 1);
++   assert_eq!(deletes(&ops).len(), 2);
++}
++
++#[test]
++fn an_option_put_in_front_keeps_the_other_option_rows() {
++   let mut open = Open::new(vec![select(&["x", "y", "z"], "x")]);
++   let rows = |open: &Open| {
++      ["x", "y", "z"].map(|value| open.row(&Key::Choice("pick".to_owned(), value.to_owned())))
++   };
++   let before = rows(&open);
++   open.redraw(vec![select(&["w", "x", "y", "z"], "x")], Job::Refresh);
++   assert_eq!(rows(&open), before);
++}
++
++#[test]
++fn a_renamed_group_keeps_its_switch() {
++   let mut open = Open::new(vec![grouped("Before")]);
++   let before = open.nodes(&toggle("s"));
++   let ops = open.redraw(vec![grouped("After")], Job::Refresh);
++   assert_eq!(open.nodes(&toggle("s")), before);
++   assert_eq!(creates(&ops), [] as [i32; 0]);
++}
++
++#[test]
++fn an_open_page_takes_its_new_title() {
++   let settings = |title: &str| {
++      let mut page = setting("page", Control::Page(None), None);
++      page.title = title.to_owned();
++      let mut inner = switch("s", true);
++      inner.page = Some("page".to_owned());
++      vec![page, inner]
++   };
++   let mut open = Open::show(
++      vec![info("p", settings("Sources"))],
++      Press::OpenPage("p".to_owned(), "page".to_owned()),
++   );
++   let ops = open.redraw(settings("Quellen"), Job::Refresh);
++   let page = open.page();
++   let updated = |id: i32, prop: Prop| {
++      ops.iter().any(|op| {
++         matches!(op, Op::Update { id: target, props }
++            if *target == id && props.contains(&(prop, text("Quellen"))))
++      })
++   };
++   assert!(updated(page.root, Prop::PANE_TITLE));
++   assert!(updated(page.title_id.expect("a title node"), Prop::TEXT));
++}
++
++#[test]
++fn a_header_that_comes_or_goes_keeps_the_rows() {
++   let header = |open: &Open| {
++      let group = Some(Key::Group(vec!["s".to_owned()]));
++      let section = open
++         .page()
++         .trees
++         .iter()
++         .find(|tree| tree.key == group)
++         .expect("group");
++      assert_eq!(section.kids.len(), 2);
++      section.kids[0].ids()
++   };
++   let mut open = Open::new(vec![grouped("")]);
++   let before = open.nodes(&toggle("s"));
++   let ops = open.redraw(vec![grouped("Shown")], Job::Refresh);
++   assert_eq!(open.nodes(&toggle("s")), before);
++   let shown = header(&open);
++   assert_eq!(creates(&ops), shown);
++   assert_eq!(deletes(&ops), [] as [i32; 0]);
++   let ops = open.redraw(vec![grouped("")], Job::Refresh);
++   assert_eq!(open.nodes(&toggle("s")), before);
++   assert_eq!(creates(&ops), [] as [i32; 0]);
++   assert_eq!(deletes(&ops), shown);
++}
+diff --git a/crates/runtime-mobile/src/settings/tree.rs b/crates/runtime-mobile/src/settings/tree.rs
+index 05a82c1..da50ab4 100644
+--- a/crates/runtime-mobile/src/settings/tree.rs
++++ b/crates/runtime-mobile/src/settings/tree.rs
+@@ -26,6 +26,9 @@ use crate::{
+ 
+ pub struct Tree {
+    pub id:      i32,
++   /// Which setting or section the node draws, so a rerender finds it among
++   /// its siblings.
++   pub key:     Option<Key>,
+    pub kind:    ViewKind,
+    pub props:   Props,
+    pub kids:    Vec<Self>,
+@@ -35,6 +38,36 @@ pub struct Tree {
+    pub animate: Option<Animate>,
+ }
+ 
++/// What a node draws, so a rerender finds it among its siblings.
++#[derive(Clone, PartialEq, Eq)]
++pub enum Key {
++   /// A setting's row, or the section of a field or a select.
++   Setting(String),
++   /// The row of one option of a select setting.
++   Choice(String, String),
++   /// A plugin's row on the main page.
++   Plugin(String),
++   /// A built-in section, by its title.
++   Section(String),
++   /// A group of a plugin's settings, by the keys of the settings in it.
++   Group(Vec<String>),
++   /// A node of a plugin's view, by the key the plugin gave it.
++   Mount(String),
++   /// The node that holds a section's rows, so a header that comes or goes
++   /// cannot take its place.
++   Body,
++}
++
++/// Whether `old` and `new` draw the same thing. Two groups match when they
++/// share a setting, so a group keeps its node when its title or another of
++/// its settings changes.
++pub fn same_key(old: &Key, new: &Key) -> bool {
++   match (old, new) {
++      (Key::Group(old), Key::Group(new)) => old.iter().any(|key| new.contains(key)),
++      _ => old == new,
++   }
++}
++
+ /// A node the host animates between two prop sets, like a switch's knob.
+ pub struct Animate {
+    pub worklet: &'static Worklet,
+@@ -51,6 +84,7 @@ impl Tree {
+       template_props(&mut props);
+       Self {
+          id: 0,
++         key: None,
+          kind: node.kind.clone(),
+          props,
+          kids: node.kids.iter().map(Self::from_template).collect(),
+@@ -65,6 +99,7 @@ impl Tree {
+    pub fn from_mount(node: &MountNode) -> Self {
+       Self {
+          id:      0,
++         key:     node.key.clone().map(Key::Mount),
+          kind:    node.kind.clone(),
+          props:   node.props.clone(),
+          kids:    node.kids.iter().map(Self::from_mount).collect(),
+@@ -115,9 +150,10 @@ impl Tree {
+    }
+ }
+ 
+-/// Whether `new` can update `old` in place: the same nodes, handlers and
+-/// animations, and no prop dropped (an update can only set props).
+-pub fn same_shape(old: &Tree, new: &Tree) -> bool {
++/// Whether `new` can update the node `old` in place: the same kind, handler,
++/// input and animation, and no prop dropped (an update can only set props).
++/// Their kids are matched on their own.
++pub fn same_node(old: &Tree, new: &Tree) -> bool {
+    old.kind == new.kind
+       && old.press == new.press
+       && old.slot == new.slot
+@@ -130,12 +166,6 @@ pub fn same_shape(old: &Tree, new: &Tree) -> bool {
+          (Some(a), Some(b)) => std::ptr::eq(a.worklet, b.worklet),
+          _ => false,
+       }
+-      && old.kids.len() == new.kids.len()
+-      && old
+-         .kids
+-         .iter()
+-         .zip(&new.kids)
+-         .all(|(a, b)| same_shape(a, b))
+ }
+ 
+ pub fn text(value: &str) -> Value {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 96d9e40..b7e609c 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1388,6 +1388,8 @@ declare namespace Phoenix {
+     kind?: string;
+     props?: Record<string, unknown>;
+     children?: SettingViewNode[];
++    /// The next draw of the setting uses this key to match the node among its siblings.
++    key?: string;
+   }
+ 
+   interface MountOptions {

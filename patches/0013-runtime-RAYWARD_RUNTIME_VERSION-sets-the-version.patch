@@ -1,0 +1,95 @@
+From 45e2d66ad84d8134c5c5182e764e82a53e3e6cf2 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 12:17:14 +0000
+Subject: [PATCH 13/34] runtime: RAYWARD_RUNTIME_VERSION sets the version
+
+Rayward applies its patches without committing them, so the upstream commit alone would give every patched build the same version. The build now takes its version from RAYWARD_RUNTIME_VERSION and fails without it, because a version from git is not a number that plugins can compare.
+---
+ crates/runtime/build.rs      | 29 ++++++-----------------------
+ crates/runtime/src/lib.rs    |  2 +-
+ crates/runtime/src/update.rs |  9 ++++++---
+ 3 files changed, 13 insertions(+), 27 deletions(-)
+
+diff --git a/crates/runtime/build.rs b/crates/runtime/build.rs
+index 46e31f3..eb1a153 100644
+--- a/crates/runtime/build.rs
++++ b/crates/runtime/build.rs
+@@ -1,28 +1,11 @@
+-//! Bakes the build's version into `PHOENIX_VERSION`: the commit's UTC date and
+-//! short hash, `2026.11.22.2049-146126e`, so versions sort by date. Without
+-//! git it is `0`, older than any site build.
+-
+-use std::process::Command;
++//! The runtime requires `RAYWARD_PUBLIC_BASE` for its plugin site and
++//! `RAYWARD_RUNTIME_VERSION` for `PHOENIX_VERSION`.
+ 
+ fn main() {
+-   // Moves on every commit, checkout and reset.
+-   println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
+-   let version = Command::new("git")
+-      .args([
+-         "log",
+-         "-1",
+-         "--no-show-signature",
+-         "--format=%cd-%h",
+-         "--date=format-local:%Y.%m.%d.%H%M",
+-      ])
+-      .env("TZ", "UTC0")
+-      .output()
+-      .ok()
+-      .filter(|output| output.status.success())
+-      .and_then(|output| String::from_utf8(output.stdout).ok())
+-      .map(|version| version.trim().to_owned())
+-      .filter(|version| !version.is_empty())
+-      .unwrap_or_else(|| "0".to_owned());
++   println!("cargo:rerun-if-env-changed=RAYWARD_RUNTIME_VERSION");
++   let version = std::env::var("RAYWARD_RUNTIME_VERSION").expect(
++      "set RAYWARD_RUNTIME_VERSION to the number in sunbird/RUNTIME_VERSION in raywardapp/plugin",
++   );
+    println!("cargo:rustc-env=PHOENIX_VERSION={version}");
+    println!("cargo:rerun-if-env-changed=RAYWARD_PUBLIC_BASE");
+    let public_base = std::env::var("RAYWARD_PUBLIC_BASE").expect(
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 016184c..3d2a2e2 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -204,7 +204,7 @@ pub struct Header {
+    /// them on.
+    pub default_off: bool,
+    /// `// @min-sunbird <version>`, the oldest loader the plugin runs on,
+-   /// compared to [`update::VERSION`] as a string.
++   /// compared to [`update::BASE`] as a string.
+    pub min_sunbird: Option<String>,
+ }
+ 
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index d5adca5..b4e6300 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -22,8 +22,11 @@ use crate::{
+       Permissions,
+    },
+ };
+-/// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
++/// This runtime's version, `RAYWARD_RUNTIME_VERSION`.
+ pub const VERSION: &str = env!("PHOENIX_VERSION");
++/// The upstream Sunbird release these patches apply to, which a plugin's
++/// `@min-sunbird` is compared with.
++pub const BASE: &str = "2026.11.28.0606-035cd33";
+ /// Rayward's mirror of the Sunbird plugins built from the same commit as this
+ /// runtime, `sunbird/PUBLIC_BASE` in raywardapp/plugin.
+ pub const SITE: &str = env!("RAYWARD_PUBLIC_BASE");
+@@ -208,11 +211,11 @@ fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
+    Ok(index.plugins)
+ }
+ 
+-/// Whether a plugin that needs loader `min_sunbird` is held back on this one.
++/// Whether a plugin that needs loader `min_sunbird` is held back on [`BASE`].
+ /// Versions are `<UTC date>-<hash>`, which sort by date first as strings.
+ #[must_use]
+ pub fn outdated(min_sunbird: &str) -> bool {
+-   min_sunbird > VERSION
++   min_sunbird > BASE
+ }
+ 
+ /// Asks the site what this install lacks, and remembers it for [`found`].

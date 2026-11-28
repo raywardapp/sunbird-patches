@@ -1,0 +1,407 @@
+From d93d68c30dba70b30a12703588d91dc5eeb2bcec Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 13:59:00 +0000
+Subject: [PATCH 14/34] runtime: a default-avatar profile is matched by its
+ username
+
+A default avatar does not identify its user. The runtime used the last profile that Discord fetched, so it could show one user's plugin accessories on another user's profile. The runtime now matches the username in the profile header to the id in a profile response. It leaves accessories off an unidentified profile and never matches an account by name if it still has a discriminator.
+---
+ crates/runtime-mobile/src/discord.rs         | 75 ++++++++++++++------
+ crates/runtime-mobile/src/patches/mod.rs     | 43 +++++++++++
+ crates/runtime-mobile/src/patches/profile.rs | 35 ++++-----
+ crates/runtime-mobile/src/patches/sink.rs    | 19 ++++-
+ crates/runtime-mobile/src/patches/targets.rs | 41 +++++++++--
+ crates/runtime/phoenix.d.ts                  |  3 +-
+ 6 files changed, 166 insertions(+), 50 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
+index 8d0cea6..915d145 100644
+--- a/crates/runtime-mobile/src/discord.rs
++++ b/crates/runtime-mobile/src/discord.rs
+@@ -121,26 +121,6 @@ struct Authorizing {
+ 
+ static AUTHORIZING: Mutex<Option<Authorizing>> = Mutex::new(None);
+ static TURN: AtomicU64 = AtomicU64::new(0);
+-/// The user whose profile Phoenix fetched last, and when.
+-static LAST_PROFILE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+-
+-/// The user `url` fetches the profile of, `…/users/<id>/profile`.
+-fn profile_of(url: &str) -> Option<String> {
+-   let after = &url[url.find("/users/")? + "/users/".len()..];
+-   let (id, rest) = after.split_once('/')?;
+-   (rest.starts_with("profile") && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+-      .then(|| id.to_owned())
+-}
+-
+-/// The user whose profile Phoenix fetched in the last few seconds, for a
+-/// profile screen that shows no user id of its own.
+-pub fn last_profile() -> Option<String> {
+-   let (id, at) = LAST_PROFILE
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .clone()?;
+-   (at.elapsed() < Duration::from_secs(5)).then_some(id)
+-}
+ 
+ /// `@http`'s fields and body.
+ struct Reply {
+@@ -151,6 +131,34 @@ struct Reply {
+ 
+ static PENDING: LazyLock<Mutex<HashMap<i32, Sender<Reply>>>> = LazyLock::new(Mutex::default);
+ static NEXT_ID: AtomicI32 = AtomicI32::new(FIRST_ID);
++/// Phoenix's own profile requests in flight, by request id. Their answers name
++/// the user behind a profile whose avatar shows no id.
++static PROFILES: LazyLock<Mutex<HashMap<i32, Instant>>> = LazyLock::new(Mutex::default);
++/// How long a profile request may wait for its answer before it is forgotten.
++const PROFILE_TIMEOUT: Duration = Duration::from_secs(30);
++
++/// Whether `url` fetches a user's profile, `…/users/<id>/profile`.
++fn is_profile(url: &str) -> bool {
++   let Some(at) = url.find("/users/") else {
++      return false;
++   };
++   let Some((id, rest)) = url[at + "/users/".len()..].split_once('/') else {
++      return false;
++   };
++   rest.starts_with("profile") && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
++}
++
++#[derive(Deserialize)]
++struct Profile {
++   user: ProfileUser,
++}
++
++#[derive(Deserialize)]
++struct ProfileUser {
++   id:            String,
++   username:      String,
++   discriminator: String,
++}
+ 
+ /// The shared in-flight key of Phoenix's request `id`.
+ fn key(id: i32) -> u64 {
+@@ -228,14 +236,18 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+ /// authorization a plugin waits for.
+ fn observe_call(call: &HostCall, keys: Numbers, method: &str, url: &str) {
+    let id = call.args.field(keys.id).and_then(Value::as_i32);
++   if let Some(id) = id
++      && is_profile(url)
++   {
++      let mut profiles = PROFILES.lock().unwrap_or_else(PoisonError::into_inner);
++      profiles.retain(|_, at| at.elapsed() < PROFILE_TIMEOUT);
++      profiles.insert(id, Instant::now());
++   }
+    if let Some(id) = id
+       && let Some(in_flight) = watch_response(method, url)
+    {
+       track_response(key(id), in_flight);
+    }
+-   if let Some(user) = profile_of(url) {
+-      *LAST_PROFILE.lock().unwrap_or_else(PoisonError::into_inner) = Some((user, Instant::now()));
+-   }
+    if url.contains("/oauth2/authorize?")
+       && method == "POST"
+       && let Some(authorizing) = AUTHORIZING
+@@ -261,7 +273,13 @@ pub fn filter(bytes: &[u8]) -> Action {
+       .unwrap_or_else(PoisonError::into_inner)
+       .as_ref()
+       .is_some_and(|authorizing| authorizing.call.is_some());
++   let has_profiles = {
++      let mut profiles = PROFILES.lock().unwrap_or_else(PoisonError::into_inner);
++      profiles.retain(|_, at| at.elapsed() < PROFILE_TIMEOUT);
++      !profiles.is_empty()
++   };
+    if !watching
++      && !has_profiles
+       && !responses_pending()
+       && PENDING
+          .lock()
+@@ -285,6 +303,17 @@ pub fn filter(bytes: &[u8]) -> Action {
+          }
+          let id = args.field(keys.id).and_then(Value::as_i32)?;
+          if id < FIRST_ID {
++            let profile = PROFILES
++               .lock()
++               .unwrap_or_else(PoisonError::into_inner)
++               .remove(&id);
++            if profile.is_some()
++               && args.field(keys.status).and_then(Value::as_i32) == Some(200)
++               && let Ok(profile) = serde_json::from_slice::<Profile>(body)
++               && profile.user.discriminator == "0"
++            {
++               crate::patches::profile_fetched(profile.user.username, profile.user.id);
++            }
+             let frame = &bytes[item.offset..item.offset + item.len];
+             if let Some(new) = authorized(id, frame, body) {
+                return Some((item.offset, Some(new)));
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 6547b44..10355be 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -465,6 +465,8 @@ struct Patches {
+    banner_queue:   BannerQueue,
+    /// Tap actions for currently visible in-app notification banners, by id.
+    banner_actions: HashMap<u32, BannerAction>,
++   /// User ids by the username Phoenix's profile answers gave them.
++   usernames:      HashMap<String, String>,
+ }
+ 
+ static ROOT_ID: AtomicI32 = AtomicI32::new(0);
+@@ -484,6 +486,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+ static GUARDING: AtomicBool = AtomicBool::new(false);
+ const ORIGINALS_CAP: usize = 256;
++const USERNAMES_CAP: usize = 512;
+ 
+ /// Remembers that a plugin hook turned your message `original` into `shown`.
+ pub fn remember_original(shown: String, original: String) {
+@@ -642,6 +645,46 @@ pub fn theme_changed(dark: bool) {
+    }
+ }
+ 
++/// Phoenix fetched the profile of user `id`. A profile on screen with this
++/// username and no id of its own is that user's, and draws for them, even
++/// when an older answer gave the username to someone else.
++pub fn profile_fetched(username: String, id: String) {
++   let mut state = patches();
++   if state.usernames.len() >= USERNAMES_CAP {
++      state.usernames.clear();
++   }
++   let shown = state.seen.profile_username.as_ref() == Some(&username)
++      && state.seen.profile_user.as_ref() != Some(&id);
++   if shown {
++      let old = Place::User(state.seen.profile_user.replace(id.clone()));
++      for slot in &mut state.slots {
++         if slot.place == old
++            && matches!(
++               slot.kind,
++               SlotKind::Target(
++                  Target::ProfileName | Target::Profile | Target::Tab | Target::TabPage
++               )
++            )
++         {
++            slot.place = Place::User(Some(id.clone()));
++         }
++      }
++   }
++   state.usernames.insert(username, id);
++   if !shown {
++      return;
++   }
++   drop(state);
++   for target in [
++      Target::ProfileName,
++      Target::Profile,
++      Target::Tab,
++      Target::TabPage,
++   ] {
++      queue(Job::Refresh(target));
++   }
++}
++
+ /// What [`update_button`] does to a button's tint.
+ #[derive(Clone, Copy)]
+ pub enum TintChange {
+diff --git a/crates/runtime-mobile/src/patches/profile.rs b/crates/runtime-mobile/src/patches/profile.rs
+index bd8d0e6..cdb6a33 100644
+--- a/crates/runtime-mobile/src/patches/profile.rs
++++ b/crates/runtime-mobile/src/patches/profile.rs
+@@ -282,20 +282,10 @@ fn page_op(pager: i32, page: usize) -> Op {
+ }
+ 
+ /// The user a profile batch is about: the id in the avatar image under the
+-/// node `Avatar`. A default avatar has none, and then it is the profile
+-/// Phoenix just fetched. Other avatars in the batch (mutual friends) are
+-/// never taken for it.
++/// node `Avatar`, which a default avatar lacks. Other avatars in the batch
++/// (mutual friends) are never taken for it.
+ pub fn profile_user(ops: &[Op]) -> Option<String> {
+-   let avatar = ops.iter().find_map(|op| {
+-      match op {
+-         Op::Create { id, props, .. }
+-            if matches!(get_prop(props, Prop::ACCESSIBILITY_ID), Some(Value::Str(aid)) if aid == aids::AVATAR) =>
+-         {
+-            Some(*id)
+-         },
+-         _ => None,
+-      }
+-   });
++   let avatar = profile_avatar(ops);
+    let image = avatar.and_then(|avatar| {
+       ops.iter().find_map(|op| {
+          match op {
+@@ -309,10 +299,21 @@ pub fn profile_user(ops: &[Op]) -> Option<String> {
+          }
+       })
+    });
+-   image
+-      .as_deref()
+-      .and_then(avatar_user)
+-      .or_else(crate::discord::last_profile)
++   image.as_deref().and_then(avatar_user)
++}
++
++/// The node `Avatar` a profile batch creates.
++pub fn profile_avatar(ops: &[Op]) -> Option<i32> {
++   ops.iter().find_map(|op| {
++      match op {
++         Op::Create { id, props, .. }
++            if matches!(get_prop(props, Prop::ACCESSIBILITY_ID), Some(Value::Str(aid)) if aid == aids::AVATAR) =>
++         {
++            Some(*id)
++         },
++         _ => None,
++      }
++   })
+ }
+ 
+ /// The user id in an avatar URL, `…/avatars/<id>/<hash>` or
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index 6dcab04..e099e28 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -43,9 +43,15 @@ use crate::{
+       ROOT_ID,
+       aids,
+       patches,
+-      profile::profile_user,
++      profile::{
++         profile_avatar,
++         profile_user,
++      },
+       props::apply_prop_patch,
+-      targets::Target,
++      targets::{
++         Target,
++         profile_username,
++      },
+       tints::recolored,
+    },
+ };
+@@ -357,6 +363,15 @@ impl Patches {
+          }
+          if aid == aids::PROFILE_TAB_PAGES {
+             self.seen.profile_user = profile_user(ops);
++            self.seen.profile_username = None;
++            if self.seen.profile_user.is_none() {
++               let username = profile_avatar(ops)
++                  .and_then(|avatar| profile_username(&self.mirror, ops, avatar));
++               self.seen.profile_user = username
++                  .as_ref()
++                  .and_then(|username| self.usernames.get(username).cloned());
++               self.seen.profile_username = username;
++            }
+          }
+       }
+       if self.suggestions.scroll.is_some() {
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 0440c8c..02b6d4f 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -1,5 +1,6 @@
+ use phoenix_ui_mobile::{
+    Node,
++   Op,
+    Prop,
+    Props,
+    ViewKind,
+@@ -136,7 +137,7 @@ impl Target {
+             after(
+                mirror,
+                profile_name(mirror, id)?,
+-               Place::User(seen.profile_user.clone()),
++               Place::User(Some(seen.profile_user.clone()?)),
+             )
+          },
+          Self::Action => {
+@@ -164,7 +165,7 @@ impl Target {
+             Some(Placement {
+                parent: node,
+                before: None,
+-               place:  Place::User(seen.profile_user.clone()),
++               place:  Place::User(Some(seen.profile_user.clone()?)),
+             })
+          },
+          Self::Tab => {
+@@ -172,14 +173,14 @@ impl Target {
+             Some(Placement {
+                parent: row,
+                before: Some(indicator),
+-               place:  Place::User(seen.profile_user.clone()),
++               place:  Place::User(Some(seen.profile_user.clone()?)),
+             })
+          },
+          Self::TabPage => {
+             Some(Placement {
+                parent: *mirror.kids(id).first()?,
+                before: None,
+-               place:  Place::User(seen.profile_user.clone()),
++               place:  Place::User(Some(seen.profile_user.clone()?)),
+             })
+          },
+          Self::Member => {
+@@ -260,12 +261,35 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
+ /// `column > [stack > [stack > … > Avatar, bubble], view > [view > name, flow >
+ /// username]]`
+ fn profile_name(mirror: &Mirror, avatar: i32) -> Option<i32> {
++   first_text(mirror, profile_header(mirror, avatar)?, 3)
++}
++
++/// The username under the display name in the profile header whose avatar is
++/// `avatar`, read from the batch `ops` that created it, since the mirror keeps
++/// props only under capture.
++pub fn profile_username(mirror: &Mirror, ops: &[Op], avatar: i32) -> Option<String> {
++   let header = profile_header(mirror, avatar)?;
++   let text = first_text(mirror, *mirror.kids(header).get(1)?, 4)?;
++   ops.iter().find_map(|op| {
++      match op {
++         Op::Create { id, props, .. } if *id == text => {
++            match get_prop(props, Prop::TEXT) {
++               Some(Value::Str(username)) => Some(username.clone()),
++               _ => None,
++            }
++         },
++         _ => None,
++      }
++   })
++}
++
++fn profile_header(mirror: &Mirror, avatar: i32) -> Option<i32> {
+    let mut node = avatar;
+    let mut header = None;
+    for _ in 0..=12 {
+       let parent = mirror.parent(node)?;
+       if mirror.accessibility_id(parent) == Some(aids::PROFILE_SCROLL) {
+-         return first_text(mirror, header?, 3);
++         return header;
+       }
+       if header.is_none() && mirror.kind(parent) != Some(&ViewKind::Stack) {
+          let kids = mirror.kids(parent);
+@@ -313,8 +337,11 @@ pub fn tab_row(mirror: &Mirror, pager: i32) -> Option<(i32, i32)> {
+ /// What the dispatches and batches showed about the screen.
+ #[derive(Default)]
+ pub struct Seen {
+-   pub long_pressed: Option<Place>,
+-   pub profile_user: Option<String>,
++   pub long_pressed:     Option<Place>,
++   pub profile_user:     Option<String>,
++   /// The header's username when its avatar has no id, so a profile answer
++   /// can name the user.
++   pub profile_username: Option<String>,
+ }
+ 
+ pub struct Placement {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 0f6bb07..758cdb7 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1347,7 +1347,8 @@ declare namespace Phoenix {
+   }
+ 
+   interface ProfileContext extends UiContext {
+-    /// Null for profiles with a default avatar.
++    /// The user the surface shows. On a profile with a default avatar it is the user whose
++    /// profile answer has the header's username, and it is absent until that answer arrives.
+     userId?: string;
+   }
+ 
