@@ -1,4 +1,4 @@
-From 0e35c6eb48ad7552242e039eae044691d723bad5 Mon Sep 17 00:00:00 2001
+From fc702b38cceba2e41ef1328bc504fc05e0e84ea8 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 16:06:07 +0000
 Subject: [PATCH 34/36] runtime: a slot goes when a recycled row moves its
@@ -8,15 +8,15 @@ A virtualized list can reuse a node of a row for another part of the next messag
 
 Before the runtime places the renamed nodes again, it removes each renamed node from the anchors of the targets that the node no longer matches. When a renamed node no longer puts a slot's target in the same parent, the runtime removes the slot. It deletes the slot's nodes through the same release path as a deleted anchor, so a reply preview gets its indent back. A node whose accessibility id is cleared counts as renamed.
 
-A released slot now gives back what it changed on a node that stays. A Member slot gives its DM row's name its room back. A Mention slot clears the marks of its message only when no other Mention slot shows that message.
+A released slot now gives back what it changed on a node that stays. A Member slot gives its DM row's name its room back. When Discord replaces the name of a DM row, the slot stops the new name from growing the next time the slot is drawn. A Mention slot clears the marks of its message only when no other Mention slot shows that message.
 ---
  crates/runtime-mobile/src/patches/mod.rs   |   4 +-
- crates/runtime-mobile/src/patches/sink.rs  | 426 ++++++++++++++++++++-
- crates/runtime-mobile/src/patches/slots.rs | 111 ++++--
- 3 files changed, 492 insertions(+), 49 deletions(-)
+ crates/runtime-mobile/src/patches/sink.rs  | 526 ++++++++++++++++++++-
+ crates/runtime-mobile/src/patches/slots.rs | 165 ++++---
+ 3 files changed, 629 insertions(+), 66 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 9b490be..3c0e108 100644
+index 55db29d..33d5470 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
 @@ -458,8 +458,8 @@ struct Patches {
@@ -31,7 +31,7 @@ index 9b490be..3c0e108 100644
     late:           Vec<Op>,
     /// Message text color plugins asked for, by message id.
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 9b0d9e2..992ebc1 100644
+index be2c4b7..cd071cd 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -41,6 +41,7 @@ use crate::{
@@ -50,7 +50,7 @@ index 9b0d9e2..992ebc1 100644
           named.extend(renamed_ids);
           self.anchor(
              named,
-@@ -484,6 +486,63 @@ impl Patches {
+@@ -491,6 +493,63 @@ impl Patches {
        }
     }
  
@@ -114,7 +114,7 @@ index 9b0d9e2..992ebc1 100644
     fn anchor(
        &mut self,
        named: Vec<i32>,
-@@ -647,16 +706,19 @@ impl Patches {
+@@ -654,16 +713,19 @@ impl Patches {
     }
  }
  
@@ -138,15 +138,15 @@ index 9b0d9e2..992ebc1 100644
              {
                 Some(*id)
              },
-@@ -685,6 +747,7 @@ mod tests {
-       Prop,
+@@ -693,6 +755,7 @@ mod tests {
        ViewKind,
+       get_prop,
        mirror::Created,
 +      prop,
     };
     use phoenix_wire::Value;
  
-@@ -758,12 +821,12 @@ mod tests {
+@@ -760,12 +823,12 @@ mod tests {
        }
     }
  
@@ -161,7 +161,7 @@ index 9b0d9e2..992ebc1 100644
           label: String::new(),
           icon: None,
           tint: None,
-@@ -772,6 +835,11 @@ mod tests {
+@@ -774,6 +837,11 @@ mod tests {
           conditional: false,
           pressable: false,
        });
@@ -173,7 +173,7 @@ index 9b0d9e2..992ebc1 100644
        patches.results.insert(
           (id, Place::Message(flagged.to_owned())),
           Outcome::Text(Some(flag(None))),
-@@ -782,6 +850,101 @@ mod tests {
+@@ -784,6 +852,139 @@ mod tests {
        );
     }
  
@@ -272,10 +272,48 @@ index 9b0d9e2..992ebc1 100644
 +         if *props == [(prop!("flex"), Value::F64(1.0)), (prop!("shrink"), Value::Null)])
 +   }
 +
++   fn dm_name_replaced() -> Patches {
++      let mut patches = dm_row();
++      patches.rewrite(
++         vec![
++            Op::Delete { ids: vec![6] },
++            node(7, ViewKind::Text, None),
++            children(4, vec![7]),
++         ],
++         false,
++      );
++      patches
++   }
++
++   fn name_shrunk(op: &Op) -> bool {
++      matches!(op, Op::Update { id: 7, props }
++         if *props == [(prop!("flex"), Value::F64(0.0)), (prop!("shrink"), Value::Bool(true))])
++   }
++
++   // The growing wrappers that the ops create and give to parent 4 last.
++   fn wrappers(ops: &[Op]) -> usize {
++      let kids = ops
++         .iter()
++         .rev()
++         .find_map(|op| {
++            match op {
++               Op::Children { id: 4, ids } => Some(ids.as_slice()),
++               _ => None,
++            }
++         })
++         .expect("parent 4 gets its children");
++      ops.iter()
++         .filter(|op| {
++            matches!(op, Op::Create { id, kind: ViewKind::View, props }
++               if kids.contains(id) && props.contains(&(prop!("flex"), Value::F64(1.0))))
++         })
++         .count()
++   }
++
     #[test]
     fn a_recycled_row_drops_the_old_message_s_pill() {
        let mut patches = Patches {
-@@ -881,6 +1044,257 @@ mod tests {
+@@ -900,6 +1101,319 @@ mod tests {
        );
     }
  
@@ -337,19 +375,19 @@ index 9b0d9e2..992ebc1 100644
 +            false,
 +         )
 +         .expect("the batch is rewritten");
-+      assert!(patches.slots.len() == 1 && patches.slots[0].anchor == 15);
++      let anchors = patches
++         .slots
++         .iter()
++         .map(|slot| slot.anchor)
++         .collect::<Vec<i32>>();
++      assert_eq!(anchors, [15]);
 +      let indent = ops.iter().rev().find_map(|op| {
 +         match op {
-+            Op::Update { id: 5, props } => {
-+               props
-+                  .iter()
-+                  .find(|(key, _)| *key == FIRST_LINE_INDENT)
-+                  .map(|(_, value)| value.clone())
-+            },
++            Op::Update { id: 5, props } => get_prop(props, FIRST_LINE_INDENT),
 +            _ => None,
 +         }
 +      });
-+      assert_eq!(indent, Some(Value::F64(24.0)));
++      assert_eq!(indent, Some(&Value::F64(24.0)));
 +   }
 +
 +   #[test]
@@ -460,7 +498,8 @@ index 9b0d9e2..992ebc1 100644
 +            false,
 +         )
 +         .expect("the batch is rewritten");
-+      assert!(patches.slots.is_empty() && patches.grown.is_empty());
++      assert!(patches.slots.is_empty());
++      assert!(patches.grown.is_empty());
 +      assert!(ops.iter().any(name_restored));
 +   }
 +
@@ -473,7 +512,8 @@ index 9b0d9e2..992ebc1 100644
 +            false,
 +         )
 +         .expect("the batch is rewritten");
-+      assert!(patches.slots.is_empty() && patches.grown.is_empty());
++      assert!(patches.slots.is_empty());
++      assert!(patches.grown.is_empty());
 +      assert!(ops.iter().any(name_restored));
 +   }
 +
@@ -498,6 +538,67 @@ index 9b0d9e2..992ebc1 100644
 +   }
 +
 +   #[test]
++   fn a_dm_name_leaf_replaced_under_its_wrapper_stops_growing_when_the_row_shows_another_dm() {
++      let mut patches = dm_name_replaced();
++      let ops = patches
++         .rewrite(vec![named(1, "dm.row:9")], false)
++         .expect("the batch is rewritten");
++      assert_eq!(patches.grown.get(&4), Some(&7));
++      assert!(ops.iter().any(name_shrunk));
++      assert_eq!(wrappers(&ops), 1);
++   }
++
++   #[test]
++   fn a_dm_name_leaf_replaced_under_its_wrapper_stops_growing_when_the_row_is_named_again() {
++      let mut patches = dm_name_replaced();
++      let ops = patches
++         .rewrite(vec![named(1, "dm.row:5")], false)
++         .expect("the batch is rewritten");
++      assert_eq!(patches.grown.get(&4), Some(&7));
++      assert!(ops.iter().any(name_shrunk));
++      assert_eq!(wrappers(&ops), 1);
++   }
++
++   #[test]
++   fn a_dm_name_leaf_replaced_under_its_wrapper_stops_growing_on_a_refresh() {
++      let mut patches = dm_name_replaced();
++      let id = patches.contributions[0].id;
++      patches.results.insert(
++         (id, Place::Channel("5".to_owned())),
++         Outcome::Text(Some(flag(None))),
++      );
++      let ops = patches.refresh(Target::Member);
++      assert!(ops.iter().any(name_shrunk));
++      assert_eq!(wrappers(&ops), 1);
++      let created = ops
++         .iter()
++         .filter_map(|op| {
++            match op {
++               Op::Create { id, .. } => Some(*id),
++               _ => None,
++            }
++         })
++         .collect::<Vec<_>>();
++      assert!(!ops.iter().any(|op| {
++         matches!(op, Op::Delete { ids } if ids.iter().any(|id| created.contains(id)))
++      }));
++   }
++
++   #[test]
++   fn a_dm_name_leaf_replaced_under_its_wrapper_stops_growing_when_an_answer_arrives() {
++      let mut patches = dm_name_replaced();
++      let id = patches.contributions[0].id;
++      let ops = patches.evaluated(
++         id,
++         Place::Channel("5".to_owned()),
++         Outcome::Text(Some(flag(None))),
++         super::super::generation(),
++      );
++      assert!(ops.iter().any(name_shrunk));
++      assert_eq!(wrappers(&ops), 1);
++   }
++
++   #[test]
 +   fn a_dm_name_deleted_with_its_wrapper_gets_no_layout_back() {
 +      let mut patches = dm_row();
 +      let ops = patches
@@ -506,7 +607,6 @@ index 9b0d9e2..992ebc1 100644
 +            false,
 +         )
 +         .expect("the batch is rewritten");
-+      assert!(patches.grown.is_empty());
 +      assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 6, .. })));
 +   }
 +
@@ -534,7 +634,7 @@ index 9b0d9e2..992ebc1 100644
     fn a_row_recycled_to_a_flagged_message_draws_its_pill() {
        let mut patches = Patches {
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index cf120ac..e541d0b 100644
+index cf120ac..d5f6203 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
 @@ -48,53 +48,16 @@ impl Patches {
@@ -593,7 +693,7 @@ index cf120ac..e541d0b 100644
           self.shown.remove(id);
           self.static_tabs.remove(id);
           self.rust_heights.remove(id);
-@@ -109,6 +72,72 @@ impl Patches {
+@@ -109,8 +72,74 @@ impl Patches {
        orphans
     }
  
@@ -664,18 +764,91 @@ index cf120ac..e541d0b 100644
 +   }
 +
     /// Opens `target`'s slot for the anchor `id` and draws into it. Returns
-    /// the parent when it opened a new slot.
+-   /// the parent when it opened a new slot.
++   /// the parent when it opened a slot or drew one again.
     pub fn place(&mut self, target: Target, id: i32, out: &mut Vec<Op>) -> Option<i32> {
-@@ -149,7 +178,7 @@ impl Patches {
-       {
-          // The name stops growing and the slot grows in its place, so the
-          // decorations follow the name and the time stays at the end.
+       if !self
+          .contributions
+@@ -130,11 +159,13 @@ impl Patches {
+          let slot = &mut self.slots[index];
+          slot.before = before;
+          slot.anchor = id;
+-         if slot.place == placement.place {
++         if slot.place == placement.place && !self.shrink_name(index) {
+             return None;
+          }
+          // A recycled row keeps its container, so the slot follows the
+-         // message its new anchor names instead of showing the old one's.
++         // message its new anchor names instead of showing the old one's. A
++         // replaced name needs the growing wrapper drawn again.
++         let slot = &mut self.slots[index];
+          slot.place = placement.place;
+          let old = std::mem::take(&mut slot.all);
+          self.forget_ids(&old);
+@@ -144,20 +175,6 @@ impl Patches {
+          self.fill(index, out);
+          return Some(placement.parent);
+       }
+-      if target == Target::Member
+-         && let Some(name) = Target::stretched_name(&self.mirror, id, &aid)
+-      {
+-         // The name stops growing and the slot grows in its place, so the
+-         // decorations follow the name and the time stays at the end.
 -         self.grown.insert(placement.parent);
-+         self.grown.insert(placement.parent, name);
-          self.late.push(Op::Update {
-             id:    name,
-             props: vec![
-@@ -217,7 +246,7 @@ impl Patches {
+-         self.late.push(Op::Update {
+-            id:    name,
+-            props: vec![
+-               (prop!("flex"), Value::F64(0.0)),
+-               (prop!("shrink"), Value::Bool(true)),
+-            ],
+-         });
+-      }
+       self.slots.push(Slot {
+          kind: SlotKind::Target(target),
+          anchor: id,
+@@ -172,11 +189,41 @@ impl Patches {
+       Some(placement.parent)
+    }
+ 
++   /// Stops the stretched name of a Member slot's row from growing, so the
++   /// slot grows in its place, unless that name already gave its room.
++   /// Returns true when it stopped the name.
++   fn shrink_name(&mut self, index: usize) -> bool {
++      let slot = &self.slots[index];
++      if slot.kind != SlotKind::Target(Target::Member) {
++         return false;
++      }
++      let Some(name) = self
++         .mirror
++         .accessibility_id(slot.anchor)
++         .and_then(|aid| Target::stretched_name(&self.mirror, slot.anchor, aid))
++      else {
++         return false;
++      };
++      if self.grown.insert(slot.parent, name) == Some(name) {
++         return false;
++      }
++      // The decorations follow the name and the time stays at the end.
++      self.late.push(Op::Update {
++         id:    name,
++         props: vec![
++            (prop!("flex"), Value::F64(0.0)),
++            (prop!("shrink"), Value::Bool(true)),
++         ],
++      });
++      true
++   }
++
+    /// Draws slot `index` anew into `out`. The caller deletes what it held.
+    fn fill(&mut self, index: usize, out: &mut Vec<Op>) {
+       let SlotKind::Target(target) = self.slots[index].kind else {
+          return;
+       };
++      self.shrink_name(index);
+       let place = self.slots[index].place.clone();
+       if target == Target::Mention {
+          if let Place::Message(message) = place {
+@@ -217,7 +264,7 @@ impl Patches {
           .draw(target, &contributions, &place, compact, &|contribution| {
              self.results.get(&(contribution.id, place.clone())).cloned()
           });
@@ -684,3 +857,14 @@ index cf120ac..e541d0b 100644
           vec![Draft {
              kind:  ViewKind::View,
              props: vec![
+@@ -508,7 +555,9 @@ impl Patches {
+          self.fill(index, &mut out);
+          touched.insert(self.slots[index].parent);
+       }
+-      self.finish(out, touched, deletes)
++      let mut ops = self.finish(out, touched, deletes);
++      ops.append(&mut self.late);
++      ops
+    }
+ 
+    fn finish(&self, mut out: Vec<Op>, touched: HashSet<i32>, deletes: Vec<i32>) -> Vec<Op> {

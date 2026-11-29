@@ -1,4 +1,4 @@
-From ef778f7f3314c2220bd1692539e1fe8fe5608ffd Mon Sep 17 00:00:00 2001
+From d4dc0a9b438eb86b32ce56fec1ee55121b37e149 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 02:19:17 +0000
 Subject: [PATCH 31/36] settings: a switch can draw an image in place of its
@@ -9,12 +9,12 @@ A plugin could name a switch only in text, so a switch for a brand drew the bran
 settings.define throws a TypeError for an image on a setting that is not a switch. It also throws for an aspect ratio that is not a finite positive number. It throws for an image off Discord's CDN when the plugin lacks the http permission.
 ---
  crates/runtime-mobile/src/settings/plugin.rs | 14 +++----
- crates/runtime-mobile/src/settings/rows.rs   | 30 ++++++++++++++
+ crates/runtime-mobile/src/settings/rows.rs   | 36 ++++++++++++++++
  crates/runtime/phoenix.d.ts                  | 10 ++++-
  crates/runtime/src/js/mod.rs                 |  1 +
- crates/runtime/src/js/settings.rs            | 43 ++++++++++++++++++++
+ crates/runtime/src/js/settings.rs            | 44 ++++++++++++++++++++
  crates/runtime/src/lib.rs                    |  9 ++++
- 6 files changed, 98 insertions(+), 9 deletions(-)
+ 6 files changed, 105 insertions(+), 9 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
 index 4553159..9db005f 100644
@@ -49,7 +49,7 @@ index 4553159..9db005f 100644
        Control::Button { value, pressable } => {
           let press = pressable.then(|| Press::Button(name.to_owned(), setting.key.clone()));
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 9743dbb..065109d 100644
+index 9743dbb..1fece02 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
 @@ -1,12 +1,16 @@
@@ -69,7 +69,7 @@ index 9743dbb..065109d 100644
     templates,
  };
  use phoenix_wire::Value;
-@@ -207,6 +211,32 @@ pub fn switch_row(
+@@ -207,6 +211,38 @@ pub fn switch_row(
     root
  }
  
@@ -83,11 +83,17 @@ index 9743dbb..065109d 100644
 +      .and_then(|row| row.kids.first_mut())
 +      .and_then(|column| column.kids.first_mut())
 +   else {
-+      log::error!("settings: the switch row template has no title for {}", image.uri);
++      log::error!(
++         "settings: the switch row template has no title for {}",
++         image.uri
++      );
 +      return;
 +   };
 +   let Some(&Value::F64(height)) = get_prop(&title.props, Prop::LINE_HEIGHT) else {
-+      log::error!("settings: the switch title has no line height for {}", image.uri);
++      log::error!(
++         "settings: the switch title has no line height for {}",
++         image.uri
++      );
 +      return;
 +   };
 +   title.kind = ViewKind::Image;
@@ -124,7 +130,7 @@ index e3aec72..95066e5 100644
          type: "text";
          default?: string;
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index cf1cfc5..c698b40 100644
+index 39a366e..751bedd 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
 @@ -473,6 +473,7 @@ impl Engine {
@@ -136,7 +142,7 @@ index cf1cfc5..c698b40 100644
                    })
                    .collect();
 diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
-index 1854f09..fb912f7 100644
+index 1854f09..7bb3b01 100644
 --- a/crates/runtime/src/js/settings.rs
 +++ b/crates/runtime/src/js/settings.rs
 @@ -15,11 +15,13 @@ use crate::{
@@ -161,7 +167,7 @@ index 1854f09..fb912f7 100644
     on_change:       Option<Function<'js>>,
  }
  
-@@ -269,6 +272,45 @@ fn setting_kind<'js>(
+@@ -269,6 +272,46 @@ fn setting_kind<'js>(
     })
  }
  
@@ -172,11 +178,12 @@ index 1854f09..fb912f7 100644
 +   plugin: &str,
 +   key: &str,
 +   spec: &Object<'js>,
++   kind: &Kind<'js>,
 +) -> rquickjs::Result<Option<SettingImage>> {
 +   let Some(image) = spec.get::<_, Option<Object<'js>>>("image")? else {
 +      return Ok(None);
 +   };
-+   if spec.get::<_, String>("type")? != "switch" {
++   if !matches!(kind, Kind::Switch(_)) {
 +      return Err(Exception::throw_type(
 +         ctx,
 +         &format!("setting {key}: only a switch takes an image"),
@@ -207,16 +214,16 @@ index 1854f09..fb912f7 100644
  /// Records `schema` as the plugin's settings and returns an object with one
  /// getter per key with a value that reads the user's current choice.
  fn define<'js>(
-@@ -291,6 +333,7 @@ fn define<'js>(
+@@ -291,6 +334,7 @@ fn define<'js>(
              .unwrap_or_default(),
           section: spec.get("section")?,
           page: spec.get("page")?,
-+         image: setting_image(ctx, plugin, &key, &spec)?,
++         image: setting_image(ctx, plugin, &key, &spec, &kind)?,
           on_change: spec.get("onChange")?,
           kind,
           key,
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 0be255d..328f75a 100644
+index a77b3d9..ec367c7 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -255,6 +255,15 @@ pub struct Setting {

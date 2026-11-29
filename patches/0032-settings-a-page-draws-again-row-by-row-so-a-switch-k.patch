@@ -1,4 +1,4 @@
-From 6dccc094e9e17f57eeb173f6db9681930ee6224f Mon Sep 17 00:00:00 2001
+From f5262d409f8b242c0ec0cb3868d044788b231a20 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:27:44 +0000
 Subject: [PATCH 32/36] settings: a page draws again row by row, so a switch
@@ -20,12 +20,12 @@ A redraw also gives an open page its new title, for example a sub-page title in 
  crates/runtime-mobile/src/settings/mod.rs    |  48 +-
  crates/runtime-mobile/src/settings/pages.rs  |   7 +-
  crates/runtime-mobile/src/settings/plugin.rs |  69 ++-
- crates/runtime-mobile/src/settings/render.rs | 193 +++++--
+ crates/runtime-mobile/src/settings/render.rs | 199 +++++--
  crates/runtime-mobile/src/settings/rows.rs   |   3 +
- crates/runtime-mobile/src/settings/tests.rs  | 503 +++++++++++++++++++
+ crates/runtime-mobile/src/settings/tests.rs  | 536 +++++++++++++++++++
  crates/runtime-mobile/src/settings/tree.rs   |  48 +-
  crates/runtime/phoenix.d.ts                  |   2 +
- 9 files changed, 769 insertions(+), 105 deletions(-)
+ 9 files changed, 803 insertions(+), 110 deletions(-)
  create mode 100644 crates/runtime-mobile/src/settings/tests.rs
 
 diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
@@ -266,7 +266,7 @@ index 9db005f..18cac9c 100644
              .collect()
        },
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index a2e137f..3e84141 100644
+index a2e137f..af8c58b 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -1,12 +1,16 @@
@@ -318,7 +318,7 @@ index a2e137f..3e84141 100644
     fn rerender_all(&mut self, flipped: Option<&Press>) -> Vec<Op> {
        let mut ops = Vec::new();
        if let Some(gone) = self.screen.as_ref().and_then(|screen| {
-@@ -409,35 +406,22 @@ impl Settings {
+@@ -409,59 +406,146 @@ impl Settings {
           if matches!(kind, PageKind::Console | PageKind::Code(_)) {
              continue;
           }
@@ -352,25 +352,26 @@ index a2e137f..3e84141 100644
              }
           }
 -         let (roots, ids) = self.build_sections(&mut sections, &mut ops);
-+         let Some((content, old)) = self
-+            .screen
-+            .as_mut()
-+            .and_then(|screen| screen.stack.get_mut(position))
-+            .map(|page| (page.content, std::mem::take(&mut page.trees)))
-+         else {
-+            continue;
-+         };
-+         self.reconcile_kids(content, &old, &mut sections, None, &mut ops);
-          let Some(page) = self
+-         let Some(page) = self
++         let page = &mut self
              .screen
              .as_mut()
-@@ -445,23 +429,127 @@ impl Settings {
-          else {
-             continue;
-          };
+-            .and_then(|screen| screen.stack.get_mut(position))
+-         else {
+-            continue;
+-         };
 -         page.slots = sections.iter().flat_map(Tree::slots).collect();
 -         page.trees = sections;
 -         let old = std::mem::replace(&mut page.sections, ids.clone());
++            .expect("the kinds came from the screen")
++            .stack[position];
++         let (content, old) = (page.content, std::mem::take(&mut page.trees));
++         self.reconcile_kids(content, &old, &mut sections, None, &mut ops);
++         let page = &mut self
++            .screen
++            .as_mut()
++            .expect("the kinds came from the screen")
++            .stack[position];
 +         let ids = sections.iter().flat_map(Tree::ids).collect::<Vec<i32>>();
 +         let old = std::mem::replace(&mut page.sections, ids.clone())
 +            .into_iter()
@@ -414,8 +415,8 @@ index a2e137f..3e84141 100644
 +      ops: &mut Vec<Op>,
 +   ) {
 +      self.patch_node(old, new, ops);
-+      let press = new.press.clone().or_else(|| inherited.cloned());
-+      self.reconcile_kids(old.id, &old.kids, &mut new.kids, press.as_ref(), ops);
++      let press = new.press.as_ref().or(inherited);
++      self.reconcile_kids(old.id, &old.kids, &mut new.kids, press, ops);
 +   }
 +
 +   /// Matches `new` to `old`, the kids of node `parent`, in order. A keyed
@@ -503,7 +504,7 @@ index a2e137f..3e84141 100644
        new.id = old.id;
        if let Some(animate) = &new.animate {
           if old.props != new.props
-@@ -488,9 +576,6 @@ impl Settings {
+@@ -488,9 +572,6 @@ impl Settings {
              });
           }
        }
@@ -513,7 +514,7 @@ index a2e137f..3e84141 100644
     }
  
     /// Restores unsubmitted text when a page with inputs is rebuilt.
-@@ -528,12 +613,11 @@ impl Settings {
+@@ -528,12 +609,11 @@ impl Settings {
        let header = screen.header.clone();
        let (title, mut sections) = self.render(&kind);
        self.apply_drafts(&mut sections);
@@ -528,7 +529,7 @@ index a2e137f..3e84141 100644
        }
        if let Some(header) = header {
           let value = |key: Prop| {
-@@ -566,6 +650,7 @@ impl Settings {
+@@ -566,6 +646,7 @@ impl Settings {
        let root = self.build(&mut page, None, &mut ops);
        let ids = page.ids();
        let slots = page.slots();
@@ -536,7 +537,7 @@ index a2e137f..3e84141 100644
        let Some(content) = page.find(PAGE_CONTENT) else {
           log::warn!("settings: the page layout has no content node");
           return Vec::new();
-@@ -578,6 +663,8 @@ impl Settings {
+@@ -578,6 +659,8 @@ impl Settings {
              root,
              ids,
              kind,
@@ -546,7 +547,7 @@ index a2e137f..3e84141 100644
              sections,
              slots,
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 065109d..e15c146 100644
+index 1fece02..fa4f3c5 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
 @@ -26,6 +26,7 @@ use crate::{
@@ -575,11 +576,14 @@ index 065109d..e15c146 100644
  
 diff --git a/crates/runtime-mobile/src/settings/tests.rs b/crates/runtime-mobile/src/settings/tests.rs
 new file mode 100644
-index 0000000..fa07d53
+index 0000000..14f0641
 --- /dev/null
 +++ b/crates/runtime-mobile/src/settings/tests.rs
-@@ -0,0 +1,503 @@
-+use std::sync::Arc;
+@@ -0,0 +1,536 @@
++use std::{
++   collections::HashSet,
++   sync::Arc,
++};
 +
 +use phoenix_runtime::{
 +   Choice,
@@ -839,6 +843,28 @@ index 0000000..fa07d53
 +      .collect()
 +}
 +
++/// The nodes whose motion slots the queued motion springs.
++fn sprung(state: &Settings) -> HashSet<i32> {
++   let mut slots = HashSet::new();
++   let mut words = state.motion.as_slice();
++   while let [command, slot, rest @ ..] = words {
++      // motion::words writes a spring (2) as 13 words and a set as 3.
++      words = if *command == 2 {
++         slots.insert(*slot);
++         &rest[11..]
++      } else {
++         &rest[1..]
++      };
++   }
++   state
++      .slots
++      .owned
++      .iter()
++      .filter(|(_, (first, count))| (*first..first + count).any(|slot| slots.contains(&slot)))
++      .map(|(node, _)| *node)
++      .collect()
++}
++
 +fn toggle(key: &str) -> Press {
 +   Press::Switch("p".to_owned(), key.to_owned())
 +}
@@ -853,14 +879,22 @@ index 0000000..fa07d53
 +      Job::Press(toggle("s")),
 +   );
 +   assert_eq!(open.nodes(&toggle("s")), before);
-+   assert_ne!(open.state.motion, [] as [i32; 0]);
++   let animated = before
++      .iter()
++      .copied()
++      .filter(|node| open.state.slots.owned.contains_key(node))
++      .collect::<HashSet<i32>>();
++   assert_eq!(animated.len(), 2);
++   assert_eq!(sprung(&open.state), animated);
 +   assert_eq!(creates(&ops).len(), 1);
 +   assert_eq!(deletes(&ops), [] as [i32; 0]);
++   open.state.motion.clear();
 +   let ops = open.redraw(
 +      vec![switch("s", true), view("v", marks(1))],
 +      Job::Press(toggle("s")),
 +   );
 +   assert_eq!(open.nodes(&toggle("s")), before);
++   assert_eq!(sprung(&open.state), animated);
 +   assert_eq!(creates(&ops), [] as [i32; 0]);
 +   assert_eq!(deletes(&ops).len(), 2);
 +}

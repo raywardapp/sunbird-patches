@@ -1,4 +1,4 @@
-From 477ea27080d270fd8ff24b9830b0d11e749882bc Mon Sep 17 00:00:00 2001
+From ff92ef26fc487f140e6d5d7487441342cf185c6c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 15:38:31 +0000
 Subject: [PATCH 36/36] patcher: a caller can add files to the APK's assets
@@ -8,11 +8,11 @@ The EUPL-1.2 requires a copy of the licence and the notices with each copy of th
 phoenix.rebuild takes a notices map of file names to SHA-256, like its files map. It fetches LICENSE, NOTICE, THIRD_PARTY.txt and RUST_LIBRARY_COPYRIGHT.html from notices/<sha256>/<file> under the public base. It checks each file against its pin and adds it to the APK's assets. The rebuild fails when the map has no pin for one of these files.
 ---
  crates/patcher-web/src/lib.rs        |  8 ++++++
- crates/patcher/src/lib.rs            | 19 +++++++++++-
+ crates/patcher/src/lib.rs            | 19 ++++++++++++-
  crates/patcher/src/main.rs           |  6 +++-
- crates/runtime-mobile/src/rebuild.rs | 43 +++++++++++++++++++++-------
- crates/runtime/phoenix.d.ts          | 19 +++++++-----
- 5 files changed, 75 insertions(+), 20 deletions(-)
+ crates/runtime-mobile/src/rebuild.rs | 42 ++++++++++++++++++++--------
+ crates/runtime/phoenix.d.ts          | 19 ++++++++-----
+ 5 files changed, 74 insertions(+), 20 deletions(-)
 
 diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
 index d40740a..c65e452 100644
@@ -48,7 +48,7 @@ index d40740a..c65e452 100644
        let prepared = self.prepared.insert(payload.prepare()?);
        let mut log = |line: &str| {
 diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
-index 577de85..b5555c1 100644
+index 577de85..d0c3f87 100644
 --- a/crates/patcher/src/lib.rs
 +++ b/crates/patcher/src/lib.rs
 @@ -6,6 +6,7 @@
@@ -108,7 +108,7 @@ index 577de85..b5555c1 100644
     ));
 +   for (name, data) in &prepared.assets {
 +      let path = format!("assets/{name}");
-+      if !names.insert(path.clone()) {
++      if names.contains(&path) {
 +         return Err(Error::Input(format!("{path} is already in the APK")));
 +      }
 +      out.push(Entry::stored(path, &data[..])?);
@@ -134,16 +134,16 @@ index d1c550d..fa7d3f9 100644
  }
  
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
-index aa80531..f24df0a 100644
+index 68650e9..a034ad0 100644
 --- a/crates/runtime-mobile/src/rebuild.rs
 +++ b/crates/runtime-mobile/src/rebuild.rs
 @@ -1,13 +1,13 @@
  //! Rebuilds this install in-app, as the patcher page does: Discord's splits
 -//! from Google Play, the runtime files and the plugin from their pinned URLs,
 -//! and the other plugins this install bundles, merged and signed with the
--//! account's key, then handed to Android's installer. The splits, the runtime
--//! files and the plugin are checked against their pins, and the other plugins
--//! come from this install's own APK. Discord's splits stay for the next
+-//! account's key, then handed to Android's installer. The runtime checks the
+-//! splits, the runtime files and the plugin against their pins. The other
+-//! plugins come from this install's own APK. Discord's splits stay for the next
 -//! rebuild, which hashes them again before it uses them. The runtime fetches
 -//! the key itself and does not give the decoded key to the plugin. It holds the
 -//! key in memory from the start of the rebuild until the APK is signed, then
@@ -184,17 +184,16 @@ index aa80531..f24df0a 100644
  /// The runtime files the patcher adds, under their APK names.
  const LIBRARIES: &[(&str, &str)] = if cfg!(target_arch = "x86_64") {
     &[("libplm.so", "libphoenix-x86_64.so")]
-@@ -135,6 +143,9 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
+@@ -135,6 +143,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
  struct Plan {
     /// Runtime file names and their SHA-256.
     files:   BTreeMap<String, String>,
 +   /// Notice file names and their SHA-256, which go in the APK's `assets/`.
-+   #[serde(default)]
 +   notices: BTreeMap<String, String>,
     discord: Discord,
     plugin:  Plugin,
     key:     KeySource,
-@@ -290,6 +301,15 @@ fn build(
+@@ -290,6 +300,15 @@ fn build(
        let bytes = fetch_pinned(&format!("{SITE}runtime/{sha256}/{file}"), sha256)?;
        libraries.push(Library::new(*name, bytes).map_err(|err| format!("{file}: {err}"))?);
     }
@@ -210,10 +209,10 @@ index aa80531..f24df0a 100644
     let source = fetch_pinned(&plan.plugin.url, &plan.plugin.sha256)?;
     let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
     let mut plugins = phoenix_runtime::bundled_plugins();
-@@ -321,7 +341,8 @@ fn build(
-          libraries,
-          plugins,
-       }),
+@@ -318,7 +337,8 @@ fn build(
+ 
+    let prepared = Payload {
+       runtime: Some(Runtime { libraries, plugins }),
 -      frida:   None,
 +      frida: None,
 +      assets,

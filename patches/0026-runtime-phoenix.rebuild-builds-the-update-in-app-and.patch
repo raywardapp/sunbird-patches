@@ -1,10 +1,12 @@
-From 35fc4c2b55653919ad77b466f00f747f84dbb026 Mon Sep 17 00:00:00 2001
+From b5cb6535bbf3e21e8f73e7751a3899b992c09a7a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 09:53:04 +0000
 Subject: [PATCH 26/36] runtime: phoenix.rebuild builds the update in-app and
  opens Android's installer
 
-On Android, a plugin can rebuild the app with the same inputs as the patcher page. The runtime checks Discord's splits, the runtime files and the plugin against their release pins. It fetches the account's signing key and refuses a key whose certificate did not sign this install. It merges the result under this package, signs it with that key and wipes the decoded key after it signs. Android's installer opens when the app is in the foreground, and the runtime deletes the APK at the next start. The installer intent clears the installer's earlier task, so the screen of an earlier update does not stay in front. When a plugin unloads, the runtime stops sending its `onProgress` events, and the rebuild continues. Only a plugin with the hooks permission gets phoenix.rebuild.
+On Android, a plugin can rebuild the app with the same inputs as the patcher page. Only a plugin with the hooks permission gets phoenix.rebuild. The runtime checks Discord's splits, the runtime files and the plugin against their release pins. It fetches the account's signing key and refuses a key whose certificate did not sign this install. It merges the result under this package, signs it with that key and wipes the decoded key after it signs.
+
+Android's installer opens when the app is in the foreground, and the runtime deletes the APK at the next start. The installer intent clears the installer's earlier task, so the screen of an earlier update does not stay in front. When a plugin unloads, the runtime stops sending its `onProgress` events, and the rebuild continues.
 
 The update bundles every plugin that this install bundles, so the plugins picked on the patcher page stay. The plugin that the caller gives replaces the bundled plugin with the same name, or is added.
 
@@ -21,11 +23,11 @@ Before it opens the installer, the runtime asks Android for space for two copies
  crates/runtime-mobile/src/js/messages.rs |   4 +
  crates/runtime-mobile/src/js/mod.rs      |   7 +
  crates/runtime-mobile/src/lib.rs         |   3 +
- crates/runtime-mobile/src/rebuild.rs     | 925 +++++++++++++++++++++++
+ crates/runtime-mobile/src/rebuild.rs     | 922 +++++++++++++++++++++++
  crates/runtime/phoenix.d.ts              |  33 +
  crates/runtime/src/js/mod.rs             |  56 +-
  crates/runtime/src/lib.rs                |   7 +
- 11 files changed, 1454 insertions(+), 45 deletions(-)
+ 11 files changed, 1451 insertions(+), 45 deletions(-)
  create mode 100644 crates/runtime-mobile/src/rebuild.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -674,16 +676,16 @@ index 155b2fc..c31b653 100644
              log::error!("host names: {err}");
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
 new file mode 100644
-index 0000000..aa80531
+index 0000000..68650e9
 --- /dev/null
 +++ b/crates/runtime-mobile/src/rebuild.rs
-@@ -0,0 +1,925 @@
+@@ -0,0 +1,922 @@
 +//! Rebuilds this install in-app, as the patcher page does: Discord's splits
 +//! from Google Play, the runtime files and the plugin from their pinned URLs,
 +//! and the other plugins this install bundles, merged and signed with the
-+//! account's key, then handed to Android's installer. The splits, the runtime
-+//! files and the plugin are checked against their pins, and the other plugins
-+//! come from this install's own APK. Discord's splits stay for the next
++//! account's key, then handed to Android's installer. The runtime checks the
++//! splits, the runtime files and the plugin against their pins. The other
++//! plugins come from this install's own APK. Discord's splits stay for the next
 +//! rebuild, which hashes them again before it uses them. The runtime fetches
 +//! the key itself and does not give the decoded key to the plugin. It holds the
 +//! key in memory from the start of the rebuild until the APK is signed, then
@@ -997,10 +999,7 @@ index 0000000..aa80531
 +   }
 +
 +   let prepared = Payload {
-+      runtime: Some(Runtime {
-+         libraries,
-+         plugins,
-+      }),
++      runtime: Some(Runtime { libraries, plugins }),
 +      frida:   None,
 +   }
 +   .prepare()
@@ -1655,7 +1654,7 @@ index 8593a6c..c2cace3 100644
      readonly theme: Theme;
    }
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index bd4ad94..73f3aec 100644
+index 8ed2867..10d5466 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
 @@ -215,6 +215,15 @@ impl Loaded {
@@ -1703,9 +1702,9 @@ index bd4ad94..73f3aec 100644
     }
  
     #[must_use]
-@@ -1196,4 +1215,29 @@ mod tests {
-       assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1-dev")));
-       assert!(!bundled_is_newer(&plugin("0.3.2"), "phoenix;\n"));
+@@ -1231,4 +1250,29 @@ mod tests {
+             .contains_key("p")
+       }));
     }
 +
 +   #[test]
@@ -1734,7 +1733,7 @@ index bd4ad94..73f3aec 100644
 +   }
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 3d2a2e2..2852d85 100644
+index 66f4022..519eb83 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -592,6 +592,13 @@ pub fn bundled_source(name: &str) -> Option<String> {
