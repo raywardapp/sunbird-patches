@@ -1,0 +1,1564 @@
+From 2c0001fcbcaa5e5832841bf24e8b855e0f1ac4ca Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 29 Nov 2026 09:22:08 +0000
+Subject: [PATCH 38/38] runtime: each user mention has its own accessory answer
+ and can show another name
+
+The runtime asks a mention accessory once for each user mention in the message text. It gives ctx.mention, ctx.mentionIndex and ctx.mentionCount. ctx.mentionIndex is the number of earlier mentions that show the same name. ctx.mentionCount is the number of mentions that show that name. The runtime counts inside each copy of the message on screen, in the order its texts show. It does not give ctx.mentionCount while the copies that show a user mention show different numbers. A mention in a hidden spoiler counts, but the runtime does not ask about it.
+
+The mention shows the name that the answer gives in place of its own name. The runtime keeps each answer for the name, the index and the count that it was given for. It asks again when Phoenix draws the spans of a message text again.
+
+An onEvent handler for linkPress on a user mention gets event.mention, event.mentionIndex and event.mentionCount. event.mentionCount is the number of mentions that show that name in the pressed copy. An intercepting handler can take the press. An event from the text of a message also gets event.messageId.
+---
+ crates/runtime-mobile/src/js/ui.rs            |  15 +
+ crates/runtime-mobile/src/js/view.rs          |   9 +
+ crates/runtime-mobile/src/patches/events.rs   |  18 +-
+ crates/runtime-mobile/src/patches/mentions.rs | 386 ++++++++++++--
+ crates/runtime-mobile/src/patches/mod.rs      |  20 +-
+ crates/runtime-mobile/src/patches/sink.rs     | 492 +++++++++++++++++-
+ crates/runtime-mobile/src/patches/slots.rs    |  24 +-
+ crates/runtime-mobile/src/patches/worker.rs   |  28 +-
+ crates/runtime/phoenix.d.ts                   |  35 +-
+ 9 files changed, 932 insertions(+), 95 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index 8cd1bb3..07c89cd 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -212,6 +212,12 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
+    if let Some(name) = &context.mention {
+       object.set("mention", name.as_str())?;
+    }
++   if let Some(index) = context.mention_index {
++      object.set("mentionIndex", index)?;
++   }
++   if let Some(count) = context.mention_count {
++      object.set("mentionCount", count)?;
++   }
+    if let Some(message) = &context.message {
+       object.set("message", ctx.json_parse(message.as_str())?)?;
+    }
+@@ -293,6 +299,15 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+                .filter(|uri| image_allowed(ctx, plugin, uri)),
+             detail:     object.get::<_, Option<String>>("detail").ok().flatten(),
+             label:      object.get::<_, Option<String>>("label").ok().flatten(),
++            name:       if target == Target::Mention {
++               object
++                  .get::<_, Option<String>>("name")
++                  .ok()
++                  .flatten()
++                  .filter(|name| !name.is_empty())
++            } else {
++               None
++            },
+             view:       if target == Target::Content {
+                view_of(ctx, plugin, object)
+                   .catch(object.ctx())
+diff --git a/crates/runtime-mobile/src/js/view.rs b/crates/runtime-mobile/src/js/view.rs
+index cda38fa..c525eb3 100644
+--- a/crates/runtime-mobile/src/js/view.rs
++++ b/crates/runtime-mobile/src/js/view.rs
+@@ -95,6 +95,15 @@ pub fn view_event(
+          if let Some(id) = &context.message_id {
+             let _ = ev.set("messageId", id.as_str());
+          }
++         if let Some(name) = &context.mention {
++            let _ = ev.set("mention", name.as_str());
++         }
++         if let Some(index) = context.mention_index {
++            let _ = ev.set("mentionIndex", index);
++         }
++         if let Some(count) = context.mention_count {
++            let _ = ev.set("mentionCount", count);
++         }
+          if let Some(message) = &context.message
+             && let Ok(parsed) = ctx.json_parse(message.as_str())
+          {
+diff --git a/crates/runtime-mobile/src/patches/events.rs b/crates/runtime-mobile/src/patches/events.rs
+index d7ddbc7..8ad9f59 100644
+--- a/crates/runtime-mobile/src/patches/events.rs
++++ b/crates/runtime-mobile/src/patches/events.rs
+@@ -77,6 +77,8 @@ const PAGE_EVENTS: [Key; 3] = [
+ ];
+ const LAYOUT: Key = Prop::named("layout").key();
+ const LONG_PRESS: Key = Prop::named("longPress").key();
++const LINK_PRESS: Key = Prop::named("linkPress").key();
++const URL: Key = Prop::named("url").key();
+ 
+ impl Patches {
+    /// Takes presses on plugin nodes, long presses, and sends out of a
+@@ -238,10 +240,23 @@ impl Patches {
+          .event_hooks
+          .iter()
+          .any(|hook| hook.event == event && hook.intercept);
++      let mention = if event == LINK_PRESS
++         && let Some(link) = payload.field(URL).and_then(Value::as_str)
++      {
++         self.mention_at(node, link)
++      } else {
++         None
++      };
+       let message_id = payload
+          .field(Prop::INDEX.key())
+          .and_then(Value::as_i32)
+-         .and_then(|index| self.row_message(node, index));
++         .and_then(|index| self.row_message(node, index))
++         .or_else(|| {
++            self
++               .texts
++               .get(&node)
++               .and_then(|(message, _)| message.clone())
++         });
+       let aid = self.mirror.accessibility_id(node).map(str::to_owned);
+       queue(Job::ViewEvent {
+          node,
+@@ -249,6 +264,7 @@ impl Patches {
+          payload: payload.clone(),
+          aid,
+          message_id,
++         mention,
+          frame: intercept.then(|| raw.to_vec()),
+       });
+       intercept
+diff --git a/crates/runtime-mobile/src/patches/mentions.rs b/crates/runtime-mobile/src/patches/mentions.rs
+index 2e09dc2..1f57c64 100644
+--- a/crates/runtime-mobile/src/patches/mentions.rs
++++ b/crates/runtime-mobile/src/patches/mentions.rs
+@@ -1,6 +1,10 @@
+ //! Plugin images after the user mentions in message text.
+ 
+-use std::collections::HashMap;
++use std::collections::{
++   BTreeMap,
++   BTreeSet,
++   HashMap,
++};
+ 
+ use phoenix_ui_mobile::{
+    Op,
+@@ -22,44 +26,117 @@ const SIZE: Prop = Prop::named("size");
+ /// Phoenix wraps a mention's name in Unicode isolates.
+ const ISOLATES: [char; 2] = ['\u{2068}', '\u{2069}'];
+ 
++/// A user mention in a message's text: the name it shows, and how many
++/// mentions of that name come before it there.
++pub type MentionKey = (String, usize);
++
++/// What plugins answered for each mention of a message, which its texts draw.
++pub type Marks = HashMap<MentionKey, Rendered>;
++
+ impl Patches {
+-   /// The names the user mentions in `message`'s text show, each once. A
+-   /// mention in a hidden spoiler is left out, so no plugin hears of it.
+-   pub fn mention_names(&self, message: &str) -> Vec<String> {
+-      let mut names = Vec::new();
+-      for (owner, props) in self.texts.values() {
+-         if owner.as_deref() != Some(message) {
+-            continue;
+-         }
+-         for name in spans(props)
+-            .iter()
+-            .filter(|span| !hidden(span))
+-            .filter_map(mention)
+-         {
+-            if !names.contains(&name) {
+-               names.push(name);
++   /// Each user mention in `message`'s text, with the copy of the message on
++   /// screen and the text that draws it. The count runs inside each copy, in
++   /// the order its texts show.
++   fn mention_spans(&self, message: &str) -> Vec<(i32, i32, &Value, MentionKey)> {
++      let copies = self
++         .texts
++         .iter()
++         .filter(|(_, (owner, _))| owner.as_deref() == Some(message))
++         .filter_map(|(id, _)| self.mirror.parent(*id))
++         .collect::<BTreeSet<_>>();
++      let mut found = Vec::new();
++      for copy in copies {
++         let mut seen = HashMap::new();
++         for id in self.mirror.kids(copy) {
++            let Some((owner, props)) = self.texts.get(id) else {
++               continue;
++            };
++            if owner.as_deref() != Some(message) {
++               continue;
+             }
++            for span in spans(props) {
++               let Some(name) = mention(span) else {
++                  continue;
++               };
++               let index = seen.entry(name.clone()).or_insert(0);
++               found.push((copy, *id, span, (name, *index)));
++               *index += 1;
++            }
++         }
++      }
++      found
++   }
++
++   /// The user mentions in `message`'s text, once for all its copies, each
++   /// with the number of mentions of its name in each copy, hidden ones
++   /// included. The number is `None` while the copies show different numbers,
++   /// which occurs while Phoenix draws one again. A mention in a hidden
++   /// spoiler is left out, so no plugin hears of it.
++   pub fn mentions(&self, message: &str) -> Vec<(MentionKey, Option<usize>)> {
++      let spans = self.mention_spans(message);
++      let mut copies = BTreeMap::<i32, HashMap<&str, usize>>::new();
++      let mut keys = Vec::new();
++      for (copy, _, span, key) in &spans {
++         *copies
++            .entry(*copy)
++            .or_default()
++            .entry(key.0.as_str())
++            .or_insert(0) += 1;
++         if !hidden(span) && !keys.contains(key) {
++            keys.push(key.clone());
+          }
+       }
+-      names
++      keys
++         .into_iter()
++         .map(|key| {
++            let mut each = copies
++               .values()
++               .map(|names| names.get(key.0.as_str()).copied().unwrap_or(0));
++            let count = each
++               .next()
++               .filter(|first| each.all(|count| count == *first));
++            (key, count)
++         })
++         .collect()
++   }
++
++   /// The mention that link `link` of Phoenix's text `id` draws, unless it
++   /// is in a hidden spoiler, and how many mentions of its name that copy of
++   /// the message shows.
++   pub fn mention_at(&self, id: i32, link: &str) -> Option<(MentionKey, usize)> {
++      let message = self.texts.get(&id)?.0.as_ref()?;
++      let spans = self.mention_spans(message);
++      let (copy, _, _, key) = spans.iter().find(|(_, text, span, _)| {
++         *text == id
++            && !hidden(span)
++            && span.field(LINK.key()).and_then(Value::as_str) == Some(link)
++      })?;
++      let count = spans
++         .iter()
++         .filter(|(of, _, _, (name, _))| of == copy && *name == key.0)
++         .count();
++      Some((key.clone(), count))
+    }
+ 
+-   /// Draws `marks` after `message`'s mentions, by the name each shows.
+-   pub fn set_marks(&mut self, message: &str, marks: HashMap<String, Rendered>, out: &mut Vec<Op>) {
++   /// Draws `marks` at `message`'s mentions, and returns whether they
++   /// changed.
++   pub fn set_marks(&mut self, message: &str, marks: Marks, out: &mut Vec<Op>) -> bool {
+       let old = if marks.is_empty() {
+          self.marks.remove(message)
+       } else {
+          self.marks.insert(message.to_owned(), marks)
+       };
+-      if old.as_ref() != self.marks.get(message) {
++      let changed = old.as_ref() != self.marks.get(message);
++      if changed {
+          self.redecorate(message, out);
+       }
++      changed
+    }
+ 
+    /// Draws `message`'s author and text again with their decorations.
+    pub(super) fn redecorate(&self, message: &str, out: &mut Vec<Op>) {
+       for (id, (owner, props)) in &self.texts {
+-         if owner.as_deref() != Some(message) {
++         if owner.as_deref() != Some(message) || self.fresh.contains(id) {
+             continue;
+          }
+          let props = props
+@@ -77,15 +154,22 @@ impl Patches {
+    /// Whether Phoenix's text `id` is drawn with plugin marks, a tint or a
+    /// reply indent.
+    pub fn decorates(&self, id: i32) -> bool {
+-      self.tint_of(id).is_some() || self.marks_of(id).is_some() || self.indents.contains_key(&id)
++      self.tint_of(id).is_some()
++         || self
++            .texts
++            .get(&id)
++            .and_then(|(message, _)| message.as_ref())
++            .is_some_and(|message| self.marks.contains_key(message))
++         || self.indents.contains_key(&id)
+    }
+ 
+    /// `props` of Phoenix's text `id` with its message's marks, tint and reply
+    /// indent. An update (`all` off) only recolors what it sets.
+    pub fn decorated(&self, id: i32, props: &Props, all: bool) -> Props {
+-      let mut marked = self
+-         .marks_of(id)
+-         .map_or_else(|| props.clone(), |marks| marked(props, marks));
++      let mut marked = self.marks_of(id).map_or_else(
++         || props.clone(),
++         |(marks, before)| marked(props, marks, before),
++      );
+       if let Some((_, icons)) = self.indents.get(&id)
+          && let Some((_, Value::F64(indent))) = marked
+             .iter_mut()
+@@ -99,9 +183,18 @@ impl Patches {
+       }
+    }
+ 
+-   fn marks_of(&self, id: i32) -> Option<&HashMap<String, Rendered>> {
++   /// The marks of text `id`'s message, and how many mentions of each name
++   /// its copy shows before that text.
++   fn marks_of(&self, id: i32) -> Option<(&Marks, HashMap<String, usize>)> {
+       let message = self.texts.get(&id)?.0.as_ref()?;
+-      self.marks.get(message)
++      let marks = self.marks.get(message)?;
++      let mut before = HashMap::new();
++      for (_, text, _, (name, index)) in self.mention_spans(message) {
++         if text == id {
++            before.entry(name).or_insert(index);
++         }
++      }
++      Some((marks, before))
+    }
+ }
+ 
+@@ -139,9 +232,10 @@ pub(super) fn hidden(span: &Value) -> bool {
+    color.is_some() && color == span.field(BG.key())
+ }
+ 
+-/// `props` with an image span after each mention `marks` names, unless its
+-/// spoiler is hidden.
+-fn marked(props: &Props, marks: &HashMap<String, Rendered>) -> Props {
++/// `props` with each mention `marks` names drawn as its mark asks: under
++/// another name, and with an image span after it. A hidden spoiler is left as
++/// it is. `seen` counts each name's mentions that its copy shows before.
++fn marked(props: &Props, marks: &Marks, mut seen: HashMap<String, usize>) -> Props {
+    let mut props = props.clone();
+    for (prop, value) in &mut props {
+       if *prop != SPANS {
+@@ -151,17 +245,31 @@ fn marked(props: &Props, marks: &HashMap<String, Rendered>) -> Props {
+          continue;
+       };
+       let mut out = Vec::with_capacity(spans.len());
+-      for span in spans.drain(..) {
+-         let mark = mention(&span)
+-            .filter(|_| !hidden(&span))
+-            .and_then(|name| marks.get(&name));
++      for mut span in spans.drain(..) {
++         let mark = mention(&span).and_then(|name| {
++            let index = seen.entry(name.clone()).or_insert(0);
++            let key = (name, *index);
++            *index += 1;
++            marks.get(&key).filter(|_| !hidden(&span))
++         });
++         let Some(mark) = mark else {
++            out.push(span);
++            continue;
++         };
++         if let Some(name) = &mark.name
++            && let Value::Obj(fields) = &mut span
++            && let Some((_, Value::Str(text))) =
++               fields.iter_mut().find(|(key, _)| *key == Prop::TEXT.key())
++         {
++            *text = format!("{}@{name}{}", ISOLATES[0], ISOLATES[1]);
++         }
+          out.push(span);
+-         let Some(Rendered {
++         let Rendered {
+             icon: Some(icon),
+             text,
+             label,
+             ..
+-         }) = mark
++         } = mark
+          else {
+             continue;
+          };
+@@ -192,17 +300,23 @@ fn marked(props: &Props, marks: &HashMap<String, Rendered>) -> Props {
+ mod tests {
+    use std::collections::HashMap;
+ 
+-   use phoenix_ui_mobile::Prop;
++   use phoenix_ui_mobile::{
++      Op,
++      Prop,
++      ViewKind,
++   };
+    use phoenix_wire::Value;
+ 
+    use super::{
+       BG,
+       IMAGE,
+       LINK,
++      Marks,
+       SPANS,
+       marked,
+       mention,
+       spans,
++      text,
+    };
+    use crate::patches::{
+       Contribution,
+@@ -237,8 +351,8 @@ mod tests {
+       linked(&format!("\u{2068}@{name}\u{2069}"), Some(bg))
+    }
+ 
+-   fn marks() -> HashMap<String, Rendered> {
+-      HashMap::from([("Poster".to_owned(), Rendered {
++   fn marks() -> Marks {
++      HashMap::from([(("Poster".to_owned(), 0), Rendered {
+          text: "Unsafe".to_owned(),
+          color: Some(RED),
+          icon: Some("https://example.test/unsafe.png".to_owned()),
+@@ -247,7 +361,12 @@ mod tests {
+    }
+ 
+    fn drawn(plain: Vec<Value>) -> Vec<Value> {
+-      spans(&marked(&vec![(SPANS, Value::Arr(plain))], &marks())).to_vec()
++      spans(&marked(
++         &vec![(SPANS, Value::Arr(plain))],
++         &marks(),
++         HashMap::new(),
++      ))
++      .to_vec()
+    }
+ 
+    fn images(spans: &[Value]) -> usize {
+@@ -297,17 +416,17 @@ mod tests {
+    }
+ 
+    fn shown(spans: Vec<Value>) -> Patches {
+-      Patches {
+-         texts: HashMap::from([(1, (Some("m".to_owned()), vec![(SPANS, Value::Arr(spans))]))]),
+-         ..Patches::default()
+-      }
++      laid_out(&[(10, &[1])], vec![(1, spans)])
+    }
+ 
+    #[test]
+    fn a_tint_keeps_a_hidden_spoiler_mention_hidden() {
+       let mut patches = shown(vec![user("Poster", RED), user("Poster", HIGHLIGHT)]);
+       patches.tints.insert("m".to_owned(), BLUE);
+-      patches.marks.insert("m".to_owned(), marks());
++      let second = marks()
++         .into_values()
++         .map(|mark| (("Poster".to_owned(), 1), mark));
++      patches.marks.insert("m".to_owned(), second.collect());
+       let decorated = patches.decorated(1, &patches.texts[&1].1, true);
+       let tinted = spans(&decorated);
+       assert_eq!(color(&tinted[0]), Some(&Value::I64(RED)));
+@@ -337,6 +456,8 @@ mod tests {
+       let place = Place::Mention {
+          message: "m".to_owned(),
+          name:    "Poster".to_owned(),
++         index:   0,
++         count:   Some(1),
+       };
+       patches.results.insert(
+          (text_only.id, place.clone()),
+@@ -347,10 +468,181 @@ mod tests {
+       );
+       patches.results.insert(
+          (with_icon.id, place),
+-         Outcome::Text(Some(marks()["Poster"].clone())),
++         Outcome::Text(Some(marks()[&("Poster".to_owned(), 0)].clone())),
+       );
+       patches.contributions = vec![text_only, with_icon];
+       patches.mark("m", &mut Vec::new());
+-      assert!(patches.marks["m"]["Poster"].icon.is_some());
++      assert!(patches.marks["m"][&("Poster".to_owned(), 0)].icon.is_some());
++   }
++
++   fn named(name: &str) -> Rendered {
++      Rendered {
++         name: Some(name.to_owned()),
++         ..Rendered::default()
++      }
++   }
++
++   fn texts(spans: &[Value]) -> Vec<&str> {
++      spans.iter().filter_map(text).collect()
++   }
++
++   #[test]
++   fn each_mention_of_one_name_is_asked_about_and_drawn_on_its_own() {
++      let mut patches = laid_out(&[(10, &[1, 2])], vec![
++         (1, vec![user("unknown-user", HIGHLIGHT)]),
++         (2, vec![
++            user("unknown-user", RED),
++            user("unknown-user", HIGHLIGHT),
++         ]),
++      ]);
++      assert_eq!(patches.mentions("m"), [
++         (("unknown-user".to_owned(), 0), Some(3)),
++         (("unknown-user".to_owned(), 2), Some(3))
++      ]);
++      patches.marks.insert(
++         "m".to_owned(),
++         HashMap::from([
++            (("unknown-user".to_owned(), 0), named("First")),
++            (("unknown-user".to_owned(), 2), named("Third")),
++         ]),
++      );
++      let first = patches.decorated(1, &patches.texts[&1].1, true);
++      assert_eq!(texts(spans(&first)), ["\u{2068}@First\u{2069}"]);
++      let rest = patches.decorated(2, &patches.texts[&2].1, true);
++      assert_eq!(texts(spans(&rest)), [
++         "\u{2068}@unknown-user\u{2069}",
++         "\u{2068}@Third\u{2069}"
++      ]);
++      assert_eq!(images(spans(&rest)), 0);
++   }
++
++   #[test]
++   fn a_link_press_names_the_mention_it_hit_unless_its_spoiler_is_hidden() {
++      let link = |text: &str, link: &str, bg: i64| {
++         span(text, vec![
++            (LINK, Value::Str(link.to_owned())),
++            (Prop::COLOR, Value::I64(RED)),
++            (BG, Value::I64(bg)),
++         ])
++      };
++      let patches = shown(vec![
++         link("\u{2068}@unknown-user\u{2069}", "0", HIGHLIGHT),
++         link("\u{2068}@unknown-user\u{2069}", "1", RED),
++         link("\u{2068}@unknown-user\u{2069}", "2", HIGHLIGHT),
++         link(":emoji:", "3", HIGHLIGHT),
++      ]);
++      let key = |index| Some((("unknown-user".to_owned(), index), 3));
++      assert_eq!(patches.mention_at(1, "0"), key(0));
++      assert_eq!(patches.mention_at(1, "1"), None);
++      assert_eq!(patches.mention_at(1, "2"), key(2));
++      assert_eq!(patches.mention_at(1, "3"), None);
++      assert_eq!(patches.mention_at(9, "0"), None);
++   }
++
++   /// Texts of message "m" under the content nodes `layout` gives, with
++   /// each node's texts in the order it shows them.
++   fn laid_out(layout: &[(i32, &[i32])], content: Vec<(i32, Vec<Value>)>) -> Patches {
++      let mut patches = Patches {
++         texts: content
++            .into_iter()
++            .map(|(id, spans)| (id, (Some("m".to_owned()), vec![(SPANS, Value::Arr(spans))])))
++            .collect(),
++         ..Patches::default()
++      };
++      let mut ops = Vec::new();
++      for (parent, kids) in layout {
++         ops.push(Op::Create {
++            id:    *parent,
++            kind:  ViewKind::View,
++            props: Vec::new(),
++         });
++         for kid in *kids {
++            ops.push(Op::Create {
++               id:    *kid,
++               kind:  ViewKind::Text,
++               props: Vec::new(),
++            });
++         }
++         ops.push(Op::Children {
++            id:  *parent,
++            ids: kids.to_vec(),
++         });
++      }
++      patches.mirror.apply(&ops, false);
++      patches
++   }
++
++   #[test]
++   fn each_copy_of_a_message_on_screen_counts_its_own_mentions() {
++      let unknown = || vec![user("unknown-user", HIGHLIGHT)];
++      let patches = laid_out(&[(10, &[1]), (20, &[2])], vec![
++         (1, unknown()),
++         (2, unknown()),
++      ]);
++      assert_eq!(patches.mentions("m"), [(
++         ("unknown-user".to_owned(), 0),
++         Some(1)
++      )]);
++      assert_eq!(
++         patches.mention_at(2, "0"),
++         Some((("unknown-user".to_owned(), 0), 1))
++      );
++   }
++
++   #[test]
++   fn mentions_count_in_the_order_their_texts_show() {
++      let patches = laid_out(&[(10, &[2, 1])], vec![
++         (1, vec![user("unknown-user", HIGHLIGHT)]),
++         (2, vec![
++            user("unknown-user", HIGHLIGHT),
++            user("unknown-user", HIGHLIGHT),
++         ]),
++      ]);
++      assert_eq!(
++         patches.mention_at(1, "0"),
++         Some((("unknown-user".to_owned(), 2), 3))
++      );
++      assert_eq!(patches.mentions("m"), [
++         (("unknown-user".to_owned(), 0), Some(3)),
++         (("unknown-user".to_owned(), 1), Some(3)),
++         (("unknown-user".to_owned(), 2), Some(3))
++      ]);
++   }
++
++   #[test]
++   fn a_text_its_copy_no_longer_holds_counts_for_nothing() {
++      let unknown = || vec![user("unknown-user", HIGHLIGHT)];
++      let mut patches = laid_out(&[(10, &[1, 2])], vec![(1, unknown()), (2, unknown())]);
++      patches.mirror.apply(
++         &[Op::Children {
++            id:  10,
++            ids: vec![2],
++         }],
++         false,
++      );
++      assert_eq!(patches.mention_at(1, "0"), None);
++      assert_eq!(
++         patches.mention_at(2, "0"),
++         Some((("unknown-user".to_owned(), 0), 1))
++      );
++   }
++
++   #[test]
++   fn copies_that_show_a_name_a_different_number_of_times_give_no_count() {
++      let patches = laid_out(&[(10, &[1]), (20, &[2])], vec![
++         (1, vec![
++            user("unknown-user", HIGHLIGHT),
++            user("unknown-user", HIGHLIGHT),
++         ]),
++         (2, vec![
++            user("First", HIGHLIGHT),
++            user("unknown-user", HIGHLIGHT),
++         ]),
++      ]);
++      assert_eq!(patches.mentions("m"), [
++         (("unknown-user".to_owned(), 0), None),
++         (("unknown-user".to_owned(), 1), None),
++         (("First".to_owned(), 0), None)
++      ]);
+    }
+ }
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 33d5470..66a2bbf 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -151,10 +151,15 @@ pub enum Place {
+    User(Option<String>),
+    /// A DM, for the user it is with, whom member decorations are about.
+    Channel(String),
+-   /// A user mention in a message's text, by the name it shows.
++   /// A user mention in a message's text, by the name it shows, the number of
++   /// mentions of that name before it and the number of mentions of that name
++   /// in each copy of the message. `count` is `None` while the copies show
++   /// different numbers.
+    Mention {
+       message: String,
+       name:    String,
++      index:   usize,
++      count:   Option<usize>,
+    },
+ }
+ 
+@@ -185,6 +190,8 @@ pub struct Rendered {
+    pub detail:     Option<String>,
+    /// What a screen reader announces for a pill, for one drawn without text.
+    pub label:      Option<String>,
++   /// For a mention: the name to show in place of the one Phoenix shows.
++   pub name:       Option<String>,
+    /// A view tree drawn in place of the text, under a message's content.
+    pub view:       Option<Box<mount::MountNode>>,
+ }
+@@ -295,6 +302,10 @@ pub struct UiContext {
+    pub message:         Option<String>,
+    /// The name a mention in the message shows.
+    pub mention:         Option<String>,
++   /// How many mentions of that name come before it in the message's text.
++   pub mention_index:   Option<usize>,
++   /// How many mentions in the message's text show that name.
++   pub mention_count:   Option<usize>,
+ }
+ 
+ #[derive(Clone)]
+@@ -464,8 +475,11 @@ struct Patches {
+    late:           Vec<Op>,
+    /// Message text color plugins asked for, by message id.
+    tints:          HashMap<String, i64>,
+-   /// What plugins draw after each mention, by message id and mention name.
+-   marks:          HashMap<String, HashMap<String, Rendered>>,
++   /// What plugins draw at each mention, by message id and mention.
++   marks:          HashMap<String, mentions::Marks>,
++   /// Nodes that the batch being rewritten creates. A text's `Create` carries
++   /// its decorations, so no `Update` may draw it before that `Create`.
++   fresh:          HashSet<i32>,
+    /// The reply slot parent and the icon count of each reply preview text
+    /// with plugin icons after the name.
+    indents:        HashMap<i32, (i32, usize)>,
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index cd071cd..54b1af5 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -226,6 +226,7 @@ impl Patches {
+       let extra_deletes;
+       {
+          let (created, deleted) = self.mirror.apply(&ops, phoenix_runtime::remote::enabled());
++         self.fresh = created.keys().copied().collect();
+          if let Some(found) = self.mirror.root() {
+             ROOT_ID.store(found, Ordering::Release);
+             self.note_root_ready();
+@@ -254,6 +255,7 @@ impl Patches {
+             &mut mine,
+             &mut touched,
+          );
++         self.fresh.clear();
+       }
+ 
+       let composer_slash = self
+@@ -323,18 +325,22 @@ impl Patches {
+       Some(out)
+    }
+ 
+-   /// Keeps the props of message texts, and returns the messages whose text
+-   /// was respanned or replaced in this batch, since either can change which
+-   /// account a shown mention stands for. A text that only scrolls out or
+-   /// back in keeps its answers, and so does a `moved` text respanned for the
+-   /// message its recycled row now shows.
++   /// Keeps the props of message texts. Returns the messages to ask about
++   /// again, whose text was respanned or replaced in this batch, since either
++   /// can change which account a shown mention stands for. Also returns the
++   /// messages whose copies gained or lost texts or had their children
++   /// changed, whose marks are drawn again from the answers their mentions
++   /// now have.
++   ///
++   /// A text that only scrolls out or back in keeps its answers, and so does a
++   /// `moved` text respanned for the message its recycled row now shows.
+    fn track_texts(
+       &mut self,
+       ops: &[Op],
+       created: &Created<'_>,
+       deleted: &[i32],
+       moved: &[i32],
+-   ) -> HashSet<String> {
++   ) -> (HashSet<String>, HashSet<String>) {
+       let mut changed = ops
+          .iter()
+          .filter_map(|op| {
+@@ -349,6 +355,26 @@ impl Patches {
+             }
+          })
+          .collect::<HashSet<_>>();
++      let mut touched = HashSet::new();
++      for op in ops {
++         if let Op::Children { id, .. } | Op::ChildEdits { id, .. } = op {
++            touched.extend(
++               self
++                  .mirror
++                  .accessibility_id(*id)
++                  .and_then(aids::message_part)
++                  .filter(|(part, _)| *part == aids::MessagePart::Content)
++                  .map(|(_, message)| message.to_owned()),
++            );
++            touched.extend(
++               self
++                  .mirror
++                  .kids(*id)
++                  .iter()
++                  .filter_map(|kid| self.texts.get(kid).and_then(|(message, _)| message.clone())),
++            );
++         }
++      }
+       let mut removed = HashSet::new();
+       for id in deleted {
+          removed.extend(self.texts.remove(id).and_then(|(message, _)| message));
+@@ -371,10 +397,11 @@ impl Patches {
+          if message.is_none() && !is_time {
+             continue;
+          }
+-         if let Some(message) = &message
+-            && removed.contains(message)
+-         {
+-            changed.insert(message.clone());
++         if let Some(message) = &message {
++            if removed.contains(message) {
++               changed.insert(message.clone());
++            }
++            touched.insert(message.clone());
+          }
+          self.texts.insert(*id, (message, (*props).clone()));
+       }
+@@ -401,13 +428,15 @@ impl Patches {
+             }
+          }
+       }
+-      changed
++      touched.extend(removed);
++      (changed, touched)
+    }
+ 
+    /// Moves each text whose row was renamed to the message it now shows, or
+-   /// to none, and returns those texts and both messages of each. A recycled
+-   /// row changes neither message, so their answers are kept. A deleted text
+-   /// keeps its message, so a replacement text still asks about it again.
++   /// to none, and returns those texts and both messages of each. Each answer
++   /// is kept for the mentions it was given for, so a recycled row drops none.
++   /// A deleted text keeps its message, so a replacement text still asks about
++   /// it again.
+    fn rebind_texts(&mut self, deleted: &[i32]) -> (Vec<i32>, HashSet<String>) {
+       let moved = self
+          .texts
+@@ -429,8 +458,10 @@ impl Patches {
+ 
+    /// Moves each text in a renamed row to its new message, tracks the batch's
+    /// texts and asks again about each message whose texts changed. Then it
+-   /// redraws the moved texts from Discord's props to clear their old marks and
+-   /// draws the marks of both messages of each moved text from their answers.
++   /// draws the marks of each other message whose texts were added, removed,
++   /// reordered or moved, from the answers its mentions now have. Last, it
++   /// redraws from Discord's props each moved text that its message did not
++   /// draw again, to clear its old marks.
+    fn update_texts(
+       &mut self,
+       ops: &[Op],
+@@ -444,11 +475,29 @@ impl Patches {
+       } else {
+          (Vec::new(), HashSet::new())
+       };
+-      for message in self.track_texts(ops, created, deleted, &moved) {
+-         self.remark(&message, out);
++      let (changed, touched) = self.track_texts(ops, created, deleted, &moved);
++      let mut drawn = HashSet::new();
++      for message in &changed {
++         if self.remark(message, out) {
++            drawn.insert(message);
++         }
++      }
++      for message in touched
++         .union(&messages)
++         .filter(|message| !changed.contains(*message))
++      {
++         if self.mark(message, out) {
++            drawn.insert(message);
++         } else if self.marks.contains_key(message) {
++            self.redecorate(message, out);
++            drawn.insert(message);
++         }
+       }
+       for id in &moved {
+-         let (_, props) = &self.texts[id];
++         let (owner, props) = &self.texts[id];
++         if owner.as_ref().is_some_and(|owner| drawn.contains(owner)) {
++            continue;
++         }
+          let props = props
+             .iter()
+             .filter(|(key, _)| *key == Prop::COLOR || *key == super::mentions::SPANS)
+@@ -459,9 +508,6 @@ impl Patches {
+             props: self.decorated(*id, &props, true),
+          });
+       }
+-      for message in messages {
+-         self.mark(&message, out);
+-      }
+    }
+ 
+    fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
+@@ -747,11 +793,15 @@ struct Splice {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::collections::HashMap;
++   use std::collections::{
++      HashMap,
++      HashSet,
++   };
+ 
+    use phoenix_ui_mobile::{
+       Op,
+       Prop,
++      Props,
+       ViewKind,
+       get_prop,
+       mirror::Created,
+@@ -776,6 +826,89 @@ mod tests {
+       targets::Target,
+    };
+ 
++   fn mentioning(names: &[&str]) -> Props {
++      let spans = names
++         .iter()
++         .map(|name| {
++            Value::Obj(vec![
++               (
++                  Prop::TEXT.key(),
++                  Value::Str(format!("\u{2068}@{name}\u{2069}")),
++               ),
++               (Prop::named("link").key(), Value::Str("0".to_owned())),
++               (Prop::named("bg").key(), Value::I64(1)),
++            ])
++         })
++         .collect();
++      vec![(SPANS, Value::Arr(spans))]
++   }
++
++   fn said(id: i32, names: &[&str]) -> Op {
++      Op::Create {
++         id,
++         kind: ViewKind::Text,
++         props: mentioning(names),
++      }
++   }
++
++   fn answer(
++      patches: &mut Patches,
++      id: ContributionId,
++      message: &str,
++      index: usize,
++      count: usize,
++      icon: &str,
++   ) {
++      patches.results.insert(
++         (id, Place::Mention {
++            message: message.to_owned(),
++            name: "unknown-user".to_owned(),
++            index,
++            count: Some(count),
++         }),
++         Outcome::Text(Some(flag(Some(icon)))),
++      );
++   }
++
++   fn icons(props: &Props) -> Vec<String> {
++      let Some(Value::Arr(spans)) = get_prop(props, SPANS) else {
++         panic!("the props draw no spans");
++      };
++      spans
++         .iter()
++         .filter_map(|span| {
++            span
++               .field(Prop::named("image").key())?
++               .field(Prop::URI.key())?
++               .as_str()
++         })
++         .map(str::to_owned)
++         .collect()
++   }
++
++   fn redrawn(ops: &[Op], text: i32) -> Vec<String> {
++      ops.iter()
++         .rev()
++         .find_map(|op| {
++            match op {
++               Op::Update { id, props } if *id == text && get_prop(props, SPANS).is_some() => {
++                  Some(icons(props))
++               },
++               _ => None,
++            }
++         })
++         .expect("the text is drawn again")
++   }
++
++   fn drawn(patches: &Patches, id: i32) -> Vec<String> {
++      icons(&patches.decorated(id, &patches.texts[&id].1, true))
++   }
++
++   fn asked_after(patches: &mut Patches, batch: &[Op]) -> HashSet<String> {
++      let (created, deleted) = patches.mirror.apply(batch, false);
++      patches.track_texts(batch, &created, &deleted, &[]).0
++   }
++
+    fn named(id: i32, aid: &str) -> Op {
+       Op::Update {
+          id,
+@@ -1258,7 +1391,7 @@ mod tests {
+       assert_eq!(patches.slots.len(), 2);
+       patches.marks.insert(
+          "111".to_owned(),
+-         HashMap::from([("Poster".to_owned(), flag(Some("icon")))]),
++         HashMap::from([(("Poster".to_owned(), 0), flag(Some("icon")))]),
+       );
+ 
+       patches.rewrite(vec![named(2, "message.avatar:222")], false);
+@@ -1545,13 +1678,15 @@ mod tests {
+       patches.marks.insert(
+          "111".to_owned(),
+          HashMap::from([(
+-            "Poster".to_owned(),
++            ("Poster".to_owned(), 0),
+             flag(Some("https://example.test/f.png")),
+          )]),
+       );
+       let answer = (ContributionId::next(), Place::Mention {
+          message: "222".to_owned(),
+          name:    "Poster".to_owned(),
++         index:   0,
++         count:   Some(1),
+       });
+       patches.results.insert(answer.clone(), Outcome::Text(None));
+ 
+@@ -1635,6 +1770,8 @@ mod tests {
+       let answer = (ContributionId::next(), Place::Mention {
+          message: "222".to_owned(),
+          name:    "Poster".to_owned(),
++         index:   0,
++         count:   Some(1),
+       });
+       patches.results.insert(answer.clone(), Outcome::Text(None));
+ 
+@@ -1682,6 +1819,8 @@ mod tests {
+          (ContributionId::next(), Place::Mention {
+             message: message.to_owned(),
+             name:    "Poster".to_owned(),
++            index:   0,
++            count:   Some(1),
+          })
+       };
+       let (kept, asked) = (answer("111"), answer("222"));
+@@ -1732,6 +1871,8 @@ mod tests {
+       let asked = (ContributionId::next(), Place::Mention {
+          message: "222".to_owned(),
+          name:    "Poster".to_owned(),
++         index:   0,
++         count:   Some(1),
+       });
+       patches.results.insert(asked.clone(), Outcome::Text(None));
+ 
+@@ -1754,6 +1895,305 @@ mod tests {
+       assert!(!patches.results.contains_key(&asked));
+    }
+ 
++   #[test]
++   fn a_recycled_copy_that_shows_other_mentions_draws_no_answer_given_for_the_old_ones() {
++      let mut patches = Patches::default();
++      let mention = contribute(&mut patches, Target::Mention);
++      row(&mut patches, "message.content:111", Vec::new());
++      patches.rewrite(
++         vec![
++            node(10, ViewKind::View, Some("message.content:222")),
++            said(11, &["unknown-user", "unknown-user"]),
++            children(10, vec![11]),
++            children(1, vec![2, 10]),
++         ],
++         false,
++      );
++      answer(
++         &mut patches,
++         mention,
++         "222",
++         0,
++         2,
++         "https://example.test/a.png",
++      );
++      patches.mark("222", &mut Vec::new());
++      assert_eq!(drawn(&patches, 11), ["https://example.test/a.png"]);
++
++      let ops = patches
++         .rewrite(
++            vec![named(2, "message.content:222"), Op::Update {
++               id:    3,
++               props: mentioning(&["Alice", "unknown-user"]),
++            }],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert_eq!(redrawn(&ops, 3), Vec::<String>::new());
++      assert_eq!(drawn(&patches, 3), Vec::<String>::new());
++   }
++
++   #[test]
++   fn a_message_that_comes_back_with_other_mentions_draws_no_answer_given_for_the_old_ones() {
++      let mut patches = Patches::default();
++      let mention = contribute(&mut patches, Target::Mention);
++      patches.rewrite(
++         vec![
++            node(1, ViewKind::View, Some("message.content:111")),
++            said(2, &["unknown-user", "unknown-user"]),
++            children(1, vec![2]),
++         ],
++         false,
++      );
++      answer(
++         &mut patches,
++         mention,
++         "111",
++         0,
++         2,
++         "https://example.test/a.png",
++      );
++      patches.mark("111", &mut Vec::new());
++      assert_eq!(drawn(&patches, 2), ["https://example.test/a.png"]);
++
++      patches.rewrite(vec![Op::Delete { ids: vec![1, 2] }], false);
++      patches.rewrite(
++         vec![
++            node(3, ViewKind::View, Some("message.content:111")),
++            said(4, &["Alice", "unknown-user"]),
++            children(3, vec![4]),
++         ],
++         false,
++      );
++      assert_eq!(drawn(&patches, 4), Vec::<String>::new());
++   }
++
++   #[test]
++   fn a_text_created_for_a_recycled_row_s_message_gets_no_update() {
++      let mut patches = Patches::default();
++      let mention = contribute(&mut patches, Target::Mention);
++      row(&mut patches, "message.content:111", Vec::new());
++      answer(
++         &mut patches,
++         mention,
++         "222",
++         0,
++         1,
++         "https://example.test/a.png",
++      );
++      let ops = patches
++         .rewrite(
++            vec![
++               named(2, "message.content:222"),
++               node(10, ViewKind::View, Some("message.content:222")),
++               said(11, &["unknown-user"]),
++               children(10, vec![11]),
++               children(1, vec![2, 10]),
++            ],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert_eq!(drawn(&patches, 11), ["https://example.test/a.png"]);
++      assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 11, .. })));
++   }
++
++   #[test]
++   fn a_copy_that_loses_its_last_text_without_a_delete_lets_the_other_copy_draw_its_count() {
++      let mut patches = Patches::default();
++      let mention = contribute(&mut patches, Target::Mention);
++      patches.rewrite(
++         vec![
++            node(10, ViewKind::View, Some("message.content:111")),
++            said(11, &["unknown-user"]),
++            children(10, vec![11]),
++            node(20, ViewKind::View, Some("message.content:111")),
++            said(21, &["unknown-user", "unknown-user"]),
++            children(20, vec![21]),
++         ],
++         false,
++      );
++      answer(
++         &mut patches,
++         mention,
++         "111",
++         0,
++         1,
++         "https://example.test/a.png",
++      );
++      patches.mark("111", &mut Vec::new());
++      assert_eq!(drawn(&patches, 11), Vec::<String>::new());
++
++      let ops = patches
++         .rewrite(vec![children(20, Vec::new())], false)
++         .expect("the batch is rewritten");
++      assert_eq!(redrawn(&ops, 11), ["https://example.test/a.png"]);
++   }
++
++   #[test]
++   fn texts_of_a_message_that_swap_places_draw_the_answers_of_their_new_places() {
++      let mut patches = Patches::default();
++      let mention = contribute(&mut patches, Target::Mention);
++      patches.rewrite(
++         vec![
++            node(1, ViewKind::View, Some("message.content:111")),
++            said(2, &["unknown-user"]),
++            said(3, &["unknown-user"]),
++            children(1, vec![2, 3]),
++         ],
++         false,
++      );
++      answer(
++         &mut patches,
++         mention,
++         "111",
++         0,
++         2,
++         "https://example.test/a.png",
++      );
++      answer(
++         &mut patches,
++         mention,
++         "111",
++         1,
++         2,
++         "https://example.test/b.png",
++      );
++      patches.mark("111", &mut Vec::new());
++
++      let ops = patches
++         .rewrite(vec![children(1, vec![3, 2])], false)
++         .expect("the batch is rewritten");
++      assert_eq!(redrawn(&ops, 3), ["https://example.test/a.png"]);
++   }
++
++   #[test]
++   fn texts_that_swap_places_as_a_row_joins_their_message_draw_the_answers_of_their_new_places() {
++      let mut patches = Patches::default();
++      let mention = contribute(&mut patches, Target::Mention);
++      row(&mut patches, "message.content:222", Vec::new());
++      patches.rewrite(
++         vec![
++            node(10, ViewKind::View, Some("message.content:111")),
++            said(11, &["unknown-user"]),
++            said(12, &["unknown-user"]),
++            children(10, vec![11, 12]),
++            children(1, vec![2, 10]),
++         ],
++         false,
++      );
++      answer(
++         &mut patches,
++         mention,
++         "111",
++         0,
++         2,
++         "https://example.test/a.png",
++      );
++      answer(
++         &mut patches,
++         mention,
++         "111",
++         1,
++         2,
++         "https://example.test/b.png",
++      );
++      patches.mark("111", &mut Vec::new());
++
++      let ops = patches
++         .rewrite(
++            vec![named(2, "message.content:111"), children(10, vec![12, 11])],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert_eq!(redrawn(&ops, 12), ["https://example.test/a.png"]);
++      assert_eq!(redrawn(&ops, 11), ["https://example.test/b.png"]);
++   }
++
++   #[test]
++   fn a_moved_text_whose_message_is_asked_about_again_is_drawn_once() {
++      let mut patches = Patches::default();
++      let mention = contribute(&mut patches, Target::Mention);
++      row(&mut patches, "message.content:111", Vec::new());
++      patches.rewrite(
++         vec![
++            node(5, ViewKind::View, Some("message.content:222")),
++            said(6, &["unknown-user"]),
++            children(5, vec![6]),
++            children(1, vec![2, 5]),
++         ],
++         false,
++      );
++      answer(
++         &mut patches,
++         mention,
++         "222",
++         0,
++         1,
++         "https://example.test/a.png",
++      );
++      patches.mark("222", &mut Vec::new());
++      assert!(patches.marks.contains_key("222"));
++
++      let ops = patches
++         .rewrite(
++            vec![named(2, "message.content:222"), Op::Update {
++               id:    6,
++               props: mentioning(&["unknown-user"]),
++            }],
++            false,
++         )
++         .expect("the batch is rewritten");
++      let spans = ops
++         .iter()
++         .filter(|op| matches!(op, Op::Update { id: 3, props } if get_prop(props, SPANS).is_some()))
++         .count();
++      assert_eq!(spans, 1);
++   }
++
++   #[test]
++   fn a_message_that_scrolls_in_with_two_texts_keeps_its_answers() {
++      let mut patches = Patches::default();
++      let batch = [
++         node(1, ViewKind::View, Some("message.content:111")),
++         said(2, &["unknown-user"]),
++         said(3, &["unknown-user"]),
++         children(1, vec![2, 3]),
++      ];
++      assert!(asked_after(&mut patches, &batch).is_empty());
++      assert!(
++         asked_after(&mut patches, &[
++            node(4, ViewKind::View, None),
++            children(1, vec![2, 3, 4])
++         ])
++         .is_empty()
++      );
++   }
++
++   #[test]
++   fn a_text_that_joins_a_marked_message_is_drawn_by_its_create_alone() {
++      let mut patches = Patches::default();
++      patches.rewrite(
++         vec![
++            node(1, ViewKind::View, Some("message.content:111")),
++            said(3, &["unknown-user"]),
++            children(1, vec![3]),
++         ],
++         false,
++      );
++      patches.marks.insert(
++         "111".to_owned(),
++         HashMap::from([(("unknown-user".to_owned(), 0), flag(Some("icon")))]),
++      );
++      let ops = patches
++         .rewrite(
++            vec![said(2, &["unknown-user"]), children(1, vec![2, 3])],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 2, .. })));
++      assert!(ops.iter().any(|op| matches!(op, Op::Update { id: 3, .. })));
++   }
++
+    #[test]
+    fn a_respanned_text_asks_about_its_message_again_but_a_deleted_one_does_not() {
+       let mut patches = Patches::default();
+@@ -1768,11 +2208,13 @@ mod tests {
+       assert!(
+          patches
+             .track_texts(&[respanned], &Created::new(), &[], &[])
++            .0
+             .contains("m")
+       );
+       assert!(
+          patches
+             .track_texts(&[], &Created::new(), &[1], &[])
++            .0
+             .is_empty()
+       );
+    }
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index d5f6203..473d344 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -346,8 +346,9 @@ impl Patches {
+    }
+ 
+    /// Asks plugins about each mention in `message`'s text, and draws what
+-   /// they answered, the first by priority with an icon for each name.
+-   pub(super) fn mark(&mut self, message: &str, out: &mut Vec<Op>) {
++   /// they answered, the first by priority with an icon or a name for each.
++   /// Returns whether the marks changed.
++   pub(super) fn mark(&mut self, message: &str, out: &mut Vec<Op>) -> bool {
+       let ids = self
+          .contributions
+          .iter()
+@@ -355,16 +356,20 @@ impl Patches {
+          .map(|contribution| contribution.id)
+          .collect::<Vec<_>>();
+       let mut marks = HashMap::new();
+-      for name in self.mention_names(message) {
++      for ((name, index), count) in self.mentions(message) {
+          for id in &ids {
+             let key = (*id, Place::Mention {
+                message: message.to_owned(),
+-               name:    name.clone(),
++               name: name.clone(),
++               index,
++               count,
+             });
+             match self.results.get(&key) {
+-               Some(Outcome::Text(Some(rendered))) if rendered.icon.is_some() => {
++               Some(Outcome::Text(Some(rendered)))
++                  if rendered.icon.is_some() || rendered.name.is_some() =>
++               {
+                   marks
+-                     .entry(name.clone())
++                     .entry((name.clone(), index))
+                      .or_insert_with(|| rendered.clone());
+                },
+                Some(_) => {},
+@@ -376,12 +381,13 @@ impl Patches {
+             }
+          }
+       }
+-      self.set_marks(message, marks, out);
++      self.set_marks(message, marks, out)
+    }
+ 
+    /// Asks again about every mention in `message`, since a renamed or
+    /// revealed mention can stand for another account.
+-   pub(super) fn remark(&mut self, message: &str, out: &mut Vec<Op>) {
++   /// Returns whether the marks changed.
++   pub(super) fn remark(&mut self, message: &str, out: &mut Vec<Op>) -> bool {
+       let ours =
+          |place: &Place| matches!(place, Place::Mention { message: of, .. } if of == message);
+       self.results.retain(|(_, place), _| !ours(place));
+@@ -392,7 +398,7 @@ impl Patches {
+          .cloned()
+          .collect::<Vec<_>>();
+       self.stale.extend(running);
+-      self.mark(message, out);
++      self.mark(message, out)
+    }
+ 
+    pub fn emit(
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index 6d5a781..e87a9c7 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -56,6 +56,7 @@ use crate::{
+       banners::BannerSpec,
+       commands,
+       emoji,
++      mentions::MentionKey,
+       menu::{
+          MenuItem,
+          SheetBody,
+@@ -181,6 +182,9 @@ pub enum Job {
+       payload:    Value,
+       aid:        Option<String>,
+       message_id: Option<String>,
++      /// The user mention that the link press hit, and how many mentions of
++      /// its name that copy of the message shows.
++      mention:    Option<(MentionKey, usize)>,
+       frame:      Option<Vec<u8>>,
+    },
+    /// A node matching one or more `phoenix.ui.onNode` watchers was created.
+@@ -323,6 +327,7 @@ pub fn run(job: Job) -> Vec<Op> {
+          payload,
+          aid,
+          message_id,
++         mention,
+          frame,
+       } => {
+          view_event(
+@@ -331,6 +336,7 @@ pub fn run(job: Job) -> Vec<Op> {
+             &payload,
+             aid.as_deref(),
+             message_id.as_deref(),
++            mention,
+             frame,
+          )
+       },
+@@ -385,8 +391,8 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+       }
+       let mut state = patches();
+       let gone = !resolved
+-         || matches!(&key.1, Place::Mention { message, name }
+-            if !state.mention_names(message).contains(name));
++         || matches!(&key.1, Place::Mention { message, name, index, count }
++            if !state.mentions(message).contains(&((name.clone(), *index), *count)));
+       if gone {
+          state.pending.remove(&key);
+          state.stale.remove(&key);
+@@ -502,9 +508,18 @@ fn view_event(
+    payload: &Value,
+    aid: Option<&str>,
+    message_id: Option<&str>,
++   mention: Option<(MentionKey, usize)>,
+    frame: Option<Vec<u8>>,
+ ) -> Vec<Op> {
+-   let context = message_id.map(|id| press_context(&Place::Message(id.to_owned())));
++   let context = message_id.map(|id| {
++      let mut context = press_context(&Place::Message(id.to_owned()));
++      if let Some(((name, index), count)) = mention {
++         context.mention = Some(name);
++         context.mention_index = Some(index);
++         context.mention_count = Some(count);
++      }
++      context
++   });
+    let consumed = phoenix_runtime::engine().is_some_and(|engine| {
+       view::view_event(
+          &engine,
+@@ -665,8 +680,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
+       (context.channel_id, context.message) = message(id);
+       context.message_id = Some(id.clone());
+    }
+-   if let Place::Mention { name, .. } = place {
++   if let Place::Mention {
++      name, index, count, ..
++   } = place
++   {
+       context.mention = Some(name.clone());
++      context.mention_index = Some(*index);
++      context.mention_count = *count;
+    }
+    if let Place::User(id) = place {
+       context.user_id.clone_from(id);
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 26aadd7..0674ba1 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1358,8 +1358,16 @@ declare namespace Phoenix {
+     messageId: string;
+     /// The message as Phoenix cached it, when it did.
+     message?: Message;
+-    /// For a `"mention"` accessory, the name the mention shows, without its `@`.
++    /// For a `"mention"` accessory, the name Phoenix gives the mention, without its `@`. An
++    /// accessory's `name` does not change it.
+     mention?: string;
++    /// For a `"mention"` accessory, the 0-based count of earlier mentions with that name in the
++    /// message's text, mentions in hidden spoilers included.
++    mentionIndex?: number;
++    /// For a `"mention"` accessory, how many mentions with that name the message's text has,
++    /// mentions in hidden spoilers included. Absent while the copies of the message that show a
++    /// user mention show that name a different number of times.
++    mentionCount?: number;
+   }
+ 
+   type NodeMatch = string | { exact: string } | { prefix: string };
+@@ -1409,8 +1417,18 @@ declare namespace Phoenix {
+     readonly event: string;
+     readonly payload: unknown;
+     readonly accessibilityId: string | null;
+-    /// Resolved when the event carries a row `index` pointing at a message row.
++    /// Resolved when the event carries a row `index` pointing at a message row, or comes from a
++    /// message's text.
+     readonly messageId?: string;
++    /// On `"linkPress"` on a user mention in a message's text: the name Phoenix gives the
++    /// mention, as a `"mention"` accessory gets it in `ctx.mention`.
++    readonly mention?: string;
++    /// On `"linkPress"` on a user mention: the 0-based count of earlier mentions with that name,
++    /// as in `ctx.mentionIndex`.
++    readonly mentionIndex?: number;
++    /// On `"linkPress"` on a user mention: how many mentions with that name the pressed copy of
++    /// the message shows.
++    readonly mentionCount?: number;
+     readonly channelId?: string | null;
+     readonly currentUserId?: string | null;
+     readonly message?: Message;
+@@ -1468,6 +1486,9 @@ declare namespace Phoenix {
+         icon?: string;
+         detail?: string;
+         label?: string;
++        /// For a `"mention"` accessory: the name the mention shows in place of Phoenix's, without
++        /// its `@`.
++        name?: string;
+         view?: MountNode;
+       }
+     | null
+@@ -1611,10 +1632,12 @@ declare namespace Phoenix {
+     /// after its author's name with `placement: "author"`. It runs once per message and place,
+     /// and the result is kept until `update`. With `placement: "reply"` it draws only its icon
+     /// after the name in the message's reply preview, its text becoming the accessibility label
+-    /// unless `label` is set. With `placement: "mention"` it runs once for each user name that the
+-    /// message's text mentions, given as `ctx.mention`, and draws only its icon inline after each
+-    /// mention of that name, except one in a spoiler that is still hidden. An inline icon
+-    /// takes no press, so a mention accessory's `onPress` is never called.
++    /// unless `label` is set. With `placement: "mention"` it runs once for each user mention in the
++    /// message's text, given as `ctx.mention`, `ctx.mentionIndex` and `ctx.mentionCount`, and
++    /// draws only its icon inline after that mention, and its `name` in place of the one the
++    /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
++    /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
++    /// press on the mention.
+     addMessageAccessory(options: {
+       placement?: "content" | "header" | "author" | "reply" | "mention";
+       priority?: number;
