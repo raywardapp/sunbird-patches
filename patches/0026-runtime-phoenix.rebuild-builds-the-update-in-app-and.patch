@@ -1,10 +1,12 @@
-From f5a8440078c951144721e7ef28b1667987a822c4 Mon Sep 17 00:00:00 2001
+From 35fc4c2b55653919ad77b466f00f747f84dbb026 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 09:53:04 +0000
-Subject: [PATCH 26/34] runtime: phoenix.rebuild builds the update in-app and
+Subject: [PATCH 26/36] runtime: phoenix.rebuild builds the update in-app and
  opens Android's installer
 
 On Android, a plugin can rebuild the app with the same inputs as the patcher page. The runtime checks Discord's splits, the runtime files and the plugin against their release pins. It fetches the account's signing key and refuses a key whose certificate did not sign this install. It merges the result under this package, signs it with that key and wipes the decoded key after it signs. Android's installer opens when the app is in the foreground, and the runtime deletes the APK at the next start. The installer intent clears the installer's earlier task, so the screen of an earlier update does not stay in front. When a plugin unloads, the runtime stops sending its `onProgress` events, and the rebuild continues. Only a plugin with the hooks permission gets phoenix.rebuild.
+
+The update bundles every plugin that this install bundles, so the plugins picked on the patcher page stay. The plugin that the caller gives replaces the bundled plugin with the same name, or is added.
 
 The runtime keeps each split in a folder in the app's cache, in a file named `<sha256>.apk`. Android can delete these files when it needs space. The next rebuild checks the size and hash of each kept split. If both match the pin, the runtime does not download the split again. `onProgress` gets a `check` event while the runtime hashes a kept split.
 
@@ -16,12 +18,14 @@ Before it opens the installer, the runtime asks Android for space for two copies
  crates/runtime-mobile/Cargo.toml         |   7 +-
  crates/runtime-mobile/src/fetch.rs       | 175 ++++-
  crates/runtime-mobile/src/install.rs     | 279 ++++++-
- crates/runtime-mobile/src/js/messages.rs |   9 +-
+ crates/runtime-mobile/src/js/messages.rs |   4 +
  crates/runtime-mobile/src/js/mod.rs      |   7 +
  crates/runtime-mobile/src/lib.rs         |   3 +
- crates/runtime-mobile/src/rebuild.rs     | 921 +++++++++++++++++++++++
- crates/runtime/phoenix.d.ts              |  32 +
- 9 files changed, 1396 insertions(+), 40 deletions(-)
+ crates/runtime-mobile/src/rebuild.rs     | 925 +++++++++++++++++++++++
+ crates/runtime/phoenix.d.ts              |  33 +
+ crates/runtime/src/js/mod.rs             |  56 +-
+ crates/runtime/src/lib.rs                |   7 +
+ 11 files changed, 1454 insertions(+), 45 deletions(-)
  create mode 100644 crates/runtime-mobile/src/rebuild.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
@@ -266,7 +270,7 @@ index 1a35e67..30f8824 100644
  }
  
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
-index 1ca1777..35c6d3a 100644
+index abe50ee..9990ad1 100644
 --- a/crates/runtime-mobile/src/install.rs
 +++ b/crates/runtime-mobile/src/install.rs
 @@ -3,7 +3,10 @@
@@ -284,7 +288,7 @@ index 1ca1777..35c6d3a 100644
 @@ -44,14 +47,35 @@ const FILE: Class = class!(java::io::File);
  const FILE_PROVIDER: Class = class!(androidx::core::content::FileProvider);
  const METHOD: Class = class!(java::lang::reflect::Method);
- const NOT_FOUND: Class = class!(android::content::ActivityNotFoundException);
+ const ACTIVITY_NOT_FOUND_EXCEPTION: Class = class!(android::content::ActivityNotFoundException);
 +const PACKAGE_MANAGER: Class = class!(android::content::pm::PackageManager);
 +const PACKAGE_INFO: Class = class!(android::content::pm::PackageInfo);
 +const SIGNATURE: Class = class!(android::content::pm::Signature);
@@ -352,7 +356,7 @@ index 1ca1777..35c6d3a 100644
           .ok()
     }
  }
-@@ -224,6 +248,245 @@ pub fn open_in_app(url: &str) -> Result<bool, String> {
+@@ -229,6 +253,245 @@ pub fn open_in_app(url: &str) -> Result<bool, String> {
     }
  }
  
@@ -598,7 +602,7 @@ index 1ca1777..35c6d3a 100644
  /// The app's `Application`.
  ///
  /// # Safety
-@@ -431,7 +694,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
+@@ -436,7 +699,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
           intent,
           add_flags,
           [jvalue {
@@ -608,27 +612,15 @@ index 1ca1777..35c6d3a 100644
           .as_ptr()
        );
 diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
-index 2a25003..f791a7f 100644
+index 2a25003..3f481fc 100644
 --- a/crates/runtime-mobile/src/js/messages.rs
 +++ b/crates/runtime-mobile/src/js/messages.rs
-@@ -9,7 +9,10 @@ use phoenix_runtime::{
-       checked_icon,
-       restart_budget,
-    },
--   permissions::Permissions,
-+   permissions::{
-+      Permission,
-+      Permissions,
-+   },
- };
- use rquickjs::{
-    CatchResultExt,
-@@ -210,6 +213,10 @@ pub fn patch_api<'js>(
+@@ -210,6 +210,10 @@ pub fn patch_api<'js>(
        )?,
     )?;
     api.set("ui", ui_object(ctx, plugin, permissions)?)?;
 +   #[cfg(target_os = "android")]
-+   if permissions.allows(Permission::Hooks) {
++   if permissions.allows(phoenix_runtime::permissions::Permission::Hooks) {
 +      api.set("rebuild", crate::rebuild::function(ctx, plugin)?)?;
 +   }
     api.set("commands", commands_object(ctx, plugin)?)
@@ -682,18 +674,20 @@ index 155b2fc..c31b653 100644
              log::error!("host names: {err}");
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
 new file mode 100644
-index 0000000..6110130
+index 0000000..aa80531
 --- /dev/null
 +++ b/crates/runtime-mobile/src/rebuild.rs
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,925 @@
 +//! Rebuilds this install in-app, as the patcher page does: Discord's splits
 +//! from Google Play, the runtime files and the plugin from their pinned URLs,
-+//! merged and signed with the account's key, then handed to Android's
-+//! installer. Every download is checked against its pin, so nothing unpinned
-+//! reaches the APK. Discord's splits stay for the next rebuild, which hashes
-+//! them again before it uses them. The runtime fetches the key itself and does
-+//! not give the decoded key to the plugin. It holds the key in memory from the
-+//! start of the rebuild until the APK is signed, then wipes it.
++//! and the other plugins this install bundles, merged and signed with the
++//! account's key, then handed to Android's installer. The splits, the runtime
++//! files and the plugin are checked against their pins, and the other plugins
++//! come from this install's own APK. Discord's splits stay for the next
++//! rebuild, which hashes them again before it uses them. The runtime fetches
++//! the key itself and does not give the decoded key to the plugin. It holds the
++//! key in memory from the start of the rebuild until the APK is signed, then
++//! wipes it.
 +
 +use std::{
 +   collections::BTreeMap,
@@ -978,6 +972,8 @@ index 0000000..6110130
 +   }
 +   let source = fetch_pinned(&plan.plugin.url, &plan.plugin.sha256)?;
 +   let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
++   let mut plugins = phoenix_runtime::bundled_plugins();
++   plugins.insert(plan.plugin.name.clone(), source);
 +
 +   let mut mapped = Vec::new();
 +   for split in ["base", ABI_SPLIT, "config.xxhdpi", "config.en"] {
@@ -1003,7 +999,7 @@ index 0000000..6110130
 +   let prepared = Payload {
 +      runtime: Some(Runtime {
 +         libraries,
-+         plugins: BTreeMap::from([(plan.plugin.name.clone(), source)]),
++         plugins,
 +      }),
 +      frida:   None,
 +   }
@@ -1608,7 +1604,7 @@ index 0000000..6110130
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 188bca3..7a18017 100644
+index 8593a6c..c2cace3 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -1009,6 +1009,30 @@ declare namespace Phoenix {
@@ -1642,18 +1638,116 @@ index 188bca3..7a18017 100644
    interface Api {
      /// This runtime's version, which goes up when its plugin API grows.
      readonly runtimeVersion: number;
-@@ -1059,6 +1083,14 @@ declare namespace Phoenix {
+@@ -1059,6 +1083,15 @@ declare namespace Phoenix {
      /// another plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that
      /// declares a permission the running copy lacks. Needs `http`.
      installFromUrl(url: string, sha256: string): Promise<void>;
 +    /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google
 +    /// Play or the last rebuild's copies, the runtime files and the plugin from their URLs, each
 +    /// checked against its pin, merged under this install's package and signed with the account's
-+    /// key. The splits stay in the app's cache for the next rebuild, and Android can delete them
-+    /// when it needs space. Settles once Android's installer is open on the update, which waits
-+    /// until the app is in the foreground, and rejects with what failed. One runs at a time, and
-+    /// the key is never saved. Present with `hooks`.
++    /// key. The update bundles every plugin this install bundles. `plugin` replaces the bundled
++    /// plugin with the same name, or is added. The splits stay in the app's cache for the next
++    /// rebuild, and Android can delete them when it needs space. Settles once Android's installer
++    /// is open on the update, which waits until the app is in the foreground, and rejects with what
++    /// failed. One runs at a time, and the key is never saved. Present with `hooks`.
 +    rebuild?(options: RebuildOptions): Promise<void>;
      /// The app's theme. Ash, Dark and Onyx are all `"dark"`.
      readonly theme: Theme;
    }
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index bd4ad94..73f3aec 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -215,6 +215,15 @@ impl Loaded {
+          self.origin = Origin::Replacing(old);
+       }
+    }
++
++   /// The bundled copy, whether it runs or an installed one replaced it.
++   fn bundled(&self) -> Option<&str> {
++      match &self.origin {
++         Origin::Bundled => Some(&self.source),
++         Origin::Replacing(bundled) => Some(bundled),
++         Origin::Installed => None,
++      }
++   }
+ }
+ 
+ type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
+@@ -419,12 +428,22 @@ impl Engine {
+    /// The bundled copy, whether it runs or an installed one replaced it.
+    #[must_use]
+    pub fn bundled(&self, name: &str) -> Option<String> {
+-      let loaded = self.plugins.get(name)?;
+-      match &loaded.origin {
+-         Origin::Bundled => Some(loaded.source.clone()),
+-         Origin::Replacing(bundled) => Some(bundled.clone()),
+-         Origin::Installed => None,
+-      }
++      self.plugins.get(name)?.bundled().map(str::to_owned)
++   }
++
++   /// The bundled copy of every plugin by name, whether it runs or an
++   /// installed one replaced it.
++   #[must_use]
++   pub fn bundled_plugins(&self) -> BTreeMap<String, String> {
++      self
++         .plugins
++         .iter()
++         .filter_map(|(name, loaded)| {
++            loaded
++               .bundled()
++               .map(|source| (name.clone(), source.to_owned()))
++         })
++         .collect()
+    }
+ 
+    #[must_use]
+@@ -1196,4 +1215,29 @@ mod tests {
+       assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1-dev")));
+       assert!(!bundled_is_newer(&plugin("0.3.2"), "phoenix;\n"));
+    }
++
++   #[test]
++   fn bundled_plugins_are_the_bundled_copies_and_no_installed_plugin() {
++      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let mut replaced = Loaded::new("replaced bundled copy".to_owned(), Origin::Bundled);
++      replaced.install("installed copy".to_owned());
++      engine.plugins.extend([
++         (
++            "bundled".to_owned(),
++            Loaded::new("bundled copy".to_owned(), Origin::Bundled),
++         ),
++         ("replaced".to_owned(), replaced),
++         (
++            "installed".to_owned(),
++            Loaded::new("installed".to_owned(), Origin::Installed),
++         ),
++      ]);
++      assert_eq!(
++         engine.bundled_plugins(),
++         BTreeMap::from([
++            ("bundled".to_owned(), "bundled copy".to_owned()),
++            ("replaced".to_owned(), "replaced bundled copy".to_owned()),
++         ])
++      );
++   }
+ }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 3d2a2e2..2852d85 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -592,6 +592,13 @@ pub fn bundled_source(name: &str) -> Option<String> {
+    engine()?.bundled(name)
+ }
+ 
++/// The bundled copy of every plugin by name, whether it runs or an installed
++/// plugin replaced it.
++#[must_use]
++pub fn bundled_plugins() -> std::collections::BTreeMap<String, String> {
++   engine().map_or_default(|engine| engine.bundled_plugins())
++}
++
+ /// What an uninstall left in the plugin's place.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Uninstalled {

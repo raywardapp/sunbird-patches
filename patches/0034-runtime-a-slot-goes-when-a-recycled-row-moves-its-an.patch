@@ -1,0 +1,686 @@
+From 0e35c6eb48ad7552242e039eae044691d723bad5 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 16:06:07 +0000
+Subject: [PATCH 34/36] runtime: a slot goes when a recycled row moves its
+ anchor to another parent
+
+A virtualized list can reuse a node of a row for another part of the next message that the row shows. An author name can become the time of the next message. The new author name then gets a new node. The name line of a reply preview can also become a message header. The slot stayed in its parent. The icon of the old author then showed after the time of the next message. A press on it opened the report of the old author.
+
+Before the runtime places the renamed nodes again, it removes each renamed node from the anchors of the targets that the node no longer matches. When a renamed node no longer puts a slot's target in the same parent, the runtime removes the slot. It deletes the slot's nodes through the same release path as a deleted anchor, so a reply preview gets its indent back. A node whose accessibility id is cleared counts as renamed.
+
+A released slot now gives back what it changed on a node that stays. A Member slot gives its DM row's name its room back. A Mention slot clears the marks of its message only when no other Mention slot shows that message.
+---
+ crates/runtime-mobile/src/patches/mod.rs   |   4 +-
+ crates/runtime-mobile/src/patches/sink.rs  | 426 ++++++++++++++++++++-
+ crates/runtime-mobile/src/patches/slots.rs | 111 ++++--
+ 3 files changed, 492 insertions(+), 49 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 9b490be..3c0e108 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -458,8 +458,8 @@ struct Patches {
+    /// The user a member or header decoration's place is about, once the
+    /// worker read it from Phoenix's cache.
+    users:          HashMap<Place, Option<String>>,
+-   /// Member slots that take the room a stretched name had, by parent.
+-   grown:          HashSet<i32>,
++   /// The stretched name of each parent whose Member slot takes its room.
++   grown:          HashMap<i32, i32>,
+    /// Ops for Phoenix's own nodes, sent after the batch that creates them.
+    late:           Vec<Op>,
+    /// Message text color plugins asked for, by message id.
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index 9b0d9e2..992ebc1 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -41,6 +41,7 @@ use crate::{
+       PAGE,
+       Patches,
+       ROOT_ID,
++      SlotKind,
+       aids,
+       patches,
+       profile::{
+@@ -244,6 +245,7 @@ impl Patches {
+             self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
+          self.notify_watchers(&named);
+          self.learn(&named, &ops, &created);
++         self.unanchor(&renamed_ids, &mut mine, &mut touched);
+          named.extend(renamed_ids);
+          self.anchor(
+             named,
+@@ -484,6 +486,63 @@ impl Patches {
+       }
+    }
+ 
++   /// Drops the slots that each `renamed` node no longer places in the same
++   /// parent, and forgets the node as an anchor of the targets it no longer
++   /// matches. A recycled row can give a node another part to show, such as a
++   /// reply preview's name line that becomes a header, and its slot would stay
++   /// there. This runs before the nodes are placed again, so a slot that
++   /// takes the same parent keeps its indent and marks.
++   fn unanchor(&mut self, renamed: &[i32], mine: &mut Vec<Op>, touched: &mut HashSet<i32>) {
++      if renamed.is_empty() {
++         return;
++      }
++      let anchored = self
++         .slots
++         .iter()
++         .map(|slot| slot.anchor)
++         .collect::<HashSet<_>>();
++      let mut placements = HashMap::new();
++      for id in renamed {
++         let aid = self.mirror.accessibility_id(*id).unwrap_or_default();
++         for (target, anchors) in &mut self.anchors {
++            if !target.matches(aid) {
++               anchors.remove(id);
++            }
++         }
++         if anchored.contains(id) {
++            let parents = Target::ALL
++               .into_iter()
++               .filter(|target| target.matches(aid))
++               .filter_map(|target| {
++                  target
++                     .place(&self.mirror, *id, aid, &self.seen)
++                     .map(|placement| (target, placement.parent))
++               })
++               .collect::<Vec<_>>();
++            placements.insert(*id, parents);
++         }
++      }
++      if placements.is_empty() {
++         return;
++      }
++      let (gone, kept) = std::mem::take(&mut self.slots)
++         .into_iter()
++         .partition::<Vec<_>, _>(|slot| {
++            let SlotKind::Target(target) = slot.kind else {
++               return false;
++            };
++            placements
++               .get(&slot.anchor)
++               .is_some_and(|parents| !parents.contains(&(target, slot.parent)))
++         });
++      self.slots = kept;
++      touched.extend(gone.iter().map(|slot| slot.parent));
++      let orphans = self.release(gone, &[], mine);
++      if !orphans.is_empty() {
++         self.late.push(Op::Delete { ids: orphans });
++      }
++   }
++
+    fn anchor(
+       &mut self,
+       named: Vec<i32>,
+@@ -647,16 +706,19 @@ impl Patches {
+    }
+ }
+ 
+-/// The existing nodes `ops` give a new accessibility id. A recycled row keeps
+-/// its nodes and only renames them, so these are anchored again for the
+-/// message they now show.
++/// The existing nodes whose accessibility id `ops` change or clear. A recycled
++/// row keeps its nodes and only renames them, so their slots are checked and
++/// placed again.
+ fn renamed(ops: &[Op], created: &Created<'_>) -> Vec<i32> {
+    ops.iter()
+       .filter_map(|op| {
+          match op {
+             Op::Update { id, props }
+                if !created.contains_key(id)
+-                  && matches!(get_prop(props, Prop::ACCESSIBILITY_ID), Some(Value::Str(_))) =>
++                  && matches!(
++                     get_prop(props, Prop::ACCESSIBILITY_ID),
++                     Some(Value::Str(_) | Value::Null)
++                  ) =>
+             {
+                Some(*id)
+             },
+@@ -685,6 +747,7 @@ mod tests {
+       Prop,
+       ViewKind,
+       mirror::Created,
++      prop,
+    };
+    use phoenix_wire::Value;
+ 
+@@ -758,12 +821,12 @@ mod tests {
+       }
+    }
+ 
+-   fn author_name(patches: &mut Patches, flagged: &str, unflagged: &str) {
++   fn contribute(patches: &mut Patches, target: Target) -> ContributionId {
+       let id = ContributionId::next();
+       patches.contributions.push(Contribution {
+          id,
+          plugin: "p".to_owned(),
+-         target: Target::AuthorName,
++         target,
+          label: String::new(),
+          icon: None,
+          tint: None,
+@@ -772,6 +835,11 @@ mod tests {
+          conditional: false,
+          pressable: false,
+       });
++      id
++   }
++
++   fn author_name(patches: &mut Patches, flagged: &str, unflagged: &str) {
++      let id = contribute(patches, Target::AuthorName);
+       patches.results.insert(
+          (id, Place::Message(flagged.to_owned())),
+          Outcome::Text(Some(flag(None))),
+@@ -782,6 +850,101 @@ mod tests {
+       );
+    }
+ 
++   fn children(id: i32, ids: Vec<i32>) -> Op {
++      Op::Children { id, ids }
++   }
++
++   fn node(id: i32, kind: ViewKind, aid: Option<&str>) -> Op {
++      Op::Create {
++         id,
++         kind,
++         props: aid.map_or_else(Vec::new, |aid| {
++            vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))]
++         }),
++      }
++   }
++
++   // A reply row whose preview names a flagged author, with its icon drawn:
++   // column > [preview > [spine, stack > [text, avatar, stack > row >
++   // [name]]], row > [avatar, column > [header > [author, time], content]]]
++   fn reply_row() -> Patches {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      let id = contribute(&mut patches, Target::Reply);
++      for message in ["111", "222"] {
++         patches.results.insert(
++            (id, Place::Message(message.to_owned())),
++            Outcome::Text(Some(flag(Some("icon")))),
++         );
++      }
++      patches.rewrite(
++         vec![
++            node(1, ViewKind::View, None),
++            node(2, ViewKind::View, None),
++            node(3, ViewKind::Stack, None),
++            node(4, ViewKind::Stack, None),
++            node(5, ViewKind::Text, None),
++            node(6, ViewKind::Image, None),
++            node(7, ViewKind::Stack, None),
++            node(8, ViewKind::View, None),
++            node(9, ViewKind::Text, None),
++            node(10, ViewKind::View, None),
++            node(11, ViewKind::View, Some("message.avatar:111")),
++            node(12, ViewKind::View, None),
++            node(13, ViewKind::View, None),
++            node(14, ViewKind::Text, Some("message.author:111")),
++            node(15, ViewKind::Text, Some("message.timestamp:111")),
++            node(16, ViewKind::View, Some("message.content:111")),
++            children(8, vec![9]),
++            children(7, vec![8]),
++            children(4, vec![5, 6, 7]),
++            children(2, vec![3, 4]),
++            children(13, vec![14, 15]),
++            children(12, vec![13, 16]),
++            children(10, vec![11, 12]),
++            children(1, vec![2, 10]),
++            Op::Root { id: 1 },
++         ],
++         false,
++      );
++      assert_eq!(patches.slots[0].parent, 8);
++      patches
++   }
++
++   // A DM row without tags, whose name is stretched and decorated:
++   // row > [avatar, column > [names > [name]]]
++   fn dm_row() -> Patches {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      contribute(&mut patches, Target::Member);
++      patches.rewrite(
++         vec![
++            node(1, ViewKind::View, Some("dm.row:5")),
++            node(2, ViewKind::View, None),
++            node(3, ViewKind::View, None),
++            node(4, ViewKind::View, None),
++            node(6, ViewKind::Text, None),
++            children(4, vec![6]),
++            children(3, vec![4]),
++            children(1, vec![2, 3]),
++            Op::Root { id: 1 },
++         ],
++         false,
++      );
++      assert_eq!(patches.slots.len(), 1);
++      assert!(patches.grown.contains_key(&4));
++      patches
++   }
++
++   fn name_restored(op: &Op) -> bool {
++      matches!(op, Op::Update { id: 6, props }
++         if *props == [(prop!("flex"), Value::F64(1.0)), (prop!("shrink"), Value::Null)])
++   }
++
+    #[test]
+    fn a_recycled_row_drops_the_old_message_s_pill() {
+       let mut patches = Patches {
+@@ -881,6 +1044,257 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn a_reply_name_line_recycled_as_a_header_drops_its_icon() {
++      let mut patches = reply_row();
++      let icon = patches.slots[0].all.clone();
++      assert_ne!(icon, Vec::<i32>::new());
++
++      // The row shows a message without a reply, and the name line becomes
++      // its header.
++      let ops = patches
++         .rewrite(
++            vec![
++               Op::Delete {
++                  ids: vec![2, 3, 4, 5, 6, 7, 9, 13],
++               },
++               named(11, "message.avatar:222"),
++               named(14, "message.author:222"),
++               named(15, "message.timestamp:222"),
++               named(16, "message.content:222"),
++               children(8, vec![14, 15]),
++               children(12, vec![8, 16]),
++               children(1, vec![10]),
++            ],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert!(patches.slots.is_empty());
++      let header = ops
++         .iter()
++         .rposition(|op| matches!(op, Op::Children { id: 8, .. }))
++         .expect("the header gets its kids");
++      assert!(matches!(&ops[header], Op::Children { ids, .. } if *ids == [14, 15]));
++      let delete = ops
++         .iter()
++         .position(
++            |op| matches!(op, Op::Delete { ids } if icon.iter().all(|node| ids.contains(node))),
++         )
++         .expect("the icon is deleted");
++      assert!(header < delete);
++
++      assert_eq!(patches.refresh(Target::Reply), Vec::<Op>::new());
++      assert!(patches.slots.is_empty());
++   }
++
++   #[test]
++   fn a_reply_author_that_moves_to_another_node_keeps_the_preview_indent() {
++      let mut patches = reply_row();
++
++      // The author and the time swap nodes for the next message of the row.
++      let ops = patches
++         .rewrite(
++            vec![
++               named(14, "message.timestamp:222"),
++               named(15, "message.author:222"),
++               children(13, vec![15, 14]),
++            ],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert!(patches.slots.len() == 1 && patches.slots[0].anchor == 15);
++      let indent = ops.iter().rev().find_map(|op| {
++         match op {
++            Op::Update { id: 5, props } => {
++               props
++                  .iter()
++                  .find(|(key, _)| *key == FIRST_LINE_INDENT)
++                  .map(|(_, value)| value.clone())
++            },
++            _ => None,
++         }
++      });
++      assert_eq!(indent, Some(Value::F64(24.0)));
++   }
++
++   #[test]
++   fn a_content_node_renamed_to_another_part_keeps_no_slot_after_a_refresh() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      let id = contribute(&mut patches, Target::Content);
++      patches.results.insert(
++         (id, Place::Message("111".to_owned())),
++         Outcome::Text(Some(flag(None))),
++      );
++      row(&mut patches, "message.content:111", Vec::new());
++      assert_eq!(patches.slots.len(), 1);
++
++      patches.rewrite(vec![named(2, "message.avatar:222")], false);
++      assert!(patches.slots.is_empty());
++      patches.refresh(Target::Content);
++      assert!(patches.slots.is_empty());
++   }
++
++   #[test]
++   fn an_author_name_recycled_as_the_time_of_the_next_message_drops_its_pill() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      author_name(&mut patches, "111", "222");
++      row(&mut patches, "message.author:111", Vec::new());
++      let pill = patches.slots[0].all.clone();
++      assert_ne!(pill, Vec::<i32>::new());
++
++      // The header keeps its node for the time of another message, whose author
++      // name sits in a new wrapper.
++      let ops = patches
++         .rewrite(
++            vec![
++               node(4, ViewKind::View, None),
++               node(5, ViewKind::Text, Some("message.author:222")),
++               children(4, vec![5]),
++               named(2, "message.timestamp:222"),
++               children(1, vec![4, 2]),
++            ],
++            false,
++         )
++         .expect("the batch is rewritten");
++      let slots = patches
++         .slots
++         .iter()
++         .map(|slot| (slot.anchor, slot.place.clone(), slot.all.clone()))
++         .collect::<Vec<_>>();
++      assert_eq!(slots, [(5, Place::Message("222".to_owned()), Vec::new())]);
++      let holds_pill = |ids: &[i32]| pill.iter().any(|node| ids.contains(node));
++      assert!(
++         ops.iter().any(
++            |op| matches!(op, Op::Delete { ids } if pill.iter().all(|node| ids.contains(node)))
++         )
++      );
++      assert!(
++         !ops
++            .iter()
++            .any(|op| matches!(op, Op::Children { id: 1, ids } if holds_pill(ids)))
++      );
++   }
++
++   #[test]
++   fn a_recycled_copy_of_a_message_keeps_the_marks_of_the_copy_still_shown() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      contribute(&mut patches, Target::Mention);
++      patches.rewrite(
++         vec![
++            node(1, ViewKind::View, None),
++            node(2, ViewKind::View, Some("message.content:111")),
++            node(3, ViewKind::View, Some("message.content:111")),
++            children(1, vec![2, 3]),
++            Op::Root { id: 1 },
++         ],
++         false,
++      );
++      assert_eq!(patches.slots.len(), 2);
++      patches.marks.insert(
++         "111".to_owned(),
++         HashMap::from([("Poster".to_owned(), flag(Some("icon")))]),
++      );
++
++      patches.rewrite(vec![named(2, "message.avatar:222")], false);
++      assert_eq!(patches.slots.len(), 1);
++      assert!(patches.marks.contains_key("111"));
++
++      patches.rewrite(vec![named(3, "message.avatar:333")], false);
++      assert!(patches.slots.is_empty());
++      assert!(!patches.marks.contains_key("111"));
++   }
++
++   #[test]
++   fn a_dm_row_that_loses_its_id_gives_its_name_back_its_room() {
++      let mut patches = dm_row();
++      let ops = patches
++         .rewrite(
++            vec![Op::Update {
++               id:    1,
++               props: vec![(Prop::ACCESSIBILITY_ID, Value::Null)],
++            }],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert!(patches.slots.is_empty() && patches.grown.is_empty());
++      assert!(ops.iter().any(name_restored));
++   }
++
++   #[test]
++   fn a_dm_name_whose_wrapper_is_deleted_gets_its_room_back() {
++      let mut patches = dm_row();
++      let ops = patches
++         .rewrite(
++            vec![Op::Delete { ids: vec![4] }, children(3, vec![6])],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert!(patches.slots.is_empty() && patches.grown.is_empty());
++      assert!(ops.iter().any(name_restored));
++   }
++
++   #[test]
++   fn a_deleted_dm_name_gets_no_layout_back() {
++      let mut patches = dm_row();
++      patches.rewrite(
++         vec![Op::Delete { ids: vec![6] }, children(4, Vec::new())],
++         false,
++      );
++      assert!(patches.grown.is_empty());
++      let ops = patches
++         .rewrite(
++            vec![Op::Update {
++               id:    1,
++               props: vec![(Prop::ACCESSIBILITY_ID, Value::Null)],
++            }],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 6, .. })));
++   }
++
++   #[test]
++   fn a_dm_name_deleted_with_its_wrapper_gets_no_layout_back() {
++      let mut patches = dm_row();
++      let ops = patches
++         .rewrite(
++            vec![Op::Delete { ids: vec![4, 6] }, children(3, Vec::new())],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert!(patches.grown.is_empty());
++      assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 6, .. })));
++   }
++
++   #[test]
++   fn a_node_that_loses_its_accessibility_id_loses_its_slot() {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      author_name(&mut patches, "111", "222");
++      row(&mut patches, "message.author:111", Vec::new());
++      assert_eq!(patches.slots.len(), 1);
++
++      patches.rewrite(
++         vec![Op::Update {
++            id:    2,
++            props: vec![(Prop::ACCESSIBILITY_ID, Value::Null)],
++         }],
++         false,
++      );
++      assert!(patches.slots.is_empty());
++   }
++
+    #[test]
+    fn a_row_recycled_to_a_flagged_message_draws_its_pill() {
+       let mut patches = Patches {
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index cf120ac..e541d0b 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -48,53 +48,16 @@ impl Patches {
+    /// gets Phoenix's indent back in `out`, ahead of the batch's own ops.
+    pub fn drop_deleted(&mut self, deleted: &[i32], out: &mut Vec<Op>) -> Vec<i32> {
+       let mut orphans = Vec::new();
++      self.grown.retain(|_, name| !deleted.contains(name));
+       for id in deleted {
+          let (gone, kept) = std::mem::take(&mut self.slots)
+             .into_iter()
+             .partition::<Vec<_>, _>(|slot| slot.parent == *id || slot.anchor == *id);
+          self.slots = kept;
+-         self.grown.remove(id);
+-         let replies = gone
+-            .iter()
+-            .filter(|slot| slot.kind == SlotKind::Target(Target::Reply))
+-            .map(|slot| slot.parent)
+-            .collect::<Vec<_>>();
+-         for slot in gone {
+-            if let SlotKind::Mounted(mount) = slot.kind {
+-               self.keyed.retain(|(owner, _), _| *owner != mount);
+-            }
+-            if let SlotKind::Menu(menu) = slot.kind
+-               && let Some(answer) = self.menus.remove(&menu)
+-            {
+-               let _ = answer.send(-1);
+-            }
+-            if slot.kind == SlotKind::Target(Target::Mention)
+-               && let Place::Message(message) = &slot.place
+-            {
+-               self.marks.remove(message);
+-            }
+-            self.forget_slot(&slot);
+-            orphans.extend(slot.all);
+-         }
++         orphans.extend(self.release(gone, deleted, out));
+          for anchors in self.anchors.values_mut() {
+             anchors.remove(id);
+          }
+-         let line_indents = &self.line_indents;
+-         self.indents.retain(|text, (parent, _)| {
+-            if !replies.contains(parent) {
+-               return true;
+-            }
+-            if !deleted.contains(text) {
+-               out.push(Op::Update {
+-                  id:    *text,
+-                  props: vec![(
+-                     FIRST_LINE_INDENT,
+-                     Value::F64(line_indents.get(text).copied().unwrap_or_default()),
+-                  )],
+-               });
+-            }
+-            false
+-         });
+          self.shown.remove(id);
+          self.static_tabs.remove(id);
+          self.rust_heights.remove(id);
+@@ -109,6 +72,72 @@ impl Patches {
+       orphans
+    }
+ 
++   /// Forgets the slots `gone` and returns their plugin nodes. A reply
++   /// preview text that outlives its slot and is not in `deleted` gets
++   /// Phoenix's indent back in `out`.
++   pub(super) fn release(
++      &mut self,
++      gone: Vec<Slot>,
++      deleted: &[i32],
++      out: &mut Vec<Op>,
++   ) -> Vec<i32> {
++      let replies = gone
++         .iter()
++         .filter(|slot| slot.kind == SlotKind::Target(Target::Reply))
++         .map(|slot| slot.parent)
++         .collect::<Vec<_>>();
++      let mut orphans = Vec::new();
++      for slot in gone {
++         if let SlotKind::Mounted(mount) = slot.kind {
++            self.keyed.retain(|(owner, _), _| *owner != mount);
++         }
++         if let SlotKind::Menu(menu) = slot.kind
++            && let Some(answer) = self.menus.remove(&menu)
++         {
++            let _ = answer.send(-1);
++         }
++         if slot.kind == SlotKind::Target(Target::Mention)
++            && let Place::Message(message) = &slot.place
++            && !self.slots.iter().any(|other| {
++               other.kind == SlotKind::Target(Target::Mention) && other.place == slot.place
++            })
++         {
++            self.marks.remove(message);
++         }
++         if slot.kind == SlotKind::Target(Target::Member)
++            && let Some(name) = self.grown.remove(&slot.parent)
++         {
++            // Phoenix draws a tagless DM row's name with flex 1 and no shrink.
++            out.push(Op::Update {
++               id:    name,
++               props: vec![
++                  (prop!("flex"), Value::F64(1.0)),
++                  (prop!("shrink"), Value::Null),
++               ],
++            });
++         }
++         self.forget_slot(&slot);
++         orphans.extend(slot.all);
++      }
++      let line_indents = &self.line_indents;
++      self.indents.retain(|text, (parent, _)| {
++         if !replies.contains(parent) {
++            return true;
++         }
++         if !deleted.contains(text) {
++            out.push(Op::Update {
++               id:    *text,
++               props: vec![(
++                  FIRST_LINE_INDENT,
++                  Value::F64(line_indents.get(text).copied().unwrap_or_default()),
++               )],
++            });
++         }
++         false
++      });
++      orphans
++   }
++
+    /// Opens `target`'s slot for the anchor `id` and draws into it. Returns
+    /// the parent when it opened a new slot.
+    pub fn place(&mut self, target: Target, id: i32, out: &mut Vec<Op>) -> Option<i32> {
+@@ -149,7 +178,7 @@ impl Patches {
+       {
+          // The name stops growing and the slot grows in its place, so the
+          // decorations follow the name and the time stays at the end.
+-         self.grown.insert(placement.parent);
++         self.grown.insert(placement.parent, name);
+          self.late.push(Op::Update {
+             id:    name,
+             props: vec![
+@@ -217,7 +246,7 @@ impl Patches {
+          .draw(target, &contributions, &place, compact, &|contribution| {
+             self.results.get(&(contribution.id, place.clone())).cloned()
+          });
+-      let drafts = if self.grown.contains(&self.slots[index].parent) {
++      let drafts = if self.grown.contains_key(&self.slots[index].parent) {
+          vec![Draft {
+             kind:  ViewKind::View,
+             props: vec![

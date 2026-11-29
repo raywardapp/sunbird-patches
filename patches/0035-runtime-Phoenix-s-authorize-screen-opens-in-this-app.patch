@@ -1,0 +1,57 @@
+From a94e90835b52f1248d7954cf551f254c1235f9a8 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 14:56:30 +0000
+Subject: [PATCH 35/36] runtime: Phoenix's authorize screen opens in this app
+
+phoenix.discord.authorize opens Phoenix's authorize screen through a discord: link. When another Discord app is installed, that app also takes discord: links, so Android can ask the user which app opens the link. If the user picks the other app, the authorization never reaches the plugin. On Android, the runtime now offers the link to this app first, as openUrl does for a discord.com link.
+---
+ crates/runtime-mobile/src/discord.rs |  2 +-
+ crates/runtime-mobile/src/picker.rs  | 15 +++++++++------
+ 2 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
+index 915d145..8a6d78d 100644
+--- a/crates/runtime-mobile/src/discord.rs
++++ b/crates/runtime-mobile/src/discord.rs
+@@ -457,7 +457,7 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+       waiter: sender,
+       turn,
+    });
+-   if let Err(message) = crate::picker::open(&link) {
++   if let Err(message) = crate::picker::open_url(&link) {
+       AUTHORIZING
+          .lock()
+          .unwrap_or_else(PoisonError::into_inner)
+diff --git a/crates/runtime-mobile/src/picker.rs b/crates/runtime-mobile/src/picker.rs
+index ba8786c..b6b453e 100644
+--- a/crates/runtime-mobile/src/picker.rs
++++ b/crates/runtime-mobile/src/picker.rs
+@@ -116,9 +116,10 @@ fn pick_file() -> Picked {
+    Ok(Some((name, read.body)))
+ }
+ 
+-/// Opens `url` like [`open`], except that on Android a discord.com link goes to
+-/// this app first. Android does not verify Discord's App Links for a re-signed
+-/// app, so it would pick the browser.
++/// Opens `url` like [`open`], except that on Android a `discord://` or
++/// discord.com link goes to this app first. Android does not verify Discord's
++/// App Links for a re-signed app, so it would open a discord.com link in the
++/// browser. Another Discord app can also take a `discord://` link.
+ pub fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    if on_discord(url) && crate::install::open_in_app(url)? {
+@@ -129,9 +130,11 @@ pub fn open_url(url: &str) -> Result<(), String> {
+ 
+ #[cfg(target_os = "android")]
+ fn on_discord(url: &str) -> bool {
+-   url.strip_prefix("https://")
+-      .and_then(|rest| rest.split(['/', '?', '#']).next())
+-      .is_some_and(|host| host.eq_ignore_ascii_case("discord.com"))
++   url.starts_with("discord://")
++      || url
++         .strip_prefix("https://")
++         .and_then(|rest| rest.split(['/', '?', '#']).next())
++         .is_some_and(|host| host.eq_ignore_ascii_case("discord.com"))
+ }
+ 
+ /// Opens `url` in the browser over Phoenix's activity.
