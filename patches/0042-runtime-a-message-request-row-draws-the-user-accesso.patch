@@ -1,0 +1,130 @@
+From 20efdd9db62a02828cbd26fbe42c3e1b4830f134 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:03:52 +0000
+Subject: [PATCH 42/42] runtime: a message request row draws the user accessory
+ after the name
+
+A row in Message Requests has the id request-details-<channel id>. It names one user, as a DM row does. The user accessory goes right after the name on that row, before the dot and the age. The plugin gets the channel's one recipient as the user.
+---
+ crates/runtime-mobile/src/patches/aids.rs    |  7 ++++++-
+ crates/runtime-mobile/src/patches/sink.rs    | 20 ++++++++++++++++++++
+ crates/runtime-mobile/src/patches/targets.rs |  4 ++--
+ crates/runtime/phoenix.d.ts                  | 18 ++++++++++--------
+ 4 files changed, 38 insertions(+), 11 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/aids.rs b/crates/runtime-mobile/src/patches/aids.rs
+index 3aeea38..7fc35af 100644
+--- a/crates/runtime-mobile/src/patches/aids.rs
++++ b/crates/runtime-mobile/src/patches/aids.rs
+@@ -28,16 +28,21 @@ pub enum UserRow {
+    /// A DM in the DM list, named by its channel:
+    /// `row > [avatar, column > [row > [name, age], preview]]`.
+    Dm,
++   /// A message request, named by its channel as
++   /// `request-details-<channel id>`:
++   /// `column > [row > [name, dot, age], preview]`.
++   Request,
+ }
+ 
+ /// Splits the id of a row that names a user into its kind and the user's id,
+-/// or the DM's channel id for [`UserRow::Dm`].
++/// or the DM's channel id for [`UserRow::Dm`] and [`UserRow::Request`].
+ pub fn user_row(aid: &str) -> Option<(UserRow, &str)> {
+    [
+       (UserRow::Member, MEMBER_ROW_PREFIX),
+       (UserRow::Friend, "user-"),
+       (UserRow::Suggestion, "composer.suggestion.user:"),
+       (UserRow::Dm, DM_ROW_PREFIX),
++      (UserRow::Request, "request-details-"),
+    ]
+    .into_iter()
+    .find_map(|(kind, prefix)| Some((kind, snowflake(aid, prefix)?)))
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index cc6ef29..310388b 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -1838,6 +1838,26 @@ mod tests {
+       patches
+    }
+ 
++   #[test]
++   fn a_message_request_s_pill_sits_right_after_the_name() {
++      // column > [row > [name, dot, age], preview]
++      let patches = dm_user_row(vec![
++         node(1, ViewKind::View, Some("request-details-5")),
++         node(2, ViewKind::View, None),
++         node(3, ViewKind::Text, None),
++         node(4, ViewKind::Text, None),
++         node(5, ViewKind::Text, None),
++         node(6, ViewKind::Text, None),
++         children(2, vec![3, 4, 5]),
++         children(1, vec![2, 6]),
++         Op::Root { id: 1 },
++      ]);
++      let [pill] = patches.slots[0].roots[..] else {
++         panic!("one pill");
++      };
++      assert_eq!(patches.merged(2), vec![3, pill, 4, 5]);
++   }
++
+    // The children that the ops give `parent` last.
+    fn kids(ops: &[Op], parent: i32) -> Vec<i32> {
+       ops.iter()
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index b3a2f93..25d611b 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -59,7 +59,7 @@ pub enum Target {
+    /// After the display name in a profile's header.
+    ProfileName,
+    /// After the name in a row that names a user: member lists, friends, `@`
+-   /// suggestions and DMs.
++   /// suggestions, DMs and message requests.
+    UserName,
+    /// The message long-press menu, above Delete.
+    Action,
+@@ -179,7 +179,7 @@ impl Target {
+             after(
+                mirror,
+                node,
+-               if kind == UserRow::Dm {
++               if matches!(kind, UserRow::Dm | UserRow::Request) {
+                   Place::Channel(user.to_owned())
+                } else {
+                   Place::User(Some(user.to_owned()))
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index f0a2229..ef57351 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1519,7 +1519,8 @@ declare namespace Phoenix {
+   /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
+   /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
+   /// name accessory, a user accessory or a member decoration, `update(userId)` only that user's.
+-  /// A user accessory's DM rows are kept per DM, so only `update()` redraws them.
++  /// A user accessory's DM rows and message requests are kept per DM, so only `update()`
++  /// redraws them.
+   interface Remover {
+     (): void;
+     update?(id?: string): void;
+@@ -1704,13 +1705,14 @@ declare namespace Phoenix {
+     }): Remover;
+     /// Mobile only. Text or a pill after the name in a row that names one user: member lists (a
+     /// server's, a DM's, a group DM's and member search), friends in the New Message and New Group
+-    /// pickers, where it trails the name and username, `@` suggestions in the message box, and DMs
+-    /// in the DM list, once Discord's cache has the DM. Its result is kept per user, or per DM in
+-    /// the DM list, and not per open channel. Drawn the same way as a message accessory, except in
+-    /// `@` suggestions: there an accessory draws only its icon, its text becomes the accessibility
+-    /// label unless `label` is set, and one without an icon is not drawn. `ctx.userId` is the row's
+-    /// user, or for a DM the user it is with, and is absent for a group DM. `ctx.channelId` is the
+-    /// channel open when the answer was asked.
++    /// pickers, where it trails the name and username, `@` suggestions in the message box, DMs in
++    /// the DM list and rows in Message Requests, once Discord's cache has the DM. Its result is
++    /// kept per user, or per DM in the DM list and Message Requests, and not per open channel.
++    /// Drawn the same way as a message accessory, except in `@` suggestions: there an accessory
++    /// draws only its icon, its text becomes the accessibility label unless `label` is set, and one
++    /// without an icon is not drawn. `ctx.userId` is the row's user, or for a DM or a message
++    /// request the user it is with, and is absent for a group DM. `ctx.channelId` is the channel
++    /// open when the answer was asked.
+     addUserAccessory?(options: {
+       priority?: number;
+       render(ctx: ProfileContext): Rendered | Promise<Rendered>;

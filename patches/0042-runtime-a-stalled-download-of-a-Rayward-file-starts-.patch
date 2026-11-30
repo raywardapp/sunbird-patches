@@ -1,0 +1,633 @@
+From 4336077361688c67df2755d95fc6ec7f72255130 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 17:58:03 +0000
+Subject: [PATCH] runtime: a stalled download of a Rayward file starts again
+ where it stopped
+
+A rebuild downloads the runtime libraries, the notices and the plugin from Rayward before the Discord splits. Each file came in one request with a read timeout of 15 seconds, so one stall on a slow network stopped the rebuild.
+
+After a network failure, the download waits 2 seconds. It then starts again with a range request from the first byte that it does not have. A server that ignores the range sends the whole file again. The download gives up after 4 failed attempts in a row that add nothing to the most bytes it has had. An error answer and a range that does not continue the download stop the rebuild at once. A file that is too large or does not match its SHA-256 also stops it.
+
+onProgress also reports this phase as `fetch`, with the bytes of the Rayward files loaded so far.
+---
+ crates/runtime-mobile/src/fetch.rs   |  42 ++--
+ crates/runtime-mobile/src/rebuild.rs |  71 ++++--
+ crates/runtime/phoenix.d.ts          |   9 +-
+ crates/runtime/src/fetch.rs          | 338 +++++++++++++++++++++++++++
+ 4 files changed, 414 insertions(+), 46 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/fetch.rs b/crates/runtime-mobile/src/fetch.rs
+index 30f8824..be2b67a 100644
+--- a/crates/runtime-mobile/src/fetch.rs
++++ b/crates/runtime-mobile/src/fetch.rs
+@@ -15,6 +15,7 @@ use jni_sys::{
+ };
+ use phoenix_runtime::fetch::{
+    FetchError,
++   Head,
+    LIMIT,
+    Request,
+    Response,
+@@ -60,25 +61,25 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+    }
+ }
+ 
+-/// What a GET answered: its status, and where a redirect points.
+-pub struct Head {
+-   pub status:   i32,
+-   pub location: Option<String>,
+-}
+-
+-/// GETs `url` without following redirects, handing a 2xx body to `chunk` as
+-/// it arrives, for files too large to hold twice. A `Break` from `chunk` stops
+-/// the download and comes back as it is.
++/// GETs `url` from byte `from` without following redirects, handing a 2xx
++/// body to `chunk` with the answer's head as it arrives, for files too large
++/// to hold twice. A `Break` from `chunk` stops the download and comes back as
++/// it is.
+ pub fn stream<E>(
+    url: &str,
+-   chunk: &mut dyn FnMut(&[u8]) -> ControlFlow<E>,
++   from: u64,
++   chunk: &mut dyn FnMut(&Head, &[u8]) -> ControlFlow<E>,
+ ) -> Result<ControlFlow<E, Head>, FetchError> {
+    let env = env().ok_or(JniError::NoVm)?;
++   let mut headers = vec![("Accept-Encoding".to_owned(), "identity".to_owned())];
++   if from > 0 {
++      headers.push(("Range".to_owned(), format!("bytes={from}-")));
++   }
+    let request = Request {
+-      url:     url.to_owned(),
+-      method:  "GET".to_owned(),
+-      headers: vec![("Accept-Encoding".to_owned(), "identity".to_owned())],
+-      body:    None,
++      url: url.to_owned(),
++      method: "GET".to_owned(),
++      headers,
++      body: None,
+    };
+    // SAFETY: as in `send`, every reference lives in the frame popped below.
+    unsafe {
+@@ -97,7 +98,7 @@ pub fn stream<E>(
+ unsafe fn stream_in_frame<E>(
+    env: *mut JNIEnv,
+    request: &Request,
+-   chunk: &mut dyn FnMut(&[u8]) -> ControlFlow<E>,
++   chunk: &mut dyn FnMut(&Head, &[u8]) -> ControlFlow<E>,
+ ) -> Result<ControlFlow<E, Head>, FetchError> {
+    let url = request.url.as_str();
+    // SAFETY: forwarded from the caller.
+@@ -122,9 +123,10 @@ unsafe fn stream_in_frame<E>(
+          if jni!(env, ExceptionCheck) {
+             return Err(java_error(env, url));
+          }
+-         let location = read_headers(env, connection, http_class, url)?
+-            .into_iter()
+-            .find_map(|(name, value)| (name == "location").then_some(value));
++         let head = Head {
++            status,
++            headers: read_headers(env, connection, http_class, url)?,
++         };
+          let flow = if (200..300).contains(&status) {
+             let input = method(
+                env,
+@@ -136,11 +138,11 @@ unsafe fn stream_in_frame<E>(
+             if stream.is_null() || jni!(env, ExceptionCheck) {
+                return Err(java_error(env, url));
+             }
+-            read_chunks(env, stream, url, chunk)?
++            read_chunks(env, stream, url, &mut |bytes| chunk(&head, bytes))?
+          } else {
+             ControlFlow::Continue(())
+          };
+-         Ok(flow.map_continue(|()| Head { status, location }))
++         Ok(flow.map_continue(|()| head))
+       })();
+       let disconnect = method(env, http_class, c"disconnect", signature!(() -> void))?;
+       jni!(env, CallVoidMethodA, connection, disconnect, ptr::null());
+diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
+index af755a4..00e67b1 100644
+--- a/crates/runtime-mobile/src/rebuild.rs
++++ b/crates/runtime-mobile/src/rebuild.rs
+@@ -52,6 +52,7 @@ use phoenix_runtime::{
+    fetch::{
+       FetchError,
+       Request,
++      resume,
+    },
+    js::background::{
+       Settlement,
+@@ -99,6 +100,11 @@ const STEP_STARTS: [&str; 3] = ["added ", "manifest:", "signing"];
+ /// Hashing a kept split outpaces any download, so its progress is reported by
+ /// time rather than per MiB.
+ const CHECK_REPORT_INTERVAL: Duration = Duration::from_millis(100);
++/// How long a download of a Rayward file that fails on the network waits
++/// before it starts again.
++const RETRY_PAUSE: Duration = Duration::from_secs(2);
++/// Bytes of a Rayward file between two progress reports, after the first.
++const FETCH_REPORT_BYTES: u64 = 256 << 10;
+ 
+ /// This ABI's Google Play split.
+ const ABI_SPLIT: &str = if cfg!(target_arch = "x86_64") {
+@@ -215,6 +221,9 @@ fn secret<'de, D: Deserializer<'de>>(input: D) -> Result<Zeroizing<String>, D::E
+ }
+ 
+ enum Progress {
++   Fetch {
++      loaded: u64,
++   },
+    Check {
+       split:  String,
+       loaded: u64,
+@@ -291,13 +300,23 @@ fn build(
+ ) -> Result<PathBuf, String> {
+    let key = signing_key(&plan.key)?;
+    let package = current_package()?;
++   let mut fetched = 0_u64;
++   let mut fetch_file = |url: &str, sha256: &str| {
++      let bytes = fetch_pinned(url, sha256, &mut |loaded| {
++         progress(Progress::Fetch {
++            loaded: fetched + loaded,
++         });
++      })?;
++      fetched += bytes.len() as u64;
++      Ok::<_, String>(bytes)
++   };
+    let mut libraries = Vec::new();
+    for (name, file) in LIBRARIES {
+       let sha256 = plan
+          .files
+          .get(*file)
+          .ok_or_else(|| format!("The release has no {file}."))?;
+-      let bytes = fetch_pinned(&format!("{SITE}runtime/{sha256}/{file}"), sha256)?;
++      let bytes = fetch_file(&format!("{SITE}runtime/{sha256}/{file}"), sha256)?;
+       libraries.push(Library::new(*name, bytes).map_err(|err| format!("{file}: {err}"))?);
+    }
+    let mut assets = BTreeMap::new();
+@@ -306,10 +325,10 @@ fn build(
+          .notices
+          .get(*file)
+          .ok_or_else(|| format!("The release has no {file}."))?;
+-      let bytes = fetch_pinned(&format!("{SITE}notices/{sha256}/{file}"), sha256)?;
++      let bytes = fetch_file(&format!("{SITE}notices/{sha256}/{file}"), sha256)?;
+       assets.insert((*file).to_owned(), bytes);
+    }
+-   let source = fetch_pinned(&plan.plugin.url, &plan.plugin.sha256)?;
++   let source = fetch_file(&plan.plugin.url, &plan.plugin.sha256)?;
+    let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
+    let mut plugins = phoenix_runtime::bundled_plugins();
+    plugins.insert(plan.plugin.name.clone(), source);
+@@ -438,26 +457,27 @@ fn current_package() -> Result<PackageName, String> {
+    name.parse().map_err(|err: patcher::Error| err.to_string())
+ }
+ 
+-/// The body of `url`, which must be https and hash to `sha256`.
+-fn fetch_pinned(url: &str, sha256: &str) -> Result<Vec<u8>, String> {
++/// The body of `url`, which must be https and hash to `sha256`. A download that
++/// fails on the network starts again where it stopped, as [`resume`]
++/// describes.
++/// `progress` gets the bytes loaded.
++fn fetch_pinned(url: &str, sha256: &str, progress: &mut dyn FnMut(u64)) -> Result<Vec<u8>, String> {
+    if !url.starts_with("https://") {
+       return Err(format!("{url} is not https."));
+    }
+-   let mut body = Vec::new();
+-   let flow = fetch::stream(url, &mut |chunk| {
+-      if chunk.len() > FILE_LIMIT - body.len() {
+-         return ControlFlow::Break(());
+-      }
+-      body.extend_from_slice(chunk);
+-      ControlFlow::Continue(())
+-   })
+-   .map_err(|err| err.to_string())?;
+-   let ControlFlow::Continue(head) = flow else {
+-      return Err(format!("{url} is larger than expected."));
+-   };
+-   if !(200..300).contains(&head.status) {
+-      return Err(format!("{url} answered {}.", head.status));
+-   }
++   let mut reported = None::<u64>;
++   let body = resume(
++      url,
++      FILE_LIMIT,
++      RETRY_PAUSE,
++      &mut |loaded| {
++         if reported.is_none_or(|at| loaded.abs_diff(at) >= FETCH_REPORT_BYTES) {
++            reported = Some(loaded);
++            progress(loaded);
++         }
++      },
++      &mut |from, chunk| fetch::stream(url, from, chunk),
++   )?;
+    if phoenix_runtime::sha256_hex(&body) != sha256 {
+       return Err(format!("{url} is not the pinned file."));
+    }
+@@ -579,7 +599,7 @@ fn save_split(
+    let mut loaded = 0_u64;
+    let mut reported = 0_u64;
+    for _ in 0..=HOPS {
+-      let flow = fetch::stream(&url, &mut |chunk| {
++      let flow = fetch::stream(&url, 0, &mut |_, chunk| {
+          loaded += chunk.len() as u64;
+          if loaded > pin.size {
+             return ControlFlow::Break("is larger than the pinned version".to_owned());
+@@ -611,8 +631,9 @@ fn save_split(
+       };
+       if (300..400).contains(&head.status) {
+          let next = head
+-            .location
+-            .ok_or_else(|| failed("was redirected nowhere"))?;
++            .header("location")
++            .ok_or_else(|| failed("was redirected nowhere"))?
++            .to_owned();
+          if !allowed(&next) {
+             return Err(failed("came from an unexpected place"));
+          }
+@@ -743,6 +764,10 @@ fn report(event: Option<&Progress>) {
+ fn progress_object<'js>(ctx: &Ctx<'js>, event: &Progress) -> rquickjs::Result<Object<'js>> {
+    let object = Object::new(ctx.clone())?;
+    match event {
++      Progress::Fetch { loaded } => {
++         object.set("kind", "fetch")?;
++         object.set("loaded", *loaded as f64)?;
++      },
+       Progress::Check {
+          split,
+          loaded,
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index f0a2229..0ff9744 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1052,10 +1052,13 @@ declare namespace Phoenix {
+     onProgress?(event: RebuildProgress): void;
+   }
+ 
+-  /// `check` reports how much of a kept split the runtime has hashed. `download` reports a split
+-  /// that was not kept or whose kept file did not match its pin. A patch `step` goes 0 to 3:
+-  /// preparing, adding files, merging the manifest, signing.
++  /// `fetch` reports the bytes of the Rayward files that the runtime has downloaded so far, before
++  /// the Discord splits. `loaded` can fall when a server that ignores the range sends a file again
++  /// from its start. `check` reports how much of a kept split the runtime has hashed. `download`
++  /// reports a split that was not kept or whose kept file did not match its pin. A patch `step`
++  /// goes 0 to 3: preparing, adding files, merging the manifest, signing.
+   type RebuildProgress =
++    | { kind: "fetch"; loaded: number }
+     | { kind: "check"; split: string; loaded: number; size: number }
+     | { kind: "download"; split: string; loaded: number; size: number }
+     | { kind: "verified"; split: string }
+diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
+index 89e36d3..3183c01 100644
+--- a/crates/runtime/src/fetch.rs
++++ b/crates/runtime/src/fetch.rs
+@@ -1,9 +1,17 @@
+ //! HTTP through the platform's own stack, so requests follow the system's
+ //! certificates, proxy and VPN, and phoenix ships no TLS code.
+ 
++use std::{
++   ops::ControlFlow,
++   time::Duration,
++};
++
+ /// Plugin bundles are a few hundred KiB, so anything far larger is a wrong URL.
+ pub const LIMIT: usize = 8 << 20;
+ pub const TIMEOUT_MS: i32 = 15_000;
++/// Failed attempts in a row, after the first, that add nothing to the most
++/// bytes the download has had before [`resume`] gives up.
++const RETRIES: u32 = 3;
+ 
+ #[derive(Debug, flub::Error)]
+ pub enum FetchError {
+@@ -66,3 +74,333 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+    })?;
+    platform.send(request)
+ }
++
++/// What a streamed GET answered. Header names are in lowercase.
++pub struct Head {
++   pub status:  i32,
++   pub headers: Vec<(String, String)>,
++}
++
++impl Head {
++   #[must_use]
++   pub fn header(&self, name: &str) -> Option<&str> {
++      self
++         .headers
++         .iter()
++         .find_map(|(key, value)| (key == name).then_some(value.as_str()))
++   }
++}
++
++/// A streaming GET from a byte offset, which hands each chunk of a 2xx body
++/// to the callback with the answer's head. A `Break` from the callback stops
++/// the transfer and comes back as it is.
++pub type Stream<'a> = dyn FnMut(
++      u64,
++      &mut dyn FnMut(&Head, &[u8]) -> ControlFlow<String>,
++   ) -> Result<ControlFlow<String, Head>, FetchError>
++   + 'a;
++
++/// The body of `url` through `get`, at most `limit` bytes.
++///
++/// A transfer that fails on the network starts again from the first byte it
++/// does not have, after `pause`. The download gives up after 4 failed attempts
++/// in a row that add nothing to the most bytes it has had. A server that
++/// ignores the range sends the whole file again. `progress` gets the bytes
++/// loaded after each chunk.
++pub fn resume(
++   url: &str,
++   limit: usize,
++   pause: Duration,
++   progress: &mut dyn FnMut(u64),
++   get: &mut Stream<'_>,
++) -> Result<Vec<u8>, String> {
++   let mut body = Vec::new();
++   let mut idle = 0;
++   let mut furthest = 0;
++   loop {
++      let from = body.len();
++      let mut started = false;
++      let flow = get(from as u64, &mut |head, chunk| {
++         if !started {
++            started = true;
++            let Some(start) = offset(head).filter(|start| *start <= from) else {
++               return ControlFlow::Break(format!(
++                  "{url} answered a range that does not continue the download."
++               ));
++            };
++            body.truncate(start);
++         }
++         if chunk.len() > limit - body.len() {
++            return ControlFlow::Break(format!("{url} is larger than expected."));
++         }
++         body.extend_from_slice(chunk);
++         progress(body.len() as u64);
++         ControlFlow::Continue(())
++      });
++      match flow {
++         Ok(ControlFlow::Continue(head)) if (200..300).contains(&head.status) => return Ok(body),
++         Ok(ControlFlow::Continue(head)) => return Err(format!("{url} answered {}.", head.status)),
++         Ok(ControlFlow::Break(reason)) => return Err(reason),
++         Err(err @ FetchError::Platform { .. }) => {
++            idle = if body.len() > furthest { 0 } else { idle + 1 };
++            furthest = furthest.max(body.len());
++            if idle > RETRIES {
++               return Err(err.to_string());
++            }
++            std::thread::sleep(pause);
++         },
++         Err(err) => return Err(err.to_string()),
++      }
++   }
++}
++
++/// Where a 2xx answer's body starts in the file.
++fn offset(head: &Head) -> Option<usize> {
++   if head.status != 206 {
++      return Some(0);
++   }
++   head
++      .header("content-range")?
++      .strip_prefix("bytes ")?
++      .split_once('-')?
++      .0
++      .parse()
++      .ok()
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      ops::ControlFlow,
++      time::Duration,
++   };
++
++   use super::{
++      FetchError,
++      Head,
++      RETRIES,
++      resume,
++   };
++
++   const URL: &str = "https://rayward.app/sunbird/runtime/0/libphoenix-arm64-v8a.so";
++
++   fn file() -> Vec<u8> {
++      (0..200_u8).collect()
++   }
++
++   fn timeout() -> FetchError {
++      FetchError::Platform {
++         url:     URL.to_owned(),
++         message: "java.net.SocketTimeoutException: Read timed out".to_owned(),
++      }
++   }
++
++   /// How a server answers a GET from `from`: a 206 when it honours the
++   /// range, else a 200 with the whole file.
++   fn head(from: usize, ranged: bool) -> Head {
++      let size = file().len();
++      let headers = if ranged && from > 0 {
++         vec![(
++            "content-range".to_owned(),
++            format!("bytes {from}-{}/{size}", size - 1),
++         )]
++      } else {
++         Vec::new()
++      };
++      Head {
++         status: if ranged && from > 0 { 206 } else { 200 },
++         headers,
++      }
++   }
++
++   /// Serves the file from `from`, and stalls after `stall` bytes.
++   fn serve(
++      from: u64,
++      stall: Option<usize>,
++      ranged: bool,
++      chunk: &mut dyn FnMut(&Head, &[u8]) -> ControlFlow<String>,
++   ) -> Result<ControlFlow<String, Head>, FetchError> {
++      let from = usize::try_from(from).expect("an offset in the file");
++      let head = head(from, ranged);
++      let file = file();
++      let start = if head.status == 206 { from } else { 0 };
++      let end = stall.map_or(file.len(), |stall| start + stall);
++      for part in file[start..end].chunks(16) {
++         if let ControlFlow::Break(reason) = chunk(&head, part) {
++            return Ok(ControlFlow::Break(reason));
++         }
++      }
++      if stall.is_some() {
++         return Err(timeout());
++      }
++      Ok(ControlFlow::Continue(head))
++   }
++
++   #[test]
++   fn a_stall_past_the_read_timeout_resumes_where_it_stopped() {
++      let mut froms = Vec::new();
++      let mut loaded = Vec::new();
++      let body = resume(
++         URL,
++         1 << 20,
++         Duration::ZERO,
++         &mut |at| loaded.push(at),
++         &mut |from, chunk| {
++            froms.push(from);
++            serve(from, (froms.len() == 1).then_some(80), true, chunk)
++         },
++      );
++      assert_eq!(body, Ok(file()));
++      assert_eq!(froms, [0, 80]);
++      assert!(loaded.contains(&80));
++      assert_eq!(loaded.last(), Some(&200));
++      assert!(loaded.is_sorted());
++   }
++
++   #[test]
++   fn a_server_that_ignores_the_range_starts_the_file_again() {
++      let mut attempts = 0;
++      let body = resume(
++         URL,
++         1 << 20,
++         Duration::ZERO,
++         &mut |_| {},
++         &mut |from, chunk| {
++            attempts += 1;
++            serve(from, (attempts == 1).then_some(80), false, chunk)
++         },
++      );
++      assert_eq!(body, Ok(file()));
++      assert_eq!(attempts, 2);
++   }
++
++   #[test]
++   fn each_stall_that_still_loads_bytes_is_tried_again() {
++      let mut froms = Vec::new();
++      let body = resume(
++         URL,
++         1 << 20,
++         Duration::ZERO,
++         &mut |_| {},
++         &mut |from, chunk| {
++            froms.push(from);
++            serve(from, (from < 160).then_some(40), true, chunk)
++         },
++      );
++      assert_eq!(body, Ok(file()));
++      assert_eq!(froms, [0, 40, 80, 120, 160]);
++   }
++
++   #[test]
++   fn a_download_that_loads_nothing_gives_up_after_the_retries() {
++      let mut attempts = 0;
++      let body = resume(URL, 1 << 20, Duration::ZERO, &mut |_| {}, &mut |_, _| {
++         attempts += 1;
++         assert!(attempts <= RETRIES + 1, "the download never gives up");
++         Err(timeout())
++      });
++      assert_eq!(body, Err(timeout().to_string()));
++      assert_eq!(attempts, RETRIES + 1);
++   }
++
++   #[test]
++   fn a_server_that_ignores_the_range_and_stalls_at_the_same_byte_gives_up() {
++      let mut attempts = 0;
++      let body = resume(
++         URL,
++         1 << 20,
++         Duration::ZERO,
++         &mut |_| {},
++         &mut |from, chunk| {
++            attempts += 1;
++            assert!(attempts <= RETRIES + 2, "the download never gives up");
++            serve(from, Some(80), false, chunk)
++         },
++      );
++      assert_eq!(body, Err(timeout().to_string()));
++      assert_eq!(attempts, RETRIES + 2);
++   }
++
++   #[test]
++   fn a_range_that_does_not_continue_the_download_is_refused() {
++      let body = resume(
++         URL,
++         1 << 20,
++         Duration::ZERO,
++         &mut |_| {},
++         &mut |from, chunk| {
++            if from == 0 {
++               return serve(from, Some(80), true, chunk);
++            }
++            serve(from + 40, None, true, chunk)
++         },
++      );
++      assert_eq!(
++         body,
++         Err(format!(
++            "{URL} answered a range that does not continue the download."
++         ))
++      );
++   }
++
++   #[test]
++   fn a_partial_answer_that_does_not_name_its_range_is_refused() {
++      let body = resume(
++         URL,
++         1 << 20,
++         Duration::ZERO,
++         &mut |_| {},
++         &mut |from, chunk| {
++            if from == 0 {
++               return serve(from, Some(80), true, chunk);
++            }
++            let head = Head {
++               status:  206,
++               headers: Vec::new(),
++            };
++            Ok(chunk(&head, &file()[80..]).map_continue(|()| head))
++         },
++      );
++      assert_eq!(
++         body,
++         Err(format!(
++            "{URL} answered a range that does not continue the download."
++         ))
++      );
++   }
++
++   #[test]
++   fn a_failure_before_the_request_is_not_tried_again() {
++      let mut attempts = 0;
++      let body = resume(URL, 1 << 20, Duration::ZERO, &mut |_| {}, &mut |_, _| {
++         attempts += 1;
++         Err(FetchError::NotStarted {
++            url: URL.to_owned(),
++         })
++      });
++      assert_eq!(
++         body,
++         Err(
++            FetchError::NotStarted {
++               url: URL.to_owned(),
++            }
++            .to_string()
++         )
++      );
++      assert_eq!(attempts, 1);
++   }
++
++   #[test]
++   fn an_error_answer_is_not_tried_again() {
++      let mut attempts = 0;
++      let body = resume(URL, 1 << 20, Duration::ZERO, &mut |_| {}, &mut |_, _| {
++         attempts += 1;
++         Ok(ControlFlow::Continue(Head {
++            status:  404,
++            headers: Vec::new(),
++         }))
++      });
++      assert_eq!(body, Err(format!("{URL} answered 404.")));
++      assert_eq!(attempts, 1);
++   }
++}

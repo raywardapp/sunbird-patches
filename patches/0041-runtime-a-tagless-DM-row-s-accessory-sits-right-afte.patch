@@ -1,0 +1,689 @@
+From 1894702ecb5594f3a33cb98ca9b1d72eefd0c8c5 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 16:21:55 +0000
+Subject: [PATCH 41/42] runtime: a tagless DM row's accessory sits right after
+ the name
+
+In a DM row without tags, Phoenix draws the name with flex 1, so the name fills the line up to the time. A Member decoration or user accessory after that name then shows at the far end of the line, next to the time.
+
+While a Member decoration or user accessory on such a row draws something, the name stops growing. A spacer after the decorations and accessories of the row takes its room, so they follow the name and the time stays at the end. A row with both gets one spacer. While the spacer is there, the patch drops the flex and shrink that Phoenix sets on the name. The name gets its room back, and the spacer goes, when none of them draws anything. This replaces the growing wrapper that Member decorations used before, so the decorations keep the margins they have on other rows.
+---
+ crates/runtime-mobile/src/patches/mod.rs     |  11 +-
+ crates/runtime-mobile/src/patches/sink.rs    | 279 ++++++++++++++++---
+ crates/runtime-mobile/src/patches/slots.rs   | 132 +++++----
+ crates/runtime-mobile/src/patches/targets.rs |   8 +-
+ 4 files changed, 330 insertions(+), 100 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index 74f1874..b9912a0 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -433,6 +433,12 @@ struct Slot {
+    all:    Vec<i32>,
+ }
+ 
++impl Slot {
++   const fn follows_name(&self) -> bool {
++      matches!(self.kind, SlotKind::Target(target) if target.follows_name())
++   }
++}
++
+ #[derive(Default)]
+ struct Patches {
+    mirror:         Mirror,
+@@ -469,8 +475,9 @@ struct Patches {
+    /// The user a member or header decoration's place is about, once the
+    /// worker read it from Phoenix's cache.
+    users:          HashMap<Place, Option<String>>,
+-   /// The stretched name of each parent whose Member slot takes its room.
+-   grown:          HashMap<i32, i32>,
++   /// The stretched name of each parent that gave its room to a spacer, and
++   /// that spacer.
++   spaced:         HashMap<i32, (i32, i32)>,
+    /// Ops for Phoenix's own nodes, sent after the batch that creates them.
+    late:           Vec<Op>,
+    /// Message text color plugins asked for, by message id.
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index a157d17..cc6ef29 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -742,10 +742,40 @@ impl Patches {
+             matches!(op, Op::Create { id, props, .. } | Op::Update { id, props }
+                if self.patched_lists.contains_key(id) && get_prop(props, Prop::ON).is_some())
+          });
+-      unhides_hidden || updates_list_on || rewrites_children || recolors || tabbed
++      let resizes_spaced_name = ops.iter().any(|op| {
++         matches!(op, Op::Update { id, props } if self.has_spacer(*id)
++            && props.iter().any(|(key, _)| *key == prop!("flex") || *key == prop!("shrink")))
++      });
++      unhides_hidden
++         || updates_list_on
++         || rewrites_children
++         || recolors
++         || tabbed
++         || resizes_spaced_name
++   }
++
++   fn has_spacer(&self, id: i32) -> bool {
++      self.spaced.values().any(|(name, _)| *name == id)
++   }
++
++   /// Drops the flex and shrink that Phoenix sets on a name with a spacer, and
++   /// the whole update when nothing else is left in it.
++   fn without_name_resize(&self, mut op: Op) -> Option<Op> {
++      if let Op::Update { id, props } = &mut op
++         && self.has_spacer(*id)
++      {
++         props.retain(|(key, _)| *key != prop!("flex") && *key != prop!("shrink"));
++         if props.is_empty() {
++            return None;
++         }
++      }
++      Some(op)
+    }
+ 
+    fn splice(&self, op: Op, splice: &mut Splice, out: &mut Vec<Op>) {
++      let Some(op) = self.without_name_resize(op) else {
++         return;
++      };
+       match op {
+          Op::Create {
+             id,
+@@ -1146,7 +1176,11 @@ mod tests {
+          next_id: 100,
+          ..Patches::default()
+       };
+-      contribute(&mut patches, Target::Member);
++      let id = contribute(&mut patches, Target::Member);
++      patches.results.insert(
++         (id, Place::Channel("5".to_owned())),
++         Outcome::Text(Some(flag(None))),
++      );
+       patches.rewrite(
+          vec![
+             node(1, ViewKind::View, Some("dm.row:5")),
+@@ -1162,13 +1196,15 @@ mod tests {
+          false,
+       );
+       assert_eq!(patches.slots.len(), 1);
+-      assert!(patches.grown.contains_key(&4));
++      assert!(patches.spaced.contains_key(&4));
+       patches
+    }
+ 
+-   fn name_restored(op: &Op) -> bool {
+-      matches!(op, Op::Update { id: 6, props }
+-         if *props == [(prop!("flex"), Value::F64(1.0)), (prop!("shrink"), Value::Null)])
++   fn name_restored(name: i32) -> impl Fn(&Op) -> bool {
++      move |op| {
++         matches!(op, Op::Update { id, props } if *id == name
++            && *props == [(prop!("flex"), Value::F64(1.0)), (prop!("shrink"), Value::Null)])
++      }
+    }
+ 
+    fn dm_name_replaced() -> Patches {
+@@ -1184,13 +1220,15 @@ mod tests {
+       patches
+    }
+ 
+-   fn name_shrunk(op: &Op) -> bool {
+-      matches!(op, Op::Update { id: 7, props }
+-         if *props == [(prop!("flex"), Value::F64(0.0)), (prop!("shrink"), Value::Bool(true))])
++   fn name_shrunk(name: i32) -> impl Fn(&Op) -> bool {
++      move |op| {
++         matches!(op, Op::Update { id, props } if *id == name
++            && *props == [(prop!("flex"), Value::F64(0.0)), (prop!("shrink"), Value::Bool(true))])
++      }
+    }
+ 
+-   // The growing wrappers that the ops create and give to parent 4 last.
+-   fn wrappers(ops: &[Op]) -> usize {
++   // The spacers that the ops create and give to parent 4 last.
++   fn spacers(ops: &[Op]) -> usize {
+       let kids = ops
+          .iter()
+          .rev()
+@@ -1494,6 +1532,167 @@ mod tests {
+       assert!(!patches.marks.contains_key("111"));
+    }
+ 
++   // row > [avatar, column > [names > [name, time], preview > [text]]]
++   fn dm_row_tree() -> Vec<Op> {
++      vec![
++         node(1, ViewKind::View, Some("dm.row:5")),
++         node(2, ViewKind::View, None),
++         node(3, ViewKind::View, None),
++         node(4, ViewKind::View, None),
++         node(5, ViewKind::Text, None),
++         node(6, ViewKind::Text, None),
++         node(7, ViewKind::View, None),
++         node(8, ViewKind::Text, None),
++         children(4, vec![5, 6]),
++         children(7, vec![8]),
++         children(3, vec![4, 7]),
++         children(1, vec![2, 3]),
++         Op::Root { id: 1 },
++      ]
++   }
++
++   // A DM row without tags, with a flagged answer for each target.
++   fn tagless_dm_row(targets: &[Target]) -> (Patches, Vec<Op>) {
++      let mut patches = Patches {
++         next_id: 100,
++         ..Patches::default()
++      };
++      for target in targets {
++         let id = contribute(&mut patches, *target);
++         patches.results.insert(
++            (id, Place::Channel("5".to_owned())),
++            Outcome::Text(Some(flag(Some("icon")))),
++         );
++      }
++      let ops = patches
++         .rewrite(dm_row_tree(), false)
++         .expect("the batch is rewritten");
++      (patches, ops)
++   }
++
++   fn roots_of(patches: &Patches, target: Target) -> Vec<i32> {
++      patches
++         .slots
++         .iter()
++         .find(|slot| slot.kind == SlotKind::Target(target))
++         .expect("the target has a slot")
++         .roots
++         .clone()
++   }
++
++   #[test]
++   fn a_tagless_dm_row_s_pill_sits_right_after_the_name() {
++      let (patches, ops) = tagless_dm_row(&[Target::UserName]);
++      let [pill] = roots_of(&patches, Target::UserName)[..] else {
++         panic!("one pill");
++      };
++      let (name, spacer) = patches.spaced[&4];
++      assert_eq!(name, 5);
++      assert!(ops.iter().any(name_shrunk(5)));
++      assert_eq!(spacers(&ops), 1);
++      assert_eq!(kids(&ops, 4), vec![5, pill, spacer, 6]);
++   }
++
++   #[test]
++   fn a_spaced_name_ignores_phoenix_s_flex_and_shrink() {
++      let (mut patches, _) = tagless_dm_row(&[Target::UserName]);
++      let ops = patches
++         .rewrite(
++            vec![Op::Update {
++               id:    5,
++               props: vec![
++                  (prop!("flex"), Value::F64(1.0)),
++                  (prop!("shrink"), Value::Null),
++                  (Prop::COLOR, Value::I64(0xFF00_0000)),
++               ],
++            }],
++            false,
++         )
++         .expect("the batch is rewritten");
++      assert_eq!(ops, [Op::Update {
++         id:    5,
++         props: vec![(Prop::COLOR, Value::I64(0xFF00_0000))],
++      }]);
++   }
++
++   #[test]
++   fn a_decoration_left_behind_by_a_moved_pill_does_not_take_the_new_name_s_room() {
++      let (mut patches, _) = tagless_dm_row(&[Target::Member, Target::UserName]);
++      patches.rewrite(
++         vec![
++            node(9, ViewKind::View, None),
++            node(10, ViewKind::Text, None),
++            node(11, ViewKind::Text, None),
++            children(9, vec![10, 11]),
++            children(3, vec![9, 4, 7]),
++         ],
++         false,
++      );
++      assert_eq!(patches.spaced.get(&9).map(|(name, _)| *name), Some(10));
++      assert!(!patches.spaced.contains_key(&4));
++      let id = patches.contributions[0].id;
++      patches
++         .results
++         .insert((id, Place::Channel("5".to_owned())), Outcome::Text(None));
++      let ops = patches.refresh(Target::Member);
++      assert_eq!(patches.spaced.get(&9).map(|(name, _)| *name), Some(10));
++      assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 10, .. })));
++   }
++
++   #[test]
++   fn a_tagless_dm_row_gives_its_name_back_its_room_when_the_pill_goes() {
++      let (mut patches, _) = tagless_dm_row(&[Target::UserName]);
++      let (_, spacer) = patches.spaced[&4];
++      let id = patches.contributions[0].id;
++      patches
++         .results
++         .insert((id, Place::Channel("5".to_owned())), Outcome::Text(None));
++      let ops = patches.refresh(Target::UserName);
++      assert!(patches.spaced.is_empty());
++      assert!(ops.iter().any(name_restored(5)));
++      assert!(
++         ops.iter()
++            .any(|op| matches!(op, Op::Delete { ids } if ids.contains(&spacer)))
++      );
++      assert_eq!(kids(&ops, 4), vec![5, 6]);
++   }
++
++   #[test]
++   fn a_tagless_dm_row_with_a_decoration_and_a_pill_has_one_spacer_after_both() {
++      let (patches, _) = tagless_dm_row(&[Target::Member, Target::UserName]);
++      let (_, spacer) = patches.spaced[&4];
++      let order = patches.merged(4);
++      let [drawn @ .., last, time] = &order[1..] else {
++         panic!("the list has the name, the slots, the spacer and the time");
++      };
++      assert_eq!(order[0], 5);
++      assert_eq!((*last, *time), (spacer, 6));
++      let mut drawn = drawn.to_vec();
++      drawn.sort_unstable();
++      let mut expected = [
++         roots_of(&patches, Target::Member),
++         roots_of(&patches, Target::UserName),
++      ]
++      .concat();
++      expected.sort_unstable();
++      assert_eq!(drawn, expected);
++   }
++
++   #[test]
++   fn a_tagless_dm_row_keeps_its_spacer_while_a_decoration_still_draws() {
++      let (mut patches, _) = tagless_dm_row(&[Target::Member, Target::UserName]);
++      let entry = patches.spaced[&4];
++      let id = patches.contributions[1].id;
++      patches
++         .results
++         .insert((id, Place::Channel("5".to_owned())), Outcome::Text(None));
++      let ops = patches.refresh(Target::UserName);
++      assert_eq!(patches.spaced[&4], entry);
++      assert!(!ops.iter().any(name_restored(5)));
++      let member = roots_of(&patches, Target::Member);
++      assert_eq!(kids(&ops, 4), [vec![5], member, vec![entry.1, 6]].concat());
++   }
++
+    #[test]
+    fn a_dm_row_that_loses_its_id_gives_its_name_back_its_room() {
+       let mut patches = dm_row();
+@@ -1507,8 +1706,8 @@ mod tests {
+          )
+          .expect("the batch is rewritten");
+       assert!(patches.slots.is_empty());
+-      assert!(patches.grown.is_empty());
+-      assert!(ops.iter().any(name_restored));
++      assert!(patches.spaced.is_empty());
++      assert!(ops.iter().any(name_restored(6)));
+    }
+ 
+    #[test]
+@@ -1521,8 +1720,8 @@ mod tests {
+          )
+          .expect("the batch is rewritten");
+       assert!(patches.slots.is_empty());
+-      assert!(patches.grown.is_empty());
+-      assert!(ops.iter().any(name_restored));
++      assert!(patches.spaced.is_empty());
++      assert!(ops.iter().any(name_restored(6)));
+    }
+ 
+    #[test]
+@@ -1532,7 +1731,7 @@ mod tests {
+          vec![Op::Delete { ids: vec![6] }, children(4, Vec::new())],
+          false,
+       );
+-      assert!(patches.grown.is_empty());
++      assert!(patches.spaced.is_empty());
+       let ops = patches
+          .rewrite(
+             vec![Op::Update {
+@@ -1548,12 +1747,17 @@ mod tests {
+    #[test]
+    fn a_dm_name_leaf_replaced_under_its_wrapper_stops_growing_when_the_row_shows_another_dm() {
+       let mut patches = dm_name_replaced();
++      let id = patches.contributions[0].id;
++      patches.results.insert(
++         (id, Place::Channel("9".to_owned())),
++         Outcome::Text(Some(flag(None))),
++      );
+       let ops = patches
+          .rewrite(vec![named(1, "dm.row:9")], false)
+          .expect("the batch is rewritten");
+-      assert_eq!(patches.grown.get(&4), Some(&7));
+-      assert!(ops.iter().any(name_shrunk));
+-      assert_eq!(wrappers(&ops), 1);
++      assert_eq!(patches.spaced.get(&4).map(|(name, _)| *name), Some(7));
++      assert!(ops.iter().any(name_shrunk(7)));
++      assert_eq!(spacers(&ops), 1);
+    }
+ 
+    #[test]
+@@ -1562,9 +1766,9 @@ mod tests {
+       let ops = patches
+          .rewrite(vec![named(1, "dm.row:5")], false)
+          .expect("the batch is rewritten");
+-      assert_eq!(patches.grown.get(&4), Some(&7));
+-      assert!(ops.iter().any(name_shrunk));
+-      assert_eq!(wrappers(&ops), 1);
++      assert_eq!(patches.spaced.get(&4).map(|(name, _)| *name), Some(7));
++      assert!(ops.iter().any(name_shrunk(7)));
++      assert_eq!(spacers(&ops), 1);
+    }
+ 
+    #[test]
+@@ -1576,8 +1780,8 @@ mod tests {
+          Outcome::Text(Some(flag(None))),
+       );
+       let ops = patches.refresh(Target::Member);
+-      assert!(ops.iter().any(name_shrunk));
+-      assert_eq!(wrappers(&ops), 1);
++      assert!(ops.iter().any(name_shrunk(7)));
++      assert_eq!(spacers(&ops), 1);
+       let created = ops
+          .iter()
+          .filter_map(|op| {
+@@ -1602,8 +1806,8 @@ mod tests {
+          Outcome::Text(Some(flag(None))),
+          super::super::generation(),
+       );
+-      assert!(ops.iter().any(name_shrunk));
+-      assert_eq!(wrappers(&ops), 1);
++      assert!(ops.iter().any(name_shrunk(7)));
++      assert_eq!(spacers(&ops), 1);
+    }
+ 
+    #[test]
+@@ -1852,9 +2056,10 @@ mod tests {
+          1
+       );
+       assert_eq!(kids(&ops, 3), vec![7, 9]);
++      let (_, spacer) = patches.spaced[&7];
+       assert_eq!(
+          kids(&ops, 7),
+-         [vec![8], slot.roots.clone(), vec![5]].concat()
++         [vec![8], slot.roots.clone(), vec![spacer, 5]].concat()
+       );
+ 
+       // row > [avatar, column > [name, preview > [text]]]
+@@ -1880,23 +2085,8 @@ mod tests {
+       );
+    }
+ 
+-   // row > [avatar, column > [names > [name, time], preview > [text]]]
+    fn dm_row_with_names() -> Patches {
+-      let patches = dm_user_row(vec![
+-         node(1, ViewKind::View, Some("dm.row:5")),
+-         node(2, ViewKind::View, None),
+-         node(3, ViewKind::View, None),
+-         node(4, ViewKind::View, None),
+-         node(5, ViewKind::Text, None),
+-         node(6, ViewKind::Text, None),
+-         node(7, ViewKind::View, None),
+-         node(8, ViewKind::Text, None),
+-         children(4, vec![5, 6]),
+-         children(7, vec![8]),
+-         children(3, vec![4, 7]),
+-         children(1, vec![2, 3]),
+-         Op::Root { id: 1 },
+-      ]);
++      let patches = dm_user_row(dm_row_tree());
+       assert_eq!(patches.slots[0].parent, 4);
+       patches
+    }
+@@ -1925,9 +2115,10 @@ mod tests {
+       let [_] = slot.roots[..] else {
+          panic!("one pill");
+       };
++      let (_, spacer) = patches.spaced[&9];
+       assert_eq!(
+          kids(&ops, 9),
+-         [vec![10], slot.roots.clone(), vec![11]].concat()
++         [vec![10], slot.roots.clone(), vec![spacer, 11]].concat()
+       );
+       assert!(
+          ops.iter().any(|op| {
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index c9df0dc..21cc3cd 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -48,7 +48,13 @@ impl Patches {
+    /// gets Phoenix's indent back in `out`, ahead of the batch's own ops.
+    pub fn drop_deleted(&mut self, deleted: &[i32], out: &mut Vec<Op>) -> Vec<i32> {
+       let mut orphans = Vec::new();
+-      self.grown.retain(|_, name| !deleted.contains(name));
++      self.spaced.retain(|_, (name, spacer)| {
++         let kept = !deleted.contains(name);
++         if !kept {
++            orphans.push(*spacer);
++         }
++         kept
++      });
+       for id in deleted {
+          let (gone, kept) = std::mem::take(&mut self.slots)
+             .into_iter()
+@@ -86,6 +92,11 @@ impl Patches {
+          .filter(|slot| slot.kind == SlotKind::Target(Target::Reply))
+          .map(|slot| slot.parent)
+          .collect::<Vec<_>>();
++      let parents = gone
++         .iter()
++         .filter(|slot| slot.follows_name())
++         .map(|slot| slot.parent)
++         .collect::<HashSet<_>>();
+       let mut orphans = Vec::new();
+       for slot in gone {
+          if let SlotKind::Mounted(mount) = slot.kind {
+@@ -104,21 +115,12 @@ impl Patches {
+          {
+             self.marks.remove(message);
+          }
+-         if slot.kind == SlotKind::Target(Target::Member)
+-            && let Some(name) = self.grown.remove(&slot.parent)
+-         {
+-            // Phoenix draws a tagless DM row's name with flex 1 and no shrink.
+-            out.push(Op::Update {
+-               id:    name,
+-               props: vec![
+-                  (prop!("flex"), Value::F64(1.0)),
+-                  (prop!("shrink"), Value::Null),
+-               ],
+-            });
+-         }
+          self.forget_slot(&slot);
+          orphans.extend(slot.all);
+       }
++      for parent in parents {
++         self.space_name(parent, out);
++      }
+       let line_indents = &self.line_indents;
+       self.indents.retain(|text, (parent, _)| {
+          if !replies.contains(parent) {
+@@ -160,12 +162,12 @@ impl Patches {
+          let moved = slot.before != before;
+          slot.before = before;
+          slot.anchor = id;
+-         if slot.place == placement.place && !self.shrink_name(index) {
+-            return moved.then_some(placement.parent);
++         if slot.place == placement.place {
++            let spaced = target.follows_name() && self.space_name(placement.parent, out);
++            return (moved || spaced).then_some(placement.parent);
+          }
+          // A recycled row keeps its container, so the slot follows the
+-         // message its new anchor names instead of showing the old one's. A
+-         // replaced name needs the growing wrapper drawn again.
++         // message its new anchor names instead of showing the old one's.
+          let slot = &mut self.slots[index];
+          slot.place = placement.place;
+          let old = std::mem::take(&mut slot.all);
+@@ -190,25 +192,54 @@ impl Patches {
+       Some(placement.parent)
+    }
+ 
+-   /// Stops the stretched name of a Member slot's row from growing, so the
+-   /// slot grows in its place, unless that name already gave its room.
+-   /// Returns true when it stopped the name.
+-   fn shrink_name(&mut self, index: usize) -> bool {
+-      let slot = &self.slots[index];
+-      if slot.kind != SlotKind::Target(Target::Member) {
++   /// Gives the room of the stretched name in `parent` to a spacer after the
++   /// slots there while one of them draws a Member decoration or a user
++   /// accessory, so they follow the name and the time stays at the end. The
++   /// name gets its room back once none of them draws. Returns true when the
++   /// spacer comes or goes.
++   fn space_name(&mut self, parent: i32, out: &mut Vec<Op>) -> bool {
++      let name = self
++         .slots
++         .iter()
++         .filter(|slot| slot.parent == parent && slot.follows_name() && !slot.roots.is_empty())
++         .find_map(|slot| {
++            let aid = self.mirror.accessibility_id(slot.anchor)?;
++            Target::stretched_name(&self.mirror, slot.anchor, aid)
++               .filter(|name| self.mirror.parent(*name) == Some(parent))
++         });
++      let old = self.spaced.get(&parent).copied();
++      if old.map(|(name, _)| name) == name {
+          return false;
+       }
+-      let Some(name) = self
+-         .mirror
+-         .accessibility_id(slot.anchor)
+-         .and_then(|aid| Target::stretched_name(&self.mirror, slot.anchor, aid))
+-      else {
+-         return false;
++      let spacer = if let Some((old_name, spacer)) = old {
++         // Phoenix draws a tagless DM row's name with flex 1 and no shrink.
++         out.push(Op::Update {
++            id:    old_name,
++            props: vec![
++               (prop!("flex"), Value::F64(1.0)),
++               (prop!("shrink"), Value::Null),
++            ],
++         });
++         spacer
++      } else {
++         let spacer = self.next_id;
++         self.next_id += 1;
++         out.push(Op::Create {
++            id:    spacer,
++            kind:  ViewKind::View,
++            props: vec![
++               (prop!("flex"), Value::F64(1.0)),
++               (prop!("minWidth"), Value::F64(0.0)),
++            ],
++         });
++         spacer
+       };
+-      if self.grown.insert(slot.parent, name) == Some(name) {
+-         return false;
+-      }
+-      // The decorations follow the name and the time stays at the end.
++      let Some(name) = name else {
++         self.spaced.remove(&parent);
++         self.late.push(Op::Delete { ids: vec![spacer] });
++         return true;
++      };
++      self.spaced.insert(parent, (name, spacer));
+       self.late.push(Op::Update {
+          id:    name,
+          props: vec![
+@@ -216,7 +247,7 @@ impl Patches {
+             (prop!("shrink"), Value::Bool(true)),
+          ],
+       });
+-      true
++      old.is_none()
+    }
+ 
+    /// Draws slot `index` anew into `out`. The caller deletes what it held.
+@@ -224,7 +255,6 @@ impl Patches {
+       let SlotKind::Target(target) = self.slots[index].kind else {
+          return;
+       };
+-      self.shrink_name(index);
+       let place = self.slots[index].place.clone();
+       if target == Target::Mention {
+          if let Place::Message(message) = place {
+@@ -265,24 +295,6 @@ impl Patches {
+          .draw(target, &contributions, &place, compact, &|contribution| {
+             self.results.get(&(contribution.id, place.clone())).cloned()
+          });
+-      let drafts = if self.grown.contains_key(&self.slots[index].parent) {
+-         vec![Draft {
+-            kind:  ViewKind::View,
+-            props: vec![
+-               (prop!("direction"), Value::Str("row".to_owned())),
+-               (prop!("flex"), Value::F64(1.0)),
+-               (prop!("minWidth"), Value::F64(0.0)),
+-               (prop!("gap"), Value::F64(4.0)),
+-               (prop!("align"), Value::Str("center".to_owned())),
+-               (Prop::PADDING, Value::Rect([4.0, 0.0, 0.0, 0.0])),
+-            ],
+-            kids:  drafts,
+-            press: None,
+-            src:   None,
+-         }]
+-      } else {
+-         drafts
+-      };
+       let mut roots = Vec::new();
+       let mut all = Vec::new();
+       for mut draft in drafts {
+@@ -303,6 +315,9 @@ impl Patches {
+       }
+       self.slots[index].roots = roots;
+       self.slots[index].all = all;
++      if target.follows_name() {
++         self.space_name(self.slots[index].parent, out);
++      }
+       if target == Target::Tab {
+          out.extend(self.tab_looks(self.slots[index].anchor));
+       }
+@@ -443,6 +458,17 @@ impl Patches {
+          };
+          list.splice(at..at, slot.roots.iter().copied());
+       }
++      if let Some((_, spacer)) = self.spaced.get(&parent) {
++         let at = list
++            .iter()
++            .rposition(|id| {
++               self.slots.iter().any(|slot| {
++                  slot.parent == parent && slot.follows_name() && slot.roots.contains(id)
++               })
++            })
++            .expect("a parent with a spacer has a slot that draws after its name");
++         list.insert(at + 1, *spacer);
++      }
+       list
+    }
+ 
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 9ba9fd7..b3a2f93 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -258,7 +258,8 @@ impl Target {
+    }
+ 
+    /// The name in DM row `id` when it stretches across its row, as it does
+-   /// without tags, which would leave decorations at the row's far end.
++   /// without tags, which would leave decorations and user accessories at the
++   /// row's far end.
+    pub fn stretched_name(mirror: &Mirror, id: i32, aid: &str) -> Option<i32> {
+       aids::snowflake(aid, aids::DM_ROW_PREFIX)?;
+       match member_name(mirror, id)? {
+@@ -267,6 +268,11 @@ impl Target {
+       }
+    }
+ 
++   /// Whether this target's slots follow a DM row's stretched name.
++   pub const fn follows_name(self) -> bool {
++      matches!(self, Self::Member | Self::UserName)
++   }
++
+    /// Whether this target's places are about a user, which its plugins get
+    /// as `userId`.
+    pub const fn decorates(self) -> bool {
