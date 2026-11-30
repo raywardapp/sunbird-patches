@@ -1,0 +1,1839 @@
+From bc83c922234ae2e99134806193cde1d8646f9ee3 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 05:07:23 +0000
+Subject: [PATCH 39/39] runtime: a crash report users can share in one tap
+
+The runtime writes its log to a file that stays after a crash. The
+runtime also logs each panic. On Android 11 and later, a banner offers a
+crash report after the app closes unexpectedly. Settings > Debug > Share
+crash report makes the same report. The report opens in Android's share
+sheet as one text file.
+
+The report has the versions, the phone model and the recent runtime and
+Discord logs. On Android 11 and later, it also has Android's record of
+the recent exits and the thread dump of an ANR. On Android 12 and later,
+it also has the backtrace of the thread that caused a native crash. The
+report replaces ids, email addresses and long tokens with placeholders.
+It leaves out the log text of plugins that the app did not come with.
+---
+ crates/runtime-mobile/src/crash.rs            | 681 ++++++++++++++++++
+ crates/runtime-mobile/src/install.rs          |  57 +-
+ crates/runtime-mobile/src/lib.rs              |   8 +
+ crates/runtime-mobile/src/patches/banners.rs  |   5 +
+ crates/runtime-mobile/src/settings/actions.rs |   4 +
+ crates/runtime-mobile/src/settings/mod.rs     |   1 +
+ crates/runtime-mobile/src/settings/pages.rs   |  10 +-
+ crates/runtime-mobile/src/settings/render.rs  |   4 +-
+ crates/runtime/src/console.rs                 | 163 ++++-
+ crates/runtime/src/crash.rs                   | 664 +++++++++++++++++
+ crates/runtime/src/lib.rs                     |   1 +
+ 11 files changed, 1572 insertions(+), 26 deletions(-)
+ create mode 100644 crates/runtime-mobile/src/crash.rs
+ create mode 100644 crates/runtime/src/crash.rs
+
+diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
+new file mode 100644
+index 0000000..0bff90f
+--- /dev/null
++++ b/crates/runtime-mobile/src/crash.rs
+@@ -0,0 +1,681 @@
++//! The crash report: Android's record of how the app last closed, the
++//! versions it ran and its recent logs, in one file the user shares through
++//! Android's share sheet. Built by `phoenix_runtime::crash`.
++
++use std::{
++   ffi::{
++      CStr,
++      CString,
++   },
++   fs,
++   io::{
++      Read,
++      Seek,
++      SeekFrom,
++   },
++   path::Path,
++   ptr,
++   sync::{
++      Mutex,
++      PoisonError,
++   },
++};
++
++use jni_sys::{
++   JNIEnv,
++   jmethodID,
++   jobject,
++   jvalue,
++};
++use phoenix_runtime::{
++   console,
++   crash::{
++      self,
++      Exit,
++      Inputs,
++   },
++};
++
++use crate::{
++   install::{
++      application,
++      checked,
++      content_uri,
++      failure,
++      files_dir,
++      package_name,
++   },
++   jvm::{
++      self,
++      Class,
++      STRING,
++      class,
++      jni,
++      method,
++      signature,
++   },
++   patches::banners::{
++      self,
++      BannerAction,
++   },
++};
++
++const OBJECT: Class = class!(java::lang::Object);
++const ACTIVITY_MANAGER: Class = class!(android::app::ActivityManager);
++const EXIT_INFO: Class = class!(android::app::ApplicationExitInfo);
++const LIST: Class = class!(java::util::List);
++const INPUT_STREAM: Class = class!(java::io::InputStream);
++const INTENT: Class = class!(android::content::Intent);
++const PARCELABLE: Class = class!(android::os::Parcelable);
++const CHAR_SEQUENCE: Class = class!(java::lang::CharSequence);
++const PACKAGE_MANAGER: Class = class!(android::content::pm::PackageManager);
++const PACKAGE_INFO: Class = class!(android::content::pm::PackageInfo);
++
++const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
++const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
++/// The main process's exits a report lists.
++const EXITS: usize = 5;
++/// The bytes read from the end of each log, enough for the lines a report
++/// keeps.
++const LOG_READ_LIMIT: u64 = 256 << 10;
++const REPORT: &str = "rayward-crash-report.txt";
++/// The last unexpected exit a banner offered a report for, in phoenix's home.
++const OFFERED: &str = "crash-offered";
++const LOGS: &str = "logs";
++
++/// Held while a report is written and renamed into place, since both the
++/// banner and the Debug row can start one.
++static WRITING: Mutex<()> = Mutex::new(());
++
++/// Keeps the runtime's log in a file in `home` and logs panics.
++pub fn keep_log(home: &Path) {
++   console::persist(&home.join(LOGS));
++   let previous = std::panic::take_hook();
++   std::panic::set_hook(Box::new(move |info| {
++      log::error!("{info}");
++      previous(info);
++   }));
++}
++
++/// Offers a report when the app's last exit was unexpected and no banner
++/// offered a report for it yet.
++pub fn offer_report() {
++   let Some(home) = phoenix_runtime::state().map(|state| state.home.clone()) else {
++      return;
++   };
++   std::thread::spawn(move || {
++      let exits = match exits(false) {
++         Ok(exits) => exits.unwrap_or_default(),
++         Err(err) => {
++            log::warn!("crash: could not read the app's exits: {err}");
++            return;
++         },
++      };
++      let Some(last) = exits.first().filter(|exit| exit.unexpected()) else {
++         return;
++      };
++      let offered = fs::read_to_string(home.join(OFFERED)).unwrap_or_default();
++      if offered.trim() == last.timestamp.to_string() {
++         return;
++      }
++      let _ = fs::write(home.join(OFFERED), last.timestamp.to_string());
++      banners::show_banner(
++         "Rayward Phoenix closed unexpectedly".to_owned(),
++         Some("Tap to send a crash report".to_owned()),
++         Some("res://ic_mana_angle_brackets".to_owned()),
++         None,
++         10_000,
++         BannerAction::ShareCrashReport,
++      );
++   });
++}
++
++/// Writes a crash report and opens Android's share sheet on it, off the
++/// calling thread.
++pub fn share_in_background() {
++   std::thread::spawn(|| {
++      if let Err(err) = share() {
++         log::warn!("crash report: {err}");
++         let _ = crate::picker::toast("Could not make the crash report");
++      }
++   });
++}
++
++/// Writes the report and opens Android's share sheet on it.
++fn share() -> Result<(), String> {
++   let state = phoenix_runtime::state().ok_or("the runtime has not started")?;
++   let files = files_dir().ok_or("no files directory")?;
++   let exits = exits(true)?;
++   let read = |path: &Path| {
++      match read_tail(path) {
++         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
++         Err(err) => format!("(not read: {err})"),
++      }
++   };
++   let logs = state.home.join(LOGS);
++   let crash_dir = files.join("crash");
++   let mut about = vec![
++      ("Build", env!("RAYWARD_BUILD").to_owned()),
++      (
++         "Runtime version",
++         phoenix_runtime::update::VERSION.to_owned(),
++      ),
++      ("Discord", discord_version().unwrap_or_else(|err| err)),
++      (
++         "Phone",
++         format!(
++            "{} {}",
++            property(c"ro.product.manufacturer"),
++            property(c"ro.product.model")
++         ),
++      ),
++      (
++         "Android",
++         format!(
++            "{} (API {})",
++            property(c"ro.build.version.release"),
++            property(c"ro.build.version.sdk")
++         ),
++      ),
++      ("Runtime architecture", std::env::consts::ARCH.to_owned()),
++   ];
++   for plugin in phoenix_runtime::plugins() {
++      about.push((
++         "Plugin",
++         format!(
++            "{} {} ({:?})",
++            plugin.name,
++            plugin
++               .header
++               .version
++               .as_deref()
++               .unwrap_or("without a version"),
++            plugin.state
++         ),
++      ));
++   }
++   let text = crash::report(&Inputs {
++      about:                &about,
++      exits:                exits.as_deref(),
++      log:                  &read(&logs.join(console::LOG_FILE)),
++      previous_log:         &read(&logs.join(console::PREVIOUS_LOG_FILE)),
++      bundled:              &phoenix_runtime::bundled_plugins()
++         .into_keys()
++         .collect::<Vec<_>>(),
++      previous_breadcrumbs: &read(&crash_dir.join("breadcrumbs-previous.txt")),
++      breadcrumbs:          &read(&crash_dir.join("breadcrumbs.txt")),
++      discord_log:          &read(&files.join("logs/libdiscord.log")),
++   });
++   let path = files.join(REPORT);
++   let part = files.join(format!("{REPORT}.part"));
++   {
++      let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
++      fs::write(&part, text)
++         .and_then(|()| fs::rename(&part, &path))
++         .map_err(|err| format!("could not write the report: {err}"))?;
++   }
++   open_share_sheet(&path)
++}
++
++/// The whole lines in the last `LOG_READ_LIMIT` bytes of the file at `path`.
++fn read_tail(path: &Path) -> std::io::Result<Vec<u8>> {
++   let mut file = fs::File::open(path)?;
++   let len = file.metadata()?.len();
++   let start = len.saturating_sub(LOG_READ_LIMIT);
++   file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
++   let mut bytes = Vec::new();
++   file.read_to_end(&mut bytes)?;
++   if start > 0 {
++      let end = bytes
++         .iter()
++         .position(|&byte| byte == b'\n')
++         .map_or(bytes.len(), |end| end + 1);
++      bytes.drain(..end);
++   }
++   Ok(bytes)
++}
++
++/// A system property, or an empty string when it is unset.
++fn property(name: &CStr) -> String {
++   let mut value = [0_u8; 92];
++   // SAFETY: `name` is NUL-terminated and `value` has PROP_VALUE_MAX bytes.
++   let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
++   String::from_utf8_lossy(&value[..usize::try_from(len).unwrap_or(0)]).into_owned()
++}
++
++/// The main process's recent exits, newest first, from Android 11's
++/// `ActivityManager.getHistoricalProcessExitReasons`, or `None` before
++/// Android 11.
++fn exits(traces: bool) -> Result<Option<Vec<Exit>>, String> {
++   if property(c"ro.build.version.sdk")
++      .parse::<i32>()
++      .unwrap_or(0)
++      < 30
++   {
++      return Ok(None);
++   }
++   let env = jvm::env().ok_or("no JNI env")?;
++   // SAFETY: `env` is this thread's, and every local ref is popped below.
++   unsafe {
++      if jni!(env, PushLocalFrame, 64) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = read_exits(env, traces).map(Some);
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
++/// # Safety
++///
++/// `env` is the current thread's, inside a local frame.
++unsafe fn read_exits(env: *mut JNIEnv, traces: bool) -> Result<Vec<Exit>, String> {
++   // SAFETY: forwarded from the caller. Each call's exception is checked
++   // before its result is used.
++   unsafe {
++      let (list, main) = exit_list(env)?;
++      let stream = if traces {
++         let stream_class = INPUT_STREAM.find(env)?;
++         Some(Stream {
++            read:   method(env, stream_class, c"read", signature!(([byte]) -> int))?,
++            close:  method(env, stream_class, c"close", signature!(() -> void))?,
++            buffer: checked(
++               env,
++               jni!(env, NewByteArray, 64 << 10),
++               "no buffer for traces",
++            )?,
++         })
++      } else {
++         None
++      };
++      let list_class = LIST.find(env)?;
++      let size = method(env, list_class, c"size", signature!(() -> int))?;
++      let get = method(env, list_class, c"get", signature!((int) -> OBJECT))?;
++      let info = EXIT_INFO.find(env)?;
++      let get_timestamp = method(env, info, c"getTimestamp", signature!(() -> long))?;
++      let get_reason = method(env, info, c"getReason", signature!(() -> int))?;
++      let get_status = method(env, info, c"getStatus", signature!(() -> int))?;
++      let get_importance = method(env, info, c"getImportance", signature!(() -> int))?;
++      let get_pss = method(env, info, c"getPss", signature!(() -> long))?;
++      let get_rss = method(env, info, c"getRss", signature!(() -> long))?;
++      let get_description = method(env, info, c"getDescription", signature!(() -> STRING))?;
++      let get_process = method(env, info, c"getProcessName", signature!(() -> STRING))?;
++      let get_trace = method(
++         env,
++         info,
++         c"getTraceInputStream",
++         signature!(() -> INPUT_STREAM),
++      )?;
++      let mut exits = Vec::new();
++      for index in 0..jni!(env, CallIntMethodA, list, size, ptr::null()) {
++         let exit = checked(
++            env,
++            jni!(
++               env,
++               CallObjectMethodA,
++               list,
++               get,
++               [jvalue { i: index }].as_ptr()
++            ),
++            "no exit",
++         )?;
++         let process = jni!(env, CallObjectMethodA, exit, get_process, ptr::null());
++         let name = jvm::read_string(env, process);
++         jni!(env, DeleteLocalRef, process);
++         if name.as_deref() != Some(main.as_str()) {
++            jni!(env, DeleteLocalRef, exit);
++            continue;
++         }
++         let description = jni!(env, CallObjectMethodA, exit, get_description, ptr::null());
++         let mut record = Exit {
++            timestamp:   jni!(env, CallLongMethodA, exit, get_timestamp, ptr::null()),
++            reason:      jni!(env, CallIntMethodA, exit, get_reason, ptr::null()),
++            status:      jni!(env, CallIntMethodA, exit, get_status, ptr::null()),
++            importance:  jni!(env, CallIntMethodA, exit, get_importance, ptr::null()),
++            pss_kb:      jni!(env, CallLongMethodA, exit, get_pss, ptr::null()),
++            rss_kb:      jni!(env, CallLongMethodA, exit, get_rss, ptr::null()),
++            description: jvm::read_string(env, description),
++            trace:       None,
++         };
++         jni!(env, DeleteLocalRef, description);
++         if let Some(stream) = &stream
++            && let Some(limit) = record.trace_limit()
++         {
++            record.trace = read_trace(env, exit, get_trace, stream, limit);
++         }
++         jni!(env, DeleteLocalRef, exit);
++         exits.push(record);
++         if exits.len() == EXITS {
++            break;
++         }
++      }
++      Ok(exits)
++   }
++}
++
++/// The app's `ApplicationExitInfo`s as a Java `List`, and the package name,
++/// which is also the main process's name.
++///
++/// # Safety
++///
++/// As [`read_exits`].
++unsafe fn exit_list(env: *mut JNIEnv) -> Result<(jobject, String), String> {
++   // SAFETY: forwarded from the caller. Each call's exception is checked
++   // before its result is used.
++   unsafe {
++      let app = application(env)?;
++      let package = package_name(env, app)?;
++      let get_service = method(
++         env,
++         jni!(env, GetObjectClass, app),
++         c"getSystemService",
++         signature!((STRING) -> OBJECT),
++      )?;
++      let manager = checked(
++         env,
++         jni!(
++            env,
++            CallObjectMethodA,
++            app,
++            get_service,
++            [jvalue {
++               l: jni!(env, NewStringUTF, c"activity".as_ptr()),
++            }]
++            .as_ptr()
++         ),
++         "no ActivityManager",
++      )?;
++      let historical = method(
++         env,
++         ACTIVITY_MANAGER.find(env)?,
++         c"getHistoricalProcessExitReasons",
++         signature!((STRING, int, int) -> LIST),
++      )?;
++      let list = checked(
++         env,
++         jni!(
++            env,
++            CallObjectMethodA,
++            manager,
++            historical,
++            [jvalue { l: package }, jvalue { i: 0 }, jvalue { i: 0 }].as_ptr()
++         ),
++         "no exit reasons",
++      )?;
++      Ok((
++         list,
++         jvm::read_string(env, package).ok_or("no package name")?,
++      ))
++   }
++}
++
++/// `InputStream`'s method ids and a buffer to read into.
++struct Stream {
++   read:   jmethodID,
++   close:  jmethodID,
++   buffer: jobject,
++}
++
++/// Up to `limit` bytes of `exit`'s trace, read through `get_trace`
++/// (`getTraceInputStream`). A missing trace or one that fails to read is
++/// left out.
++///
++/// # Safety
++///
++/// As [`read_exits`], with `exit` a live `ApplicationExitInfo`.
++unsafe fn read_trace(
++   env: *mut JNIEnv,
++   exit: jobject,
++   get_trace: jmethodID,
++   stream: &Stream,
++   limit: usize,
++) -> Option<Vec<u8>> {
++   // SAFETY: forwarded from the caller. No call runs with an exception
++   // pending, and the stream closes on every path once it opened.
++   unsafe {
++      let input = jni!(env, CallObjectMethodA, exit, get_trace, ptr::null());
++      if jvm::clear_exception(env) || input.is_null() {
++         return None;
++      }
++      let mut out = Vec::new();
++      let failed = loop {
++         let count = jni!(
++            env,
++            CallIntMethodA,
++            input,
++            stream.read,
++            [jvalue { l: stream.buffer }].as_ptr()
++         );
++         if jvm::clear_exception(env) {
++            break true;
++         }
++         if count < 0 {
++            break false;
++         }
++         out.extend(jvm::read_bytes(env, stream.buffer, Some(count)));
++         if out.len() >= limit {
++            out.truncate(limit);
++            break false;
++         }
++      };
++      jni!(env, CallVoidMethodA, input, stream.close, ptr::null());
++      jvm::clear_exception(env);
++      jni!(env, DeleteLocalRef, input);
++      (!failed).then_some(out)
++   }
++}
++
++/// Discord's `versionName` and `longVersionCode`.
++fn discord_version() -> Result<String, String> {
++   let env = jvm::env().ok_or("no JNI env")?;
++   // SAFETY: `env` is this thread's, and every local ref is popped below.
++   unsafe {
++      if jni!(env, PushLocalFrame, 16) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = (|| {
++         let app = application(env)?;
++         let package = package_name(env, app)?;
++         let get_manager = method(
++            env,
++            jni!(env, GetObjectClass, app),
++            c"getPackageManager",
++            signature!(() -> PACKAGE_MANAGER),
++         )?;
++         let manager = checked(
++            env,
++            jni!(env, CallObjectMethodA, app, get_manager, ptr::null()),
++            "no PackageManager",
++         )?;
++         let get_info = method(
++            env,
++            jni!(env, GetObjectClass, manager),
++            c"getPackageInfo",
++            signature!((STRING, int) -> PACKAGE_INFO),
++         )?;
++         let info = checked(
++            env,
++            jni!(
++               env,
++               CallObjectMethodA,
++               manager,
++               get_info,
++               [jvalue { l: package }, jvalue { i: 0 }].as_ptr()
++            ),
++            "no PackageInfo",
++         )?;
++         let info_class = PACKAGE_INFO.find(env)?;
++         let name_field = jni!(
++            env,
++            GetFieldID,
++            info_class,
++            c"versionName".as_ptr(),
++            c"Ljava/lang/String;".as_ptr()
++         );
++         if name_field.is_null() {
++            return Err(failure(env, "PackageInfo has no versionName"));
++         }
++         let long_code = method(
++            env,
++            info_class,
++            c"getLongVersionCode",
++            signature!(() -> long),
++         )?;
++         let name =
++            jvm::read_string(env, jni!(env, GetObjectField, info, name_field)).unwrap_or_default();
++         Ok(format!(
++            "{name} ({})",
++            jni!(env, CallLongMethodA, info, long_code, ptr::null())
++         ))
++      })();
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
++/// Opens Android's share sheet on the text file at `path`, shared through
++/// Discord's `FileProvider`.
++fn open_share_sheet(path: &Path) -> Result<(), String> {
++   let env = jvm::env().ok_or("no JNI env")?;
++   let path = CString::new(path.to_str().ok_or("the report path is not UTF-8")?)
++      .map_err(|err| err.to_string())?;
++   // SAFETY: `env` is this thread's, and every local ref is popped below.
++   // Each call's exception is checked before its result is used.
++   unsafe {
++      if jni!(env, PushLocalFrame, 32) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = (|| {
++         let app = application(env)?;
++         let uri = content_uri(env, app, &path)?;
++         let intent = send_intent(env, uri)?;
++         let intent_class = INTENT.find(env)?;
++         let add_flags = method(env, intent_class, c"addFlags", signature!((int) -> INTENT))?;
++         let chooser_of = jvm::static_method(
++            env,
++            intent_class,
++            c"createChooser",
++            signature!((INTENT, CHAR_SEQUENCE) -> INTENT),
++         )?;
++         let chooser = checked(
++            env,
++            jni!(
++               env,
++               CallStaticObjectMethodA,
++               intent_class,
++               chooser_of,
++               [jvalue { l: intent }, jvalue {
++                  l: jni!(env, NewStringUTF, c"Send crash report".as_ptr()),
++               },]
++               .as_ptr()
++            ),
++            "could not make the share sheet",
++         )?;
++         jni!(
++            env,
++            CallObjectMethodA,
++            chooser,
++            add_flags,
++            [jvalue {
++               i: FLAG_ACTIVITY_NEW_TASK | FLAG_GRANT_READ_URI_PERMISSION,
++            }]
++            .as_ptr()
++         );
++         let start = method(
++            env,
++            jni!(env, GetObjectClass, app),
++            c"startActivity",
++            signature!((INTENT) -> void),
++         )?;
++         jni!(
++            env,
++            CallVoidMethodA,
++            app,
++            start,
++            [jvalue { l: chooser }].as_ptr()
++         );
++         if jni!(env, ExceptionCheck) {
++            return Err(failure(env, "the share sheet did not open"));
++         }
++         Ok(())
++      })();
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
++/// An `ACTION_SEND` intent for the text file at `uri`, which the receiver may
++/// read.
++///
++/// # Safety
++///
++/// As [`application`], with `uri` a `content://` URI.
++unsafe fn send_intent(env: *mut JNIEnv, uri: jobject) -> Result<jobject, String> {
++   // SAFETY: forwarded from `open_share_sheet`. Each call's exception is
++   // checked before its result is used.
++   unsafe {
++      let intent_class = INTENT.find(env)?;
++      let init = method(env, intent_class, c"<init>", signature!((STRING) -> void))?;
++      let intent = checked(
++         env,
++         jni!(
++            env,
++            NewObjectA,
++            intent_class,
++            init,
++            [jvalue {
++               l: jni!(env, NewStringUTF, c"android.intent.action.SEND".as_ptr()),
++            }]
++            .as_ptr()
++         ),
++         "could not make an Intent",
++      )?;
++      let set_type = method(
++         env,
++         intent_class,
++         c"setType",
++         signature!((STRING) -> INTENT),
++      )?;
++      jni!(
++         env,
++         CallObjectMethodA,
++         intent,
++         set_type,
++         [jvalue {
++            l: jni!(env, NewStringUTF, c"text/plain".as_ptr()),
++         }]
++         .as_ptr()
++      );
++      let put_stream = method(
++         env,
++         intent_class,
++         c"putExtra",
++         signature!((STRING, PARCELABLE) -> INTENT),
++      )?;
++      jni!(
++         env,
++         CallObjectMethodA,
++         intent,
++         put_stream,
++         [
++            jvalue {
++               l: jni!(env, NewStringUTF, c"android.intent.extra.STREAM".as_ptr()),
++            },
++            jvalue { l: uri },
++         ]
++         .as_ptr()
++      );
++      let add_flags = method(env, intent_class, c"addFlags", signature!((int) -> INTENT))?;
++      jni!(
++         env,
++         CallObjectMethodA,
++         intent,
++         add_flags,
++         [jvalue {
++            i: FLAG_GRANT_READ_URI_PERMISSION,
++         }]
++         .as_ptr()
++      );
++      Ok(intent)
++   }
++}
+diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
+index 9990ad1..1369f28 100644
+--- a/crates/runtime-mobile/src/install.rs
++++ b/crates/runtime-mobile/src/install.rs
+@@ -497,7 +497,7 @@ pub fn allocate(bytes: u64) -> Result<u64, String> {
+ /// # Safety
+ ///
+ /// `env` is the current thread's `JNIEnv`, inside a local frame.
+-unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
++pub unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
+    // SAFETY: forwarded from `open`.
+    unsafe {
+       let thread = ACTIVITY_THREAD.find(env)?;
+@@ -515,29 +515,50 @@ unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
+    }
+ }
+ 
+-/// A `content://` URI for `apk` that the installer may read.
++/// The app's package name, as a Java string.
+ ///
+ /// # Safety
+ ///
+ /// As [`application`], with `app` the `Application`.
+-unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<jobject, String> {
+-   // SAFETY: forwarded from `open`. Each call's exception is checked before
+-   // its result is used.
++pub unsafe fn package_name(env: *mut JNIEnv, app: jobject) -> Result<jobject, String> {
++   // SAFETY: forwarded from the caller.
+    unsafe {
+-      let app_class = jni!(env, GetObjectClass, app);
+-      let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
+-      let package = checked(
++      let get = method(
+          env,
+-         jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
+-         "no package name",
++         jni!(env, GetObjectClass, app),
++         c"getPackageName",
++         signature!(() -> STRING),
+       )?;
++      checked(
++         env,
++         jni!(env, CallObjectMethodA, app, get, ptr::null()),
++         "no package name",
++      )
++   }
++}
++
++/// A `content://` URI that grants read access to `file` through Discord's
++/// `FileProvider`.
++///
++/// # Safety
++///
++/// As [`application`], with `app` the `Application`.
++pub unsafe fn content_uri(
++   env: *mut JNIEnv,
++   app: jobject,
++   file: &CString,
++) -> Result<jobject, String> {
++   // SAFETY: forwarded from the caller. Each call's exception is checked
++   // before its result is used.
++   unsafe {
++      let package = package_name(env, app)?;
+       let package = jvm::read_string(env, package).ok_or("no package name")?;
+       let authority =
+          CString::new(format!("{package}.file-provider")).map_err(|err| err.to_string())?;
+ 
+       let file_class = FILE.find(env)?;
+       let file_init = method(env, file_class, c"<init>", signature!((STRING) -> void))?;
+-      let file = checked(
++      let java_file = checked(
+          env,
+          jni!(
+             env,
+@@ -545,7 +566,7 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
+             file_class,
+             file_init,
+             [jvalue {
+-               l: jni!(env, NewStringUTF, apk.as_ptr()),
++               l: jni!(env, NewStringUTF, file.as_ptr()),
+             }]
+             .as_ptr()
+          ),
+@@ -567,11 +588,11 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
+                jvalue {
+                   l: jni!(env, NewStringUTF, authority.as_ptr()),
+                },
+-               jvalue { l: file },
++               jvalue { l: java_file },
+             ]
+             .as_ptr()
+          ),
+-         "the FileProvider does not share the update",
++         "the FileProvider does not share the file",
+       )
+    }
+ }
+@@ -728,7 +749,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
+ /// # Safety
+ ///
+ /// `env` is the current thread's `JNIEnv`.
+-unsafe fn checked(env: *mut JNIEnv, object: jobject, what: &str) -> Result<jobject, String> {
++pub unsafe fn checked(env: *mut JNIEnv, object: jobject, what: &str) -> Result<jobject, String> {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+       if jni!(env, ExceptionCheck) || object.is_null() {
+@@ -739,7 +760,11 @@ unsafe fn checked(env: *mut JNIEnv, object: jobject, what: &str) -> Result<jobje
+ }
+ 
+ /// The pending exception's text, or `what` when there is none.
+-unsafe fn failure(env: *mut JNIEnv, what: &str) -> String {
++///
++/// # Safety
++///
++/// `env` is the current thread's `JNIEnv`.
++pub unsafe fn failure(env: *mut JNIEnv, what: &str) -> String {
+    // SAFETY: forwarded from the caller.
+    unsafe { jvm::take_exception(env) }
+       .map_or_else(|| what.to_owned(), |thrown| format!("{what}: {thrown}"))
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 69ad491..5666839 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -5,6 +5,7 @@
+ #![cfg(any(target_os = "android", target_os = "ios"))]
+ 
+ mod bridge;
++#[cfg(target_os = "android")] mod crash;
+ mod debug;
+ mod discord;
+ #[cfg(target_os = "android")] mod fetch;
+@@ -208,11 +209,18 @@ impl Platform for Mobile {
+       }
+    }
+ 
++   #[cfg(target_os = "android")]
++   fn before_plugins(&self, home: &Path) {
++      crash::keep_log(home);
++   }
++
+    fn started(&self, _first_run: bool, _plugins: &[String]) {
+       // The shell is a saved setting here, so it comes back on at launch.
+       phoenix_runtime::remote::ensure_started();
+       #[cfg(target_os = "android")]
+       rebuild::forget();
++      #[cfg(target_os = "android")]
++      crash::offer_report();
+       std::thread::spawn(|| {
+          if let Err(err) = host::load() {
+             log::error!("host names: {err}");
+diff --git a/crates/runtime-mobile/src/patches/banners.rs b/crates/runtime-mobile/src/patches/banners.rs
+index f31d6e6..41c2fa7 100644
+--- a/crates/runtime-mobile/src/patches/banners.rs
++++ b/crates/runtime-mobile/src/patches/banners.rs
+@@ -48,6 +48,7 @@ use crate::{
+ pub enum BannerAction {
+    None,
+    ApplyUpdate,
++   ShareCrashReport,
+    JsCallback,
+ }
+ 
+@@ -489,6 +490,10 @@ pub fn pressed(id: u32) -> Vec<Op> {
+       BannerAction::ApplyUpdate => {
+          phoenix_runtime::update::apply();
+       },
++      BannerAction::ShareCrashReport => {
++         #[cfg(target_os = "android")]
++         crate::crash::share_in_background();
++      },
+       BannerAction::JsCallback => {
+          if let Some(engine) = phoenix_runtime::engine() {
+             banner_press(&engine, id);
+diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
+index 5796937..6608a7c 100644
+--- a/crates/runtime-mobile/src/settings/actions.rs
++++ b/crates/runtime-mobile/src/settings/actions.rs
+@@ -173,6 +173,10 @@ fn press(pressed: &Press) {
+       Press::ToggleRemoteShell => {
+          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
+       },
++      Press::ShareCrashReport => {
++         #[cfg(target_os = "android")]
++         crate::crash::share_in_background();
++      },
+       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
+       Press::OpenMain
+       | Press::OpenConsole
+diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
+index 75d85bf..b87aa30 100644
+--- a/crates/runtime-mobile/src/settings/mod.rs
++++ b/crates/runtime-mobile/src/settings/mod.rs
+@@ -111,6 +111,7 @@ enum Press {
+    ApplyUpdate,
+    ToggleStaff,
+    ToggleRemoteShell,
++   ShareCrashReport,
+    Back,
+ }
+ 
+diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
+index 3dec0eb..f679b2f 100644
+--- a/crates/runtime-mobile/src/settings/pages.rs
++++ b/crates/runtime-mobile/src/settings/pages.rs
+@@ -206,7 +206,7 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+ }
+ 
+ fn debug_section() -> Tree {
+-   let debug_rows = vec![
++   let mut debug_rows = vec![
+       switch_row(
+          None,
+          "Staff unlock",
+@@ -227,6 +227,14 @@ fn debug_section() -> Tree {
+          Press::ToggleRemoteShell,
+       ),
+    ];
++   if cfg!(target_os = "android") {
++      debug_rows.push(button_row(
++         "Share crash report",
++         ICON_CONSOLE,
++         Some(Press::ShareCrashReport),
++         false,
++      ));
++   }
+    section("Debug", debug_rows)
+ }
+ 
+diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
+index af8c58b..4f51791 100644
+--- a/crates/runtime-mobile/src/settings/render.rs
++++ b/crates/runtime-mobile/src/settings/render.rs
+@@ -270,7 +270,9 @@ impl Settings {
+             ops.extend(self.clear_ops(Field::Eval));
+             ops
+          },
+-         Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile) => Vec::new(),
++         Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile | Press::ShareCrashReport) => {
++            Vec::new()
++         },
+          Job::Refresh
+          | Job::Press(
+             Press::SaveCode(_)
+diff --git a/crates/runtime/src/console.rs b/crates/runtime/src/console.rs
+index 7e5f4ac..5fc650a 100644
+--- a/crates/runtime/src/console.rs
++++ b/crates/runtime/src/console.rs
+@@ -1,7 +1,17 @@
+-//! The last lines phoenix logged, kept for the Console page.
++//! The last lines phoenix logged, kept for the Console page and in a file
++//! that outlives a crash.
+ 
+ use std::{
+    collections::VecDeque,
++   fs::{
++      self,
++      File,
++   },
++   io::{
++      Seek as _,
++      Write as _,
++   },
++   path::Path,
+    sync::{
+       Mutex,
+       PoisonError,
+@@ -31,8 +41,98 @@ pub struct Line {
+    pub time:  String,
+    pub text:  String,
+ }
++
++impl std::fmt::Display for Line {
++   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++      write!(
++         f,
++         "{} {} {}",
++         self.time,
++         self.level,
++         self.text.replace('\n', "\\n")
++      )
++   }
++}
++
+ static SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+ 
++pub const LOG_FILE: &str = "console.log";
++pub const PREVIOUS_LOG_FILE: &str = "console-previous.log";
++/// Past this many bytes, the log file starts over from the lines kept in
++/// memory.
++const FILE_LIMIT: u64 = 512 << 10;
++/// The bytes of one line that go to the log file.
++const LINE_LIMIT: usize = 8 << 10;
++
++static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
++
++/// Writes every line, the ones kept so far included, to `LOG_FILE` in `dir`,
++/// after the last run's file moves to `PREVIOUS_LOG_FILE`. A crash report reads
++/// both.
++pub fn persist(dir: &Path) {
++   let _ = fs::create_dir_all(dir);
++   let _ = fs::rename(dir.join(LOG_FILE), dir.join(PREVIOUS_LOG_FILE));
++   let Ok(mut file) = File::create(dir.join(LOG_FILE)) else {
++      return;
++   };
++   let mut slot = FILE.lock().unwrap_or_else(PoisonError::into_inner);
++   let written = write_kept(&mut file);
++   *slot = Some((file, written));
++}
++
++/// Writes `line` to the log file, if there is one, and keeps it in memory.
++/// Both change under the `FILE` lock, so a rollover or `persist` never
++/// misses a line.
++#[expect(
++   clippy::significant_drop_tightening,
++   reason = "the file and the kept lines change under one lock"
++)]
++fn keep(line: Line) {
++   let mut slot = FILE.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some((file, written)) = slot.as_mut() {
++      let text = file_text(&line);
++      if *written + text.len() as u64 > FILE_LIMIT {
++         let _ = file.set_len(0);
++         let _ = file.rewind();
++         *written = write_kept(file);
++      }
++      *written += text.len() as u64;
++      let _ = file.write_all(text.as_bytes());
++   }
++   let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
++   if lines.len() == CAPACITY {
++      lines.pop_front();
++   }
++   lines.push_back(line);
++}
++
++/// `line` as one line of the log file, cut to `LINE_LIMIT` bytes.
++fn file_text(line: &Line) -> String {
++   let mut text = line.to_string();
++   text.truncate(text.floor_char_boundary(LINE_LIMIT));
++   text.push('\n');
++   text
++}
++
++/// Writes the newest lines kept in memory that fit in half of `FILE_LIMIT`,
++/// oldest first, and returns their size.
++fn write_kept(file: &mut File) -> u64 {
++   let mut kept = Vec::new();
++   let mut written = 0;
++   for line in lines() {
++      let text = file_text(&line);
++      if written + text.len() as u64 > FILE_LIMIT / 2 {
++         break;
++      }
++      written += text.len() as u64;
++      kept.push(text);
++   }
++   for text in kept.iter().rev() {
++      let _ = file.write_all(text.as_bytes());
++   }
++   written
++}
++
+ /// Sets the values every later line is scrubbed of, each also in its
+ /// URL-encoded form, since plugins put tokens in query strings.
+ pub fn redact(secrets: impl IntoIterator<Item = String>) {
+@@ -115,13 +215,7 @@ impl<L: Log> Log for Tee<L> {
+          time: clock(),
+          text,
+       };
+-      {
+-         let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
+-         if lines.len() == CAPACITY {
+-            lines.pop_front();
+-         }
+-         lines.push_back(line);
+-      }
++      keep(line);
+       if let Some(platform) = crate::platform() {
+          platform.logged(record.target());
+       }
+@@ -193,3 +287,56 @@ pub fn lines() -> Vec<Line> {
+       .cloned()
+       .collect()
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn line(text: String) -> Line {
++      Line {
++         level: log::Level::Info,
++         time: "13:12:03".to_owned(),
++         text,
++      }
++   }
++
++   #[test]
++   fn a_file_line_is_one_line_and_bounded() {
++      assert_eq!(
++         file_text(&line("[other] {\n  \"content\": \"dm\"\n}".to_owned())),
++         "13:12:03 INFO [other] {\\n  \"content\": \"dm\"\\n}\n"
++      );
++      let long = file_text(&line(format!("a{}", "é".repeat(LINE_LIMIT))));
++      assert_eq!(long.len(), LINE_LIMIT);
++      assert!(long.ends_with("é\n"));
++   }
++
++   #[test]
++   fn persist_moves_the_last_run_and_a_rollover_keeps_the_newest_lines() {
++      let dir = std::env::temp_dir().join(format!("phoenix-console-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&dir);
++      persist(&dir);
++      keep(line("first run".to_owned()));
++      persist(&dir);
++      assert!(
++         fs::read_to_string(dir.join(PREVIOUS_LOG_FILE))
++            .unwrap()
++            .contains("first run")
++      );
++      let filler = "x".repeat(4000);
++      for index in 0..300 {
++         keep(line(format!("{index} {filler}")));
++      }
++      let text = fs::read_to_string(dir.join(LOG_FILE)).unwrap();
++      *FILE.lock().unwrap() = None;
++      let _ = fs::remove_dir_all(&dir);
++      assert!(text.len() as u64 <= FILE_LIMIT);
++      assert!(text.ends_with(&format!("299 {filler}\n")));
++      let numbers = text
++         .lines()
++         .filter_map(|line| line.split(' ').nth(2)?.parse::<usize>().ok())
++         .collect::<Vec<_>>();
++      assert!(numbers.len() > 1);
++      assert!(numbers.windows(2).all(|pair| pair[0] + 1 == pair[1]));
++   }
++}
+diff --git a/crates/runtime/src/crash.rs b/crates/runtime/src/crash.rs
+new file mode 100644
+index 0000000..901efd1
+--- /dev/null
++++ b/crates/runtime/src/crash.rs
+@@ -0,0 +1,664 @@
++//! The crash report a user can share: how the app last closed, the versions it
++//! ran and its recent logs, with ids, email addresses and long tokens replaced.
++
++use std::{
++   borrow::Cow,
++   fmt::Write as _,
++};
++
++/// A thread dump Android keeps for an ANR, cut to this many bytes.
++const TRACE_LIMIT: usize = 256 << 10;
++/// A native crash's tombstone, read up to this many bytes. A tombstone cut
++/// short does not parse.
++const TOMBSTONE_LIMIT: usize = 4 << 20;
++/// The lines kept from each log.
++const LOG_LINES: usize = 400;
++
++const REASON_LOW_MEMORY: i32 = 3;
++const REASON_CRASH: i32 = 4;
++const REASON_CRASH_NATIVE: i32 = 5;
++const REASON_ANR: i32 = 6;
++/// `RunningAppProcessInfo.IMPORTANCE_FOREGROUND`.
++const IMPORTANCE_FOREGROUND: i32 = 100;
++
++/// One of the app's recent exits as Android's `ApplicationExitInfo` has it.
++pub struct Exit {
++   /// Milliseconds since the Unix epoch.
++   pub timestamp:   i64,
++   pub reason:      i32,
++   pub status:      i32,
++   pub importance:  i32,
++   pub pss_kb:      i64,
++   pub rss_kb:      i64,
++   pub description: Option<String>,
++   /// The tombstone of a native crash, or the thread dump of an ANR.
++   pub trace:       Option<Vec<u8>>,
++}
++
++impl Exit {
++   /// Whether the exit was a crash, an ANR, or a low-memory kill in the
++   /// foreground.
++   #[must_use]
++   pub const fn unexpected(&self) -> bool {
++      matches!(self.reason, REASON_CRASH | REASON_CRASH_NATIVE | REASON_ANR)
++         || (self.reason == REASON_LOW_MEMORY && self.importance <= IMPORTANCE_FOREGROUND)
++   }
++
++   /// How many bytes of this exit's trace a report uses, or `None` when it
++   /// uses none.
++   #[must_use]
++   pub const fn trace_limit(&self) -> Option<usize> {
++      match self.reason {
++         REASON_CRASH_NATIVE => Some(TOMBSTONE_LIMIT),
++         REASON_ANR => Some(TRACE_LIMIT),
++         _ => None,
++      }
++   }
++
++   const fn reason_name(&self) -> Option<&'static str> {
++      Some(match self.reason {
++         1 => "exit self",
++         2 => "signaled",
++         REASON_LOW_MEMORY => "low memory",
++         REASON_CRASH => "crash (Java)",
++         REASON_CRASH_NATIVE => "crash (native)",
++         REASON_ANR => "not responding (ANR)",
++         7 => "initialization failure",
++         8 => "permission change",
++         9 => "excessive resource usage",
++         10 => "user requested",
++         11 => "user stopped",
++         12 => "dependency died",
++         13 => "other",
++         14 => "freezer",
++         15 => "package state change",
++         16 => "package updated",
++         _ => return None,
++      })
++   }
++}
++
++/// What a report is made of.
++pub struct Inputs<'a> {
++   /// Label and value pairs for the top of the report.
++   pub about:                &'a [(&'a str, String)],
++   /// `None` before Android 11, which keeps no record of exits.
++   pub exits:                Option<&'a [Exit]>,
++   pub log:                  &'a str,
++   pub previous_log:         &'a str,
++   /// The plugins the app came with. Runtime log lines from other plugins
++   /// keep only the plugin's name.
++   pub bundled:              &'a [String],
++   pub previous_breadcrumbs: &'a str,
++   pub breadcrumbs:          &'a str,
++   pub discord_log:          &'a str,
++}
++
++/// The report as plain text.
++#[must_use]
++pub fn report(inputs: &Inputs<'_>) -> String {
++   let mut out = String::from(
++      "Rayward for Discord crash report\n\nThis file has the app, runtime, plugin and Discord \
++       versions, the phone model and Android version, how the app closed recently, and recent app \
++       logs. Ids, email addresses and long tokens are replaced with placeholders. Log lines from \
++       plugins that the app did not come with are left out.\n",
++   );
++   section(&mut out, "About");
++   for (label, value) in inputs.about {
++      let _ = writeln!(out, "{label}: {}", scrub(value));
++   }
++   section(&mut out, "Recent exits, newest first");
++   let exits = inputs.exits.unwrap_or_default();
++   match inputs.exits {
++      None => out.push_str("Android before 11 keeps no record of exits.\n"),
++      Some([]) => out.push_str("Android recorded none.\n"),
++      Some(_) => {},
++   }
++   for exit in exits {
++      let _ = writeln!(
++         out,
++         "{} {}, status {}, importance {}, pss {} kB, rss {} kB{}",
++         utc(exit.timestamp),
++         exit.reason_name().map_or_else(
++            || Cow::Owned(format!("reason {}", exit.reason)),
++            Cow::Borrowed
++         ),
++         exit.status,
++         exit.importance,
++         exit.pss_kb,
++         exit.rss_kb,
++         exit
++            .description
++            .as_deref()
++            .map_or_else(String::new, |text| format!(": {}", scrub(text))),
++      );
++   }
++   for exit in exits {
++      let Some(trace) = &exit.trace else {
++         continue;
++      };
++      if exit.reason == REASON_CRASH_NATIVE {
++         section(
++            &mut out,
++            &format!("Native crash at {}", utc(exit.timestamp)),
++         );
++         out.push_str(
++            &tombstone(trace).unwrap_or_else(|| "The tombstone did not parse.\n".to_owned()),
++         );
++      } else if exit.reason == REASON_ANR {
++         section(
++            &mut out,
++            &format!(
++               "Threads when the app stopped responding at {}",
++               utc(exit.timestamp)
++            ),
++         );
++         out.push_str(&scrub(&String::from_utf8_lossy(trace)));
++         out.push('\n');
++      }
++   }
++   let previous_log = without_other_plugins(inputs.previous_log, inputs.bundled);
++   let log = without_other_plugins(inputs.log, inputs.bundled);
++   for (title, text) in [
++      ("Runtime log of the previous run", previous_log.as_str()),
++      ("Runtime log of this run", log.as_str()),
++      (
++         "Discord screens of the previous run",
++         inputs.previous_breadcrumbs,
++      ),
++      ("Discord screens of this run", inputs.breadcrumbs),
++      ("Discord log", inputs.discord_log),
++   ] {
++      section(&mut out, title);
++      out.push_str(&scrub(&tail(text, LOG_LINES)));
++      out.push('\n');
++   }
++   out
++}
++
++/// Milliseconds since the Unix epoch as a UTC date and time.
++fn utc(ms: i64) -> String {
++   let seconds = ms.div_euclid(1000);
++   let days = seconds.div_euclid(86_400);
++   let time = seconds.rem_euclid(86_400);
++   // Howard Hinnant's civil_from_days.
++   let z = days + 719_468;
++   let era = z.div_euclid(146_097);
++   let doe = z.rem_euclid(146_097);
++   let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
++   let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
++   let mp = (5 * doy + 2) / 153;
++   let day = doy - (153 * mp + 2) / 5 + 1;
++   let month = if mp < 10 { mp + 3 } else { mp - 9 };
++   let year = yoe + era * 400 + i64::from(month <= 2);
++   format!(
++      "{year}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
++      time / 3600,
++      time % 3600 / 60,
++      time % 60
++   )
++}
++
++/// `log` with the text of each line from a plugin outside `bundled` left
++/// out, since a plugin can log anything. A plugin's line reads
++/// `<time> <level> [<plugin>] <text>`, with its newlines escaped.
++fn without_other_plugins(log: &str, bundled: &[String]) -> String {
++   let mut out = String::with_capacity(log.len());
++   for line in log.lines() {
++      let mut parts = line.splitn(3, ' ');
++      let header = (parts.next(), parts.next(), parts.next());
++      if let (Some(time), Some(level), Some(text)) = header
++         && let Some((plugin, _)) = text
++            .strip_prefix('[')
++            .and_then(|rest| rest.split_once("] "))
++         && !bundled.iter().any(|name| name == plugin)
++      {
++         let _ = writeln!(out, "{time} {level} [{plugin}] (left out)");
++      } else {
++         out.push_str(line);
++         out.push('\n');
++      }
++   }
++   out
++}
++
++fn section(out: &mut String, title: &str) {
++   let _ = write!(out, "\n== {title} ==\n");
++}
++
++fn tail(text: &str, lines: usize) -> String {
++   let all = text.lines().collect::<Vec<_>>();
++   all[all.len().saturating_sub(lines)..].join("\n")
++}
++
++/// `text` with each email address, Discord token, run of 15 to 20 digits that
++/// does not start with 0, and run of 32 or more characters with both letters
++/// and digits replaced with a placeholder. A run is letters, digits, `_` and
++/// `-`.
++fn scrub(text: &str) -> String {
++   let mut out = String::with_capacity(text.len());
++   let mut word = String::new();
++   let mut previous = String::new();
++   let mut gap = String::new();
++   for char in text.chars() {
++      if char.is_ascii_alphanumeric() || matches!(char, '_' | '-' | '.' | '@' | '+') {
++         word.push(char);
++         continue;
++      }
++      if !word.is_empty() {
++         scrub_after(&previous, &gap, &word, &mut out);
++         previous = std::mem::take(&mut word);
++         gap.clear();
++      }
++      gap.push(char);
++      out.push(char);
++   }
++   scrub_after(&previous, &gap, &word, &mut out);
++   out
++}
++
++/// Keeps a native frame's build id, the hex word after `BuildId: `, which
++/// symbolication needs, and scrubs every other word.
++fn scrub_after(previous: &str, gap: &str, word: &str, out: &mut String) {
++   if previous == "BuildId" && gap == ": " && word.bytes().all(|byte| byte.is_ascii_hexdigit()) {
++      out.push_str(word);
++   } else {
++      scrub_word(word, out);
++   }
++}
++
++fn scrub_word(word: &str, out: &mut String) {
++   let address = word.trim_end_matches('.');
++   if let Some((user, domain)) = address.split_once('@')
++      && !user.is_empty()
++      && domain.contains('.')
++   {
++      out.push_str("<email>");
++      out.push_str(&word[address.len()..]);
++      return;
++   }
++   let base64 = |piece: &str| {
++      piece
++         .bytes()
++         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
++   };
++   let pieces = word.split('.').collect::<Vec<_>>();
++   let mut index = 0;
++   while index < pieces.len() {
++      if index > 0 {
++         out.push('.');
++      }
++      if let [id, time, hmac, ..] = pieces[index..]
++         && id.len() >= 20
++         && time.len() == 6
++         && hmac.len() >= 27
++         && [id, time, hmac].into_iter().all(base64)
++      {
++         out.push_str("<token>");
++         index += 3;
++         continue;
++      }
++      let mut run = String::new();
++      for char in pieces[index].chars() {
++         if char.is_ascii_alphanumeric() || char == '_' || char == '-' {
++            run.push(char);
++         } else {
++            scrub_run(&run, out);
++            run.clear();
++            out.push(char);
++         }
++      }
++      scrub_run(&run, out);
++      index += 1;
++   }
++}
++
++fn scrub_run(run: &str, out: &mut String) {
++   if run.len() >= 32
++      && run.bytes().any(|byte| byte.is_ascii_digit())
++      && run.bytes().any(|byte| byte.is_ascii_alphabetic())
++   {
++      out.push_str("<token>");
++      return;
++   }
++   let mut rest = run;
++   while let Some(start) = rest.find(|char: char| char.is_ascii_digit()) {
++      out.push_str(&rest[..start]);
++      let digits = &rest[start..];
++      let digits = &digits[..digits
++         .find(|char: char| !char.is_ascii_digit())
++         .unwrap_or(digits.len())];
++      let snowflake = (15..=20).contains(&digits.len()) && !digits.starts_with('0');
++      out.push_str(if snowflake { "<id>" } else { digits });
++      rest = &rest[start + digits.len()..];
++   }
++   out.push_str(rest);
++}
++
++/// The signal, abort message, causes and crashing thread's backtrace of an
++/// Android tombstone (`tombstone.proto`).
++///
++/// Registers, memory dumps, memory maps, open files and log buffers stay out,
++/// since they can hold anything the app had in memory.
++fn tombstone(bytes: &[u8]) -> Option<String> {
++   let stone = fields(bytes)?;
++   let tid = varint_of(&stone, 6)?;
++   let mut out = String::new();
++   if let Some(signal) = bytes_of(&stone, 10).and_then(fields) {
++      let _ = write!(
++         out,
++         "signal {} ({}), code {}",
++         string_of(&signal, 2).unwrap_or_default(),
++         varint_of(&signal, 1).unwrap_or_default(),
++         string_of(&signal, 4).unwrap_or_default(),
++      );
++      if varint_of(&signal, 8) == Some(1) {
++         let _ = write!(
++            out,
++            ", fault address {:#x}",
++            varint_of(&signal, 9).unwrap_or_default()
++         );
++      }
++      out.push('\n');
++   }
++   if let Some(abort) = string_of(&stone, 14) {
++      let _ = writeln!(out, "abort message: {}", scrub(&abort));
++   }
++   for cause in all_bytes(&stone, 15).filter_map(fields) {
++      if let Some(text) = string_of(&cause, 1) {
++         let _ = writeln!(out, "cause: {}", scrub(&text));
++      }
++   }
++   let Some(thread) = all_bytes(&stone, 16)
++      .filter_map(fields)
++      .filter_map(|entry| bytes_of(&entry, 2).and_then(fields))
++      .find(|thread| varint_of(thread, 1) == Some(tid))
++   else {
++      return Some(out);
++   };
++   let _ = writeln!(out, "thread {}:", string_of(&thread, 2).unwrap_or_default());
++   for (index, frame) in all_bytes(&thread, 4).filter_map(fields).enumerate() {
++      let function = string_of(&frame, 4).map_or_else(String::new, |name| {
++         format!(" ({name}+{})", varint_of(&frame, 5).unwrap_or_default())
++      });
++      let build_id = string_of(&frame, 8)
++         .filter(|id| !id.is_empty())
++         .map_or_else(String::new, |id| format!(" (BuildId: {id})"));
++      let _ = writeln!(
++         out,
++         "  #{index:02} pc {:016x}  {}{function}{build_id}",
++         varint_of(&frame, 1).unwrap_or_default(),
++         string_of(&frame, 6).unwrap_or_default(),
++      );
++   }
++   Some(out)
++}
++
++enum Field<'a> {
++   Varint(u64),
++   Bytes(&'a [u8]),
++}
++
++/// A protobuf message's fields by number, in order. Fixed-width fields are
++/// skipped, since the fields read here have none.
++fn fields(mut bytes: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
++   let mut out = Vec::new();
++   while !bytes.is_empty() {
++      let key = varint(&mut bytes)?;
++      let number = key >> 3;
++      match key & 7 {
++         0 => out.push((number, Field::Varint(varint(&mut bytes)?))),
++         1 => bytes = bytes.get(8..)?,
++         2 => {
++            let len = usize::try_from(varint(&mut bytes)?).ok()?;
++            out.push((number, Field::Bytes(bytes.get(..len)?)));
++            bytes = &bytes[len..];
++         },
++         5 => bytes = bytes.get(4..)?,
++         _ => return None,
++      }
++   }
++   Some(out)
++}
++
++fn varint(bytes: &mut &[u8]) -> Option<u64> {
++   let mut value = 0_u64;
++   for shift in (0..64).step_by(7) {
++      let (&byte, rest) = bytes.split_first()?;
++      *bytes = rest;
++      value |= u64::from(byte & 0x7F) << shift;
++      if byte & 0x80 == 0 {
++         return Some(value);
++      }
++   }
++   None
++}
++
++fn varint_of(fields: &[(u64, Field<'_>)], number: u64) -> Option<u64> {
++   fields.iter().find_map(|(at, field)| {
++      match field {
++         Field::Varint(value) if *at == number => Some(*value),
++         _ => None,
++      }
++   })
++}
++
++fn all_bytes<'a, 'b>(
++   fields: &'b [(u64, Field<'a>)],
++   number: u64,
++) -> impl Iterator<Item = &'a [u8]> + 'b {
++   fields.iter().filter_map(move |(at, field)| {
++      match field {
++         Field::Bytes(bytes) if *at == number => Some(*bytes),
++         _ => None,
++      }
++   })
++}
++
++fn bytes_of<'a>(fields: &[(u64, Field<'a>)], number: u64) -> Option<&'a [u8]> {
++   all_bytes(fields, number).next()
++}
++
++fn string_of(fields: &[(u64, Field<'_>)], number: u64) -> Option<String> {
++   bytes_of(fields, number).map(|bytes| String::from_utf8_lossy(bytes).into_owned())
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn put(mut value: u64, out: &mut Vec<u8>) {
++      while value >= 0x80 {
++         out.push(u8::try_from(value & 0x7F).unwrap() | 0x80);
++         value >>= 7;
++      }
++      out.push(u8::try_from(value).unwrap());
++   }
++
++   fn bytes(number: u64, value: &[u8], out: &mut Vec<u8>) {
++      put(number << 3 | 2, out);
++      put(u64::try_from(value.len()).unwrap(), out);
++      out.extend_from_slice(value);
++   }
++
++   fn number(number: u64, value: u64, out: &mut Vec<u8>) {
++      put(number << 3, out);
++      put(value, out);
++   }
++
++   #[test]
++   fn scrub_takes_out_ids_emails_and_tokens() {
++      let line = "user 1536714550064455691 is a.b@passmail.net with token \
++                  mfa.AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 at 12:30:45 on build 4eef05785db5";
++      assert_eq!(
++         scrub(line),
++         "user <id> is <email> with token mfa.<token> at 12:30:45 on build 4eef05785db5"
++      );
++      assert_eq!(
++         scrub("Sent to alice@example.test. Next"),
++         "Sent to <email>. Next"
++      );
++   }
++
++   // Split so that secret scanners do not take the fixture for a real token.
++   const TOKEN: &str = concat!(
++      "MTUzNjcxNDU1MDA2NDQ1NTY5MQ",
++      ".GAbcdE.",
++      "AbCdEfGhIjKlMnOpQrStUvWxYz0"
++   );
++
++   #[test]
++   fn scrub_takes_out_a_whole_discord_token() {
++      assert_eq!(scrub(&format!("auth {TOKEN} ok")), "auth <token> ok");
++   }
++
++   #[test]
++   fn scrub_takes_out_a_token_that_ends_a_sentence() {
++      assert_eq!(scrub(&format!("token {TOKEN}.")), "token <token>.");
++      assert_eq!(
++         scrub(&format!("Invalid token {TOKEN}123456789ab.")),
++         "Invalid token <token>."
++      );
++      assert_eq!(scrub(&format!("wait...{TOKEN}")), "wait...<token>");
++   }
++
++   #[test]
++   fn scrub_keeps_only_a_hex_build_id() {
++      assert_eq!(
++         scrub("BuildId:\nalice@example.test and BuildId: alice@example.test"),
++         "BuildId:\n<email> and BuildId: <email>"
++      );
++      assert_eq!(scrub("BuildId:\n1536714550064455691"), "BuildId:\n<id>");
++   }
++
++   #[test]
++   fn scrub_keeps_long_names() {
++      let line = "guild_channel_thread_sidebar_opened_event in phoenix-runtime-android-arm64.so.1 \
++                  and BackgroundActivityStartController.java.old";
++      assert_eq!(scrub(line), line);
++   }
++
++   #[test]
++   fn scrub_keeps_an_anr_frame() {
++      let frame = "native: #01 pc 0000000000084312  \
++                   /apex/com.android.runtime/lib64/bionic/libc.so (syscall+28) (BuildId: \
++                   01331f8b4c3e9a7d5b6f2e1c0d9a8b7c)";
++      assert_eq!(scrub(frame), frame);
++   }
++
++   #[test]
++   fn scrub_takes_out_ids_inside_words() {
++      assert_eq!(
++         scrub("user_1536714550064455691 in 1536310117622882376-1536310117622882377"),
++         "user_<id> in <id>-<id>"
++      );
++   }
++
++   #[test]
++   fn tombstone_prints_a_fault_address_only_when_there_is_one() {
++      let mut signal = Vec::new();
++      number(1, 11, &mut signal);
++      bytes(2, b"SIGSEGV", &mut signal);
++      bytes(4, b"SEGV_MAPERR", &mut signal);
++      number(8, 1, &mut signal);
++      number(9, 0x10, &mut signal);
++      let mut stone = Vec::new();
++      number(6, 42, &mut stone);
++      bytes(10, &signal, &mut stone);
++      assert_eq!(
++         tombstone(&stone).unwrap(),
++         "signal SIGSEGV (11), code SEGV_MAPERR, fault address 0x10\n"
++      );
++   }
++
++   #[test]
++   fn scrub_keeps_short_numbers_mentions_and_words() {
++      let line = "phoenix: slot 1206 drew 3 pills for @skater in 2.5 ms (runtime 7)";
++      assert_eq!(scrub(line), line);
++   }
++
++   #[test]
++   fn only_bundled_plugins_keep_their_log_text() {
++      let log = "(not read: No such file or directory (os error 2))\n13:12:03 INFO loaded plugin \
++                 rayward\n13:12:04 WARN [rayward] Update failed\\nat line 2\n13:12:05 INFO \
++                 [other] dm first line\\ndm second line\n";
++      assert_eq!(
++         without_other_plugins(log, &["rayward".to_owned()]),
++         "(not read: No such file or directory (os error 2))\n13:12:03 INFO loaded plugin \
++          rayward\n13:12:04 WARN [rayward] Update failed\\nat line 2\n13:12:05 INFO [other] (left \
++          out)\n"
++      );
++   }
++
++   #[test]
++   fn tombstone_keeps_the_crashing_thread_and_drops_memory() {
++      let mut signal = Vec::new();
++      number(1, 6, &mut signal);
++      bytes(2, b"SIGABRT", &mut signal);
++      bytes(4, b"SI_TKILL", &mut signal);
++      number(9, 0, &mut signal);
++      let mut frame = Vec::new();
++      number(1, 0x1234, &mut frame);
++      bytes(4, b"abort", &mut frame);
++      number(5, 12, &mut frame);
++      bytes(6, b"/apex/libc.so", &mut frame);
++      bytes(8, b"abcdef", &mut frame);
++      let mut crashing = Vec::new();
++      number(1, 42, &mut crashing);
++      bytes(2, b"main", &mut crashing);
++      bytes(4, &frame, &mut crashing);
++      let mut dump = Vec::new();
++      bytes(4, b"secret message text", &mut dump);
++      bytes(5, &dump, &mut crashing);
++      let mut other = Vec::new();
++      number(1, 7, &mut other);
++      bytes(2, b"worker", &mut other);
++      let mut stone = Vec::new();
++      number(6, 42, &mut stone);
++      bytes(10, &signal, &mut stone);
++      bytes(14, b"panicked at user 1536714550064455691", &mut stone);
++      for (tid, thread) in [(7, &other), (42, &crashing)] {
++         let mut entry = Vec::new();
++         number(1, tid, &mut entry);
++         bytes(2, thread, &mut entry);
++         bytes(16, &entry, &mut stone);
++      }
++      let text = tombstone(&stone).unwrap();
++      assert_eq!(
++         text,
++         "signal SIGABRT (6), code SI_TKILL\nabort message: panicked at user \
++          <id>\nthread main:\n  #00 pc 0000000000001234  /apex/libc.so (abort+12) (BuildId: \
++          abcdef)\n"
++      );
++      assert!(!text.contains("secret"));
++   }
++
++   #[test]
++   fn utc_reads_epoch_milliseconds() {
++      assert_eq!(super::utc(0), "1970-01-01 00:00:00 UTC");
++      assert_eq!(super::utc(951_782_400_000), "2000-02-29 00:00:00 UTC");
++      assert_eq!(super::utc(1_796_015_558_995), "2026-11-30 05:12:38 UTC");
++   }
++
++   #[test]
++   fn only_crashes_and_foreground_memory_kills_are_unexpected() {
++      let exit = |reason, importance| {
++         Exit {
++            timestamp: 0,
++            reason,
++            status: 0,
++            importance,
++            pss_kb: 0,
++            rss_kb: 0,
++            description: None,
++            trace: None,
++         }
++      };
++      assert!(exit(REASON_CRASH, 100).unexpected());
++      assert!(exit(REASON_CRASH_NATIVE, 100).unexpected());
++      assert!(exit(REASON_ANR, 100).unexpected());
++      assert!(exit(REASON_LOW_MEMORY, 100).unexpected());
++      assert!(!exit(REASON_LOW_MEMORY, 400).unexpected());
++      assert!(!exit(10, 100).unexpected());
++   }
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index ec367c7..ae62bc9 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -36,6 +36,7 @@ use phoenix_sigs::{
+ };
+ 
+ pub mod console;
++pub mod crash;
+ pub mod discord;
+ pub mod fetch;
+ pub mod gateway;
