@@ -1,7 +1,7 @@
-From 2c0001fcbcaa5e5832841bf24e8b855e0f1ac4ca Mon Sep 17 00:00:00 2001
+From ede5a75d144c94fc95b2146140c160509fee3f34 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 09:22:08 +0000
-Subject: [PATCH 38/38] runtime: each user mention has its own accessory answer
+Subject: [PATCH 37/39] runtime: each user mention has its own accessory answer
  and can show another name
 
 The runtime asks a mention accessory once for each user mention in the message text. It gives ctx.mention, ctx.mentionIndex and ctx.mentionCount. ctx.mentionIndex is the number of earlier mentions that show the same name. ctx.mentionCount is the number of mentions that show that name. The runtime counts inside each copy of the message on screen, in the order its texts show. It does not give ctx.mentionCount while the copies that show a user mention show different numbers. A mention in a hidden spoiler counts, but the runtime does not ask about it.
@@ -22,7 +22,7 @@ An onEvent handler for linkPress on a user mention gets event.mention, event.men
  9 files changed, 932 insertions(+), 95 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 8cd1bb3..07c89cd 100644
+index 3802cf6..d2d4273 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -212,6 +212,12 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
@@ -641,7 +641,7 @@ index 2e09dc2..1f57c64 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 33d5470..66a2bbf 100644
+index 5c86ed9..74f1874 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
 @@ -151,10 +151,15 @@ pub enum Place {
@@ -1494,10 +1494,10 @@ index 6d5a781..e87a9c7 100644
     if let Place::User(id) = place {
        context.user_id.clone_from(id);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 26aadd7..0674ba1 100644
+index 3773dae..f0a2229 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1358,8 +1358,16 @@ declare namespace Phoenix {
+@@ -1378,8 +1378,16 @@ declare namespace Phoenix {
      messageId: string;
      /// The message as Phoenix cached it, when it did.
      message?: Message;
@@ -1515,7 +1515,7 @@ index 26aadd7..0674ba1 100644
    }
  
    type NodeMatch = string | { exact: string } | { prefix: string };
-@@ -1409,8 +1417,18 @@ declare namespace Phoenix {
+@@ -1430,8 +1438,18 @@ declare namespace Phoenix {
      readonly event: string;
      readonly payload: unknown;
      readonly accessibilityId: string | null;
@@ -1535,7 +1535,7 @@ index 26aadd7..0674ba1 100644
      readonly channelId?: string | null;
      readonly currentUserId?: string | null;
      readonly message?: Message;
-@@ -1468,6 +1486,9 @@ declare namespace Phoenix {
+@@ -1489,6 +1507,9 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;
@@ -1545,7 +1545,7 @@ index 26aadd7..0674ba1 100644
          view?: MountNode;
        }
      | null
-@@ -1611,10 +1632,12 @@ declare namespace Phoenix {
+@@ -1635,10 +1656,12 @@ declare namespace Phoenix {
      /// after its author's name with `placement: "author"`. It runs once per message and place,
      /// and the result is kept until `update`. With `placement: "reply"` it draws only its icon
      /// after the name in the message's reply preview, its text becoming the accessibility label

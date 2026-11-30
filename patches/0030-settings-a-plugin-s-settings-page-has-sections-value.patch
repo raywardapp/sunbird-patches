@@ -1,7 +1,7 @@
-From 62465d4a42c565f237c287b21ecdec190487ff98 Mon Sep 17 00:00:00 2001
+From 116988480cf9b29fd6c69c03d1fb3aade1fffac5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:06:47 +0000
-Subject: [PATCH 30/36] settings: a plugin's settings page has sections,
+Subject: [PATCH 30/39] settings: a plugin's settings page has sections,
  values, sub-pages and views
 
 A setting now takes a section. Consecutive switches, buttons, selects, pages and views with the same section draw as one group under it. Text, secret and number fields keep their own groups. A setting with no section keeps its old place.
@@ -14,7 +14,7 @@ A plugin can define its settings again between a render and a press. A press or 
 
 A button can show a value, and a button without onPress is plain text that wraps. A view setting draws a ui.mount tree as a full-width row in the colors that its plugin gave it. On mobile, settings.define throws a TypeError for a prop or a view kind that phoenix does not know. Desktop does not draw page settings, the settings on their pages or view settings. It draws a button without onPress as text. A view setting needs the hooks permission, as phoenix.ui.mount does.
 ---
- crates/runtime-desktop/src/gpui.rs            |  27 +-
+ crates/runtime-desktop/src/gpui.rs            |  57 ++++-
  crates/runtime-desktop/src/lib.rs             |   6 +
  crates/runtime-mobile/src/js/mount.rs         |  41 ++-
  crates/runtime-mobile/src/lib.rs              |   5 +
@@ -27,84 +27,120 @@ A button can show a value, and a button without onPress is plain text that wraps
  crates/runtime-mobile/src/settings/render.rs  | 141 ++++++++---
  crates/runtime-mobile/src/settings/rows.rs    |  58 +++--
  crates/runtime-mobile/src/settings/tree.rs    |  30 ++-
- crates/runtime/phoenix.d.ts                   |  32 ++-
+ crates/runtime/phoenix.d.ts                   |  33 ++-
  crates/runtime/src/js/mod.rs                  |   2 +
- crates/runtime/src/js/settings.rs             | 109 +++++++-
+ crates/runtime/src/js/settings.rs             | 105 +++++++-
  crates/runtime/src/lib.rs                     |  27 +-
- crates/runtime/src/platform.rs                |  11 +
+ crates/runtime/src/platform.rs                |   5 +
  crates/runtime/src/remote.rs                  |   6 +-
- 19 files changed, 674 insertions(+), 285 deletions(-)
+ 19 files changed, 690 insertions(+), 290 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 5010205..30ff383 100644
+index 4df0e1d..c71d752 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -24,6 +24,7 @@ use phoenix_hook::image::Image;
- use phoenix_runtime::{
-    Chosen,
-    Control,
-+   Setting,
-    update::{
-       self,
-       Catalog,
-@@ -1866,13 +1867,17 @@ fn render_plugins_tab(
-          ),
-       );
+@@ -2157,10 +2157,10 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
+       desc.push_str(err);
+    }
+    let mut controls = b.h_row(8.0, false);
+-   let (svg, fallback) = if plugin.settings.is_empty() {
+-      (INFO_SVG, "i")
+-   } else {
++   let (svg, fallback) = if plugin.settings.iter().any(drawn) {
+       (GEAR_SVG, "\u{2699}")
++   } else {
++      (INFO_SVG, "i")
+    };
+    if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
+       controls = b.push_div(controls, icon);
+@@ -2415,7 +2415,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+       buttons: actions,
+    });
  
--      let has_settings = plugin.state.is_on() && !plugin.settings.is_empty();
-+      let drawn = |setting: &&Setting| {
-+         setting.page.is_none() && !matches!(setting.control, Control::Page(_) | Control::View(_))
-+      };
-+      let drawn_count = plugin.settings.iter().filter(drawn).count();
-+      let has_settings = plugin.state.is_on() && drawn_count > 0;
-       let mut buttons = b.h_row(8.0, false);
-       if has_settings {
-          let lbl = if is_open {
--            format!("▾ Hide Settings ({})", plugin.settings.len())
-+            format!("▾ Hide Settings ({drawn_count})")
-          } else {
--            format!("▸ Settings ({})", plugin.settings.len())
-+            format!("▸ Settings ({drawn_count})")
-          };
-          buttons = b.push_button(
+-   if plugin.settings.is_empty() {
++   if !plugin.settings.iter().any(drawn) {
+       return Some(PageModalSpec {
+          title: plugin.name,
+          sections,
+@@ -2431,7 +2431,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+          sections,
+       });
+    }
+-   for setting in &plugin.settings {
++   for setting in plugin.settings.iter().filter(|setting| drawn(setting)) {
+       sections.push(setting_section(&plugin.name, setting));
+    }
+    Some(PageModalSpec {
+@@ -2440,6 +2440,12 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+    })
+ }
+ 
++/// Whether desktop draws `setting`. Page settings, the settings on their pages
++/// and view settings are drawn only on mobile.
++const fn drawn(setting: &phoenix_runtime::Setting) -> bool {
++   setting.page.is_none() && !matches!(setting.control, Control::Page(_) | Control::View(_))
++}
++
+ /// One setting on a plugin's modal. Each change shows the page again.
+ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
+    let title = |shown: Option<&str>| {
+@@ -2485,13 +2491,11 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
              buttons,
-@@ -1928,7 +1933,7 @@ fn render_plugins_tab(
-       if has_settings && is_open {
-          card = b.push_div(card, b.divider());
-          let mut drawer = b.card(10.0, 12.0, 6.0, 0.14);
--         for setting in &plugin.settings {
-+         for setting in plugin.settings.iter().filter(drawn) {
-             let sid = format!("sunbird-set-{}-{}", plugin.name, setting.key);
-             let sdesc = setting.description.as_deref().unwrap_or("");
-             // A text, number or secret setting: its value, and Edit for an
-@@ -2031,13 +2036,23 @@ fn render_plugins_tab(
-                      drawer = b.push_div(drawer, menu);
-                   }
-                },
--               Control::Button => {
-+               Control::Page(_) | Control::View(_) => {},
-+               Control::Button {
-+                  value,
-+                  pressable: false,
-+               } => {
-+                  drawer = b.push_div(
-+                     drawer,
-+                     b.text_block(&setting.title, value.as_deref().unwrap_or(sdesc)),
-+                  );
-+               },
-+               Control::Button { value, .. } => {
-                   drawer = b.push_div(
-                      drawer,
-                      b.action_row(
-                         &sid,
-                         &setting.title,
--                        sdesc,
-+                        value.as_deref().unwrap_or(sdesc),
-                         &setting.title,
-                         BtnVariant::Secondary,
-                         BtnSize::Small,
+          }
+       },
+-      Control::Button => {
+-         ModalSection::Buttons {
+-            title:   setting.description.clone(),
+-            buttons: vec![page_button(&setting.title, false, move || {
+-               phoenix_runtime::press(&plugin, &key);
+-            })],
+-         }
++      Control::Page(_) | Control::View(_) => {
++         unreachable!("plugin_page skips what desktop does not draw")
++      },
++      Control::Button { value, pressable } => {
++         button_section(plugin, key, setting, value.as_deref(), *pressable)
+       },
+       Control::Text(value) => {
+          ModalSection::Field {
+@@ -2545,6 +2549,35 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
+    }
+ }
+ 
++/// A button setting. A pressable one is a row under its description and
++/// value, and one without `onPress` shows that text under its title.
++fn button_section(
++   plugin: String,
++   key: String,
++   setting: &phoenix_runtime::Setting,
++   value: Option<&str>,
++   pressable: bool,
++) -> ModalSection {
++   let text = [setting.description.as_deref(), value]
++      .into_iter()
++      .flatten()
++      .filter(|part| !part.is_empty())
++      .collect::<Vec<_>>()
++      .join(" · ");
++   if !pressable {
++      return ModalSection::Text {
++         title: Some(setting.title.clone()),
++         text,
++      };
++   }
++   ModalSection::Buttons {
++      title:   (!text.is_empty()).then_some(text),
++      buttons: vec![page_button(&setting.title, false, move || {
++         phoenix_runtime::press(&plugin, &key);
++      })],
++   }
++}
++
+ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
+    // Card 1: Discord & Developer controls
+    let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index a61f392..28e2149 100644
+index 58c3cb7..351a484 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -67,6 +67,7 @@ use phoenix_runtime::{
@@ -115,7 +151,7 @@ index a61f392..28e2149 100644
     discord::{
        Authorization,
        DiscordError,
-@@ -513,6 +514,11 @@ impl Platform for Desktop {
+@@ -542,6 +543,11 @@ impl Platform for Desktop {
        phoenix.set("native", js::native::object(ctx)?)
     }
  
@@ -598,7 +634,7 @@ index b93fc7a..695dede 100644
              let mut ops = state.run(job);
              if !state.motion.is_empty() {
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index db660bf..ad83521 100644
+index 17a3533..a241c3f 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -50,8 +50,7 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
@@ -1386,7 +1422,7 @@ index 6a86cd7..05a82c1 100644
           animate.flipped = true;
        }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 46bdb38..e3aec72 100644
+index 627c891..0c8e8e5 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -964,6 +964,14 @@ declare namespace Phoenix {
@@ -1435,11 +1471,12 @@ index 46bdb38..e3aec72 100644
    };
  
    interface Settings {
-@@ -1359,6 +1376,13 @@ declare namespace Phoenix {
+@@ -1381,6 +1398,14 @@ declare namespace Phoenix {
      key?: string;
    }
  
-+  /// A view setting's tree: a `MountNode` without callbacks. On mobile, `settings.define` throws for one.
++  /// A view setting's tree: a `MountNode` without callbacks. On mobile, `settings.define`
++  /// throws for a node with a callback or a kind it cannot draw.
 +  interface SettingViewNode {
 +    kind?: string;
 +    props?: Record<string, unknown>;
@@ -1450,10 +1487,10 @@ index 46bdb38..e3aec72 100644
      before?: "start" | "end" | number;
    }
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 10d5466..39a366e 100644
+index 146444a..3e58de4 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -471,6 +471,8 @@ impl Engine {
+@@ -484,6 +484,8 @@ impl Engine {
                          description: definition.description.clone(),
                          control:     definition.kind.current(picked),
                          multiline:   definition.multiline,
@@ -1463,7 +1500,7 @@ index 10d5466..39a366e 100644
                    })
                    .collect();
 diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
-index 696a381..1854f09 100644
+index 696a381..497cc65 100644
 --- a/crates/runtime/src/js/settings.rs
 +++ b/crates/runtime/src/js/settings.rs
 @@ -15,10 +15,14 @@ use crate::{
@@ -1594,7 +1631,7 @@ index 696a381..1854f09 100644
  fn define<'js>(
     ctx: &Ctx<'js>,
     plugin: &str,
-@@ -235,20 +279,56 @@ fn define<'js>(
+@@ -235,20 +279,54 @@ fn define<'js>(
     let mut definitions = Vec::new();
     for entry in schema.props::<String, Object<'js>>() {
        let (key, spec) = entry?;
@@ -1607,10 +1644,7 @@ index 696a381..1854f09 100644
 +            _ => spec.get("title")?,
 +         },
           description: spec.get("description")?,
--         multiline: spec.get::<_, Option<bool>>("multiline")?.unwrap_or_default(),
-+         multiline: spec
-+            .get::<_, Option<bool>>("multiline")?
-+            .unwrap_or_default(),
+          multiline: spec.get::<_, Option<bool>>("multiline")?.unwrap_or_default(),
 +         section: spec.get("section")?,
 +         page: spec.get("page")?,
           on_change: spec.get("onChange")?,
@@ -1655,7 +1689,7 @@ index 696a381..1854f09 100644
           continue;
        }
        let (plugin, key) = (plugin.to_owned(), definition.key.clone());
-@@ -270,7 +350,9 @@ fn define<'js>(
+@@ -270,7 +348,9 @@ fn define<'js>(
              Control::Text(text) | Control::Secret(text) => text.into_js(&ctx),
              Control::Select { chosen, .. } => chosen.into_js(&ctx),
              Control::Number(number) => number.into_js(&ctx),
@@ -1666,7 +1700,7 @@ index 696a381..1854f09 100644
           }
        };
        values.prop(
-@@ -286,5 +368,6 @@ fn define<'js>(
+@@ -286,5 +366,6 @@ fn define<'js>(
     if let Some(registry) = ctx.userdata::<Registry<'js>>() {
        redact_secrets(&registry);
     }
@@ -1674,7 +1708,7 @@ index 696a381..1854f09 100644
     Ok(values)
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 519eb83..a77b3d9 100644
+index 006fd8a..3f72f0a 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -6,11 +6,14 @@
@@ -1692,7 +1726,7 @@ index 519eb83..a77b3d9 100644
        Mutex,
        OnceLock,
        atomic::{
-@@ -248,9 +251,13 @@ pub struct Setting {
+@@ -251,9 +254,13 @@ pub struct Setting {
     pub control:     Control,
     /// A text setting edited over several lines.
     pub multiline:   bool,
@@ -1707,7 +1741,7 @@ index 519eb83..a77b3d9 100644
  pub enum Control {
     Switch(bool),
     Text(String),
-@@ -261,7 +268,23 @@ pub enum Control {
+@@ -264,7 +271,23 @@ pub enum Control {
        chosen:  String,
     },
     Number(f64),
@@ -1733,15 +1767,10 @@ index 519eb83..a77b3d9 100644
  
  /// One option of a select setting.
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 8ab7718..39cf318 100644
+index f90c9f8..f003d1a 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
-@@ -11,10 +11,12 @@ use std::{
- use phoenix_hook::image::Image;
- use rquickjs::{
-    Ctx,
-+   Exception,
-    Object,
+@@ -15,6 +15,7 @@ use rquickjs::{
  };
  
  use crate::{
@@ -1749,27 +1778,22 @@ index 8ab7718..39cf318 100644
     discord::{
        Authorization,
        DiscordError,
-@@ -75,6 +77,15 @@ pub trait Platform: Sync {
+@@ -81,6 +82,10 @@ pub trait Platform: Sync {
        messages: &Object<'js>,
     ) -> rquickjs::Result<()>;
  
 +   /// Parses a "view" setting's tree, or throws a `TypeError` naming what it
 +   /// cannot draw.
-+   fn setting_view<'js>(&self, ctx: &Ctx<'js>, _view: &Object<'js>) -> rquickjs::Result<View> {
-+      Err(Exception::throw_type(
-+         ctx,
-+         "view settings are not drawn on this platform",
-+      ))
-+   }
++   fn setting_view<'js>(&self, ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result<View>;
 +
     /// Adds what only the console prompt's `phoenix` object gets.
     fn console<'js>(&self, _ctx: &Ctx<'js>, _phoenix: &Object<'js>) -> rquickjs::Result<()> {
        Ok(())
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index a2280d3..bcbab30 100644
+index 180cec1..53d3d77 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -723,6 +723,8 @@ enum ControlJson<'a> {
+@@ -732,6 +732,8 @@ enum ControlJson<'a> {
        value: f64,
     },
     Button,
@@ -1778,7 +1802,7 @@ index a2280d3..bcbab30 100644
  }
  
  #[derive(Serialize)]
-@@ -761,7 +763,9 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
+@@ -770,7 +772,9 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
              }
           },
           Control::Number(value) => ControlJson::Number { value: *value },

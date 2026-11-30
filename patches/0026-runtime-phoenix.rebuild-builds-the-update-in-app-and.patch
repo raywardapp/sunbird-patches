@@ -1,7 +1,7 @@
-From b5cb6535bbf3e21e8f73e7751a3899b992c09a7a Mon Sep 17 00:00:00 2001
+From fa62406d41449bd1b1e8b081c4d282e66f30110e Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 09:53:04 +0000
-Subject: [PATCH 26/36] runtime: phoenix.rebuild builds the update in-app and
+Subject: [PATCH 26/39] runtime: phoenix.rebuild builds the update in-app and
  opens Android's installer
 
 On Android, a plugin can rebuild the app with the same inputs as the patcher page. Only a plugin with the hooks permission gets phoenix.rebuild. The runtime checks Discord's splits, the runtime files and the plugin against their release pins. It fetches the account's signing key and refuses a key whose certificate did not sign this install. It merges the result under this package, signs it with that key and wipes the decoded key after it signs.
@@ -31,18 +31,18 @@ Before it opens the installer, the runtime asks Android for space for two copies
  create mode 100644 crates/runtime-mobile/src/rebuild.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 3e466c4..f2e7124 100644
+index 595eb13..81ad824 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -790,6 +790,7 @@ dependencies = [
+@@ -791,6 +791,7 @@ dependencies = [
  name = "phoenix-runtime-mobile"
- version = "0.3.1"
+ version = "0.4.1"
  dependencies = [
 + "base64ct",
   "flub",
   "jni-sys",
   "libc",
-@@ -804,6 +805,8 @@ dependencies = [
+@@ -805,6 +806,8 @@ dependencies = [
   "rquickjs",
   "serde",
   "serde_json",
@@ -676,7 +676,7 @@ index 155b2fc..c31b653 100644
              log::error!("host names: {err}");
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
 new file mode 100644
-index 0000000..68650e9
+index 0000000..b85730f
 --- /dev/null
 +++ b/crates/runtime-mobile/src/rebuild.rs
 @@ -0,0 +1,922 @@
@@ -1357,7 +1357,7 @@ index 0000000..68650e9
 +      if RUNNING.swap(true, Ordering::SeqCst) {
 +         return Err(Exception::throw_type(&ctx, "A rebuild is already running."));
 +      }
-+      let promise = in_background(&ctx, move || {
++      let promise = in_background(&ctx, &plugin, move || {
 +         let outcome = run(&plan, &mut |event| report(Some(&event)));
 +         report(None);
 +         RUNNING.store(false, Ordering::SeqCst);
@@ -1603,7 +1603,7 @@ index 0000000..68650e9
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 8593a6c..c2cace3 100644
+index fb0fa8e..d176363 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -1009,6 +1009,30 @@ declare namespace Phoenix {
@@ -1637,9 +1637,9 @@ index 8593a6c..c2cace3 100644
    interface Api {
      /// This runtime's version, which goes up when its plugin API grows.
      readonly runtimeVersion: number;
-@@ -1059,6 +1083,15 @@ declare namespace Phoenix {
-     /// another plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that
-     /// declares a permission the running copy lacks. Needs `http`.
+@@ -1066,6 +1090,15 @@ declare namespace Phoenix {
+     /// never settles, also when the new code does not compile or throws and the old copy loads
+     /// again.
      installFromUrl(url: string, sha256: string): Promise<void>;
 +    /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google
 +    /// Play or the last rebuild's copies, the runtime files and the plugin from their URLs, each
@@ -1650,14 +1650,14 @@ index 8593a6c..c2cace3 100644
 +    /// is open on the update, which waits until the app is in the foreground, and rejects with what
 +    /// failed. One runs at a time, and the key is never saved. Present with `hooks`.
 +    rebuild?(options: RebuildOptions): Promise<void>;
-     /// The app's theme. Ash, Dark and Onyx are all `"dark"`.
-     readonly theme: Theme;
+     /// Mobile only. The app's theme. Ash, Dark and Onyx are all `"dark"`.
+     readonly theme?: Theme;
    }
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 8ed2867..10d5466 100644
+index 8c9819f..146444a 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -215,6 +215,15 @@ impl Loaded {
+@@ -228,6 +228,15 @@ impl Loaded {
           self.origin = Origin::Replacing(old);
        }
     }
@@ -1673,7 +1673,7 @@ index 8ed2867..10d5466 100644
  }
  
  type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
-@@ -419,12 +428,22 @@ impl Engine {
+@@ -432,12 +441,22 @@ impl Engine {
     /// The bundled copy, whether it runs or an installed one replaced it.
     #[must_use]
     pub fn bundled(&self, name: &str) -> Option<String> {
@@ -1702,9 +1702,9 @@ index 8ed2867..10d5466 100644
     }
  
     #[must_use]
-@@ -1231,4 +1250,29 @@ mod tests {
-             .contains_key("p")
-       }));
+@@ -1228,4 +1247,29 @@ mod tests {
+       assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1-dev")));
+       assert!(!bundled_is_newer(&plugin("0.3.2"), "phoenix;\n"));
     }
 +
 +   #[test]
@@ -1733,10 +1733,10 @@ index 8ed2867..10d5466 100644
 +   }
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 66f4022..519eb83 100644
+index 6396cb6..006fd8a 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -592,6 +592,13 @@ pub fn bundled_source(name: &str) -> Option<String> {
+@@ -595,6 +595,13 @@ pub fn bundled_source(name: &str) -> Option<String> {
     engine()?.bundled(name)
  }
  

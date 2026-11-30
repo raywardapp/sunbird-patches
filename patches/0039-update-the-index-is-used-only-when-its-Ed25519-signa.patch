@@ -1,0 +1,410 @@
+From 2545aa1e678692dbaae4b846955381ad4235f7df Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 13:29:57 +0000
+Subject: [PATCH 39/39] update: the index is used only when its Ed25519
+ signature verifies
+
+The runtime uses Rayward's index.json for plugin updates and for the plugin list. Before it uses an index, it fetches signatures/<sha256 of the index bytes>.sig from the same site. The file must be the base64 of an Ed25519 signature of the exact index bytes. The runtime verifies the signature with the public key that build.rs compiles in from RAYWARD_INDEX_PUBLIC_KEY. When the download fails, the file is not such a signature, or the signature does not verify, the runtime does not use the index.
+
+When the signature does not download, the runtime reports the download error. When the file is not such a signature or the signature does not verify, the error gives the signature URL and the cause. In all three cases, the runtime also drops the update that an earlier check found. It installs no update until a later check passes. build.rs refuses a RAYWARD_INDEX_PUBLIC_KEY that is not an Ed25519 public key in SPKI PEM.
+---
+ Cargo.lock                   |  71 +++++++++++++++
+ crates/runtime/Cargo.toml    |  22 ++---
+ crates/runtime/build.rs      |  21 ++++-
+ crates/runtime/src/lib.rs    |   2 +
+ crates/runtime/src/update.rs | 164 ++++++++++++++++++++++++++++++++++-
+ 5 files changed, 267 insertions(+), 13 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 81ad824..c7e873d 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -232,6 +232,32 @@ dependencies = [
+  "subtle",
+ ]
+ 
++[[package]]
++name = "curve25519-dalek"
++version = "5.1.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
++dependencies = [
++ "cfg-if",
++ "cpufeatures",
++ "curve25519-dalek-derive",
++ "digest",
++ "fiat-crypto",
++ "rustc_version",
++ "subtle",
++]
++
++[[package]]
++name = "curve25519-dalek-derive"
++version = "0.1.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "der"
+ version = "0.8.3"
+@@ -283,6 +309,28 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "ed25519"
++version = "3.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
++dependencies = [
++ "pkcs8",
++ "signature",
++]
++
++[[package]]
++name = "ed25519-dalek"
++version = "3.0.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
++dependencies = [
++ "curve25519-dalek",
++ "ed25519",
++ "sha2",
++ "subtle",
++]
++
+ [[package]]
+ name = "either"
+ version = "1.19.0"
+@@ -346,6 +394,12 @@ dependencies = [
+  "subtle",
+ ]
+ 
++[[package]]
++name = "fiat-crypto"
++version = "0.3.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
++
+ [[package]]
+ name = "find-msvc-tools"
+ version = "0.1.15"
+@@ -757,6 +811,8 @@ dependencies = [
+ name = "phoenix-runtime"
+ version = "0.4.1"
+ dependencies = [
++ "base64ct",
++ "ed25519-dalek",
+  "flub",
+  "libc",
+  "log",
+@@ -1066,6 +1122,15 @@ version = "2.1.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+ 
++[[package]]
++name = "rustc_version"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
++dependencies = [
++ "semver",
++]
++
+ [[package]]
+ name = "rustversion"
+ version = "1.0.23"
+@@ -1086,6 +1151,12 @@ dependencies = [
+  "zeroize",
+ ]
+ 
++[[package]]
++name = "semver"
++version = "1.0.28"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
++
+ [[package]]
+ name = "serde"
+ version = "1.0.229"
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index c9cfd91..5cc8341 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -6,16 +6,18 @@ license.workspace = true
+ version.workspace = true
+ 
+ [dependencies]
+-flub         = { workspace = true }
+-log          = { workspace = true }
+-memchr       = { workspace = true }
+-phoenix-hook = { workspace = true }
+-phoenix-sigs = { workspace = true }
+-rquickjs     = { workspace = true }
+-rusqlite     = { optional = true, workspace = true }
+-serde        = { workspace = true }
+-serde_json   = { workspace = true }
+-sha2         = { default-features = false, version = "0.11" }
++base64ct      = { features = [ "alloc" ], version = "1.8" }
++ed25519-dalek = { default-features = false, features = [ "pkcs8" ], version = "3" }
++flub          = { workspace = true }
++log           = { workspace = true }
++memchr        = { workspace = true }
++phoenix-hook  = { workspace = true }
++phoenix-sigs  = { workspace = true }
++rquickjs      = { workspace = true }
++rusqlite      = { optional = true, workspace = true }
++serde         = { workspace = true }
++serde_json    = { workspace = true }
++sha2          = { default-features = false, version = "0.11" }
+ 
+ [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+ # rquickjs-sys ships pregenerated bindings for desktop triples only.
+diff --git a/crates/runtime/build.rs b/crates/runtime/build.rs
+index c4ab98b..37b6283 100644
+--- a/crates/runtime/build.rs
++++ b/crates/runtime/build.rs
+@@ -1,6 +1,7 @@
+ //! The runtime requires `RAYWARD_PUBLIC_BASE` for its plugin site,
+-//! `RAYWARD_RUNTIME_VERSION` for `PHOENIX_VERSION` and `RAYWARD_BUILD`
+-//! for the 12-character digest of its inputs.
++//! `RAYWARD_RUNTIME_VERSION` for `PHOENIX_VERSION`, `RAYWARD_BUILD` for the
++//! 12-character digest of its inputs and `RAYWARD_INDEX_PUBLIC_KEY` for the
++//! Ed25519 public key that verifies the site's `index.json`.
+ 
+ fn main() {
+    println!("cargo:rerun-if-env-changed=RAYWARD_BUILD");
+@@ -25,4 +26,20 @@ fn main() {
+       "set RAYWARD_PUBLIC_BASE to the plugin site URL in sunbird/PUBLIC_BASE in raywardapp/plugin",
+    );
+    println!("cargo:rustc-env=RAYWARD_PUBLIC_BASE={public_base}");
++   println!("cargo:rerun-if-env-changed=RAYWARD_INDEX_PUBLIC_KEY");
++   let pem = std::env::var("RAYWARD_INDEX_PUBLIC_KEY").expect(
++      "set RAYWARD_INDEX_PUBLIC_KEY to the PEM in sunbird/INDEX_PUBLIC_KEY in raywardapp/plugin",
++   );
++   // A rustc-env value is one line, so the key goes in as the base64 of its
++   // DER.
++   // Every Ed25519 SPKI is 44 bytes of DER that start with
++   // 302a300506032b6570032100.
++   let der = pem
++      .trim()
++      .strip_prefix("-----BEGIN PUBLIC KEY-----")
++      .and_then(|rest| rest.strip_suffix("-----END PUBLIC KEY-----"))
++      .map(|body| body.split_whitespace().collect::<String>())
++      .filter(|der| der.len() == 60 && der.starts_with("MCowBQYDK2VwAyEA") && der.ends_with('='))
++      .expect("RAYWARD_INDEX_PUBLIC_KEY must be an Ed25519 public key in SPKI PEM");
++   println!("cargo:rustc-env=RAYWARD_INDEX_PUBLIC_KEY={der}");
+ }
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index a0e45f8..e114e56 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -110,6 +110,8 @@ pub enum Error {
+    Fetch(#[from] fetch::FetchError),
+    #[error("index.json: {0}")]
+    PluginIndex(#[source] serde_json::Error),
++   #[error("{url}: {problem}, so the plugin index is not used")]
++   IndexSignature { url: String, problem: String },
+    #[error(
+       "the plugin list is for runtime {index}, and this is runtime {runtime}. Rebuild Rayward \
+        Phoenix on rayward.app/access/discord to get runtime {index}"
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index 142b1fa..8448234 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -15,8 +15,19 @@ use std::{
+    thread,
+ };
+ 
++use base64ct::{
++   Base64,
++   Encoding,
++};
++use ed25519_dalek::{
++   Signature,
++   VerifyingKey,
++   pkcs8::DecodePublicKey,
++};
++
+ use crate::{
+    Notice,
++   fetch::FetchError,
+    permissions::{
+       Permission,
+       Permissions,
+@@ -205,7 +216,40 @@ pub fn install_listed(listed: &Listed) -> Result<crate::installer::Installed, cr
+ 
+ fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
+    let body = crate::fetch::get(&format!("{SITE}index.json"))?;
+-   let index: Index = serde_json::from_slice(&body).map_err(crate::Error::PluginIndex)?;
++   let url = format!("{SITE}signatures/{}.sig", crate::sha256_hex(&body));
++   listed(&body, &url, crate::fetch::get(&url), &index_key())
++}
++
++/// The key `sunbird/INDEX_PUBLIC_KEY` names, the only one whose signature
++/// makes the runtime use an index.
++fn index_key() -> VerifyingKey {
++   let der = Base64::decode_vec(env!("RAYWARD_INDEX_PUBLIC_KEY"))
++      .expect("RAYWARD_INDEX_PUBLIC_KEY is base64, build.rs wrote it");
++   VerifyingKey::from_public_key_der(&der).expect("RAYWARD_INDEX_PUBLIC_KEY is an Ed25519 key")
++}
++
++/// The index's plugins, once `signature`, the download from `url`, is
++/// `key`'s signature of the exact bytes of `body`.
++fn listed(
++   body: &[u8],
++   url: &str,
++   signature: Result<Vec<u8>, FetchError>,
++   key: &VerifyingKey,
++) -> Result<Vec<Listed>, crate::Error> {
++   let checked = signature.map_err(crate::Error::from).and_then(|signature| {
++      verify(body, &signature, key).map_err(|problem| {
++         crate::Error::IndexSignature {
++            url: url.to_owned(),
++            problem,
++         }
++      })
++   });
++   if let Err(err) = checked {
++      // `apply` falls back to the last check's update when this one fails.
++      *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = None;
++      return Err(err);
++   }
++   let index: Index = serde_json::from_slice(body).map_err(crate::Error::PluginIndex)?;
+    // The index's plugins can call API that another runtime version lacks.
+    if index.runtime != VERSION {
+       *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = None;
+@@ -217,6 +261,18 @@ fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
+    Ok(index.plugins)
+ }
+ 
++/// What is wrong with `signature` as `key`'s signature of `body`.
++fn verify(body: &[u8], signature: &[u8], key: &VerifyingKey) -> Result<(), String> {
++   let mut bytes = [0; Signature::BYTE_SIZE];
++   let signature = Base64::decode(signature, &mut bytes)
++      .ok()
++      .and_then(|bytes| Signature::from_slice(bytes).ok())
++      .ok_or_else(|| "the signature is not a base64 Ed25519 signature".to_owned())?;
++   key.verify_strict(body, &signature).map_err(|_| {
++      "the signature does not verify for these index bytes with the index key".to_owned()
++   })
++}
++
+ /// Whether a plugin that needs loader `min_sunbird` is held back on [`BASE`].
+ /// Versions are `<UTC date>-<hash>`, which sort by date first as strings.
+ #[must_use]
+@@ -478,3 +534,109 @@ fn same_reach(name: &str, source: &str) -> Result<(), String> {
+ pub fn download_plugin(listed: &Listed) -> Result<String, String> {
+    crate::verified(&format!("{SITE}{}", listed.path), &listed.sha256).map_err(|err| err.to_string())
+ }
++
++#[cfg(test)]
++mod tests {
++   use ed25519_dalek::{
++      Signer,
++      SigningKey,
++   };
++
++   use super::*;
++
++   const URL: &str = "https://example.test/sunbird/signatures/0.sig";
++
++   fn key() -> SigningKey {
++      SigningKey::from_bytes(&[7; 32])
++   }
++
++   fn index() -> Vec<u8> {
++      format!(
++         r#"{{"loader":"{VERSION}","plugins":[{{"name":"spoiler-mode","title":"Spoiler mode","description":"","disclosure":null,"path":"plugins/spoiler-mode/a.js","sha256":"a"}}]}}"#
++      )
++      .into_bytes()
++   }
++
++   fn signature(body: &[u8]) -> Vec<u8> {
++      Base64::encode_string(&key().sign(body).to_bytes()).into_bytes()
++   }
++
++   fn refused(result: &Result<Vec<Listed>, crate::Error>) -> bool {
++      matches!(result, Err(crate::Error::IndexSignature { url, .. }) if url == URL)
++   }
++
++   #[test]
++   fn the_index_key_is_an_ed25519_public_key() {
++      index_key();
++   }
++
++   #[test]
++   fn a_signed_index_lists_its_plugins() {
++      let body = index();
++      let listed = listed(&body, URL, Ok(signature(&body)), &key().verifying_key())
++         .expect("a signed index is used");
++      assert_eq!(listed[0].name, "spoiler-mode");
++   }
++
++   #[test]
++   fn an_index_changed_after_signing_is_not_used() {
++      let signed = index();
++      let tampered = String::from_utf8(signed.clone())
++         .unwrap()
++         .replace("plugins/spoiler-mode/a.js", "plugins/spoiler-mode/b.js")
++         .into_bytes();
++      let result = listed(
++         &tampered,
++         URL,
++         Ok(signature(&signed)),
++         &key().verifying_key(),
++      );
++      assert!(refused(&result), "a tampered index was used");
++   }
++
++   #[test]
++   fn an_index_without_its_signature_is_not_used() {
++      let missing = FetchError::Status {
++         url:    URL.to_owned(),
++         status: 404,
++      };
++      let result = listed(&index(), URL, Err(missing), &key().verifying_key());
++      assert!(
++         matches!(
++            result,
++            Err(crate::Error::Fetch(FetchError::Status { status: 404, .. }))
++         ),
++         "an unsigned index was used"
++      );
++   }
++
++   #[test]
++   fn a_body_that_is_not_a_signature_is_not_used() {
++      let body = index();
++      let mut long = signature(&body);
++      long.extend_from_slice(b"AAAA");
++      for junk in [b"not a signature".to_vec(), long] {
++         let result = listed(&body, URL, Ok(junk.clone()), &key().verifying_key());
++         assert!(refused(&result), "{junk:?} was used as a signature");
++      }
++   }
++
++   #[test]
++   fn a_bad_signature_drops_the_update_an_earlier_check_found() {
++      *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = Some(Update {
++         plugins: Vec::new(),
++      });
++      let body = index();
++      let result = listed(
++         &body,
++         URL,
++         Ok(signature(b"other bytes")),
++         &key().verifying_key(),
++      );
++      assert!(refused(&result), "a signature of other bytes was used");
++      assert!(
++         found().is_none(),
++         "apply() would still install the update from the last check"
++      );
++   }
++}

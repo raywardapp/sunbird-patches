@@ -1,9 +1,9 @@
-From c7a3d65c55bf2e1e7acc6c751dbb82735d44bee2 Mon Sep 17 00:00:00 2001
+From 32ea763d22d216164df65b1327e493273b0789b5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 06:06:42 +0000
-Subject: [PATCH 18/36] runtime: plugins can open an https URL
+Subject: [PATCH 18/39] runtime: phoenix.ui.openUrl on mobile
 
-phoenix.ui.openUrl gives an https URL to Phoenix's Linking.openURL, which opens it in the app that takes it or in the browser. Android does not verify Discord's App Links for a re-signed app, so on Android the runtime first offers a discord.com link to this app. When no activity in this app takes the link, the runtime gives it to Linking.openURL. Only a plugin with the http permission gets openUrl.
+On mobile, phoenix.ui.openUrl gives an https URL to Phoenix's Linking.openURL, which opens it in the app that takes it or in the browser. Upstream's openUrl opens links on desktop, and this patch changes its doc to cover both platforms. Android does not verify Discord's App Links for a re-signed app, so the runtime first offers a discord.com link to this app. When no activity in this app takes the link, the runtime gives it to Linking.openURL. On mobile, only a plugin with the http permission gets openUrl, and it opens only https URLs.
 
 The first offer uses Sunbird's open_in_app. The patch that removes the in-app updaters also removes open_in_app, because the updater was its only caller. This patch adds it back with two changes. It gives the URL to Java as UTF-16 text, because NewStringUTF takes modified UTF-8, and modified UTF-8 encodes a character outside the Basic Multilingual Plane differently from UTF-8. It returns false when no activity in this app takes the link.
 ---
@@ -11,8 +11,8 @@ The first offer uses Sunbird's open_in_app. The patch that removes the in-app up
  crates/runtime-mobile/src/js/messages.rs |  10 +-
  crates/runtime-mobile/src/js/ui.rs       |  26 ++++-
  crates/runtime-mobile/src/picker.rs      |  18 ++++
- crates/runtime/phoenix.d.ts              |   6 ++
- 5 files changed, 171 insertions(+), 11 deletions(-)
+ crates/runtime/phoenix.d.ts              |   9 +-
+ 5 files changed, 172 insertions(+), 13 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
 index 9ab7a4f..abe50ee 100644
@@ -190,7 +190,7 @@ index 2ee3a70..2a25003 100644
  }
  
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 9b526c3..e26d214 100644
+index 391818d..541eb8d 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -14,6 +14,10 @@ use phoenix_runtime::{
@@ -270,19 +270,22 @@ index d3447d0..ba8786c 100644
  pub fn open(url: &str) -> Result<(), String> {
     host::send(
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 874b073..843b0bc 100644
+index d4a038c..0283034 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1660,6 +1660,12 @@ declare namespace Phoenix {
+@@ -1699,8 +1699,13 @@ declare namespace Phoenix {
+     disableHaptics?(): Remover;
+     /// Copies `text` to the device clipboard.
+     copy(text: string): void;
+-    /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
+-    /// anything else. Links off Discord need `http`. Desktop only for now.
++    /// Opens a link. On desktop, an `https://`, `http://` or `discord://` link opens in the default
++    /// browser, anything else throws, and links off Discord need `http`. On mobile, only an
++    /// `https://` URL opens, and the function is present with `http`. Android first offers a
++    /// `discord.com` link such as `https://discord.com/users/<id>` to this app, and the system
++    /// opens any URL that this app does not take in the app that takes it, or in the browser.
++    /// Mobile throws for a URL that does not start with `https://`, or if the runtime cannot give
++    /// the URL to the system. The system can still fail to open it after that.
+     openUrl?(url: string): void;
      /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
      /// in the bottom right corner on desktop.
-     toast(text: string): void;
-+    /// Mobile only. Opens an `https://` URL. On Android, the runtime first offers a `discord.com`
-+    /// link such as `https://discord.com/users/<id>` to this app. The system opens any URL that
-+    /// this app does not take in the app that takes it, or in the browser. Throws for a URL that
-+    /// does not start with `https://`, or if the runtime cannot give the URL to the system. The
-+    /// system can still fail to open it after that. Present with `http`.
-+    openUrl?(url: string): void;
-   }
- 
-   interface CommandInfo {

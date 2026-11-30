@@ -1,24 +1,26 @@
-From d225bb6d9f46c8555d93e8eb5333dcdea0164f56 Mon Sep 17 00:00:00 2001
+From 57c98e75c8ca3e61d3aa2b8447a5503f415aeae8 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:15:14 +0000
-Subject: [PATCH 07/36] runtime: phoenix.installFromUrl for a plugin that
+Subject: [PATCH 07/39] runtime: phoenix.installFromUrl for a plugin that
  updates itself
 
 A plugin can download a new version of its own code from an https URL. The runtime saves it and reloads the plugin. The runtime refuses a URL whose file names another plugin. It also refuses a download whose sha256 is not the value that the plugin gives.
 
-The plugin needs the http permission to download its update. The runtime checks the permissions of the new code as it does for an update from the plugin list. The runtime also refuses the update when the plugin was removed or replaced before the download finished.
+The plugin needs the http permission, and the call throws for a URL that the plugin cannot fetch. The runtime refuses new code that asks for a permission that neither the running copy nor the copy the app came with allows. The runtime also refuses the update when the plugin was removed or replaced before the download finished.
+
+The promise rejects for a failure before the runtime loads the new code. After that, the runtime unloads the calling copy, so the promise never settles, also when the new code does not compile or throws and the old copy loads again.
 ---
  Cargo.lock                          |  1 +
  crates/runtime/Cargo.toml           |  1 +
- crates/runtime/phoenix.d.ts         |  5 ++
+ crates/runtime/phoenix.d.ts         |  9 ++++
  crates/runtime/src/js/background.rs |  4 +-
- crates/runtime/src/js/mod.rs        | 30 +++++++++++-
+ crates/runtime/src/js/mod.rs        | 29 +++++++++++-
  crates/runtime/src/lib.rs           | 72 +++++++++++++++++++++++++++++
  crates/runtime/src/update.rs        |  2 +-
- 7 files changed, 111 insertions(+), 4 deletions(-)
+ 7 files changed, 114 insertions(+), 4 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 2b534ca..ddb83d4 100644
+index 3297d6b..7bd2ded 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -768,6 +768,7 @@ dependencies = [
@@ -42,26 +44,30 @@ index e703a21..42f0cca 100644
  [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
  # rquickjs-sys ships pregenerated bindings for desktop triples only.
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index cdc658c..f28df0c 100644
+index 1ce3b1d..06207ec 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1050,6 +1050,11 @@ declare namespace Phoenix {
+@@ -1053,6 +1053,15 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;
 +    /// Downloads this plugin's new code from an https URL whose file is named like the plugin
-+    /// (`rayward.js` for `rayward`), saves it and reloads the plugin. It cannot replace
-+    /// another plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that
-+    /// declares a permission the running copy lacks. Needs `http`.
++    /// (`rayward.js` for `rayward`), saves it and reloads the plugin. It cannot replace another
++    /// plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that asks for a
++    /// permission that neither the running copy nor the copy the app came with allows. Needs
++    /// `http`, and throws for a URL that the plugin cannot fetch. The promise rejects for a failure
++    /// before the runtime loads the new code. After that, this copy is unloaded and the promise
++    /// never settles, also when the new code does not compile or throws and the old copy loads
++    /// again.
 +    installFromUrl(url: string, sha256: string): Promise<void>;
-     /// The app's theme. Ash, Dark and Onyx are all `"dark"`.
-     readonly theme: Theme;
+     /// Mobile only. The app's theme. Ash, Dark and Onyx are all `"dark"`.
+     readonly theme?: Theme;
    }
 diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
-index f834141..6292a3d 100644
+index 308fa46..a33c32d 100644
 --- a/crates/runtime/src/js/background.rs
 +++ b/crates/runtime/src/js/background.rs
-@@ -45,7 +45,8 @@ impl Engine {
+@@ -65,7 +65,8 @@ impl Engine {
                 response_object(&ctx, response).map(|object| Ok(object.into_value()))
              },
              Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
@@ -71,19 +77,19 @@ index f834141..6292a3d 100644
              Settlement::Text(Ok(text)) => {
                 rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
              },
-@@ -84,6 +85,7 @@ pub enum Settlement {
-    Int(Result<i32, String>),
-    Rows(Result<store::Rows, store::StoreError>),
+@@ -110,6 +111,7 @@ pub enum Settlement {
     Json(Result<Option<String>, store::StoreError>),
+    /// A command's `ok` value as JSON.
+    Command(Result<String, discord::DiscordError>),
 +   Done(Result<(), String>),
  }
  
  /// Runs `work` on its own thread and returns a promise it settles. The
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index f6480c8..bcb424c 100644
+index 9b45a96..7060bb6 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -494,7 +494,7 @@ impl Engine {
+@@ -507,7 +507,7 @@ impl Engine {
              let permissions = Arc::new(permissions);
              self.with(|ctx| {
                 let run = || -> rquickjs::Result<()> {
@@ -92,7 +98,7 @@ index f6480c8..bcb424c 100644
                    compile(&ctx, source)?.call((phoenix,))
                 };
                 run().catch(&ctx).map_err(js_error)
-@@ -712,7 +712,7 @@ impl Engine {
+@@ -729,7 +729,7 @@ impl Engine {
        let result = self.console.with(|ctx| {
           let run = || -> rquickjs::Result<String> {
              if !ctx.globals().contains_key("phoenix")? {
@@ -101,7 +107,7 @@ index f6480c8..bcb424c 100644
                 if let Some(platform) = crate::platform() {
                    platform.console(&ctx, &phoenix)?;
                 }
-@@ -886,6 +886,7 @@ fn camel_case(name: &str) -> String {
+@@ -903,6 +903,7 @@ fn camel_case(name: &str) -> String {
  fn api<'js>(
     ctx: &Ctx<'js>,
     plugin: &str,
@@ -109,11 +115,10 @@ index f6480c8..bcb424c 100644
     permissions: &Arc<Permissions>,
  ) -> rquickjs::Result<Object<'js>> {
     ctx.userdata::<Registry<'js>>()
-@@ -927,6 +928,31 @@ fn api<'js>(
-    }
+@@ -946,6 +947,30 @@ fn api<'js>(
     api.set("discord", discord_object(ctx, plugin, permissions)?)?;
     let granted = Arc::clone(permissions);
-+   let name = plugin.to_owned();
+    let owner = plugin.to_owned();
 +   let requested = source.to_owned();
 +   api.set(
 +      "installFromUrl",
@@ -129,23 +134,23 @@ index f6480c8..bcb424c 100644
 +                  ),
 +               ));
 +            }
-+            let name = name.clone();
-+            let requested = requested.clone();
-+            background::in_background(&ctx, move || {
++            let (name, requested) = (owner.clone(), requested.clone());
++            background::in_background(&ctx, &owner, move || {
 +               background::Settlement::Done(crate::install_named(&url, &name, &sha256, &requested))
 +            })
 +         },
 +      )?,
 +   )?;
 +   let granted = Arc::clone(permissions);
++   let owner = plugin.to_owned();
     api.set(
        "fetch",
        Function::new(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 276af6b..ccde120 100644
+index ca544d0..bc97f4b 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -101,6 +101,12 @@ pub enum Error {
+@@ -104,6 +104,12 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -158,7 +163,7 @@ index 276af6b..ccde120 100644
  }
  
  pub struct State {
-@@ -428,6 +434,72 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+@@ -431,6 +437,72 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
     add(name, source)
  }
  

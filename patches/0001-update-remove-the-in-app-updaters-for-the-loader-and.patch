@@ -1,10 +1,10 @@
-From 162b20a4c0294c908faf14c0932a64e1c9ea7ba9 Mon Sep 17 00:00:00 2001
+From 7fe4819080443357127b77d524a290eb52b0543b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 09:14:13 +0000
-Subject: [PATCH 01/36] update: remove the in-app updaters for the loader and
+Subject: [PATCH 01/39] update: remove the in-app updaters for the loader and
  Discord
 
-Rayward ships its own loader, so installing the site's loader would remove the Rayward changes. The Android app no longer downloads Discord builds or installs replacement APKs signed with Sunbird's committed key. Desktop reports failed patches without replacing the loader or launcher from the site.
+Rayward ships its own loader, so installing the site's loader would remove the Rayward changes. The Android app no longer downloads Discord builds or installs replacement APKs signed with Sunbird's committed key. The desktop runtime reports failed patches and no longer replaces the loader from the site.
 
 The update check still offers plugin updates and verifies them before installation. The Android installer stays available for builds that use the caller's signing key.
 ---
@@ -13,17 +13,17 @@ The update check still offers plugin updates and verifies them before installati
  crates/runtime-desktop/src/discord_version.rs | 209 ------
  crates/runtime-desktop/src/gpui.rs            |  31 +-
  crates/runtime-desktop/src/lib.rs             |  91 +--
- crates/runtime-desktop/src/recovery.rs        | 513 +--------------
+ crates/runtime-desktop/src/recovery.rs        | 517 +-------------
  crates/runtime-mobile/Cargo.toml              |   1 -
  crates/runtime-mobile/src/debug.rs            |   8 -
- crates/runtime-mobile/src/discord_update.rs   | 612 ------------------
+ crates/runtime-mobile/src/discord_update.rs   | 629 ------------------
  crates/runtime-mobile/src/install.rs          | 107 ---
  crates/runtime-mobile/src/lib.rs              |  48 +-
  crates/runtime-mobile/src/loader.rs           | 174 -----
  crates/runtime-mobile/src/patches/banners.rs  |  12 -
  crates/runtime-mobile/src/settings/actions.rs |  16 +-
  crates/runtime-mobile/src/settings/batch.rs   |  22 +-
- crates/runtime-mobile/src/settings/cards.rs   | 114 ----
+ crates/runtime-mobile/src/settings/cards.rs   | 115 +---
  crates/runtime-mobile/src/settings/mod.rs     |  26 -
  crates/runtime-mobile/src/settings/pages.rs   | 112 +---
  crates/runtime-mobile/src/settings/render.rs  |  17 +-
@@ -32,14 +32,14 @@ The update check still offers plugin updates and verifies them before installati
  crates/runtime/src/platform.rs                |  22 +-
  crates/runtime/src/remote.rs                  |   2 -
  crates/runtime/src/update.rs                  | 335 +---------
- 24 files changed, 61 insertions(+), 2696 deletions(-)
+ 24 files changed, 65 insertions(+), 2714 deletions(-)
  delete mode 100644 crates/runtime-desktop/src/discord_version.rs
  delete mode 100644 crates/runtime-mobile/src/discord_update.rs
  delete mode 100644 crates/runtime-mobile/src/loader.rs
  delete mode 100644 crates/runtime-mobile/src/settings/updater.rs
 
 diff --git a/AGENTS.md b/AGENTS.md
-index be6e83a..e4a8867 100644
+index 7a5566c..3aa0503 100644
 --- a/AGENTS.md
 +++ b/AGENTS.md
 @@ -33,7 +33,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
@@ -52,10 +52,10 @@ index be6e83a..e4a8867 100644
  | `crates/ui-mobile` | Typed codec for mobile UI-op batches (`src/props.in` is Phoenix's prop table, `templates.json` holds captured layouts, `motion.rs` drives native springs, `mirror.rs` keeps a live view tree for host tests). |
  | `crates/ui-desktop` | Desktop UI host primitives (clipboard, URLs, notifications, tray, GPUI surface hooks), one file per OS. |
 diff --git a/Cargo.lock b/Cargo.lock
-index e63717c..67d0414 100644
+index aab0d4b..7a8a88d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -700,7 +700,6 @@ dependencies = [
+@@ -701,7 +701,6 @@ dependencies = [
   "rquickjs",
   "serde",
   "serde_json",
@@ -65,7 +65,7 @@ index e63717c..67d0414 100644
  [[package]]
 diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
 deleted file mode 100644
-index 612dbfe..0000000
+index f5d2d6e..0000000
 --- a/crates/runtime-desktop/src/discord_version.rs
 +++ /dev/null
 @@ -1,209 +0,0 @@
@@ -140,7 +140,7 @@ index 612dbfe..0000000
 -      source:    "Sunbird".to_owned(),
 -      title:     title.to_owned(),
 -      body:      Some(body.clone()),
--      accent:    WARNING,
+-      accent:    Some(WARNING),
 -      duration:  None,
 -      pressable: false,
 -   };
@@ -279,10 +279,10 @@ index 612dbfe..0000000
 -   }
 -}
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 879dbd0..3cd83ff 100644
+index f29dcb0..27d21e4 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -2390,31 +2390,12 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+@@ -2663,31 +2663,12 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
        );
     }
     if let Some(found) = update::found() {
@@ -321,10 +321,10 @@ index 879dbd0..3cd83ff 100644
     (
        status.unwrap_or_else(|| format!("Sunbird {} is up to date.", update::VERSION)),
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 20306e7..9b748dc 100644
+index 6f24e82..962cd79 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -17,7 +17,6 @@ mod config;
+@@ -14,7 +14,6 @@ mod config;
  mod context_menu;
  mod counts;
  mod discord;
@@ -332,16 +332,16 @@ index 20306e7..9b748dc 100644
  mod double_click;
  mod emoji;
  mod fetch;
-@@ -323,8 +322,6 @@ pub fn open_gate_only() -> Result<(), Error> {
- 
+@@ -327,8 +326,6 @@ pub fn open_gate_only() -> Result<(), Error> {
  /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
  pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+    mana_theme::load_persisted(&home);
 -   // `recovery` stages plugins for the loader it installs on every OS.
 -   phoenix_runtime::update::adopt_staged(&home, &home.join("plugins"));
     let prepared = PREPARED
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
-@@ -339,8 +336,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+@@ -343,8 +340,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
        gateway_send::install(&image);
        phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
     })();
@@ -351,7 +351,7 @@ index 20306e7..9b748dc 100644
     if started.is_err() && !health::snapshot().critical_failures().is_empty() {
        recovery::start();
     }
-@@ -554,13 +550,9 @@ impl Platform for Desktop {
+@@ -583,13 +579,9 @@ impl Platform for Desktop {
           phoenix_ui_desktop::DEVTOOLS_SHORTCUT
        );
        phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
@@ -366,7 +366,7 @@ index 20306e7..9b748dc 100644
        }
        if !health::snapshot().critical_failures().is_empty() {
           recovery::start();
-@@ -580,18 +572,7 @@ impl Platform for Desktop {
+@@ -609,18 +601,7 @@ impl Platform for Desktop {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
@@ -386,7 +386,7 @@ index 20306e7..9b748dc 100644
              phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
           },
           Notice::PluginsUpdated(names) if !names.is_empty() => {
-@@ -602,26 +583,6 @@ impl Platform for Desktop {
+@@ -631,26 +612,6 @@ impl Platform for Desktop {
        }
     }
  
@@ -413,11 +413,10 @@ index 20306e7..9b748dc 100644
     fn route(&self, request: &remote::Request) -> Option<remote::Reply> {
        let html = || {
           (
-@@ -712,49 +673,3 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
-    let index = modal::ask(title, content, options, Duration::from_secs(120));
+@@ -957,52 +918,6 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
     remote::ok_json(&DialogAnswer { index })
  }
--
+ 
 -#[cfg(target_os = "macos")]
 -fn macos_loader_path() -> Option<PathBuf> {
 -   let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
@@ -463,11 +462,15 @@ index 20306e7..9b748dc 100644
 -      )
 -   })
 -}
+-
+ /// Runs the JSON command in `body` for the debug shell's `POST /commands`.
+ fn command_route(body: &[u8]) -> remote::Reply {
+    match client_commands::run(&String::from_utf8_lossy(body)) {
 diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
-index 6429f55..0b73be5 100644
+index 578a350..1858745 100644
 --- a/crates/runtime-desktop/src/recovery.rs
 +++ b/crates/runtime-desktop/src/recovery.rs
-@@ -1,36 +1,12 @@
+@@ -1,42 +1,18 @@
 -//! When a critical patch failed, Discord most likely updated past this
 -//! Sunbird. This asks, through native dialogs that need none of the patches,
 -//! whether to fetch a newer Sunbird, installs its loader over the running one
@@ -510,7 +513,14 @@ index 6429f55..0b73be5 100644
  
  const TITLE: &str = "Sunbird - Patch Error";
  
-@@ -59,479 +35,8 @@ fn run() {
+ static RUNNING: AtomicBool = AtomicBool::new(false);
+ 
+-/// Runs the recovery dialogs on a thread of their own, once per process.
++/// Shows the patch-failure alert on a thread of its own, once per process.
+ pub fn start() {
+    if RUNNING.swap(true, Ordering::AcqRel) {
+       return;
+@@ -59,481 +35,8 @@ fn run() {
        })
        .collect::<Vec<_>>()
        .join("\n");
@@ -823,8 +833,10 @@ index 6429f55..0b73be5 100644
 -#[cfg(windows)]
 -const STAMP: &str = "version.txt";
 -
--#[cfg(target_os = "linux")]
+-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 -const ASSET: &str = "libphoenix-linux-x86_64.so";
+-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+-const ASSET: &str = "libphoenix-linux-aarch64.so";
 -#[cfg(target_os = "linux")]
 -const MAGIC: &[u8] = b"\x7fELF";
 -
@@ -1033,10 +1045,10 @@ index bb0511d..41781f4 100644
     Some(reply)
 diff --git a/crates/runtime-mobile/src/discord_update.rs b/crates/runtime-mobile/src/discord_update.rs
 deleted file mode 100644
-index eea72c5..0000000
+index bdaaeb8..0000000
 --- a/crates/runtime-mobile/src/discord_update.rs
 +++ /dev/null
-@@ -1,612 +0,0 @@
+@@ -1,629 +0,0 @@
 -//! Updates Discord itself to a build CI checked against the release the site
 -//! serves (`.github/workflows/discord.yml`), which lists it in
 -//! `web/discord.json` with each split's SHA-256.
@@ -1085,6 +1097,10 @@ index eea72c5..0000000
 -const BUILDS: &str = "https://update.sunbird.tools/discord.json";
 -/// Under [`fetch::LIMIT`], which caps one response.
 -const CHUNK: usize = 4 << 20;
+-/// Mobile networks stall for longer than the read timeout mid-split, and a
+-/// range costs little to fetch again.
+-const RETRIES: u32 = 3;
+-const RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 -/// This phone's ABI split and the directory its libraries sit in.
 -const ABI: (&str, &str) = if cfg!(target_arch = "x86_64") {
 -   ("config.x86_64", "x86_64")
@@ -1615,7 +1631,20 @@ index eea72c5..0000000
 -   while bytes.len() < split.size {
 -      let end = (bytes.len() + CHUNK).min(split.size) - 1;
 -      let range = format!("bytes={}-{end}", bytes.len());
--      let chunk = fetch::get_with(&url, vec![("Range".to_owned(), range)]).map_err(|err| {
+-      let mut tries = 1..=RETRIES;
+-      let chunk = loop {
+-         match fetch::get_with(&url, vec![("Range".to_owned(), range.clone())]) {
+-            Err(fetch::FetchError::Platform { message, .. }) if tries.next().is_some() => {
+-               log::warn!(
+-                  "discord update: {name} at {}: {message}, retrying",
+-                  bytes.len()
+-               );
+-               thread::sleep(RETRY_WAIT);
+-            },
+-            result => break result,
+-         }
+-      }
+-      .map_err(|err| {
 -         match err {
 -            fetch::FetchError::Status { status, .. } => {
 -               format!(
@@ -2168,7 +2197,7 @@ index 68c51f7..0bfe851 100644
        }
        let mut all = ids.clone();
 diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
-index f3fec0a..1f65b40 100644
+index f3fec0a..0739842 100644
 --- a/crates/runtime-mobile/src/settings/cards.rs
 +++ b/crates/runtime-mobile/src/settings/cards.rs
 @@ -2,16 +2,10 @@
@@ -2196,12 +2225,14 @@ index f3fec0a..1f65b40 100644
        Tree,
        text,
     },
-@@ -33,28 +26,7 @@ use crate::settings::{
+@@ -33,27 +26,9 @@ use crate::settings::{
  pub const BLURPLE: i64 = 0xFF58_65F2;
  pub const GREEN: i64 = 0xFF23_A55A;
  pub const WHITE: i64 = 0xFFFF_FFFF;
 -/// The settings rows' translucent surface and the track under a bar, as the
 -/// captured dark layouts have them; [`template_color`] maps them for light.
++/// The settings rows' translucent surface, as the captured dark layouts have
++/// it; [`template_color`] maps it for light.
  const SURFACE: i64 = 0x1497_979F;
 -const TRACK: i64 = 0x1F97_979F;
 -/// Damped past critical (2 * sqrt(200) is about 28.3), so a bar eases into
@@ -2221,11 +2252,10 @@ index f3fec0a..1f65b40 100644
 -pub fn measured(width: f64) -> bool {
 -   width > 0.0 && BAR_WIDTH.swap(width.to_bits(), Ordering::Relaxed) == 0
 -}
--
+ 
  pub fn card(kids: Vec<Tree>) -> Tree {
     node(
-       ViewKind::View,
-@@ -97,19 +69,6 @@ pub fn column(gap: f64, kids: Vec<Tree>) -> Tree {
+@@ -97,19 +72,6 @@ pub fn column(gap: f64, kids: Vec<Tree>) -> Tree {
     )
  }
  
@@ -2245,7 +2275,7 @@ index f3fec0a..1f65b40 100644
  /// A paragraph across its parent.
  pub fn line(value: &str, color: i64) -> Tree {
     let mut node = label(value, 14.0, 400, color);
-@@ -175,20 +134,6 @@ pub fn heading(badge: Tree, title: &str, subtitle: &str, trailing: Option<Tree>)
+@@ -175,20 +137,6 @@ pub fn heading(badge: Tree, title: &str, subtitle: &str, trailing: Option<Tree>)
     row(14.0, kids)
  }
  
@@ -2266,7 +2296,7 @@ index f3fec0a..1f65b40 100644
  /// A small rounded button for the end of a row.
  pub fn pill(text_value: &str, press: Press) -> Tree {
     pressable(
-@@ -228,70 +173,11 @@ fn pressable(mut props: Props, content: Tree, name: &str, press: Press) -> Tree
+@@ -228,70 +176,11 @@ fn pressable(mut props: Props, content: Tree, name: &str, press: Press) -> Tree
     tree
  }
  
@@ -2400,7 +2430,7 @@ index 59b55b7..b93fc7a 100644
  pub fn refresh() {
     if let Some(worker) = WORKER.get() {
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index a4ad1e0..3cdffea 100644
+index a4ad1e0..df80b3f 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -21,16 +21,12 @@ use crate::settings::{
@@ -2420,12 +2450,13 @@ index a4ad1e0..3cdffea 100644
     },
     console::log_line,
     rows::{
-@@ -101,22 +97,11 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -101,22 +97,12 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
        .collect()
  }
  
 -/// One card for what can update: Sunbird and its plugins, and on Android
 -/// Discord itself.
++/// One card for the plugin updates.
  fn updates_section() -> Option<Tree> {
 -   let mut items = sunbird_item().into_iter().collect::<Vec<_>>();
 -   if let Some(discord) = discord_item() {
@@ -2445,7 +2476,7 @@ index a4ad1e0..3cdffea 100644
  }
  
  fn sunbird_item() -> Option<Tree> {
-@@ -137,50 +122,22 @@ fn sunbird_item() -> Option<Tree> {
+@@ -137,50 +123,22 @@ fn sunbird_item() -> Option<Tree> {
           line(&status, Color::Warn.argb()),
        ]));
     };
@@ -2498,7 +2529,7 @@ index a4ad1e0..3cdffea 100644
     if let Some(status) = phoenix_runtime::update::status().filter(|_| !busy) {
        kids.push(line(&status, Color::Warn.argb()));
     }
-@@ -202,67 +159,6 @@ fn summary(plugins: &[String]) -> Option<String> {
+@@ -202,66 +160,6 @@ fn summary(plugins: &[String]) -> Option<String> {
     }
  }
  
@@ -2562,10 +2593,9 @@ index a4ad1e0..3cdffea 100644
 -   None
 -}
 -
--/// The site's plugins, each with a switch that installs or uninstalls it.
+ /// The site's plugins, each with a switch that installs or uninstalls it.
  fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
     let listed = match phoenix_runtime::update::catalog() {
-       Catalog::Unfetched | Catalog::Loading => {
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
 index f2a5814..c2bfd45 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
@@ -2897,10 +2927,10 @@ index ba12b29..0000000
 -   )
 -}
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 2a36509..276af6b 100644
+index e541f97..ca544d0 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -101,8 +101,6 @@ pub enum Error {
+@@ -104,8 +104,6 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -2910,7 +2940,7 @@ index 2a36509..276af6b 100644
  
  pub struct State {
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 3c7b1b1..8ab7718 100644
+index 5437631..f90c9f8 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
 @@ -30,15 +30,12 @@ use crate::{
@@ -2931,7 +2961,7 @@ index 3c7b1b1..8ab7718 100644
     UpdateAvailable(&'a Update),
     /// Plugins updated in place.
     PluginsUpdated(&'a [String]),
-@@ -112,21 +109,6 @@ pub trait Platform: Sync {
+@@ -118,21 +115,6 @@ pub trait Platform: Sync {
  
     fn notify(&self, notice: Notice<'_>);
  
@@ -2954,10 +2984,10 @@ index 3c7b1b1..8ab7718 100644
     fn route(&self, _request: &remote::Request) -> Option<remote::Reply> {
        None
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index 70ab934..6f2678f 100644
+index 5ccead3..06f4e89 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -818,7 +818,6 @@ pub enum Done<'a> {
+@@ -827,7 +827,6 @@ pub enum Done<'a> {
  fn update_state() -> Reply {
     #[derive(Serialize)]
     struct Found {
@@ -2965,7 +2995,7 @@ index 70ab934..6f2678f 100644
        plugins: Vec<String>,
     }
  
-@@ -836,7 +835,6 @@ fn update_state() -> Reply {
+@@ -845,7 +844,6 @@ fn update_state() -> Reply {
        status:  crate::update::status(),
        found:   crate::update::found().map(|found| {
           Found {

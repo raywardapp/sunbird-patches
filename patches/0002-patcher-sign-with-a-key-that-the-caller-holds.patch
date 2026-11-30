@@ -1,7 +1,7 @@
-From 76c52a3948b7fcbbede9026032ec39c6ae51956d Mon Sep 17 00:00:00 2001
+From 6afcdd222ad45a7b54152f5af4e7984f2e60ded2 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:14:48 +0000
-Subject: [PATCH 02/36] patcher: sign with a key that the caller holds
+Subject: [PATCH 02/39] patcher: sign with a key that the caller holds
 
 The patcher signed every APK with Sunbird's key and its proof of rotation, which a Rayward build must not use. SigningKey::generate makes an ECDSA P-256 key with a self-signed certificate, and merge and splits sign with the pair that the caller gives. The CLI makes a key for a build from splits, but --swap must reuse the key of the installed APK, so it never makes one. No build reads Sunbird's old signing files.
 
@@ -22,7 +22,7 @@ The dev.ps1 and phoenix.nu scripts keep the signing pair in dev-key/ at the repo
  12 files changed, 578 insertions(+), 312 deletions(-)
 
 diff --git a/AGENTS.md b/AGENTS.md
-index e4a8867..a8181f1 100644
+index 3aa0503..d5f0f2d 100644
 --- a/AGENTS.md
 +++ b/AGENTS.md
 @@ -10,7 +10,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
@@ -35,7 +35,7 @@ index e4a8867..a8181f1 100644
  - Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files.
  - No committed build output: `web/plugins/lib*.so` and `web/pkg/` are built by `scripts/site.nu`, plugin bundles by `web/tools/bundle-plugins.ts`. The Frida gadgets in `web/plugins/frida-*` are the one exception (kept for x86 WSA debugging).
 diff --git a/Cargo.lock b/Cargo.lock
-index 67d0414..2b534ca 100644
+index 7a8a88d..3297d6b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -46,6 +46,12 @@ version = "1.5.1"
@@ -451,7 +451,7 @@ index 67d0414..2b534ca 100644
 +
  [[package]]
  name = "patcher"
- version = "0.3.1"
+ version = "0.4.1"
 @@ -591,28 +685,39 @@ dependencies = [
   "crc32fast",
   "flate2",
@@ -472,7 +472,7 @@ index 67d0414..2b534ca 100644
  
  [[package]]
  name = "patcher-web"
- version = "0.3.1"
+ version = "0.4.1"
  dependencies = [
 - "getrandom 0.2.17",
 + "getrandom",
@@ -493,8 +493,8 @@ index 67d0414..2b534ca 100644
 +
  [[package]]
  name = "phoenix-hook"
- version = "0.3.1"
-@@ -744,22 +849,11 @@ version = "0.2.18"
+ version = "0.4.1"
+@@ -754,22 +859,11 @@ version = "0.2.18"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
  
@@ -519,7 +519,7 @@ index 67d0414..2b534ca 100644
  dependencies = [
   "der",
   "spki",
-@@ -771,15 +865,6 @@ version = "0.3.34"
+@@ -781,15 +875,6 @@ version = "0.3.34"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
  
@@ -535,7 +535,7 @@ index 67d0414..2b534ca 100644
  [[package]]
  name = "prettyplease"
  version = "0.2.37"
-@@ -790,6 +875,33 @@ dependencies = [
+@@ -800,6 +885,33 @@ dependencies = [
   "syn 2.0.119",
  ]
  
@@ -569,7 +569,7 @@ index 67d0414..2b534ca 100644
  [[package]]
  name = "proc-macro-crate"
  version = "3.5.0"
-@@ -823,34 +935,11 @@ version = "6.0.0"
+@@ -833,34 +945,11 @@ version = "6.0.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
  
@@ -606,7 +606,7 @@ index 67d0414..2b534ca 100644
  
  [[package]]
  name = "regex"
-@@ -890,6 +979,16 @@ dependencies = [
+@@ -900,6 +989,16 @@ dependencies = [
   "serde_core",
  ]
  
@@ -623,7 +623,7 @@ index 67d0414..2b534ca 100644
  [[package]]
  name = "rquickjs"
  version = "0.14.0"
-@@ -936,27 +1035,6 @@ dependencies = [
+@@ -946,27 +1045,6 @@ dependencies = [
   "cc",
  ]
  
@@ -651,7 +651,7 @@ index 67d0414..2b534ca 100644
  [[package]]
  name = "rusqlite"
  version = "0.43.0"
-@@ -982,6 +1060,20 @@ version = "1.0.23"
+@@ -992,6 +1070,20 @@ version = "1.0.23"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
  
@@ -672,7 +672,7 @@ index 67d0414..2b534ca 100644
  [[package]]
  name = "serde"
  version = "1.0.229"
-@@ -1025,11 +1117,32 @@ dependencies = [
+@@ -1035,11 +1127,32 @@ dependencies = [
   "zmij",
  ]
  
@@ -707,7 +707,7 @@ index 67d0414..2b534ca 100644
  dependencies = [
   "cfg-if",
   "cpufeatures",
-@@ -1050,9 +1163,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+@@ -1060,9 +1173,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
  
  [[package]]
  name = "signature"
@@ -719,7 +719,7 @@ index 67d0414..2b534ca 100644
  dependencies = [
   "digest",
   "rand_core",
-@@ -1079,17 +1192,11 @@ version = "1.16.6"
+@@ -1089,17 +1202,11 @@ version = "1.16.6"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
  
@@ -739,7 +739,7 @@ index 67d0414..2b534ca 100644
  dependencies = [
   "base64ct",
   "der",
-@@ -1169,6 +1276,27 @@ dependencies = [
+@@ -1179,6 +1286,27 @@ dependencies = [
   "syn 3.0.10",
  ]
  
@@ -767,7 +767,7 @@ index 67d0414..2b534ca 100644
  [[package]]
  name = "toml_datetime"
  version = "1.1.3+spec-1.1.0"
-@@ -1229,18 +1357,6 @@ version = "0.2.15"
+@@ -1239,18 +1367,6 @@ version = "0.2.15"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
  
@@ -786,7 +786,7 @@ index 67d0414..2b534ca 100644
  [[package]]
  name = "wasm-bindgen"
  version = "0.2.130"
-@@ -1320,23 +1436,29 @@ dependencies = [
+@@ -1330,23 +1446,29 @@ dependencies = [
  ]
  
  [[package]]
@@ -826,7 +826,7 @@ index 67d0414..2b534ca 100644
  ]
  
  [[package]]
-@@ -1367,7 +1489,7 @@ checksum = "a9534624d547e3f516ecde0ed9a70d37788f01d340efcfdd03bf3ea8e163c1d0"
+@@ -1377,7 +1499,7 @@ checksum = "a9534624d547e3f516ecde0ed9a70d37788f01d340efcfdd03bf3ea8e163c1d0"
  dependencies = [
   "constant_time_eq",
   "crc32fast",
@@ -836,10 +836,10 @@ index 67d0414..2b534ca 100644
   "libc",
   "memchr",
 diff --git a/README.md b/README.md
-index 22195e5..68903ad 100644
+index 28cd248..7895419 100644
 --- a/README.md
 +++ b/README.md
-@@ -207,7 +207,7 @@ A few notes from the type file are worth knowing before you start:
+@@ -208,7 +208,7 @@ A few notes from the type file are worth knowing before you start:
  - **Runtime:** [`crates/runtime`](crates/runtime) starts QuickJS, gives each plugin its permission-scoped `phoenix` object, and evaluates the bundled and installed plugin files. The mobile and desktop runtime crates provide the platform settings, UI, and transport pieces behind that API.
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.

@@ -1,32 +1,33 @@
-From 718b05537df20f193ff4a3ecf9b36c43d5b281be Mon Sep 17 00:00:00 2001
+From 1e1dd29853bf97d45da11ed11cfc7209c2676a6d Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 10:30:42 +0000
-Subject: [PATCH 12/36] update: plugins come from Rayward's index, and every
+Subject: [PATCH 12/39] update: plugins come from Rayward's index, and every
  download is checked by sha256
 
 The update check and the install page read the plugin list from Rayward's index.json, which gives each bundle a title, a path and a sha256. The runtime refuses a bundle whose sha256 is not the value in the index, and it offers updates only from an index for this runtime. A newer runtime needs a new APK, so the update check never applies one.
 ---
  Cargo.lock                                    |   2 -
+ README.md                                     |   6 +-
  crates/runtime-desktop/Cargo.toml             |   1 -
- crates/runtime-desktop/src/gpui.rs            |  22 +--
+ crates/runtime-desktop/src/gpui.rs            |  21 ++-
  crates/runtime-desktop/src/lib.rs             |   2 +-
  crates/runtime-mobile/src/lib.rs              |   2 +-
  crates/runtime-mobile/src/settings/actions.rs |   2 +-
- crates/runtime-mobile/src/settings/pages.rs   |  10 +-
+ crates/runtime-mobile/src/settings/pages.rs   |  23 +--
  crates/runtime/Cargo.toml                     |   1 -
  crates/runtime/build.rs                       |   5 +
  crates/runtime/src/lib.rs                     |  20 ++
  crates/runtime/src/remote.rs                  |  19 +-
  crates/runtime/src/update.rs                  | 174 ++++++++++--------
- 12 files changed, 159 insertions(+), 101 deletions(-)
+ 13 files changed, 167 insertions(+), 111 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index ddb83d4..3e466c4 100644
+index 7bd2ded..595eb13 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -757,7 +757,6 @@ dependencies = [
  name = "phoenix-runtime"
- version = "0.3.1"
+ version = "0.4.1"
  dependencies = [
 - "crc32fast",
   "flub",
@@ -34,41 +35,66 @@ index ddb83d4..3e466c4 100644
   "log",
 @@ -775,7 +774,6 @@ dependencies = [
  name = "phoenix-runtime-desktop"
- version = "0.3.1"
+ version = "0.4.1"
  dependencies = [
 - "crc32fast",
   "flub",
   "libc",
   "log",
+diff --git a/README.md b/README.md
+index 7895419..b398eb4 100644
+--- a/README.md
++++ b/README.md
+@@ -48,9 +48,9 @@ Desktop launchers check for a newer loader before they start Discord, and plugin
+ 
+ Plugins are how Sunbird changes Discord. Each one is a small TypeScript bundle that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
+ 
+-Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first.
++Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs plugins from Rayward's index and checks each download against the sha256 the index gives. You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first.
+ 
+-The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and publishes them to the same site, so installed copies can update in place.
++The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and publishes them to assets.sunbird.tools.
+ 
+ <details>
+ <summary>Bundled plugins</summary>
+@@ -209,7 +209,7 @@ A few notes from the type file are worth knowing before you start:
+ - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
+ - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
+ - **Signing:** Android builds are signed with an ECDSA P-256 key that the user holds, using APK Signature Scheme v3, so a build installs over an earlier one only when the same key signed both.
+-- **Updates:** CI publishes loaders and plugin bundles to assets.sunbird.tools with their checksums. Desktop launchers fetch the current loader before launch, and Settings applies plugin updates in place.
++- **Updates:** CI publishes loaders and plugin bundles to assets.sunbird.tools with their checksums. Desktop launchers fetch the current loader before launch, and Settings applies plugin updates from Rayward's index after it checks each download against its sha256.
+ 
+ ## Building from source
+ 
 diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
-index 33774fa..e8c2ae9 100644
+index 7975c1e..e56bb49 100644
 --- a/crates/runtime-desktop/Cargo.toml
 +++ b/crates/runtime-desktop/Cargo.toml
 @@ -6,7 +6,6 @@ license.workspace = true
  version.workspace = true
  
- [target.'cfg(any(windows, target_os = "macos", all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
 -crc32fast          = { workspace = true }
  flub               = { workspace = true }
  log                = { workspace = true }
  phoenix-hook       = { workspace = true }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 3cd83ff..5010205 100644
+index 27d21e4..4df0e1d 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -368,7 +368,7 @@ enum Action {
-       plugin: String,
-       key:    String,
-    },
+@@ -403,7 +403,7 @@ enum Action {
+    OpenInstallUrl,
+    InstallFromFile,
+    UninstallPlugin(String),
 -   InstallCatalog(String),
 +   InstallCatalog(Listed),
  }
  
  static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-@@ -530,15 +530,15 @@ unsafe extern "C" fn button_callback(
+@@ -545,15 +545,15 @@ fn run(action: Action) {
+                log::warn!("sunbird settings: uninstall {name}: {err}");
              }
           },
-          Action::PressButton { plugin, key } => phoenix_runtime::press(&plugin, &key),
 -         Action::InstallCatalog(name) => {
 +         Action::InstallCatalog(listed) => {
              std::thread::spawn(move || {
@@ -84,38 +110,7 @@ index 3cd83ff..5010205 100644
                       phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
                    },
                 }
-@@ -2117,10 +2117,10 @@ fn render_catalog_group(
-    if open {
-       section = b.push_div(section, b.divider());
-       let mut list = b.v_stack(8.0);
--      for item in items {
-+      for &item in items {
-          let is_installed = installed.contains(&item.name);
-          let compat = DesktopCompat::of(&item.name);
--         let sub = match &item.warning {
-+         let sub = match &item.disclosure {
-             Some(w) if !w.is_empty() => format!("{} · Note: {w}", item.description),
-             _ => item.description.clone(),
-          };
-@@ -2138,7 +2138,7 @@ fn render_catalog_group(
-                   BtnVariant::Primary
-                },
-                BtnSize::Small,
--               Action::InstallCatalog(item.name.clone()),
-+               Action::InstallCatalog(item.clone()),
-             ),
-          );
-          if let Some(badge) = b.compat_badge(compat) {
-@@ -2168,7 +2168,7 @@ fn render_catalog_tab(
-       b.action_row(
-          "sunbird-catalog-refresh",
-          "Official Plugin Catalog",
--         "Install plugins directly from assets.sunbird.tools.",
-+         "Install plugins from Rayward's catalog.",
-          "Refresh",
-          BtnVariant::Secondary,
-          BtnSize::Small,
-@@ -2185,7 +2185,7 @@ fn render_catalog_tab(
+@@ -2230,7 +2230,7 @@ fn render_catalog_tab(
              box_div,
              b.text_block(
                 "Fetching catalog...",
@@ -123,17 +118,42 @@ index 3cd83ff..5010205 100644
 +               "Loading plugins from Rayward's catalog.",
              ),
           );
-          root = b.push_div(root, box_div);
-@@ -2196,7 +2196,7 @@ fn render_catalog_tab(
-             box_div,
-             b.text_block(
-                "Fetching catalog...",
--               "Loading official plugins from assets.sunbird.tools.",
-+               "Loading plugins from Rayward's catalog.",
-             ),
-          );
-          root = b.push_div(root, box_div);
-@@ -2391,7 +2391,7 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+          return b.push_div(root, box_div);
+@@ -2259,7 +2259,8 @@ fn render_catalog_tab(
+       .filter(|item| {
+          ui.catalog_filter
+             .is_none_or(|group| CatalogGroup::of(&item.name) == group)
+-            && matches_query(&item.name, Some(&item.description), &query)
++            && (matches_query(&item.title, Some(&item.description), &query)
++               || matches_query(&item.name, None, &query))
+       })
+       .map(|item| catalog_card(b, item, installed.contains(&item.name)))
+       .collect();
+@@ -2277,7 +2278,7 @@ fn render_catalog_tab(
+ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+    const ALIGN_END: u8 = 3;
+    let mut desc = item.description.clone();
+-   if let Some(note) = item.warning.as_deref().filter(|note| !note.is_empty()) {
++   if let Some(note) = item.disclosure.as_deref().filter(|note| !note.is_empty()) {
+       desc.push_str(" · Note: ");
+       desc.push_str(note);
+    }
+@@ -2294,12 +2295,12 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+          BtnVariant::Primary
+       },
+       BtnSize::Small,
+-      Action::InstallCatalog(item.name.clone()),
++      Action::InstallCatalog(item.clone()),
+    );
+    if let Some(badge) = b.compat_badge(DesktopCompat::of(&item.name)) {
+       controls = b.push_div(controls, badge);
+    }
+-   grid_card(b, &item.name, &desc, controls)
++   grid_card(b, &item.title, &desc, controls)
+ }
+ 
+ /// The page the last gear or info icon opened, rebuilt after each change on
+@@ -2664,7 +2665,7 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
     }
     if let Some(found) = update::found() {
        return (
@@ -143,10 +163,10 @@ index 3cd83ff..5010205 100644
           BtnVariant::Primary,
           Action::ApplyUpdates,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 9b748dc..a61f392 100644
+index 962cd79..58c3cb7 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -572,7 +572,7 @@ impl Platform for Desktop {
+@@ -601,7 +601,7 @@ impl Platform for Desktop {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
@@ -182,28 +202,47 @@ index 63cec75..d63fe61 100644
           );
        },
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 3cdffea..db660bf 100644
+index df80b3f..17a3533 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -125,7 +125,7 @@ fn sunbird_item() -> Option<Tree> {
+@@ -126,7 +126,7 @@ fn sunbird_item() -> Option<Tree> {
     let subtitle = if busy {
        status.unwrap_or_else(|| "Updating...".to_owned())
     } else {
 -      summary(&update.plugins)?
-+      summary(&update.plugin_names())?
++      summary(&update.plugin_names())
     };
     let trailing = if busy {
        label("Updating", 14.0, 700, BLURPLE)
-@@ -145,7 +145,7 @@ fn sunbird_item() -> Option<Tree> {
+@@ -146,21 +146,18 @@ fn sunbird_item() -> Option<Tree> {
  }
  
  /// "a, b and 3 more have updates".
 -fn summary(plugins: &[String]) -> Option<String> {
-+fn summary(plugins: &[&str]) -> Option<String> {
++fn summary(plugins: &[&str]) -> String {
     match plugins {
-       [] => None,
-       [one] => Some(format!("{one} has an update")),
-@@ -186,13 +186,13 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+-      [] => None,
+-      [one] => Some(format!("{one} has an update")),
+-      [first, second] => Some(format!("{first} and {second} have updates")),
++      [] => unreachable!("update::query makes an Update only for a non-empty list"),
++      [one] => format!("{one} has an update"),
++      [first, second] => format!("{first} and {second} have updates"),
+       [first, second, rest @ ..] => {
+-         Some(format!(
+-            "{first}, {second} and {} more have updates",
+-            rest.len()
+-         ))
++         format!("{first}, {second} and {} more have updates", rest.len())
+       },
+    }
+ }
+ 
+-/// The site's plugins, each with a switch that installs or uninstalls it.
++/// One row with a switch for each plugin in Rayward's index.
+ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+    let listed = match phoenix_runtime::update::catalog() {
+       Catalog::Unfetched | Catalog::Loading => {
+@@ -188,13 +185,13 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
           let on = plugins
              .iter()
              .any(|other| other.name == plugin.name && (other.installed || other.state.is_on()));
@@ -247,10 +286,10 @@ index b2dd5f7..46e31f3 100644
 +   println!("cargo:rustc-env=RAYWARD_PUBLIC_BASE={public_base}");
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index ccde120..016184c 100644
+index bc97f4b..cfda3fb 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -101,6 +101,16 @@ pub enum Error {
+@@ -104,6 +104,16 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -267,7 +306,7 @@ index ccde120..016184c 100644
     #[error("{url}: the download's sha256 is {actual}, not {expected}")]
     Checksum {
        url:      String,
-@@ -461,6 +471,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -464,6 +474,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
     }
  }
  
@@ -285,10 +324,10 @@ index ccde120..016184c 100644
  fn verified(url: &str, sha256: &str) -> Result<String, Error> {
     let bytes = fetch::get(url)?;
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index 6f2678f..a2280d3 100644
+index 06f4e89..180cec1 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -835,7 +835,11 @@ fn update_state() -> Reply {
+@@ -844,7 +844,11 @@ fn update_state() -> Reply {
        status:  crate::update::status(),
        found:   crate::update::found().map(|found| {
           Found {
@@ -301,7 +340,7 @@ index 6f2678f..a2280d3 100644
           }
        }),
     })
-@@ -970,7 +974,18 @@ fn catalog_install(body: &[u8]) -> Reply {
+@@ -979,7 +983,18 @@ fn catalog_install(body: &[u8]) -> Reply {
        return err("400 Bad Request", "expected JSON with a name or a url");
     };
     let outcome = match (req.name, req.url) {

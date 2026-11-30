@@ -1,7 +1,7 @@
-From e2407f71e016208165f9833ca32e1b4121dd1849 Mon Sep 17 00:00:00 2001
+From 850769fb434596f3f26a77b3ca32de8b2436a4e0 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:18:53 +0000
-Subject: [PATCH 04/36] runtime: raw view blocks on profile tab pages
+Subject: [PATCH 04/39] runtime: raw view blocks on profile tab pages
 
 A profile tab page can hold a "view" block with a raw view tree like the one that phoenix.ui.mount takes. A plugin can thus draw a layout that the fixed block types cannot, and a press in the tree calls the named callback. Only a plugin with the hooks permission can draw a view block, as only such a plugin gets phoenix.ui.mount.
 ---
@@ -27,7 +27,7 @@ index 80dd9e0..746a69e 100644
     object: &Object<'js>,
     handlers: &mut Vec<Function<'js>>,
 diff --git a/crates/runtime-mobile/src/js/page.rs b/crates/runtime-mobile/src/js/page.rs
-index ae081f3..516a8ac 100644
+index ae081f3..9f0280a 100644
 --- a/crates/runtime-mobile/src/js/page.rs
 +++ b/crates/runtime-mobile/src/js/page.rs
 @@ -1,10 +1,14 @@
@@ -65,7 +65,7 @@ index ae081f3..516a8ac 100644
        .and_then(|registry| Some(registry.ui.borrow().get(&id)?.plugin.clone()))
        .unwrap_or_default();
     let allowed = |uri: &str| image_allowed(ctx, &plugin, uri);
-+   let tree =
++   let may_draw_views =
 +      granted(ctx, &plugin).is_some_and(|permissions| permissions.allows(Permission::Hooks));
     let blocks = value.and_then(Value::as_array).map_or_else(
        || {
@@ -82,7 +82,7 @@ index ae081f3..516a8ac 100644
 +                  &mut handlers,
 +                  &allowed,
 +                  &plugin,
-+                  tree,
++                  may_draw_views,
 +               )
 +            })
              .collect()
@@ -97,7 +97,7 @@ index ae081f3..516a8ac 100644
     handlers: &mut Vec<Function<'js>>,
     allowed: &dyn Fn(&str) -> bool,
 +   plugin: &str,
-+   tree: bool,
++   may_draw_views: bool,
  ) -> Option<patches::Block> {
     let text = |object: &Object<'js>, key: &str| object.get::<_, Option<String>>(key).ok().flatten();
     let flag = |object: &Object<'js>, key: &str| {
@@ -106,7 +106,7 @@ index ae081f3..516a8ac 100644
     };
     let block = match text(object, "type")?.as_str() {
 +      "view" => {
-+         if !tree {
++         if !may_draw_views {
 +            log::error!(
 +               "[{plugin}] tab view block: add hooks to the plugin's // @permissions line"
 +            );
@@ -187,10 +187,10 @@ index 8a9838d..23861d5 100644
  }
  
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index a76fc59..f96fb15 100644
+index 0ddf809..fdb4bde 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1415,7 +1415,10 @@ declare namespace Phoenix {
+@@ -1433,7 +1433,10 @@ declare namespace Phoenix {
        }
      | { type: "button"; label: string; danger?: boolean; onPress(): void }
      /// Buttons side by side.

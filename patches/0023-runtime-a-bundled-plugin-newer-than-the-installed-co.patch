@@ -1,39 +1,19 @@
-From a2a595e9c4b492c16da52b7005c9aad8ff6b0b73 Mon Sep 17 00:00:00 2001
+From bc987dd990eb278aecc77cac32d8741420f4bbe9 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 04:05:52 +0000
-Subject: [PATCH 23/36] runtime: a bundled plugin newer than the installed copy
+Subject: [PATCH 23/39] runtime: a bundled plugin newer than the installed copy
  wins
 
-After an APK update, a plugin that the user installed from a URL could hide the newer copy that the APK bundles. When both copies have dotted @version numbers and the bundled one is newer, the runtime loads it and keeps the older file on disk. An uninstall of that file then keeps the bundled plugin and its settings.
+After an APK update, a plugin that the user installed from a URL could hide the newer copy that the APK bundles. When both copies have dotted @version numbers and the bundled one is newer, the runtime loads it and deletes the older file.
 ---
- crates/runtime/src/js/mod.rs | 76 +++++++++++++++++++++++++++++++++++-
- crates/runtime/src/lib.rs    |  4 +-
- 2 files changed, 76 insertions(+), 4 deletions(-)
+ crates/runtime/src/js/mod.rs | 43 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
 
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index cfd0583..8ed2867 100644
+index f0436df..8c9819f 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -630,8 +630,17 @@ impl Engine {
-    }
- 
-    /// Drops `name` and what the user chose for it, or, when it replaced a
--   /// bundled plugin, puts that one back with the same switch and settings.
-+   /// bundled plugin, puts that one back with the same switch and settings. A
-+   /// bundled plugin that runs because it is newer than the deleted file stays
-+   /// as it is.
-    pub fn uninstall(&mut self, name: &str) -> crate::Uninstalled {
-+      if self
-+         .plugins
-+         .get(name)
-+         .is_some_and(|loaded| matches!(loaded.origin, Origin::Bundled))
-+      {
-+         return crate::Uninstalled::RestoredBundled;
-+      }
-       self.unload(name);
-       let restored = self.plugins.get_mut(name).and_then(|loaded| {
-          let Origin::Replacing(bundled) = std::mem::replace(&mut loaded.origin, Origin::Bundled)
-@@ -1037,8 +1046,29 @@ fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {
+@@ -1065,8 +1065,29 @@ fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {
     Ok(found)
  }
  
@@ -64,17 +44,21 @@ index cfd0583..8ed2867 100644
  #[expect(
     clippy::significant_drop_tightening,
     reason = "plugins load under one engine lock so no gateway event sees a half-loaded set"
-@@ -1069,6 +1099,9 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
+@@ -1097,6 +1118,13 @@ pub fn load_plugins(state: &'static State, bundled: Vec<Plugin>) -> Result<Vec<S
        .collect::<BTreeMap<String, Loaded>>();
     for (name, source) in installed(&state.plugins_dir())? {
        match plugins.get_mut(&name) {
 +         Some(loaded) if bundled_is_newer(&loaded.source, &source) => {
-+            log::info!("{name}: the bundled plugin is newer than the installed copy");
++            log::info!("{name}: the bundled plugin is newer than the installed copy, deleting it");
++            let path = state.plugins_dir().join(format!("{name}.js"));
++            if let Err(err) = fs::remove_file(&path) {
++               log::error!("{}: {err}", path.display());
++            }
 +         },
           Some(loaded) => loaded.install(source),
           None => {
              plugins.insert(name, Loaded::new(source, Origin::Installed));
-@@ -1159,4 +1192,43 @@ mod tests {
+@@ -1187,4 +1215,17 @@ mod tests {
           Some(PluginState::Off)
        ));
     }
@@ -91,45 +75,4 @@ index cfd0583..8ed2867 100644
 +      assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1-dev")));
 +      assert!(!bundled_is_newer(&plugin("0.3.2"), "phoenix;\n"));
 +   }
-+
-+   #[test]
-+   fn an_uninstall_under_a_newer_bundled_copy_keeps_the_bundled_plugin_and_its_settings() {
-+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
-+      let mut bundled = Loaded::new("phoenix;".to_owned(), Origin::Bundled);
-+      bundled.state = PluginState::from_switch(true);
-+      engine.plugins.insert("p".to_owned(), bundled);
-+      engine.with(|ctx| {
-+         ctx.userdata::<Registry<'_>>()
-+            .expect("the registry is set up")
-+            .chosen
-+            .borrow_mut()
-+            .insert("p".to_owned(), BTreeMap::new());
-+      });
-+
-+      assert_eq!(engine.uninstall("p"), crate::Uninstalled::RestoredBundled);
-+      assert_eq!(engine.source("p").as_deref(), Some("phoenix;"));
-+      assert!(matches!(engine.plugins["p"].state, PluginState::On));
-+      assert!(engine.with(|ctx| {
-+         ctx.userdata::<Registry<'_>>()
-+            .expect("the registry is set up")
-+            .chosen
-+            .borrow()
-+            .contains_key("p")
-+      }));
-+   }
  }
-diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 3d2a2e2..66f4022 100644
---- a/crates/runtime/src/lib.rs
-+++ b/crates/runtime/src/lib.rs
-@@ -596,8 +596,8 @@ pub fn bundled_source(name: &str) -> Option<String> {
- #[derive(Clone, Copy, Debug, PartialEq, Eq)]
- pub enum Uninstalled {
-    Removed,
--   /// The plugin had replaced a bundled one, which runs again as the user
--   /// had it.
-+   /// The bundled plugin stays as the user had it. The deleted plugin had
-+   /// replaced it, or the bundled one is newer than the deleted file.
-    RestoredBundled,
- }
- 
