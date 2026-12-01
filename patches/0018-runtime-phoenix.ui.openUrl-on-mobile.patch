@@ -1,21 +1,21 @@
-From f4ee5a10379ad45ce60c1f3c01b8e2b28791f83f Mon Sep 17 00:00:00 2001
+From 6876e58959987a654a441f717fec8117c00763f9 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 06:06:42 +0000
-Subject: [PATCH 18/42] runtime: phoenix.ui.openUrl on mobile
+Subject: [PATCH 18/50] runtime: phoenix.ui.openUrl on mobile
 
 On mobile, phoenix.ui.openUrl gives an https URL to Phoenix's Linking.openURL, which opens it in the app that takes it or in the browser. Upstream's openUrl opens links on desktop, and this patch changes its doc to cover both platforms. Android does not verify Discord's App Links for a re-signed app, so the runtime first offers a discord.com link to this app. When no activity in this app takes the link, the runtime gives it to Linking.openURL. On mobile, only a plugin with the http permission gets openUrl, and it opens only https URLs.
 
-The first offer uses Sunbird's open_in_app. The patch that removes the in-app updaters also removes open_in_app, because the updater was its only caller. This patch adds it back with two changes. It gives the URL to Java as UTF-16 text, because NewStringUTF takes modified UTF-8, and modified UTF-8 encodes a character outside the Basic Multilingual Plane differently from UTF-8. It returns false when no activity in this app takes the link.
+The first offer uses Sunbird's open_in_app, and this patch changes it in two ways. It gives the URL to Java as UTF-16 text, because NewStringUTF takes modified UTF-8. Modified UTF-8 encodes a character outside the Basic Multilingual Plane differently from UTF-8. It also returns false when no activity in this app takes the link.
 ---
- crates/runtime-mobile/src/install.rs     | 122 +++++++++++++++++++++++
- crates/runtime-mobile/src/js/messages.rs |  10 +-
- crates/runtime-mobile/src/js/ui.rs       |  26 ++++-
- crates/runtime-mobile/src/picker.rs      |  18 ++++
- crates/runtime/phoenix.d.ts              |   9 +-
- 5 files changed, 172 insertions(+), 13 deletions(-)
+ crates/runtime-mobile/src/install.rs     | 29 ++++++++++++++++++------
+ crates/runtime-mobile/src/js/messages.rs | 10 ++------
+ crates/runtime-mobile/src/js/ui.rs       | 26 ++++++++++++++++++---
+ crates/runtime-mobile/src/picker.rs      | 18 +++++++++++++++
+ crates/runtime/phoenix.d.ts              |  9 ++++++--
+ 5 files changed, 72 insertions(+), 20 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
-index 9ab7a4f..abe50ee 100644
+index 9e1c1dd..65feb20 100644
 --- a/crates/runtime-mobile/src/install.rs
 +++ b/crates/runtime-mobile/src/install.rs
 @@ -17,6 +17,7 @@ use jni_sys::{
@@ -34,113 +34,42 @@ index 9ab7a4f..abe50ee 100644
  
  const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
  const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
-@@ -107,6 +109,126 @@ pub fn open(apk: &Path) -> Result<(), String> {
-    }
+@@ -110,10 +112,12 @@ pub fn open(apk: &Path) -> Result<(), String> {
  }
  
-+/// Opens `url` in this app itself, so another app that takes the same links
+ /// Opens `url` in this app itself, so another app that takes the same links
+-/// never offers to.
+-pub fn open_in_app(url: &str) -> Result<(), String> {
 +/// never offers to. Returns false when no activity in this app takes the link.
 +#[expect(clippy::too_many_lines, reason = "one JNI call per step of the intent")]
 +pub fn open_in_app(url: &str) -> Result<bool, String> {
-+   let env = jvm::env().ok_or("no JNI env")?;
+    let env = jvm::env().ok_or("no JNI env")?;
+-   let url = CString::new(url).map_err(|err| err.to_string())?;
 +   let url = url.encode_utf16().collect::<Vec<_>>();
 +   let len = jsize::try_from(url.len()).map_err(|err| err.to_string())?;
-+   // SAFETY: `env` is this thread's, and every reference made here is local
-+   // to the frame popped below. Each call's exception is checked before its
-+   // result is used.
-+   unsafe {
-+      if jni!(env, PushLocalFrame, 16) != 0 {
-+         return Err(failure(env, "out of local references"));
-+      }
-+      let result = application(env).and_then(|app| {
-+         let uri_class = URI.find(env)?;
-+         let parse = jvm::static_method(env, uri_class, c"parse", signature!((STRING) -> URI))?;
-+         let uri = checked(
-+            env,
-+            jni!(
-+               env,
-+               CallStaticObjectMethodA,
-+               uri_class,
-+               parse,
-+               [jvalue {
+    // SAFETY: `env` is this thread's, and every reference made here is local
+    // to the frame popped below. Each call's exception is checked before its
+    // result is used.
+@@ -132,7 +136,7 @@ pub fn open_in_app(url: &str) -> Result<(), String> {
+                uri_class,
+                parse,
+                [jvalue {
+-                  l: jni!(env, NewStringUTF, url.as_ptr()),
 +                  l: jni!(env, NewString, url.as_ptr(), len),
-+               }]
-+               .as_ptr()
-+            ),
-+            "could not parse the link",
-+         )?;
-+         let app_class = jni!(env, GetObjectClass, app);
-+         let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
-+         let package = checked(
-+            env,
-+            jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
-+            "no package name",
-+         )?;
-+         let intent_class = INTENT.find(env)?;
-+         let intent_init = method(
-+            env,
-+            intent_class,
-+            c"<init>",
-+            signature!((STRING, URI) -> void),
-+         )?;
-+         let intent = checked(
-+            env,
-+            jni!(
-+               env,
-+               NewObjectA,
-+               intent_class,
-+               intent_init,
-+               [
-+                  jvalue {
-+                     l: jni!(env, NewStringUTF, c"android.intent.action.VIEW".as_ptr()),
-+                  },
-+                  jvalue { l: uri },
-+               ]
-+               .as_ptr()
-+            ),
-+            "could not make an Intent",
-+         )?;
-+         let set_package = method(
-+            env,
-+            intent_class,
-+            c"setPackage",
-+            signature!((STRING) -> INTENT),
-+         )?;
-+         jni!(
-+            env,
-+            CallObjectMethodA,
-+            intent,
-+            set_package,
-+            [jvalue { l: package }].as_ptr()
-+         );
-+         let add_flags = method(env, intent_class, c"addFlags", signature!((int) -> INTENT))?;
-+         jni!(
-+            env,
-+            CallObjectMethodA,
-+            intent,
-+            add_flags,
-+            [jvalue {
-+               i: FLAG_ACTIVITY_NEW_TASK,
-+            }]
-+            .as_ptr()
-+         );
-+         let start = method(
-+            env,
-+            app_class,
-+            c"startActivity",
-+            signature!((INTENT) -> void),
-+         )?;
-+         jni!(
-+            env,
-+            CallVoidMethodA,
-+            app,
-+            start,
-+            [jvalue { l: intent }].as_ptr()
-+         );
+                }]
+                .as_ptr()
+             ),
+@@ -206,10 +210,21 @@ pub fn open_in_app(url: &str) -> Result<(), String> {
+             start,
+             [jvalue { l: intent }].as_ptr()
+          );
+-         if jni!(env, ExceptionCheck) {
+-            return Err(failure(env, "the link did not open"));
 +         let thrown = jni!(env, ExceptionOccurred);
 +         if thrown.is_null() {
 +            return Ok(true);
-+         }
+          }
+-         Ok(())
 +         jni!(env, ExceptionClear);
 +         if jni!(
 +            env,
@@ -152,17 +81,11 @@ index 9ab7a4f..abe50ee 100644
 +         }
 +         jni!(env, Throw, thrown);
 +         Err(failure(env, "the link did not open"))
-+      });
-+      jni!(env, PopLocalFrame, ptr::null_mut());
-+      result
-+   }
-+}
-+
- /// The app's `Application`.
- ///
- /// # Safety
+       });
+       jni!(env, PopLocalFrame, ptr::null_mut());
+       result
 diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
-index 2ee3a70..2a25003 100644
+index ecbc21e..5750435 100644
 --- a/crates/runtime-mobile/src/js/messages.rs
 +++ b/crates/runtime-mobile/src/js/messages.rs
 @@ -9,10 +9,7 @@ use phoenix_runtime::{
@@ -177,7 +100,7 @@ index 2ee3a70..2a25003 100644
  };
  use rquickjs::{
     CatchResultExt,
-@@ -212,10 +209,7 @@ pub fn patch_api<'js>(
+@@ -225,10 +222,7 @@ pub fn patch_api<'js>(
           },
        )?,
     )?;
@@ -190,7 +113,7 @@ index 2ee3a70..2a25003 100644
  }
  
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 391818d..541eb8d 100644
+index e3e9766..62d2f79 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -14,6 +14,10 @@ use phoenix_runtime::{
@@ -222,7 +145,7 @@ index 391818d..541eb8d 100644
     let ui = Object::new(ctx.clone())?;
     for (method, target) in [
        ("addHeaderButton", Target::Header),
-@@ -416,6 +425,17 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
+@@ -427,6 +436,17 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
           }
        })?,
     )?;
@@ -241,10 +164,10 @@ index 391818d..541eb8d 100644
  }
  
 diff --git a/crates/runtime-mobile/src/picker.rs b/crates/runtime-mobile/src/picker.rs
-index d3447d0..ba8786c 100644
+index 4ba5db8..0f057df 100644
 --- a/crates/runtime-mobile/src/picker.rs
 +++ b/crates/runtime-mobile/src/picker.rs
-@@ -116,6 +116,24 @@ fn pick_file() -> Picked {
+@@ -116,6 +116,24 @@ pub fn pick_file() -> Picked {
     Ok(Some((name, read.body)))
  }
  
@@ -270,11 +193,11 @@ index d3447d0..ba8786c 100644
  pub fn open(url: &str) -> Result<(), String> {
     host::send(
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index d4a038c..0283034 100644
+index 9579a7f..3797251 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1699,8 +1699,13 @@ declare namespace Phoenix {
-     disableHaptics?(): Remover;
+@@ -1773,8 +1773,13 @@ declare namespace Phoenix {
+     patchView?(name: string, patch: ViewPatch): ViewPatchHandle;
      /// Copies `text` to the device clipboard.
      copy(text: string): void;
 -    /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for

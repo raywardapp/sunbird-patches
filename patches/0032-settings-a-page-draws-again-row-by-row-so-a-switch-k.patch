@@ -1,7 +1,7 @@
-From 83780dd3c1ca11b6f3b8a007cda3d1714635a95b Mon Sep 17 00:00:00 2001
+From 50c838e30611788826769e33b7be737df3ce4fb8 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:27:44 +0000
-Subject: [PATCH 32/42] settings: a page draws again row by row, so a switch
+Subject: [PATCH 32/50] settings: a page draws again row by row, so a switch
  keeps its node
 
 A page drew again in place only when every section kept its shape. In all other cases, the runtime built all the sections again, which replaced every native node below the page title. TalkBack lost its focus on the switch that was just toggled, and the springs that still ran on other switches stopped. This happened when a view setting gained or lost nodes, or when a row came or went next to a switch.
@@ -10,7 +10,7 @@ Now the runtime matches the nodes of the new page to the old nodes, one parent a
 
 A field or a select that is a section of its own has the setting's key. A group or the "Settings" section has the keys of its settings. It matches an old group that shares one of them, so it keeps its node when its title changes. A built-in section has its title. The node that holds a section's rows has a key of its own, so a header that comes or goes cannot take its place.
 
-Each row of a setting has the setting's key. Each option row of a select has the setting's key and the option's value. Each plugin row on the main page has the plugin's name. A node of a plugin's view has the key that the plugin gave it, and the type of a view setting's tree now declares that key.
+Each row of a setting has the setting's key. Each option row of a select has the setting's key and the option's value. Each plugin row on the main page has the plugin's name. A node of a plugin's view has the key that the plugin gave it. The type of a view setting's tree now declares that key.
 
 A node with a key takes the next old node with a matching key, and the runtime deletes the old nodes that it skips. A node without a key, such as a divider, takes the old node in its place only when that node has no key either. If a node cannot update the old node that it takes, the new node replaces the old node. The runtime builds the other nodes and sends the rows that come and go as child edits. A switch keeps its native node and its focus when the runtime matches its row and the nodes above it.
 
@@ -41,7 +41,7 @@ index 0739842..9cacb88 100644
        props,
        kids,
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index 695dede..75d85bf 100644
+index 06ce0a4..4f318e8 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
 @@ -15,6 +15,7 @@ mod pages;
@@ -52,7 +52,7 @@ index 695dede..75d85bf 100644
  pub mod theme;
  mod tree;
  
-@@ -168,10 +169,13 @@ struct Page {
+@@ -170,10 +171,13 @@ struct Page {
     root:     i32,
     ids:      Vec<i32>,
     kind:     PageKind,
@@ -67,7 +67,7 @@ index 695dede..75d85bf 100644
     trees:    Vec<Tree>,
  }
  
-@@ -226,25 +230,29 @@ struct Settings {
+@@ -228,25 +232,29 @@ struct Settings {
     install_status: Option<(String, i64)>,
  }
  
@@ -117,10 +117,10 @@ index 695dede..75d85bf 100644
  static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
  /// Set while a [`Job::Log`] is queued, so a burst of lines costs one update.
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index a241c3f..c0b9f7d 100644
+index e067d1c..5f4e306 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -39,6 +39,7 @@ use crate::settings::{
+@@ -40,6 +40,7 @@ use crate::settings::{
     },
     theme::Color,
     tree::{
@@ -128,7 +128,7 @@ index a241c3f..c0b9f7d 100644
        Tree,
        text,
     },
-@@ -56,14 +57,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -57,14 +58,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
                 .error()
                 .map(|error| format!("Failed: {error}"))
                 .or_else(|| plugin.header.description.clone());
@@ -266,7 +266,7 @@ index 9db005f..18cac9c 100644
              .collect()
        },
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index a2e137f..af8c58b 100644
+index c876fb3..c3178b1 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -1,12 +1,16 @@
@@ -297,7 +297,7 @@ index a2e137f..af8c58b 100644
        text,
     },
  };
-@@ -370,17 +375,9 @@ impl Settings {
+@@ -372,17 +377,9 @@ impl Settings {
        }
     }
  
@@ -318,7 +318,7 @@ index a2e137f..af8c58b 100644
     fn rerender_all(&mut self, flipped: Option<&Press>) -> Vec<Op> {
        let mut ops = Vec::new();
        if let Some(gone) = self.screen.as_ref().and_then(|screen| {
-@@ -409,59 +406,146 @@ impl Settings {
+@@ -411,59 +408,146 @@ impl Settings {
           if matches!(kind, PageKind::Console | PageKind::Code(_)) {
              continue;
           }
@@ -504,7 +504,7 @@ index a2e137f..af8c58b 100644
        new.id = old.id;
        if let Some(animate) = &new.animate {
           if old.props != new.props
-@@ -488,9 +572,6 @@ impl Settings {
+@@ -490,9 +574,6 @@ impl Settings {
              });
           }
        }
@@ -514,7 +514,7 @@ index a2e137f..af8c58b 100644
     }
  
     /// Restores unsubmitted text when a page with inputs is rebuilt.
-@@ -528,12 +609,11 @@ impl Settings {
+@@ -530,12 +611,11 @@ impl Settings {
        let header = screen.header.clone();
        let (title, mut sections) = self.render(&kind);
        self.apply_drafts(&mut sections);
@@ -529,7 +529,7 @@ index a2e137f..af8c58b 100644
        }
        if let Some(header) = header {
           let value = |key: Prop| {
-@@ -566,6 +646,7 @@ impl Settings {
+@@ -568,6 +648,7 @@ impl Settings {
        let root = self.build(&mut page, None, &mut ops);
        let ids = page.ids();
        let slots = page.slots();
@@ -537,7 +537,7 @@ index a2e137f..af8c58b 100644
        let Some(content) = page.find(PAGE_CONTENT) else {
           log::warn!("settings: the page layout has no content node");
           return Vec::new();
-@@ -578,6 +659,8 @@ impl Settings {
+@@ -580,6 +661,8 @@ impl Settings {
              root,
              ids,
              kind,
@@ -1211,10 +1211,10 @@ index 05a82c1..da50ab4 100644
  
  pub fn text(value: &str) -> Value {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 2a1e429..f5a7723 100644
+index a10bccf..8a54276 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1412,6 +1412,8 @@ declare namespace Phoenix {
+@@ -1415,6 +1415,8 @@ declare namespace Phoenix {
      kind?: string;
      props?: Record<string, unknown>;
      children?: SettingViewNode[];

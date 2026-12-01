@@ -1,0 +1,801 @@
+From c1765b2b93285a89966b827ef3cf800962fdbad7 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 21:06:52 +0000
+Subject: [PATCH 46/50] runtime: on desktop, phoenix.stores.sql sees commits
+ that are still in the WAL
+
+On Linux and macOS, phoenix.stores.sql opened Phoenix's database as immutable. That open misses every transaction that is still in the WAL. A plugin could then read an empty or old row until the next checkpoint. The query now runs on an in-memory copy of the database with the committed WAL frames laid over it. Windows already reads the WAL through its read-only open and does not change. This patch does not change mobile.
+
+The copy comes from plain reads of the database file and its WAL. It never opens the -shm file, takes no locks and writes nothing. The database file is read through a descriptor that stays open. Closing a descriptor on it would release the POSIX locks that Phoenix's own connection holds. Queries run one at a time on one read-only connection to the copy. That connection allows only reads, so a plugin cannot write a file through it or change a setting for the next query. A query that runs for more than two seconds fails, because the other queries wait for it.
+
+Each query reads the WAL again. The copy is kept while the last commit is the same and the database file has not changed for a second. The kept copy uses memory of about two times the database size, however many queries run. While a new copy is made, Phoenix briefly holds one more copy and the WAL. On a test account the database was 4.8 MB and the WAL was 0.5 to 1.6 MB. With a 7.5 MB database and a 5.8 MB WAL, a query with no new commit took 1.3 ms. A query after a commit took 4.2 ms, and a full read took 11 ms.
+---
+ crates/runtime-desktop/Cargo.toml |   2 +-
+ crates/runtime-desktop/src/lib.rs |   5 +-
+ crates/runtime/Cargo.toml         |   3 +-
+ crates/runtime/src/store.rs       | 707 ++++++++++++++++++++++++++++++
+ 4 files changed, 714 insertions(+), 3 deletions(-)
+
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index e56bb49..d0f17e9 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -9,7 +9,7 @@ version.workspace = true
+ flub               = { workspace = true }
+ log                = { workspace = true }
+ phoenix-hook       = { workspace = true }
+-phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
++phoenix-runtime    = { features = [ "snapshot" ], workspace = true }
+ phoenix-sigs       = { workspace = true }
+ phoenix-themes     = { workspace = true }
+ phoenix-ui-desktop = { workspace = true }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index db23f51..c2c0191 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -581,7 +581,10 @@ impl Platform for Desktop {
+    }
+ 
+    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+-      phoenix_runtime::store::sqlite(database, sql, args)
++      #[cfg(not(windows))]
++      return phoenix_runtime::store::snapshot(database, sql, args);
++      #[cfg(windows)]
++      return phoenix_runtime::store::sqlite(database, sql, args);
+    }
+ 
+    fn discord(
+diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
+index 5cc8341..646f20c 100644
+--- a/crates/runtime/Cargo.toml
++++ b/crates/runtime/Cargo.toml
+@@ -27,7 +27,8 @@ rquickjs = { features = [ "bindgen" ], workspace = true }
+ libc = { workspace = true }
+ 
+ [features]
+-sqlite = [ "dep:rusqlite" ]
++snapshot = [ "rusqlite/hooks", "rusqlite/serialize", "sqlite" ]
++sqlite   = [ "dep:rusqlite" ]
+ 
+ [lints]
+ workspace = true
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index 05d259d..9c94bea 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -11,7 +11,31 @@ use std::{
+       PathBuf,
+    },
+ };
++#[cfg(all(feature = "snapshot", not(windows)))]
++use std::{
++   io::{
++      ErrorKind,
++      Read,
++      Seek,
++      SeekFrom,
++   },
++   os::unix::fs::MetadataExt,
++   sync::{
++      Mutex,
++      PoisonError,
++   },
++   time::{
++      Instant,
++      SystemTime,
++   },
++};
+ 
++#[cfg(all(feature = "snapshot", not(windows)))]
++use rusqlite::hooks::{
++   AuthAction,
++   AuthContext,
++   Authorization,
++};
+ #[cfg(feature = "sqlite")]
+ use rusqlite::{
+    Connection,
+@@ -200,6 +224,338 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
+ pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+    let conn = open(database)?;
+    let _ = conn.busy_timeout(Duration::from_secs(3));
++   run(&conn, sql, args)
++}
++
++/// [`query`] over an in-memory copy of Phoenix's database and its WAL.
++///
++/// [`open`] opens the database as immutable on these platforms and misses the
++/// transactions that Phoenix has committed to its WAL and not checkpointed.
++///
++/// The copy comes from plain reads of the database and WAL files. It never
++/// opens the `-shm`, takes no locks and writes nothing. The copy is kept
++/// while the last commit is the same and the database file has not changed
++/// for a second. Its database bytes are also kept across commits, until the
++/// database file changes. Queries run one at a time on one connection, so one
++/// copy serves every query. A query that runs for more than two seconds is
++/// interrupted, because every other query waits for it.
++#[cfg(all(feature = "snapshot", not(windows)))]
++pub fn snapshot(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
++   static HELD: Mutex<Option<Snapshot>> = Mutex::new(None);
++
++   let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
++   let kept = held.take().filter(|kept| kept.database == database);
++   let fresh = Snapshot::refresh(database, &wal_path(database), kept)?;
++   let conn = &mut held.insert(fresh).conn;
++   let started = Instant::now();
++   // SQLite calls this every 1000 virtual machine steps.
++   conn.progress_handler(
++      1000,
++      Some(move || started.elapsed() > Duration::from_secs(2)),
++   )?;
++   let rows = run(conn, sql, args);
++   drop(held);
++   rows
++}
++
++/// Opens a read-only connection to `image`. Every query shares it, so its
++/// authorizer refuses temporary tables, transactions and pragmas that set a
++/// value, which would stay for the next query. It also refuses ATTACH, since
++/// VACUUM INTO attaches its target and writes it even from a read-only
++/// connection.
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn load(image: &[u8]) -> Result<Connection, StoreError> {
++   let mut conn = Connection::open_with_flags(
++      ":memory:",
++      OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
++   )?;
++   conn.deserialize_read_exact("main", image, image.len(), true)?;
++   conn.authorizer(Some(|context: AuthContext<'_>| {
++      match context.action {
++         AuthAction::Select
++         | AuthAction::Read { .. }
++         | AuthAction::Function { .. }
++         | AuthAction::Recursive
++         | AuthAction::Pragma {
++            pragma_value: None, ..
++         } => Authorization::Allow,
++         AuthAction::Pragma { pragma_name, .. }
++            if [
++               "table_info",
++               "table_xinfo",
++               "table_list",
++               "index_list",
++               "index_info",
++               "index_xinfo",
++               "foreign_key_list",
++               "foreign_key_check",
++               "integrity_check",
++               "quick_check",
++            ]
++            .iter()
++            .any(|name| pragma_name.eq_ignore_ascii_case(name)) =>
++         {
++            Authorization::Allow
++         },
++         _ => Authorization::Deny,
++      }
++   }))?;
++   Ok(conn)
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++type Stamp = (u64, u64, u64, SystemTime);
++
++/// Whether no later write can leave `stamp` the same. The file system stores
++/// modified times from a clock that ticks every few milliseconds, so a write
++/// soon after can keep the time. A stamp counts once a second has passed.
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn settled(stamp: &Stamp) -> bool {
++   stamp
++      .3
++      .elapsed()
++      .is_ok_and(|age| age > Duration::from_secs(1))
++}
++
++/// An in-memory copy of one cache.
++#[cfg(all(feature = "snapshot", not(windows)))]
++struct Snapshot {
++   database: PathBuf,
++   /// The database file's stamp when `file` was read, if it had settled.
++   read:     Option<Stamp>,
++   /// The running checksum at the last commit in the copy.
++   commit:   Option<(u32, u32)>,
++   /// The database file's bytes, without the WAL.
++   file:     Vec<u8>,
++   /// A read-only connection to the database file with the WAL laid over it.
++   conn:     Connection,
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++impl Snapshot {
++   /// A checkpoint can copy WAL frames into the database while it is read, so
++   /// the WAL is read after the database and laid over it. Its frames are only
++   /// overwritten after a restart, which writes a new header first, so a header
++   /// that changed before, between or after the reads means another try.
++   fn refresh(database: &Path, wal: &Path, mut kept: Option<Self>) -> Result<Self, StoreError> {
++      // A restart follows a full checkpoint, so two in a row during the reads
++      // are unlikely, and three tries are enough.
++      for _ in 0..3 {
++         let read = stamp(database)?;
++         let is_settled = settled(&read);
++         let header = wal_header(wal)?;
++         let (file, reused) = if let Some(kept) = kept.take().filter(|kept| kept.read == Some(read))
++         {
++            (kept.file, Some((kept.commit, kept.conn)))
++         } else {
++            (read_database(database)?, None)
++         };
++         let frames = read_or_empty(wal)?;
++         // A checkpoint after the stamp can copy frames into the database and
++         // then truncate or restart the WAL before it is read. The copy writes
++         // the database, so the stamp must not change before the WAL is read.
++         if frames[..frames.len().min(32)] != header[..]
++            || wal_header(wal)? != header
++            || stamp(database)? != read
++         {
++            continue;
++         }
++         let commit = committed(&frames);
++         let sum = commit.as_ref().map(|commit| commit.sum);
++         let conn = if let Some((_, conn)) = reused.filter(|(kept_sum, _)| *kept_sum == sum) {
++            conn
++         } else {
++            let mut image = file.clone();
++            if let Some(commit) = &commit {
++               commit.lay(&mut image, &frames);
++            }
++            // A WAL-mode header makes the in-memory copy look for a WAL.
++            if let Some(versions) = image.get_mut(18..20) {
++               versions.copy_from_slice(&[1, 1]);
++            }
++            load(&image)?
++         };
++         return Ok(Self {
++            database: database.to_owned(),
++            read: is_settled.then_some(read),
++            commit: sum,
++            file,
++            conn,
++         });
++      }
++      Err(StoreError::Backend(
++         "Phoenix's cache changed during every read".into(),
++      ))
++   }
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn wal_path(database: &Path) -> PathBuf {
++   let mut wal = database.as_os_str().to_owned();
++   wal.push("-wal");
++   PathBuf::from(wal)
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn stamp(path: &Path) -> Result<Stamp, StoreError> {
++   let meta = fs::metadata(path).map_err(io_error)?;
++   Ok((
++      meta.dev(),
++      meta.ino(),
++      meta.len(),
++      meta.modified().map_err(io_error)?,
++   ))
++}
++
++/// Reads the database through a descriptor that stays open for the life of the
++/// process. Phoenix's SQLite holds POSIX locks on the file, and closing any
++/// descriptor for it in this process would release them. A descriptor for a
++/// cache that was replaced also stays open.
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn read_database(database: &Path) -> Result<Vec<u8>, StoreError> {
++   static OPEN: Mutex<Vec<(u64, u64, fs::File)>> = Mutex::new(Vec::new());
++
++   let meta = fs::metadata(database).map_err(io_error)?;
++   let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
++   let index = if let Some(index) = open
++      .iter()
++      .position(|(dev, ino, _)| *dev == meta.dev() && *ino == meta.ino())
++   {
++      index
++   } else {
++      let file = fs::File::open(database).map_err(io_error)?;
++      let meta = file.metadata().map_err(io_error)?;
++      open.push((meta.dev(), meta.ino(), file));
++      open.len() - 1
++   };
++   let mut file = &open[index].2;
++   let mut image = Vec::new();
++   file.seek(SeekFrom::Start(0)).map_err(io_error)?;
++   file.read_to_end(&mut image).map_err(io_error)?;
++   drop(open);
++   Ok(image)
++}
++
++/// The first 32 bytes of the WAL, empty when there is none.
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn wal_header(wal: &Path) -> Result<Vec<u8>, StoreError> {
++   let mut header = Vec::new();
++   match fs::File::open(wal) {
++      Ok(file) => {
++         file.take(32).read_to_end(&mut header).map_err(io_error)?;
++      },
++      Err(err) if err.kind() == ErrorKind::NotFound => {},
++      Err(err) => return Err(io_error(err)),
++   }
++   Ok(header)
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn read_or_empty(path: &Path) -> Result<Vec<u8>, StoreError> {
++   match fs::read(path) {
++      Ok(bytes) => Ok(bytes),
++      Err(err) if err.kind() == ErrorKind::NotFound => Ok(Vec::new()),
++      Err(err) => Err(io_error(err)),
++   }
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn io_error(err: std::io::Error) -> StoreError {
++   StoreError::Backend(Box::new(err))
++}
++
++/// The committed frames of a WAL, found the way SQLite reads one: a frame
++/// counts while its salt matches the header and the running checksum holds,
++/// and only frames up to the last commit apply.
++#[cfg(all(feature = "snapshot", not(windows)))]
++struct Commit {
++   /// The running checksum at the last commit, which every commit changes.
++   sum:       (u32, u32),
++   /// The database size in pages after the last commit.
++   pages:     usize,
++   page_size: usize,
++   /// The page number of each committed frame and where its page starts.
++   frames:    Vec<(usize, usize)>,
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn committed(wal: &[u8]) -> Option<Commit> {
++   let be = |bytes: &[u8], at: usize| {
++      u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
++   };
++   let header = wal.get(..32)?;
++   let magic = be(header, 0);
++   if magic & !1 != 0x377F_0682 {
++      return None;
++   }
++   let big_endian = magic & 1 == 1;
++   let page_size = be(header, 8) as usize;
++   let mut sum = wal_checksum(big_endian, (0, 0), &header[..24]);
++   if page_size == 0 || sum != (be(header, 24), be(header, 28)) {
++      return None;
++   }
++
++   let mut offset = 32;
++   let mut frames = Vec::new();
++   let mut last = None;
++   while let Some(frame) = wal.get(offset..offset + 24 + page_size) {
++      if frame[8..16] != header[16..24] {
++         break;
++      }
++      sum = wal_checksum(big_endian, sum, &frame[..8]);
++      sum = wal_checksum(big_endian, sum, &frame[24..]);
++      if sum != (be(frame, 16), be(frame, 20)) {
++         break;
++      }
++      frames.push((be(frame, 0) as usize, offset + 24));
++      if be(frame, 4) != 0 {
++         last = Some((sum, be(frame, 4) as usize, frames.len()));
++      }
++      offset += 24 + page_size;
++   }
++   let (sum, pages, count) = last?;
++   frames.truncate(count);
++   Some(Commit {
++      sum,
++      pages,
++      page_size,
++      frames,
++   })
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++impl Commit {
++   fn lay(&self, image: &mut Vec<u8>, wal: &[u8]) {
++      let size = self.page_size;
++      image.resize(self.pages * size, 0);
++      for &(page, at) in &self.frames {
++         if (1..=self.pages).contains(&page) {
++            let start = (page - 1) * size;
++            image[start..start + size].copy_from_slice(&wal[at..at + size]);
++         }
++      }
++   }
++}
++
++#[cfg(all(feature = "snapshot", not(windows)))]
++fn wal_checksum(big_endian: bool, (mut s0, mut s1): (u32, u32), bytes: &[u8]) -> (u32, u32) {
++   for pair in bytes.as_chunks::<8>().0 {
++      let word = |at: usize| {
++         let word = [pair[at], pair[at + 1], pair[at + 2], pair[at + 3]];
++         if big_endian {
++            u32::from_be_bytes(word)
++         } else {
++            u32::from_le_bytes(word)
++         }
++      };
++      s0 = s0.wrapping_add(word(0)).wrapping_add(s1);
++      s1 = s1.wrapping_add(word(4)).wrapping_add(s0);
++   }
++   (s0, s1)
++}
++
++#[cfg(feature = "sqlite")]
++fn run(conn: &Connection, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
+    let mut stmt = conn.prepare(sql)?;
+    let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
+    let col_count = columns.len();
+@@ -236,6 +592,8 @@ impl From<rusqlite::Error> for StoreError {
+ 
+ #[cfg(test)]
+ mod tests {
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   use std::sync::MutexGuard;
+    use std::time::{
+       Duration,
+       SystemTime,
+@@ -243,6 +601,355 @@ mod tests {
+ 
+    use super::*;
+ 
++   /// A WAL-mode cache with no automatic checkpoints, the connection that
++   /// writes it, and a guard that keeps other tests from replacing the copy
++   /// [`snapshot`] holds.
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   fn wal_cache(name: &str) -> (PathBuf, PathBuf, Connection, MutexGuard<'static, ()>) {
++      static SERIAL: Mutex<()> = Mutex::new(());
++      let serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
++      let dir = std::env::temp_dir().join(format!("phoenix-{name}-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&dir);
++      fs::create_dir_all(&dir).unwrap();
++      let path = dir.join("cache.sqlite");
++      let writer = Connection::open(&path).unwrap();
++      writer
++         .execute_batch(
++            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
++             CREATE TABLE meta (k TEXT PRIMARY KEY NOT NULL, v BLOB NOT NULL) WITHOUT ROWID;",
++         )
++         .unwrap();
++      (dir, path, writer, serial)
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   fn value(rows: &Rows) -> Option<String> {
++      rows.first("v").and_then(Cell::text).map(str::to_owned)
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_reads_what_phoenix_has_not_checkpointed() {
++      let (dir, path, writer, _serial) = wal_cache("snapshot");
++      writer
++         .execute_batch(
++            "INSERT INTO meta VALUES ('me', 'checkpointed');
++             PRAGMA wal_checkpoint(TRUNCATE);
++             UPDATE meta SET v = 'in the WAL' WHERE k = 'me';",
++         )
++         .unwrap();
++      let sql = "SELECT v FROM meta WHERE k = 'me'";
++
++      assert_eq!(
++         value(&sqlite(&path, sql, &[]).unwrap()).as_deref(),
++         Some("checkpointed")
++      );
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("in the WAL")
++      );
++      writer
++         .execute("UPDATE meta SET v = 'later' WHERE k = 'me'", [])
++         .unwrap();
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("later")
++      );
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_skips_frames_from_before_a_wal_restart() {
++      let (dir, path, writer, _serial) = wal_cache("restart");
++      writer
++         .execute_batch("INSERT INTO meta VALUES ('me', 'v0'), ('other', 'kept');")
++         .unwrap();
++      for version in 1..20 {
++         writer
++            .execute("UPDATE meta SET v = ?1 WHERE k = 'me'", [format!(
++               "v{version}"
++            )])
++            .unwrap();
++      }
++      writer
++         .execute_batch(
++            "PRAGMA wal_checkpoint(RESTART);
++             UPDATE meta SET v = 'restarted' WHERE k = 'me';",
++         )
++         .unwrap();
++
++      let read = |key: &str| {
++         value(&snapshot(&path, "SELECT v FROM meta WHERE k = ?", &[key.to_owned()]).unwrap())
++      };
++      assert_eq!(read("me").as_deref(), Some("restarted"));
++      assert_eq!(read("other").as_deref(), Some("kept"));
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_reads_the_database_again_after_a_truncating_checkpoint() {
++      let (dir, path, writer, _serial) = wal_cache("truncate");
++      writer
++         .execute_batch(
++            "INSERT INTO meta VALUES ('me', 'a');
++             PRAGMA wal_checkpoint(TRUNCATE);",
++         )
++         .unwrap();
++      let sql = "SELECT v FROM meta WHERE k = 'me'";
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("a")
++      );
++
++      // The commit and the checkpoint land within one clock tick and leave
++      // no WAL behind.
++      let before = fs::metadata(&path).unwrap();
++      writer
++         .execute_batch(
++            "UPDATE meta SET v = 'b' WHERE k = 'me';
++             PRAGMA wal_checkpoint(TRUNCATE);",
++         )
++         .unwrap();
++      assert_eq!(fs::metadata(&path).unwrap().len(), before.len());
++      fs::File::options()
++         .write(true)
++         .open(&path)
++         .unwrap()
++         .set_modified(before.modified().unwrap())
++         .unwrap();
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("b")
++      );
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_sees_a_commit_that_leaves_the_wal_stamp_alone() {
++      let (dir, path, writer, _serial) = wal_cache("stamp");
++      writer
++         .execute_batch("INSERT INTO meta VALUES ('me', 'v0');")
++         .unwrap();
++      for version in 1..20 {
++         writer
++            .execute("UPDATE meta SET v = ?1 WHERE k = 'me'", [format!(
++               "v{version}"
++            )])
++            .unwrap();
++      }
++      writer
++         .execute_batch(
++            "PRAGMA wal_checkpoint(PASSIVE);
++             UPDATE meta SET v = 'first' WHERE k = 'me';",
++         )
++         .unwrap();
++      let wal = wal_path(&path);
++      let sql = "SELECT v FROM meta WHERE k = 'me'";
++      // An old database stamp lets the second query keep the database bytes.
++      fs::File::options()
++         .write(true)
++         .open(&path)
++         .unwrap()
++         .set_modified(SystemTime::now() - Duration::from_secs(60))
++         .unwrap();
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("first")
++      );
++
++      // After a restart, commits write over old frames and keep the WAL's
++      // size, and two commits in one clock tick also keep its modified time.
++      let before = fs::metadata(&wal).unwrap();
++      writer
++         .execute("UPDATE meta SET v = 'second' WHERE k = 'me'", [])
++         .unwrap();
++      assert_eq!(fs::metadata(&wal).unwrap().len(), before.len());
++      fs::File::options()
++         .write(true)
++         .open(&wal)
++         .unwrap()
++         .set_modified(before.modified().unwrap())
++         .unwrap();
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("second")
++      );
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_reads_the_database_again_after_a_wal_restart() {
++      let (dir, path, writer, _serial) = wal_cache("again");
++      writer
++         .execute_batch(
++            "CREATE TABLE side (k TEXT PRIMARY KEY NOT NULL, v TEXT NOT NULL) WITHOUT ROWID;
++             INSERT INTO side VALUES ('x', '0');
++             INSERT INTO meta VALUES ('me', 'a');
++             PRAGMA wal_checkpoint(TRUNCATE);",
++         )
++         .unwrap();
++      let sql = "SELECT v FROM meta WHERE k = 'me'";
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("a")
++      );
++
++      // The checkpoint writes 'b' into the database within one clock tick, and
++      // the restart then writes over the WAL frame that held it.
++      let before = fs::metadata(&path).unwrap();
++      writer
++         .execute_batch(
++            "UPDATE meta SET v = 'b' WHERE k = 'me';
++             PRAGMA wal_checkpoint(PASSIVE);
++             UPDATE side SET v = '1' WHERE k = 'x';",
++         )
++         .unwrap();
++      assert_eq!(fs::metadata(&path).unwrap().len(), before.len());
++      fs::File::options()
++         .write(true)
++         .open(&path)
++         .unwrap()
++         .set_modified(before.modified().unwrap())
++         .unwrap();
++      assert_eq!(
++         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
++         Some("b")
++      );
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn only_committed_frames_whose_checksums_hold_are_laid() {
++      let (dir, path, writer, _serial) = wal_cache("frames");
++      writer
++         .execute_batch(
++            "INSERT INTO meta VALUES ('me', 'first');
++             PRAGMA wal_checkpoint(TRUNCATE);
++             UPDATE meta SET v = 'second' WHERE k = 'me';
++             UPDATE meta SET v = 'third' WHERE k = 'me';",
++         )
++         .unwrap();
++      let database = fs::read(&path).unwrap();
++      let wal = fs::read(wal_path(&path)).unwrap();
++      let page_size = u32::from_be_bytes([wal[8], wal[9], wal[10], wal[11]]) as usize;
++      let last = wal.len() - 24 - page_size;
++      let laid = |wal: &[u8]| {
++         let mut image = database.clone();
++         committed(wal).unwrap().lay(&mut image, wal);
++         image
++      };
++      let without_last = laid(&wal[..last]);
++      assert_ne!(laid(&wal), without_last);
++
++      // The checksum covers the commit field, so it is written again to leave
++      // only the commit rule to skip the frame.
++      let big_endian = wal[3] & 1 == 1;
++      let mut sum = wal_checksum(big_endian, (0, 0), &wal[..24]);
++      for frame in wal[32..last].chunks(24 + page_size) {
++         sum = wal_checksum(big_endian, sum, &frame[..8]);
++         sum = wal_checksum(big_endian, sum, &frame[24..]);
++      }
++      let mut uncommitted = wal.clone();
++      uncommitted[last + 4..last + 8].fill(0);
++      sum = wal_checksum(big_endian, sum, &uncommitted[last..last + 8]);
++      sum = wal_checksum(big_endian, sum, &uncommitted[last + 24..]);
++      uncommitted[last + 16..last + 20].copy_from_slice(&sum.0.to_be_bytes());
++      uncommitted[last + 20..last + 24].copy_from_slice(&sum.1.to_be_bytes());
++      assert_eq!(laid(&uncommitted), without_last);
++      let mut torn = wal.clone();
++      torn[last + 24] ^= 1;
++      assert_eq!(laid(&torn), without_last);
++      // The frame checksum does not cover the salt.
++      let mut salted = wal;
++      salted[last + 8] ^= 1;
++      assert_eq!(laid(&salted), without_last);
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_writes_no_file() {
++      let (dir, path, writer, _serial) = wal_cache("files");
++      let attached = dir.join("attached.sqlite");
++      let attach = format!("ATTACH DATABASE '{}' AS other", attached.display());
++
++      assert!(snapshot(&path, &attach, &[]).is_err());
++      assert!(!attached.exists());
++      let copy = dir.join("copy.sqlite");
++      assert!(snapshot(&path, &format!("VACUUM INTO '{}'", copy.display()), &[]).is_err());
++      assert!(!copy.exists());
++      assert!(snapshot(&path, "CREATE TEMP TABLE kept (x)", &[]).is_err());
++      assert!(snapshot(&path, "BEGIN", &[]).is_err());
++      assert!(snapshot(&path, "PRAGMA case_sensitive_like = ON", &[]).is_err());
++      assert!(snapshot(&path, "PRAGMA reverse_unordered_selects = ON", &[]).is_err());
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_stops_a_long_query() {
++      let (dir, path, writer, _serial) = wal_cache("long");
++      // An old database stamp keeps the interrupted connection for the next
++      // query.
++      fs::File::options()
++         .write(true)
++         .open(&path)
++         .unwrap()
++         .set_modified(SystemTime::now() - Duration::from_secs(60))
++         .unwrap();
++      let endless =
++         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
++      assert!(matches!(
++         snapshot(&path, endless, &[]),
++         Err(StoreError::Sql { message }) if message == "interrupted"
++      ));
++      let bounded = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < \
++                     100000) SELECT CAST(count(*) AS TEXT) AS v FROM c";
++      assert_eq!(
++         value(&snapshot(&path, bounded, &[]).unwrap()).as_deref(),
++         Some("100000")
++      );
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
++   #[cfg(all(feature = "snapshot", not(windows)))]
++   #[test]
++   fn snapshot_runs_read_only_sql() {
++      let (dir, path, writer, _serial) = wal_cache("reads");
++      assert!(snapshot(&path, "PRAGMA table_info(meta)", &[]).is_ok());
++      assert!(snapshot(&path, "PRAGMA TABLE_INFO(meta)", &[]).is_ok());
++      assert!(snapshot(&path, "PRAGMA user_version", &[]).is_ok());
++      assert!(snapshot(&path, "PRAGMA encoding", &[]).is_ok());
++      assert!(snapshot(&path, "EXPLAIN SELECT * FROM meta", &[]).is_ok());
++      assert!(snapshot(&path, "SELECT name FROM pragma_table_info('meta')", &[]).is_ok());
++      assert!(snapshot(&path, "PRAGMA integrity_check(1)", &[]).is_ok());
++      assert!(snapshot(&path, "PRAGMA foreign_key_check(meta)", &[]).is_ok());
++
++      drop(writer);
++      fs::remove_dir_all(&dir).unwrap();
++   }
++
+    #[test]
+    fn database_prefers_the_main_account() {
+       let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));

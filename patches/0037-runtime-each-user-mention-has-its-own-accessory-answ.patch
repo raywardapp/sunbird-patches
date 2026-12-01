@@ -1,7 +1,7 @@
-From 94bf5d0722c63707103cea6b5ad172519188462b Mon Sep 17 00:00:00 2001
+From 4e276a5b5cdc2241086a55f51f6f10323e4bde77 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 09:22:08 +0000
-Subject: [PATCH 37/42] runtime: each user mention has its own accessory answer
+Subject: [PATCH 37/50] runtime: each user mention has its own accessory answer
  and can show another name
 
 The runtime asks a mention accessory once for each user mention in the message text. It gives ctx.mention, ctx.mentionIndex and ctx.mentionCount. ctx.mentionIndex is the number of earlier mentions that show the same name. ctx.mentionCount is the number of mentions that show that name. The runtime counts inside each copy of the message on screen, in the order its texts show. It does not give ctx.mentionCount while the copies that show a user mention show different numbers. A mention in a hidden spoiler counts, but the runtime does not ask about it.
@@ -22,7 +22,7 @@ An onEvent handler for linkPress on a user mention gets event.mention, event.men
  9 files changed, 932 insertions(+), 95 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 3802cf6..d2d4273 100644
+index c24ff17..483aa69 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -212,6 +212,12 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
@@ -696,10 +696,10 @@ index 5c86ed9..74f1874 100644
     /// with plugin icons after the name.
     indents:        HashMap<i32, (i32, usize)>,
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index cd071cd..54b1af5 100644
+index 4d7934c..e23f0e9 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
-@@ -226,6 +226,7 @@ impl Patches {
+@@ -241,6 +241,7 @@ impl Patches {
        let extra_deletes;
        {
           let (created, deleted) = self.mirror.apply(&ops, phoenix_runtime::remote::enabled());
@@ -707,7 +707,7 @@ index cd071cd..54b1af5 100644
           if let Some(found) = self.mirror.root() {
              ROOT_ID.store(found, Ordering::Release);
              self.note_root_ready();
-@@ -254,6 +255,7 @@ impl Patches {
+@@ -269,6 +270,7 @@ impl Patches {
              &mut mine,
              &mut touched,
           );
@@ -715,7 +715,7 @@ index cd071cd..54b1af5 100644
        }
  
        let composer_slash = self
-@@ -323,18 +325,22 @@ impl Patches {
+@@ -338,18 +340,22 @@ impl Patches {
        Some(out)
     }
  
@@ -744,7 +744,7 @@ index cd071cd..54b1af5 100644
        let mut changed = ops
           .iter()
           .filter_map(|op| {
-@@ -349,6 +355,26 @@ impl Patches {
+@@ -364,6 +370,26 @@ impl Patches {
              }
           })
           .collect::<HashSet<_>>();
@@ -771,7 +771,7 @@ index cd071cd..54b1af5 100644
        let mut removed = HashSet::new();
        for id in deleted {
           removed.extend(self.texts.remove(id).and_then(|(message, _)| message));
-@@ -371,10 +397,11 @@ impl Patches {
+@@ -386,10 +412,11 @@ impl Patches {
           if message.is_none() && !is_time {
              continue;
           }
@@ -787,7 +787,7 @@ index cd071cd..54b1af5 100644
           }
           self.texts.insert(*id, (message, (*props).clone()));
        }
-@@ -401,13 +428,15 @@ impl Patches {
+@@ -416,13 +443,15 @@ impl Patches {
              }
           }
        }
@@ -807,7 +807,7 @@ index cd071cd..54b1af5 100644
     fn rebind_texts(&mut self, deleted: &[i32]) -> (Vec<i32>, HashSet<String>) {
        let moved = self
           .texts
-@@ -429,8 +458,10 @@ impl Patches {
+@@ -444,8 +473,10 @@ impl Patches {
  
     /// Moves each text in a renamed row to its new message, tracks the batch's
     /// texts and asks again about each message whose texts changed. Then it
@@ -820,7 +820,7 @@ index cd071cd..54b1af5 100644
     fn update_texts(
        &mut self,
        ops: &[Op],
-@@ -444,11 +475,29 @@ impl Patches {
+@@ -459,11 +490,29 @@ impl Patches {
        } else {
           (Vec::new(), HashSet::new())
        };
@@ -853,7 +853,7 @@ index cd071cd..54b1af5 100644
           let props = props
              .iter()
              .filter(|(key, _)| *key == Prop::COLOR || *key == super::mentions::SPANS)
-@@ -459,9 +508,6 @@ impl Patches {
+@@ -474,9 +523,6 @@ impl Patches {
              props: self.decorated(*id, &props, true),
           });
        }
@@ -863,7 +863,7 @@ index cd071cd..54b1af5 100644
     }
  
     fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
-@@ -747,11 +793,15 @@ struct Splice {
+@@ -803,11 +849,15 @@ fn blame(ops: &[Op], why: &str) {
  
  #[cfg(test)]
  mod tests {
@@ -880,7 +880,7 @@ index cd071cd..54b1af5 100644
        ViewKind,
        get_prop,
        mirror::Created,
-@@ -776,6 +826,89 @@ mod tests {
+@@ -832,6 +882,89 @@ mod tests {
        targets::Target,
     };
  
@@ -970,7 +970,7 @@ index cd071cd..54b1af5 100644
     fn named(id: i32, aid: &str) -> Op {
        Op::Update {
           id,
-@@ -1258,7 +1391,7 @@ mod tests {
+@@ -1314,7 +1447,7 @@ mod tests {
        assert_eq!(patches.slots.len(), 2);
        patches.marks.insert(
           "111".to_owned(),
@@ -979,7 +979,7 @@ index cd071cd..54b1af5 100644
        );
  
        patches.rewrite(vec![named(2, "message.avatar:222")], false);
-@@ -1545,13 +1678,15 @@ mod tests {
+@@ -1601,13 +1734,15 @@ mod tests {
        patches.marks.insert(
           "111".to_owned(),
           HashMap::from([(
@@ -996,7 +996,7 @@ index cd071cd..54b1af5 100644
        });
        patches.results.insert(answer.clone(), Outcome::Text(None));
  
-@@ -1635,6 +1770,8 @@ mod tests {
+@@ -1691,6 +1826,8 @@ mod tests {
        let answer = (ContributionId::next(), Place::Mention {
           message: "222".to_owned(),
           name:    "Poster".to_owned(),
@@ -1005,7 +1005,7 @@ index cd071cd..54b1af5 100644
        });
        patches.results.insert(answer.clone(), Outcome::Text(None));
  
-@@ -1682,6 +1819,8 @@ mod tests {
+@@ -1738,6 +1875,8 @@ mod tests {
           (ContributionId::next(), Place::Mention {
              message: message.to_owned(),
              name:    "Poster".to_owned(),
@@ -1014,7 +1014,7 @@ index cd071cd..54b1af5 100644
           })
        };
        let (kept, asked) = (answer("111"), answer("222"));
-@@ -1732,6 +1871,8 @@ mod tests {
+@@ -1788,6 +1927,8 @@ mod tests {
        let asked = (ContributionId::next(), Place::Mention {
           message: "222".to_owned(),
           name:    "Poster".to_owned(),
@@ -1023,7 +1023,7 @@ index cd071cd..54b1af5 100644
        });
        patches.results.insert(asked.clone(), Outcome::Text(None));
  
-@@ -1754,6 +1895,305 @@ mod tests {
+@@ -1810,6 +1951,305 @@ mod tests {
        assert!(!patches.results.contains_key(&asked));
     }
  
@@ -1329,7 +1329,7 @@ index cd071cd..54b1af5 100644
     #[test]
     fn a_respanned_text_asks_about_its_message_again_but_a_deleted_one_does_not() {
        let mut patches = Patches::default();
-@@ -1768,11 +2208,13 @@ mod tests {
+@@ -1824,11 +2264,13 @@ mod tests {
        assert!(
           patches
              .track_texts(&[respanned], &Created::new(), &[], &[])
@@ -1494,10 +1494,10 @@ index 6d5a781..e87a9c7 100644
     if let Place::User(id) = place {
        context.user_id.clone_from(id);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 3773dae..f0a2229 100644
+index 6f259d8..b290024 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1378,8 +1378,16 @@ declare namespace Phoenix {
+@@ -1381,8 +1381,16 @@ declare namespace Phoenix {
      messageId: string;
      /// The message as Phoenix cached it, when it did.
      message?: Message;
@@ -1515,7 +1515,7 @@ index 3773dae..f0a2229 100644
    }
  
    type NodeMatch = string | { exact: string } | { prefix: string };
-@@ -1430,8 +1438,18 @@ declare namespace Phoenix {
+@@ -1433,8 +1441,18 @@ declare namespace Phoenix {
      readonly event: string;
      readonly payload: unknown;
      readonly accessibilityId: string | null;
@@ -1535,7 +1535,7 @@ index 3773dae..f0a2229 100644
      readonly channelId?: string | null;
      readonly currentUserId?: string | null;
      readonly message?: Message;
-@@ -1489,6 +1507,9 @@ declare namespace Phoenix {
+@@ -1493,6 +1511,9 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;
@@ -1545,7 +1545,7 @@ index 3773dae..f0a2229 100644
          view?: MountNode;
        }
      | null
-@@ -1635,10 +1656,12 @@ declare namespace Phoenix {
+@@ -1664,10 +1685,12 @@ declare namespace Phoenix {
      /// after its author's name with `placement: "author"`. It runs once per message and place,
      /// and the result is kept until `update`. With `placement: "reply"` it draws only its icon
      /// after the name in the message's reply preview, its text becoming the accessibility label

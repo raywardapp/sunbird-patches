@@ -1,7 +1,7 @@
-From cc4365112d2e68d754756273d5a959293f322a9e Mon Sep 17 00:00:00 2001
+From 7784dd3cf40bd40881ab3fff8eca9b3d8e881665 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 14:47:07 +0000
-Subject: [PATCH 15/42] runtime: plugin answers are asked anew when Discord
+Subject: [PATCH 15/50] runtime: plugin answers are asked anew when Discord
  signs in another account
 
 A gateway READY names the account for its session. Changing accounts clears the cached plugin answers and starts a new render generation, as a theme change does. The runtime discards answers from an earlier generation.
@@ -19,7 +19,7 @@ Before the first READY, phoenix.discord.me() reads the cached account. After REA
  8 files changed, 221 insertions(+), 53 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 593c4db..85df08a 100644
+index 9428949..16cffe0 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -70,6 +70,7 @@ pub fn ui_evaluate(
@@ -413,7 +413,7 @@ index 8815586..1e52b76 100644
              let head = &frame[item.offset..item.offset + item.len - body.len()];
              let mut out = Vec::with_capacity(head.len() + body.len() - data.len() + json.len());
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index 98c4eaf..63b4b15 100644
+index 6e94213..5772d85 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
 @@ -9,6 +9,7 @@
@@ -443,7 +443,7 @@ index 98c4eaf..63b4b15 100644
  };
  
  pub const TIMEOUT: Duration = Duration::from_secs(30);
-@@ -557,6 +563,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+@@ -563,6 +569,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
        .authorize(request)
  }
  
@@ -475,7 +475,7 @@ index 98c4eaf..63b4b15 100644
 +/// seconds and answers no one if the two still disagree or the cache still
 +/// cannot be read. Before the first login there is no cache, which also
 +/// answers no one.
-+pub fn signed_in(files: &Path) -> Result<Option<String>, StoreError> {
++pub fn signed_in_account(files: &Path) -> Result<Option<String>, StoreError> {
 +   let deadline = Instant::now() + Duration::from_secs(5);
 +   loop {
 +      let me = match store::database(files) {
@@ -518,7 +518,7 @@ index 98c4eaf..63b4b15 100644
  #[cfg(test)]
  mod tests {
     use super::*;
-@@ -586,4 +660,13 @@ mod tests {
+@@ -592,4 +666,13 @@ mod tests {
        assert!(!filter.matches("POST", "/users/@me/badges"));
        assert!(!filter.matches("GET", "/users/@me/profile"));
     }
@@ -527,13 +527,13 @@ index 98c4eaf..63b4b15 100644
 +   fn no_store_before_ready_is_no_one() {
 +      let files = std::env::temp_dir().join(format!("phoenix-files-{}", std::process::id()));
 +      std::fs::create_dir_all(&files).unwrap();
-+      let answer = signed_in(&files);
++      let answer = signed_in_account(&files);
 +      std::fs::remove_dir_all(&files).unwrap();
 +      assert!(matches!(answer, Ok(None)), "{answer:?}");
 +   }
  }
 diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
-index 4c28dfb..c164a4a 100644
+index 4c28dfb..111f039 100644
 --- a/crates/runtime/src/js/http.rs
 +++ b/crates/runtime/src/js/http.rs
 @@ -26,7 +26,6 @@ use crate::{
@@ -549,7 +549,7 @@ index 4c28dfb..c164a4a 100644
           let files = state().files_dir();
           in_background(&ctx, &owner, move || {
 -            Settlement::Json(store::database(&files).and_then(|db| store::meta(&db, "me")))
-+            Settlement::Json(crate::discord::signed_in(&files))
++            Settlement::Json(crate::discord::signed_in_account(&files))
           })
        })?,
     )?;

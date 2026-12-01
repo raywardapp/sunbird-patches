@@ -1,45 +1,45 @@
-From 2cb8355b157b46f9e519b586a6f7ad66fa2c0db3 Mon Sep 17 00:00:00 2001
+From 28a5a1d1c06401d8c01a57da8602ef3ba5080000 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 05:07:23 +0000
-Subject: [PATCH 38/42] runtime: a crash report users can share in one tap
+Subject: [PATCH 38/50] runtime: a crash report users can share in one tap
 
 The runtime writes its log to a file that stays after a crash. The runtime also logs each panic. On Android 11 and later, a banner offers a crash report after the app closes unexpectedly. Settings > Debug > Share crash report makes the same report. The report opens in Android's share sheet as one text file.
 
 The report has the versions, the phone model and the recent runtime and Discord logs. On Android 11 and later, it also has Android's record of the recent exits and the thread dump of an ANR. On Android 12 and later, it also has the backtrace of the thread that caused a native crash. The report replaces ids, email addresses and long tokens with placeholders.
 
-The report leaves out the log lines that a plugin the app did not come with writes under its own name. A plugin that fails to load now logs the failure under its own name, so the same rule leaves that text out, and the report gives only the state of such a plugin, without its error. Lines that the runtime writes for an install, a save or an update stay in the report.
+The report leaves out the log lines that a plugin the app did not come with writes under its own name. A plugin that fails to load now logs the failure under its own name, so the same rule leaves that text out. For such a plugin, the report gives only the state, without its error. Lines that the runtime writes for an install, a save or an update stay in the report.
+
+This patch also removes upstream's /debug command from the mobile runtime. That command posts the recent log and the device details to a Discord channel. On Android, the crash report replaces it.
 ---
- crates/runtime-mobile/src/crash.rs            | 687 ++++++++++++++++++
- crates/runtime-mobile/src/install.rs          |  57 +-
- crates/runtime-mobile/src/lib.rs              |  11 +-
+ crates/runtime-mobile/src/crash.rs            | 595 ++++++++++++++++
+ crates/runtime-mobile/src/install.rs          |  29 +-
+ crates/runtime-mobile/src/js/messages.rs      |  13 -
+ crates/runtime-mobile/src/lib.rs              |  61 +-
  crates/runtime-mobile/src/patches/banners.rs  |   5 +
  crates/runtime-mobile/src/settings/actions.rs |   4 +
  crates/runtime-mobile/src/settings/mod.rs     |   1 +
  crates/runtime-mobile/src/settings/pages.rs   |  10 +-
- crates/runtime-mobile/src/settings/render.rs  |   4 +-
+ crates/runtime-mobile/src/settings/render.rs  |   3 +-
  crates/runtime/src/console.rs                 | 163 ++++-
- crates/runtime/src/crash.rs                   | 664 +++++++++++++++++
+ crates/runtime/src/crash.rs                   | 664 ++++++++++++++++++
  crates/runtime/src/js/mod.rs                  |   2 +-
  crates/runtime/src/lib.rs                     |   1 +
- 12 files changed, 1581 insertions(+), 28 deletions(-)
+ 13 files changed, 1486 insertions(+), 65 deletions(-)
  create mode 100644 crates/runtime-mobile/src/crash.rs
  create mode 100644 crates/runtime/src/crash.rs
 
 diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
 new file mode 100644
-index 0000000..611d0fc
+index 0000000..15c3d01
 --- /dev/null
 +++ b/crates/runtime-mobile/src/crash.rs
-@@ -0,0 +1,687 @@
+@@ -0,0 +1,595 @@
 +//! The crash report: Android's record of how the app last closed, the
 +//! versions it ran and its recent logs, in one file the user shares through
 +//! Android's share sheet. Built by `phoenix_runtime::crash`.
 +
 +use std::{
-+   ffi::{
-+      CStr,
-+      CString,
-+   },
++   ffi::CString,
 +   fs,
 +   io::{
 +      Read,
@@ -61,6 +61,7 @@ index 0000000..611d0fc
 +   jvalue,
 +};
 +use phoenix_runtime::{
++   Platform as _,
 +   PluginState,
 +   console,
 +   crash::{
@@ -77,7 +78,6 @@ index 0000000..611d0fc
 +      content_uri,
 +      failure,
 +      files_dir,
-+      package_name,
 +   },
 +   jvm::{
 +      self,
@@ -102,8 +102,6 @@ index 0000000..611d0fc
 +const INTENT: Class = class!(android::content::Intent);
 +const PARCELABLE: Class = class!(android::os::Parcelable);
 +const CHAR_SEQUENCE: Class = class!(java::lang::CharSequence);
-+const PACKAGE_MANAGER: Class = class!(android::content::pm::PackageManager);
-+const PACKAGE_INFO: Class = class!(android::content::pm::PackageInfo);
 +
 +const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
 +const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
@@ -194,25 +192,9 @@ index 0000000..611d0fc
 +         "Runtime version",
 +         phoenix_runtime::update::VERSION.to_owned(),
 +      ),
-+      ("Discord", discord_version().unwrap_or_else(|err| err)),
-+      (
-+         "Phone",
-+         format!(
-+            "{} {}",
-+            property(c"ro.product.manufacturer"),
-+            property(c"ro.product.model")
-+         ),
-+      ),
-+      (
-+         "Android",
-+         format!(
-+            "{} (API {})",
-+            property(c"ro.build.version.release"),
-+            property(c"ro.build.version.sdk")
-+         ),
-+      ),
 +      ("Runtime architecture", std::env::consts::ARCH.to_owned()),
 +   ];
++   about.extend(crate::Mobile.about());
 +   let bundled = phoenix_runtime::bundled_plugins()
 +      .into_keys()
 +      .collect::<Vec<_>>();
@@ -274,22 +256,13 @@ index 0000000..611d0fc
 +   Ok(bytes)
 +}
 +
-+/// A system property, or an empty string when it is unset.
-+fn property(name: &CStr) -> String {
-+   let mut value = [0_u8; 92];
-+   // SAFETY: `name` is NUL-terminated and `value` has PROP_VALUE_MAX bytes.
-+   let len = unsafe { libc::__system_property_get(name.as_ptr(), value.as_mut_ptr().cast()) };
-+   String::from_utf8_lossy(&value[..usize::try_from(len).unwrap_or(0)]).into_owned()
-+}
-+
 +/// The main process's recent exits, newest first, from Android 11's
 +/// `ActivityManager.getHistoricalProcessExitReasons`, or `None` before
 +/// Android 11.
 +fn exits(traces: bool) -> Result<Option<Vec<Exit>>, String> {
-+   if property(c"ro.build.version.sdk")
-+      .parse::<i32>()
-+      .unwrap_or(0)
-+      < 30
++   if crate::about::property(c"ro.build.version.sdk")
++      .and_then(|sdk| sdk.parse::<i32>().ok())
++      .is_none_or(|sdk| sdk < 30)
 +   {
 +      return Ok(None);
 +   }
@@ -403,10 +376,16 @@ index 0000000..611d0fc
 +   // before its result is used.
 +   unsafe {
 +      let app = application(env)?;
-+      let package = package_name(env, app)?;
++      let app_class = jni!(env, GetObjectClass, app);
++      let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
++      let package = checked(
++         env,
++         jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
++         "no package name",
++      )?;
 +      let get_service = method(
 +         env,
-+         jni!(env, GetObjectClass, app),
++         app_class,
 +         c"getSystemService",
 +         signature!((STRING) -> OBJECT),
 +      )?;
@@ -501,74 +480,6 @@ index 0000000..611d0fc
 +      jvm::clear_exception(env);
 +      jni!(env, DeleteLocalRef, input);
 +      (!failed).then_some(out)
-+   }
-+}
-+
-+/// Discord's `versionName` and `longVersionCode`.
-+fn discord_version() -> Result<String, String> {
-+   let env = jvm::env().ok_or("no JNI env")?;
-+   // SAFETY: `env` is this thread's, and every local ref is popped below.
-+   unsafe {
-+      if jni!(env, PushLocalFrame, 16) != 0 {
-+         return Err(failure(env, "out of local references"));
-+      }
-+      let result = (|| {
-+         let app = application(env)?;
-+         let package = package_name(env, app)?;
-+         let get_manager = method(
-+            env,
-+            jni!(env, GetObjectClass, app),
-+            c"getPackageManager",
-+            signature!(() -> PACKAGE_MANAGER),
-+         )?;
-+         let manager = checked(
-+            env,
-+            jni!(env, CallObjectMethodA, app, get_manager, ptr::null()),
-+            "no PackageManager",
-+         )?;
-+         let get_info = method(
-+            env,
-+            jni!(env, GetObjectClass, manager),
-+            c"getPackageInfo",
-+            signature!((STRING, int) -> PACKAGE_INFO),
-+         )?;
-+         let info = checked(
-+            env,
-+            jni!(
-+               env,
-+               CallObjectMethodA,
-+               manager,
-+               get_info,
-+               [jvalue { l: package }, jvalue { i: 0 }].as_ptr()
-+            ),
-+            "no PackageInfo",
-+         )?;
-+         let info_class = PACKAGE_INFO.find(env)?;
-+         let name_field = jni!(
-+            env,
-+            GetFieldID,
-+            info_class,
-+            c"versionName".as_ptr(),
-+            c"Ljava/lang/String;".as_ptr()
-+         );
-+         if name_field.is_null() {
-+            return Err(failure(env, "PackageInfo has no versionName"));
-+         }
-+         let long_code = method(
-+            env,
-+            info_class,
-+            c"getLongVersionCode",
-+            signature!(() -> long),
-+         )?;
-+         let name =
-+            jvm::read_string(env, jni!(env, GetObjectField, info, name_field)).unwrap_or_default();
-+         Ok(format!(
-+            "{name} ({})",
-+            jni!(env, CallLongMethodA, info, long_code, ptr::null())
-+         ))
-+      })();
-+      jni!(env, PopLocalFrame, ptr::null_mut());
-+      result
 +   }
 +}
 +
@@ -719,24 +630,16 @@ index 0000000..611d0fc
 +   }
 +}
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
-index 9990ad1..1369f28 100644
+index 2e7d322..cc7c40b 100644
 --- a/crates/runtime-mobile/src/install.rs
 +++ b/crates/runtime-mobile/src/install.rs
-@@ -497,7 +497,7 @@ pub fn allocate(bytes: u64) -> Result<u64, String> {
- /// # Safety
- ///
- /// `env` is the current thread's `JNIEnv`, inside a local frame.
--unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
-+pub unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
-    // SAFETY: forwarded from `open`.
-    unsafe {
-       let thread = ACTIVITY_THREAD.find(env)?;
-@@ -515,29 +515,50 @@ unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
+@@ -622,14 +622,19 @@ pub unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
     }
  }
  
 -/// A `content://` URI for `apk` that the installer may read.
-+/// The app's package name, as a Java string.
++/// A `content://` URI that grants read access to `file` through Discord's
++/// `FileProvider`.
  ///
  /// # Safety
  ///
@@ -744,34 +647,6 @@ index 9990ad1..1369f28 100644
 -unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<jobject, String> {
 -   // SAFETY: forwarded from `open`. Each call's exception is checked before
 -   // its result is used.
-+pub unsafe fn package_name(env: *mut JNIEnv, app: jobject) -> Result<jobject, String> {
-+   // SAFETY: forwarded from the caller.
-    unsafe {
--      let app_class = jni!(env, GetObjectClass, app);
--      let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
--      let package = checked(
-+      let get = method(
-          env,
--         jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
--         "no package name",
-+         jni!(env, GetObjectClass, app),
-+         c"getPackageName",
-+         signature!(() -> STRING),
-       )?;
-+      checked(
-+         env,
-+         jni!(env, CallObjectMethodA, app, get, ptr::null()),
-+         "no package name",
-+      )
-+   }
-+}
-+
-+/// A `content://` URI that grants read access to `file` through Discord's
-+/// `FileProvider`.
-+///
-+/// # Safety
-+///
-+/// As [`application`], with `app` the `Application`.
 +pub unsafe fn content_uri(
 +   env: *mut JNIEnv,
 +   app: jobject,
@@ -779,11 +654,10 @@ index 9990ad1..1369f28 100644
 +) -> Result<jobject, String> {
 +   // SAFETY: forwarded from the caller. Each call's exception is checked
 +   // before its result is used.
-+   unsafe {
-+      let package = package_name(env, app)?;
-       let package = jvm::read_string(env, package).ok_or("no package name")?;
-       let authority =
-          CString::new(format!("{package}.file-provider")).map_err(|err| err.to_string())?;
+    unsafe {
+       let app_class = jni!(env, GetObjectClass, app);
+       let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
+@@ -644,7 +649,7 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
  
        let file_class = FILE.find(env)?;
        let file_init = method(env, file_class, c"<init>", signature!((STRING) -> void))?;
@@ -792,7 +666,7 @@ index 9990ad1..1369f28 100644
           env,
           jni!(
              env,
-@@ -545,7 +566,7 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
+@@ -652,7 +657,7 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
              file_class,
              file_init,
              [jvalue {
@@ -801,7 +675,7 @@ index 9990ad1..1369f28 100644
              }]
              .as_ptr()
           ),
-@@ -567,11 +588,11 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
+@@ -674,11 +679,11 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
                 jvalue {
                    l: jni!(env, NewStringUTF, authority.as_ptr()),
                 },
@@ -815,7 +689,7 @@ index 9990ad1..1369f28 100644
        )
     }
  }
-@@ -728,7 +749,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
+@@ -835,7 +840,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
  /// # Safety
  ///
  /// `env` is the current thread's `JNIEnv`.
@@ -824,7 +698,7 @@ index 9990ad1..1369f28 100644
     // SAFETY: forwarded from the caller.
     unsafe {
        if jni!(env, ExceptionCheck) || object.is_null() {
-@@ -739,7 +760,11 @@ unsafe fn checked(env: *mut JNIEnv, object: jobject, what: &str) -> Result<jobje
+@@ -846,7 +851,11 @@ unsafe fn checked(env: *mut JNIEnv, object: jobject, what: &str) -> Result<jobje
  }
  
  /// The pending exception's text, or `what` when there is none.
@@ -837,19 +711,43 @@ index 9990ad1..1369f28 100644
     // SAFETY: forwarded from the caller.
     unsafe { jvm::take_exception(env) }
        .map_or_else(|| what.to_owned(), |thrown| format!("{what}: {thrown}"))
+diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
+index bf8774f..3f481fc 100644
+--- a/crates/runtime-mobile/src/js/messages.rs
++++ b/crates/runtime-mobile/src/js/messages.rs
+@@ -65,19 +65,6 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
+             execute.clone(),
+          ))
+       });
+-      let builtin = text
+-         .strip_prefix('/')
+-         .and_then(|rest| rest.split_whitespace().next())
+-         .is_some_and(|name| name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND));
+-      if invoked.is_none() && builtin {
+-         match context.channel_id.clone() {
+-            Some(channel) => {
+-               std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
+-            },
+-            None => phoenix_runtime::toast("Open a channel to send the debug report to"),
+-         }
+-         return Sent::Cancel;
+-      }
+       if let Some((name, args, plugin, execute)) = invoked {
+          let result = match execute
+             .call::<_, Value<'_>>((args, argument.clone()))
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 69ad491..83dca56 100644
+index da2d680..4b642bc 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -5,6 +5,7 @@
- #![cfg(any(target_os = "android", target_os = "ios"))]
+@@ -6,6 +6,7 @@
  
+ #[cfg(target_os = "android")] mod about;
  mod bridge;
 +#[cfg(target_os = "android")] mod crash;
  mod debug;
  mod discord;
  #[cfg(target_os = "android")] mod fetch;
-@@ -201,6 +202,11 @@ impl Platform for Mobile {
+@@ -203,6 +204,11 @@ impl Platform for Mobile {
        patches::remember_original(shown, original);
     }
  
@@ -861,7 +759,7 @@ index 69ad491..83dca56 100644
     #[cfg(target_os = "ios")]
     fn before_plugins(&self, _home: &Path) {
        if let Some(state) = phoenix_runtime::state() {
-@@ -212,7 +218,10 @@ impl Platform for Mobile {
+@@ -214,7 +220,10 @@ impl Platform for Mobile {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
        #[cfg(target_os = "android")]
@@ -873,6 +771,72 @@ index 69ad491..83dca56 100644
        std::thread::spawn(|| {
           if let Err(err) = host::load() {
              log::error!("host names: {err}");
+@@ -222,12 +231,6 @@ impl Platform for Mobile {
+       });
+       settings::start();
+       patches::start();
+-      patches::commands::add_command(patches::commands::Command {
+-         name:        phoenix_runtime::debug::COMMAND.to_owned(),
+-         description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
+-         icon:        None,
+-         plugin:      "Sunbird".to_owned(),
+-      });
+       bridge::install(Box::new(socket::Socket));
+    }
+ 
+@@ -283,32 +286,28 @@ impl Platform for Mobile {
+       debug::ROUTES
+    }
+ 
++   #[cfg(target_os = "android")]
+    fn about(&self) -> Vec<(&'static str, String)> {
+-      #[cfg(target_os = "android")]
+-      {
+-         let property = |name| about::property(name).unwrap_or_default();
+-         vec![
+-            (
+-               "System",
+-               format!(
+-                  "Android {} (SDK {}, {})",
+-                  property(c"ro.build.version.release"),
+-                  property(c"ro.build.version.sdk"),
+-                  property(c"ro.product.cpu.abi"),
+-               ),
++      let property = |name| about::property(name).unwrap_or_default();
++      vec![
++         (
++            "System",
++            format!(
++               "Android {} (SDK {}, {})",
++               property(c"ro.build.version.release"),
++               property(c"ro.build.version.sdk"),
++               property(c"ro.product.cpu.abi"),
+             ),
+-            (
+-               "Device",
+-               format!(
+-                  "{} {}",
+-                  property(c"ro.product.manufacturer"),
+-                  property(c"ro.product.model")
+-               ),
++         ),
++         (
++            "Device",
++            format!(
++               "{} {}",
++               property(c"ro.product.manufacturer"),
++               property(c"ro.product.model")
+             ),
+-            ("Discord", about::running().unwrap_or_else(|err| err)),
+-         ]
+-      }
+-      #[cfg(not(target_os = "android"))]
+-      vec![("System", format!("iOS ({})", std::env::consts::ARCH))]
++         ),
++         ("Discord", about::running().unwrap_or_else(|err| err)),
++      ]
+    }
+ }
 diff --git a/crates/runtime-mobile/src/patches/banners.rs b/crates/runtime-mobile/src/patches/banners.rs
 index f31d6e6..41c2fa7 100644
 --- a/crates/runtime-mobile/src/patches/banners.rs
@@ -897,10 +861,10 @@ index f31d6e6..41c2fa7 100644
           if let Some(engine) = phoenix_runtime::engine() {
              banner_press(&engine, id);
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index 5796937..6608a7c 100644
+index 9fbe9e4..177a5d7 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
-@@ -173,6 +173,10 @@ fn press(pressed: &Press) {
+@@ -174,6 +174,10 @@ fn press(pressed: &Press) {
        Press::ToggleRemoteShell => {
           phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
        },
@@ -912,10 +876,10 @@ index 5796937..6608a7c 100644
        Press::OpenMain
        | Press::OpenConsole
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index 75d85bf..b87aa30 100644
+index 4f318e8..03fe465 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
-@@ -111,6 +111,7 @@ enum Press {
+@@ -113,6 +113,7 @@ enum Press {
     ApplyUpdate,
     ToggleStaff,
     ToggleRemoteShell,
@@ -924,10 +888,10 @@ index 75d85bf..b87aa30 100644
  }
  
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index c0b9f7d..f765a80 100644
+index 5f4e306..3afb7f2 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -205,7 +205,7 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -210,7 +210,7 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
  }
  
  fn debug_section() -> Tree {
@@ -936,7 +900,7 @@ index c0b9f7d..f765a80 100644
        switch_row(
           None,
           "Staff unlock",
-@@ -226,6 +226,14 @@ fn debug_section() -> Tree {
+@@ -231,6 +231,14 @@ fn debug_section() -> Tree {
           Press::ToggleRemoteShell,
        ),
     ];
@@ -952,20 +916,19 @@ index c0b9f7d..f765a80 100644
  }
  
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index af8c58b..4f51791 100644
+index c3178b1..eda576e 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
-@@ -270,7 +270,9 @@ impl Settings {
+@@ -270,7 +270,8 @@ impl Settings {
              ops.extend(self.clear_ops(Field::Eval));
              ops
           },
--         Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile) => Vec::new(),
-+         Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile | Press::ShareCrashReport) => {
-+            Vec::new()
-+         },
+-         Job::Submit(Field::Code(_)) | Job::Press(Press::PickFile | Press::CheckUpdates) => {
++         Job::Submit(Field::Code(_))
++         | Job::Press(Press::PickFile | Press::CheckUpdates | Press::ShareCrashReport) => {
+             Vec::new()
+          },
           Job::Refresh
-          | Job::Press(
-             Press::SaveCode(_)
 diff --git a/crates/runtime/src/console.rs b/crates/runtime/src/console.rs
 index 7e5f4ac..5fc650a 100644
 --- a/crates/runtime/src/console.rs
@@ -1831,27 +1794,27 @@ index 0000000..901efd1
 +   }
 +}
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 245a27b..0993a84 100644
+index 35cebe8..5aee0be 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -544,7 +544,7 @@ impl Engine {
-             loaded.state = PluginState::On;
+@@ -550,7 +550,7 @@ impl Engine {
+             None
           },
           Err(err) => {
 -            log::error!("plugin {name} failed to load: {err}");
 +            log::error!("[{name}] failed to load: {err}");
              loaded.state = PluginState::Failed(err.to_string());
+             Some(err)
           },
-       }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index d36c203..a0e45f8 100644
+index 1858a6c..99b3f52 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -36,6 +36,7 @@ use phoenix_sigs::{
- };
+@@ -37,6 +37,7 @@ use phoenix_sigs::{
  
+ mod atomic_file;
  pub mod console;
 +pub mod crash;
+ pub mod debug;
  pub mod discord;
  pub mod fetch;
- pub mod gateway;

@@ -1,7 +1,7 @@
-From 3a09ada80c71e82aa442daa85055320f4be8e3ae Mon Sep 17 00:00:00 2001
+From 1d70261d2721129fb52357412d42db4072a7bf3b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 10:30:42 +0000
-Subject: [PATCH 12/42] update: plugins come from Rayward's index, and every
+Subject: [PATCH 12/50] update: plugins come from Rayward's index, and every
  download is checked by sha256
 
 The update check and the install page read the plugin list from Rayward's index.json, which gives each bundle a title, a path and a sha256. The runtime refuses a bundle whose sha256 is not the value in the index, and it offers updates only from an index for this runtime. A newer runtime needs a new APK, so the update check never applies one.
@@ -22,27 +22,27 @@ The update check and the install page read the plugin list from Rayward's index.
  13 files changed, 167 insertions(+), 111 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 7bd2ded..595eb13 100644
+index 1f0585b..e71c932 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -757,7 +757,6 @@ dependencies = [
+@@ -806,7 +806,6 @@ dependencies = [
  name = "phoenix-runtime"
- version = "0.4.1"
+ version = "0.5.0"
  dependencies = [
 - "crc32fast",
   "flub",
   "libc",
   "log",
-@@ -775,7 +774,6 @@ dependencies = [
+@@ -824,7 +823,6 @@ dependencies = [
  name = "phoenix-runtime-desktop"
- version = "0.4.1"
+ version = "0.5.0"
  dependencies = [
 - "crc32fast",
   "flub",
   "libc",
   "log",
 diff --git a/README.md b/README.md
-index 7895419..b398eb4 100644
+index 8f5241b..eeca997 100644
 --- a/README.md
 +++ b/README.md
 @@ -48,9 +48,9 @@ Desktop launchers check for a newer loader before they start Discord, and plugin
@@ -57,7 +57,7 @@ index 7895419..b398eb4 100644
  
  <details>
  <summary>Bundled plugins</summary>
-@@ -209,7 +209,7 @@ A few notes from the type file are worth knowing before you start:
+@@ -211,7 +211,7 @@ A few notes from the type file are worth knowing before you start:
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
  - **Signing:** Android builds are signed with an ECDSA P-256 key that the user holds, using APK Signature Scheme v3, so a build installs over an earlier one only when the same key signed both.
@@ -79,10 +79,10 @@ index 7975c1e..e56bb49 100644
  log                = { workspace = true }
  phoenix-hook       = { workspace = true }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 27d21e4..4df0e1d 100644
+index 5c625fc..7f0efbc 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -403,7 +403,7 @@ enum Action {
+@@ -414,7 +414,7 @@ enum Action {
     OpenInstallUrl,
     InstallFromFile,
     UninstallPlugin(String),
@@ -91,7 +91,7 @@ index 27d21e4..4df0e1d 100644
  }
  
  static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-@@ -545,15 +545,15 @@ fn run(action: Action) {
+@@ -563,15 +563,15 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                 log::warn!("sunbird settings: uninstall {name}: {err}");
              }
           },
@@ -110,7 +110,7 @@ index 27d21e4..4df0e1d 100644
                       phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
                    },
                 }
-@@ -2230,7 +2230,7 @@ fn render_catalog_tab(
+@@ -2401,7 +2401,7 @@ fn render_catalog_tab(
              box_div,
              b.text_block(
                 "Fetching catalog...",
@@ -119,7 +119,7 @@ index 27d21e4..4df0e1d 100644
              ),
           );
           return b.push_div(root, box_div);
-@@ -2259,7 +2259,8 @@ fn render_catalog_tab(
+@@ -2430,7 +2430,8 @@ fn render_catalog_tab(
        .filter(|item| {
           ui.catalog_filter
              .is_none_or(|group| CatalogGroup::of(&item.name) == group)
@@ -129,7 +129,7 @@ index 27d21e4..4df0e1d 100644
        })
        .map(|item| catalog_card(b, item, installed.contains(&item.name)))
        .collect();
-@@ -2277,7 +2278,7 @@ fn render_catalog_tab(
+@@ -2448,7 +2449,7 @@ fn render_catalog_tab(
  fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
     const ALIGN_END: u8 = 3;
     let mut desc = item.description.clone();
@@ -138,7 +138,7 @@ index 27d21e4..4df0e1d 100644
        desc.push_str(" · Note: ");
        desc.push_str(note);
     }
-@@ -2294,12 +2295,12 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+@@ -2465,12 +2466,12 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
           BtnVariant::Primary
        },
        BtnSize::Small,
@@ -153,7 +153,7 @@ index 27d21e4..4df0e1d 100644
  }
  
  /// The page the last gear or info icon opened, rebuilt after each change on
-@@ -2664,7 +2665,7 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+@@ -2856,7 +2857,7 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
     }
     if let Some(found) = update::found() {
        return (
@@ -163,23 +163,23 @@ index 27d21e4..4df0e1d 100644
           BtnVariant::Primary,
           Action::ApplyUpdates,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 962cd79..58c3cb7 100644
+index dc22e3e..b5deaea 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -601,7 +601,7 @@ impl Platform for Desktop {
+@@ -700,7 +700,7 @@ impl Platform for Desktop {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
 -            let body = format!("plugins: {}", update.plugins.join(", "));
 +            let body = format!("plugins: {}", update.plugin_names().join(", "));
-             phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
+             phoenix_ui_desktop::notify("Plugin updates available", Some(&body));
           },
           Notice::PluginsUpdated(names) if !names.is_empty() => {
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 2153321..155b2fc 100644
+index 287c07e..1b1bf4b 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -235,7 +235,7 @@ impl Platform for Mobile {
+@@ -243,7 +243,7 @@ impl Platform for Mobile {
           Notice::UpdateAvailable(update) => {
              let body = format!(
                 "Updated plugins: {}, tap to update now",
@@ -187,12 +187,12 @@ index 2153321..155b2fc 100644
 +               update.plugin_names().join(", ")
              );
              banners::show_banner(
-                "Sunbird update available".to_owned(),
+                "Plugin updates available".to_owned(),
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index 63cec75..d63fe61 100644
+index 7ade364..e68e96f 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
-@@ -197,7 +197,7 @@ fn listed(index: usize) {
+@@ -198,7 +198,7 @@ fn listed(index: usize) {
     match present {
        None => {
           installed(
@@ -202,10 +202,10 @@ index 63cec75..d63fe61 100644
           );
        },
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index df80b3f..17a3533 100644
+index 2324f8f..7160e13 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -126,7 +126,7 @@ fn sunbird_item() -> Option<Tree> {
+@@ -131,7 +131,7 @@ fn sunbird_item() -> Option<Tree> {
     let subtitle = if busy {
        status.unwrap_or_else(|| "Updating...".to_owned())
     } else {
@@ -214,7 +214,7 @@ index df80b3f..17a3533 100644
     };
     let trailing = if busy {
        label("Updating", 14.0, 700, BLURPLE)
-@@ -146,21 +146,18 @@ fn sunbird_item() -> Option<Tree> {
+@@ -151,21 +151,18 @@ fn sunbird_item() -> Option<Tree> {
  }
  
  /// "a, b and 3 more have updates".
@@ -242,7 +242,7 @@ index df80b3f..17a3533 100644
  fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
     let listed = match phoenix_runtime::update::catalog() {
        Catalog::Unfetched | Catalog::Loading => {
-@@ -188,13 +185,13 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -193,13 +190,13 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
           let on = plugins
              .iter()
              .any(|other| other.name == plugin.name && (other.installed || other.state.is_on()));
@@ -286,10 +286,10 @@ index b2dd5f7..46e31f3 100644
 +   println!("cargo:rustc-env=RAYWARD_PUBLIC_BASE={public_base}");
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index bc97f4b..cfda3fb 100644
+index 2df08a3..cb18752 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -104,6 +104,16 @@ pub enum Error {
+@@ -112,6 +112,16 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -306,7 +306,7 @@ index bc97f4b..cfda3fb 100644
     #[error("{url}: the download's sha256 is {actual}, not {expected}")]
     Checksum {
        url:      String,
-@@ -464,6 +474,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -472,6 +482,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
     }
  }
  
@@ -324,10 +324,10 @@ index bc97f4b..cfda3fb 100644
  fn verified(url: &str, sha256: &str) -> Result<String, Error> {
     let bytes = fetch::get(url)?;
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index 06f4e89..180cec1 100644
+index bb4f7d3..0dda442 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -844,7 +844,11 @@ fn update_state() -> Reply {
+@@ -876,7 +876,11 @@ fn update_state() -> Reply {
        status:  crate::update::status(),
        found:   crate::update::found().map(|found| {
           Found {
@@ -340,7 +340,7 @@ index 06f4e89..180cec1 100644
           }
        }),
     })
-@@ -979,7 +983,18 @@ fn catalog_install(body: &[u8]) -> Reply {
+@@ -1011,7 +1015,18 @@ fn catalog_install(body: &[u8]) -> Reply {
        return err("400 Bad Request", "expected JSON with a name or a url");
     };
     let outcome = match (req.name, req.url) {
@@ -361,7 +361,7 @@ index 06f4e89..180cec1 100644
        (None, None) => return err("400 Bad Request", "provide either name or url"),
     };
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index c30a969..d5adca5 100644
+index 845e8ba..37b7a36 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -1,11 +1,12 @@
@@ -522,7 +522,7 @@ index c30a969..d5adca5 100644
     FOUND
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
-@@ -242,7 +266,7 @@ pub fn check_and_notify() {
+@@ -241,7 +265,7 @@ fn check_and_notify() {
     let Some(update) = found() else {
        return;
     };
@@ -531,7 +531,7 @@ index c30a969..d5adca5 100644
     if let Some(platform) = crate::platform() {
        platform.notify(Notice::UpdateAvailable(&update));
     }
-@@ -259,7 +283,7 @@ pub fn check_now() {
+@@ -258,7 +282,7 @@ pub fn check_now() {
     thread::spawn(move || {
        match query() {
           Ok(Some(update)) => {
@@ -540,7 +540,7 @@ index c30a969..d5adca5 100644
              drop(slot);
              if let Some(platform) = crate::platform() {
                 platform.notify(Notice::UpdateAvailable(&update));
-@@ -290,15 +314,24 @@ pub fn apply() {
+@@ -289,15 +313,24 @@ pub fn apply() {
     thread::spawn(move || {
        // The last check ran when Discord started, and the site may have shipped
        // since, so what it found can be out of date by the time this runs.
@@ -551,14 +551,14 @@ index c30a969..d5adca5 100644
 -      let Some(update) = update else {
 -         log::info!("update apply: up to date ({VERSION})");
 -         drop(slot);
--         crate::toast("Sunbird is up to date");
+-         crate::toast("Your plugins are up to date");
 -         return;
 +      let update = match query() {
 +         Ok(Some(update)) => update,
 +         Ok(None) => {
 +            log::info!("update apply: up to date ({VERSION})");
 +            drop(slot);
-+            crate::toast("Sunbird is up to date");
++            crate::toast("Your plugins are up to date");
 +            return;
 +         },
 +         Err(err) => {
@@ -574,7 +574,7 @@ index c30a969..d5adca5 100644
        };
        let mut updated_plugins = Vec::new();
        let mut failed = Vec::new();
-@@ -307,9 +340,9 @@ pub fn apply() {
+@@ -306,9 +339,9 @@ pub fn apply() {
           update.plugins.len(),
           if update.plugins.len() == 1 { "" } else { "s" }
        ));
@@ -587,7 +587,7 @@ index c30a969..d5adca5 100644
              Ok(()) => {
                 log::info!("ota updated plugin {name}");
                 updated_plugins.push(name.clone());
-@@ -342,10 +375,9 @@ pub fn apply() {
+@@ -341,10 +374,9 @@ pub fn apply() {
  fn forget_updated(updated: &[String]) {
     let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(pending) = guard.as_mut() {
@@ -600,7 +600,7 @@ index c30a969..d5adca5 100644
        if pending.plugins.is_empty() {
           *guard = None;
        }
-@@ -361,17 +393,17 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -360,17 +392,17 @@ fn restore_permissions(update: &Update) -> Vec<String> {
           .is_ok_and(|permissions| !permissions.declared().is_empty())
     };
     let mut restored = Vec::new();
@@ -626,7 +626,7 @@ index c30a969..d5adca5 100644
        match installed {
           Ok(true) => restored.push(name.clone()),
           Ok(false) => {},
-@@ -381,8 +413,8 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -380,8 +412,8 @@ fn restore_permissions(update: &Update) -> Vec<String> {
     restored
  }
  
@@ -637,7 +637,7 @@ index c30a969..d5adca5 100644
  }
  
  pub(crate) fn install_update(name: &str, source: String) -> Result<(), String> {
-@@ -433,17 +465,7 @@ fn same_reach(name: &str, source: &str) -> Result<(), String> {
+@@ -432,17 +464,7 @@ fn same_reach(name: &str, source: &str) -> Result<(), String> {
     ))
  }
  

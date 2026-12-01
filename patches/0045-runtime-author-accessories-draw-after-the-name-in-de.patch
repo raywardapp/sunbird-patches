@@ -1,0 +1,1267 @@
+From c7e32df6f78509208e54cb68da05e80f3419fbf9 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:39:55 +0000
+Subject: [PATCH 45/50] runtime: author accessories draw after the name in
+ desktop message headers
+
+On Desktop Phoenix for Linux x86_64, addMessageAccessory with placement "author" draws a pill after the author's name in each message header. The pill shows the text, the icon image and the background.
+
+The header name hook builds each pill from Discord's header nodes. It uses the node constructor and the text push that the header text uses. The locator finds the style accessor and the avatar's image leaf in System V code, and sigscan check reports their addresses. The runtime compares the text color offset with GPUI's style layout before it uses the nodes.
+
+A worker runs each accessory one time for each message with the message context. The runtime keeps the latest answer until the plugin calls update(messageId), and drops an answer that arrives after a newer request or after a removal. A render that throws or rejects removes its pill. A press on a pill does nothing. Builds that cannot draw the pill draw only the text of an author accessory under the content.
+---
+ crates/runtime-desktop/src/gpui.rs    |  24 +-
+ crates/runtime-desktop/src/headers.rs | 488 +++++++++++++++++++++++---
+ crates/runtime-desktop/src/js/mod.rs  |   3 +-
+ crates/runtime-desktop/src/js/ui.rs   | 193 ++++++++--
+ crates/runtime/phoenix.d.ts           |   5 +-
+ crates/sigs/src/desktop.rs            | 209 ++++++++++-
+ crates/sigscan/src/main.rs            |  19 +
+ 7 files changed, 856 insertions(+), 85 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index a36ad87..d1e3ec1 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -759,10 +759,20 @@ pub struct Style {
+ }
+ 
+ impl Style {
++   /// The `StyleRefinement` at `ptr`.
++   ///
++   /// # Safety
++   ///
++   /// `ptr` is a live `StyleRefinement` laid out as `at`, writable for
++   /// `at.bytes` bytes for as long as the result is used.
++   pub const unsafe fn from_raw(ptr: *mut u8, at: &'static StyleOffsets) -> Self {
++      Self { ptr, at }
++   }
++
+    fn put<T>(&self, field: usize, value: T) {
+       if field + size_of::<T>() <= self.at.bytes {
+          // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
+-         // `div_style_mut` returned, and the write is inside it.
++         // its accessor returned, and the write is inside it.
+          unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
+       }
+    }
+@@ -855,10 +865,8 @@ impl Builder {
+       // SAFETY: `div_style_mut` returns `Div`'s boxed `StyleRefinement`.
+       let ptr = unsafe { (self.sym.div_style_mut)(&raw mut *div) };
+       if !ptr.is_null() {
+-         f(&Style {
+-            ptr,
+-            at: &self.sym.layout.style,
+-         });
++         // SAFETY: as above, laid out as the decoded GPUI layout.
++         f(&unsafe { Style::from_raw(ptr, &self.sym.layout.style) });
+       }
+    }
+ 
+@@ -1679,10 +1687,8 @@ fn svg_icon(
+          .read_unaligned()
+    };
+    if !style.is_null() {
+-      let s = Style {
+-         ptr: style,
+-         at:  &b.sym.layout.style,
+-      };
++      // SAFETY: as above.
++      let s = unsafe { Style::from_raw(style, &b.sym.layout.style) };
+       s.lengths(&s.at.size, size);
+       s.float(s.at.flex_shrink, 0.0);
+       s.hsla(s.at.text_color, color);
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 411664d..22220a5 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -9,6 +9,12 @@
+ //!
+ //! The header only knows the message id, so a worker looks its author up in
+ //! Phoenix's message store once per message.
++//!
++//! The same detour draws `addMessageAccessory` with `placement: "author"` as
++//! pills after the name: Discord's own nodes, styled through GPUI's
++//! `StyleRefinement`, with a text run and an image leaf as the avatar draws.
++//! A worker asks the plugins once per message, and the pills are kept until
++//! `update(messageId)`.
+ 
+ use std::{
+    collections::HashSet,
+@@ -19,6 +25,11 @@ use std::{
+       OnceLock,
+       PoisonError,
+       RwLock,
++      atomic::{
++         AtomicBool,
++         AtomicUsize,
++         Ordering,
++      },
+       mpsc,
+    },
+ };
+@@ -36,6 +47,13 @@ use crate::{
+       invalidate_discord_windows,
+    },
+    cache::BoundedCache,
++   gpui::{
++      self,
++      SharedString,
++      Style,
++      argb_to_hsla,
++      gpui_px,
++   },
+    members::{
+       HEADERS,
+       MIN_SNOWFLAKE,
+@@ -60,15 +78,29 @@ type TypographyFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
+ type ScaleFn = unsafe extern "C" fn(f32) -> f32;
+ /// `line_height(node, px) -> node`.
+ type LineHeightFn = unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void;
++/// `style_mut(&mut node) -> &mut StyleRefinement`.
++type StyleMutFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
++/// `image_new(out, &SharedString, 1, size)`, moving the URL into the leaf.
++type ImageNewFn = unsafe extern "C" fn(*mut u8, *const SharedString, u8, f32) -> *mut u8;
++/// `push_image(node, &leaf) -> node`, moving the leaf into a child.
++type PushImageFn = unsafe extern "C" fn(*mut c_void, *mut u8) -> *mut c_void;
+ 
+-/// Room for the leaf, which is 0x38 bytes on builds so far; a larger one turns
+-/// the feature off.
++/// Room for a node leaf. The SVG leaf is 0x38 bytes and the image leaf 0x90
++/// on builds so far, and a larger one turns off the feature that needs it.
+ const LEAF_WORDS: usize = 32;
+ /// The box each header icon gets, in px. Plugins place the shape inside it
+ /// with their SVG's viewBox.
+ const ICON_SIZE: f32 = 24.0;
+ /// One detour per header builder.
+ const SITES: usize = desktop::MAX_HEADER_BUILDERS;
++/// The pill's image size, in px.
++const PILL_ICON: f32 = 14.0;
++/// The pill's height, in px, so a pill with text and one without line up.
++const PILL_HEIGHT: f32 = 18.0;
++/// GPUI's `Display::Flex`.
++const DISPLAY_FLEX: u8 = 1;
++/// GPUI's `AlignItems::Center`.
++const ALIGN_CENTER: u8 = 4;
+ 
+ pub struct Symbols {
+    child_node: ChildNodeFn,
+@@ -79,6 +111,19 @@ pub struct Symbols {
+    text:       Option<TextFns>,
+    /// `[frame+slot]` holds the message id at each site.
+    slots:      Vec<usize>,
++   /// What author accessories are built with, when this build has them.
++   nodes:      Option<Nodes>,
++}
++
++struct Nodes {
++   node_new:   NodeNewFn,
++   push_text:  PushTextFn,
++   style_mut:  StyleMutFn,
++   /// GPUI's `StyleRefinement` layout. The nodes' text color offset matches
++   /// it, which shows that the nodes hold GPUI's `StyleRefinement`.
++   style:      &'static desktop::StyleOffsets,
++   image_new:  ImageNewFn,
++   push_image: PushImageFn,
+ }
+ 
+ struct TextFns {
+@@ -154,6 +199,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
+ }
+ 
+ static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
++/// Whether every header name site calls `name_detour`.
++static HOOKED: AtomicBool = AtomicBool::new(false);
+ 
+ /// Hooks the header builders' name calls, from `DllMain`.
+ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -169,29 +216,32 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+       name_detour::<1> as *const () as usize,
+       name_detour::<2> as *const () as usize,
+    ];
+-   let child_node = symbols.child_node as usize;
+    if SYMBOLS.set(symbols).is_err() {
+       return;
+    }
+    let frame = frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
+-   for (site, detour) in sites.into_iter().zip(detours) {
++   let mut hooked = 0;
++   let count = sites.len();
++   for (desktop::HeaderSite { site, callee, .. }, detour) in sites.into_iter().zip(detours) {
+       // SAFETY: runs from `prepare` before Discord threads execute; the island
+       // only sets the third argument register, which the two-argument
+       // `child_node` does not read, and the detour calls `child_node` itself,
+       // stored above.
+       match unsafe { image.hook_call(site, &frame, detour) } {
+-         Ok(target) if target == child_node => {
++         Ok(target) if target == callee => {
++            hooked += 1;
+             log::info!("desktop headers: hooked the header name @ {site:#x}");
+          },
+          Ok(target) => log::warn!("desktop headers: {site:#x} called {target:#x}"),
+          Err(err) => log::warn!("desktop headers: header name hook failed: {err}"),
+       }
+    }
++   HOOKED.store(hooked == count, Ordering::Release);
+ }
+ 
+ /// The symbols, the call adding the name in each header builder, and what the
+ /// detours read the message id from.
+-type Located = (Symbols, Vec<usize>, desktop::Frame);
++type Located = (Symbols, Vec<desktop::HeaderSite>, desktop::Frame);
+ 
+ /// Finds [`Located`]. Runs before any hook goes in.
+ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
+@@ -219,10 +269,38 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+       .inspect_err(|err| log::warn!("desktop headers: {err}, text keeps the default font"))
+       .ok()
+    });
++   // `header_nodes` decodes System V code only.
++   let nodes = text
++      .filter(|_| phoenix_hook::x86::Abi::of(image) == phoenix_hook::x86::Abi::SysV)
++      .and_then(|text| {
++         crate::located::get("desktop::header_nodes", || {
++            desktop::header_nodes(image, &header)
++         })
++         .and_then(|nodes| {
++            if nodes.image.size > LEAF_WORDS * 8 {
++               return Err(format!("the image leaf is {:#x} bytes", nodes.image.size));
++            }
++            let style = gpui::layout()
++               .map(|layout| &layout.style)
++               .filter(|at| at.text_color == nodes.text_color)
++               .ok_or_else(|| {
++                  format!(
++                     "the header text color at {:#x} is not GPUI's",
++                     nodes.text_color
++                  )
++               })?;
++            Ok((text, nodes, style))
++         })
++         .inspect_err(|err| log::warn!("desktop headers: {err}, author accessories off"))
++         .ok()
++      });
+    // SAFETY: decoded from Discord's own calls with these signatures: two
+    // handles; `out`, path and the float size; the handle and the leaf's
+    // address; nothing; a handle and a packed color; a handle and the text's
+    // address; a handle and a style index; a float; a handle and a float.
++   // `style_mut` takes the handle's address, `image_new` takes `out`, a
++   // string, the flag and the float size, and `push_image` takes the handle
++   // and the leaf's address.
+    let symbols = unsafe {
+       Symbols {
+          child_node: std::mem::transmute::<usize, ChildNodeFn>(header.child_node),
+@@ -246,10 +324,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+             }
+          }),
+          slots:      header.sites.iter().map(|site| site.slot).collect(),
++         nodes:      nodes.map(|(text, nodes, style)| {
++            Nodes {
++               node_new: std::mem::transmute::<usize, NodeNewFn>(text.new),
++               push_text: std::mem::transmute::<usize, PushTextFn>(text.push),
++               style_mut: std::mem::transmute::<usize, StyleMutFn>(nodes.style_mut),
++               style,
++               image_new: std::mem::transmute::<usize, ImageNewFn>(nodes.image.new),
++               push_image: std::mem::transmute::<usize, PushImageFn>(nodes.image.push),
++            }
++         }),
+       }
+    };
+-   let sites = header.sites.iter().map(|site| site.site).collect();
+-   Ok((symbols, sites, header.frame))
++   Ok((symbols, header.sites, header.frame))
+ }
+ 
+ /// Message id to author id, `0` while the lookup is pending or found nothing.
+@@ -360,15 +447,246 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
+       .collect()
+ }
+ 
+-/// What the header decorations drew for the author of the message at
+-/// `frame`, queueing what is unknown.
+-fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<RenderedAccessory> {
+-   let Some(&slot) = symbols.slots.get(site) else {
++/// One `placement: "author"` accessory as drawn.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Pill {
++   pub text:       String,
++   pub color:      Option<u32>,
++   pub background: Option<u32>,
++   /// An image URL the plugin may draw.
++   pub icon:       Option<String>,
++}
++
++/// What the author accessories drew for one message.
++#[derive(Default)]
++struct Drawn {
++   /// Whether the worker started the ask of this entry's revision, the only
++   /// ask whose answers are kept.
++   claimed: bool,
++   /// By accessory id and priority.
++   pills:   Vec<(u64, i32, Pill)>,
++}
++
++/// Per message, what each author accessory drew. A message is present from
++/// the moment it is queued, and each queueing gives it a new revision.
++static PILLS: LazyLock<RwLock<BoundedCache<Drawn>>> =
++   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_PILLS)));
++static AUTHOR_COUNT: AtomicUsize = AtomicUsize::new(0);
++static PILL_WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
++const MAX_PILLS: usize = 8192;
++
++pub fn set_author_count(count: usize) {
++   AUTHOR_COUNT.store(count, Ordering::Release);
++   if count > 0 {
++      pill_worker();
++   }
++}
++
++pub fn clear_pills() {
++   if let Ok(mut map) = PILLS.write() {
++      map.clear();
++   }
++}
++
++/// Whether the header draws author accessories: every name site is hooked and
++/// the nodes are located. Otherwise they stay under the content.
++pub fn author_ready() -> bool {
++   HOOKED.load(Ordering::Acquire) && SYMBOLS.get().is_some_and(|symbols| symbols.nodes.is_some())
++}
++
++/// Queues `message_id` to ask the author accessories again. Answers to its
++/// last ask that arrive later are dropped. A message Discord has not drawn
++/// since the last clear is skipped, since [`pills_for`] queues it when it
++/// does. A message that already waits keeps its one job.
++pub fn requeue(message_id: u64) {
++   let queue = PILLS.write().is_ok_and(|mut map| {
++      let Some(pills) = map
++         .get(message_id)
++         .filter(|drawn| drawn.claimed)
++         .map(|drawn| drawn.pills.clone())
++      else {
++         return false;
++      };
++      map.insert(message_id, Drawn {
++         claimed: false,
++         pills,
++      });
++      true
++   });
++   if queue {
++      let _ = pill_worker().send(message_id);
++   }
++}
++
++/// Starts the ask whose answers [`set_pill`] keeps for a message the worker
++/// took from the queue, but only while it still waits: a clear, or a job for
++/// the same message that ran first, makes the job stale.
++fn claim(message_id: u64) -> Option<u64> {
++   let mut map = PILLS.write().ok()?;
++   let revision = map.revision(message_id)?;
++   let pills = map
++      .get(message_id)
++      .filter(|drawn| !drawn.claimed)?
++      .pills
++      .clone();
++   map.replace_at(message_id, revision, Drawn {
++      claimed: true,
++      pills,
++   })?;
++   drop(map);
++   Some(revision)
++}
++
++/// Stores what accessory `id` answered to `ask` for `message_id`, and redraws
++/// when it changed. An answer to an older ask, or one that arrives after the
++/// pills were cleared, is dropped.
++pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<Pill>) {
++   let changed = PILLS.write().is_ok_and(|mut map| {
++      if map.revision(message_id) != Some(ask) {
++         return false;
++      }
++      let Some(before) = map.get(message_id).map(|drawn| drawn.pills.clone()) else {
++         return false;
++      };
++      let mut pills = before.clone();
++      pills.retain(|&(other, ..)| other != id);
++      if let Some(pill) = pill {
++         pills.push((id, priority, pill));
++         pills.sort_by_key(|&(id, priority, _)| (priority, id));
++      }
++      pills != before
++         && map
++            .replace_at(message_id, ask, Drawn {
++               claimed: true,
++               pills,
++            })
++            .is_some()
++   });
++   if changed {
++      invalidate_discord_windows();
++   }
++}
++
++fn pill_worker() -> &'static mpsc::Sender<u64> {
++   PILL_WORKER.get_or_init(|| {
++      let (tx, rx) = mpsc::channel::<u64>();
++      let _ = std::thread::Builder::new()
++         .name("sunbird-pills".to_owned())
++         .spawn(move || {
++            while let Ok(message_id) = rx.recv() {
++               if AUTHOR_COUNT.load(Ordering::Acquire) == 0 {
++                  continue;
++               }
++               if let Some(engine) = phoenix_runtime::engine()
++                  && let Some(ask) = claim(message_id)
++               {
++                  crate::js::ui::render_author(&engine, message_id, ask);
++               }
++            }
++         });
++      tx
++   })
++}
++
++/// The pills drawn for `message_id`, queueing the plugins when unknown.
++fn pills_for(message_id: u64) -> Vec<Pill> {
++   if message_id < MIN_SNOWFLAKE || AUTHOR_COUNT.load(Ordering::Relaxed) == 0 {
+       return Vec::new();
++   }
++   if let Some(pills) = PILLS.read().ok().and_then(|map| {
++      let drawn = map.get(message_id)?;
++      Some(drawn.pills.iter().map(|(.., pill)| pill.clone()).collect())
++   }) {
++      return pills;
++   }
++   let queue = PILLS.write().is_ok_and(|mut map| {
++      if map.contains_key(message_id) {
++         return false;
++      }
++      map.insert(message_id, Drawn::default());
++      true
++   });
++   if queue {
++      let _ = pill_worker().send(message_id);
++   }
++   Vec::new()
++}
++
++/// Styles `node` through `style_mut`, which clones it first when shared.
++fn style(nodes: &Nodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
++   // SAFETY: `node` is a live handle and `style_mut` returns its own
++   // `StyleRefinement`. Its text color's offset matches GPUI's, which shows
++   // that it is GPUI's `StyleRefinement`, laid out as `nodes.style`.
++   let ptr = unsafe { (nodes.style_mut)(node) };
++   if !ptr.is_null() {
++      // SAFETY: as above.
++      f(&unsafe { Style::from_raw(ptr, nodes.style) });
++   }
++}
++
++fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut c_void {
++   let Some(nodes) = &symbols.nodes else {
++      return node;
+    };
+-   // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
+-   let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
+-   drawn_for_message(message_id)
++   // SAFETY: Discord's constructor of an empty node.
++   let mut row = unsafe { (nodes.node_new)() };
++   if row.is_null() {
++      return node;
++   }
++   style(nodes, &mut row, |s| {
++      s.set(s.at.display, DISPLAY_FLEX);
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.lengths(&s.at.gap, gpui_px(4.0));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   for pill in pills {
++      // SAFETY: as above.
++      let mut wrap = unsafe { (nodes.node_new)() };
++      if wrap.is_null() {
++         break;
++      }
++      style(nodes, &mut wrap, |s| {
++         s.set(s.at.display, DISPLAY_FLEX);
++         s.set(s.at.align_items, ALIGN_CENTER);
++         s.lengths(&s.at.gap, gpui_px(4.0));
++         s.length(s.at.size[1], gpui_px(PILL_HEIGHT));
++         s.length(s.at.font_size, gpui_px(12.0));
++         s.length(s.at.line_height, gpui_px(PILL_HEIGHT));
++         if let Some(color) = pill.color {
++            s.hsla(s.at.text_color, argb_to_hsla(color));
++         }
++         if let Some(background) = pill.background {
++            s.solid_background(argb_to_hsla(background));
++            s.lengths(&s.at.corner_radii, gpui_px(4.0));
++            s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
++         }
++      });
++      if let Some(icon) = &pill.icon {
++         let mut leaf = [0u64; LEAF_WORDS];
++         let leaf = leaf.as_mut_ptr().cast::<u8>();
++         let url = SharedString::from_str(icon);
++         // SAFETY: `leaf` has room for the image leaf, checked at locate;
++         // `image_new` moves `url` into it and `push_image` moves the leaf
++         // into the node.
++         unsafe {
++            (nodes.image_new)(leaf, &raw const url, 1, PILL_ICON);
++            wrap = (nodes.push_image)(wrap, leaf);
++         }
++      }
++      if !pill.text.is_empty() {
++         let text = SmolStr::new(&pill.text);
++         // SAFETY: `push_text` moves the 24 bytes of a `SmolStr` that owns
++         // nothing.
++         wrap = unsafe { (nodes.push_text)(wrap, &raw const text) };
++      }
++      // SAFETY: `child_node` moves both handles and returns the row's.
++      row = unsafe { (symbols.child_node)(row, wrap) };
++      if row.is_null() {
++         return node;
++      }
++   }
++   // SAFETY: as above, for the name's node.
++   unsafe { (symbols.child_node)(node, row) }
+ }
+ 
+ fn append_icons(
+@@ -442,8 +760,9 @@ fn append_text(
+ }
+ 
+ /// `child_node` adding the name wrapper, then the decorations' icons, or
+-/// their text where they drew none. The island hands it what the builder's
+-/// frame slots are addressed from as `frame`.
++/// their text where they drew none, and the author accessories' pills. The
++/// island hands it what the builder's frame slots are addressed from as
++/// `frame`.
+ unsafe extern "C" fn name_detour<const SITE: usize>(
+    node: *mut c_void,
+    child: *mut c_void,
+@@ -454,45 +773,55 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+    };
+    // SAFETY: forwards `child_node`'s own arguments.
+    let mut node = unsafe { (symbols.child_node)(node, child) };
+-   if !HEADERS.active() || node.is_null() || frame.is_null() {
++   if node.is_null() || frame.is_null() {
+       return node;
+    }
+-   let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
++   let Some(&slot) = symbols.slots.get(SITE) else {
+       return node;
+    };
+-   // The name keeps its own gap, so only text right after other text needs one.
+-   let mut after_text = false;
+-   for item in drawn {
+-      node = match &symbols.text {
+-         Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
+-            let text = if after_text {
+-               format!(" {}", item.text)
+-            } else {
+-               item.text
+-            };
+-            after_text = true;
+-            append_text(node, symbols.child_node, fns, &text, item.color)
+-         },
+-         _ => {
+-            after_text = false;
+-            append_icons(
+-               node,
+-               symbols.svg_new,
+-               symbols.push_svg,
+-               symbols.svg_color,
+-               item
+-                  .icons
+-                  .into_iter()
+-                  .map(|icon| (icon.path(), icon.color))
+-                  .collect(),
+-            )
+-         },
+-      };
+-      if node.is_null() {
+-         break;
++   // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
++   let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
++   if HEADERS.active()
++      && let Ok(drawn) = std::panic::catch_unwind(|| drawn_for_message(message_id))
++   {
++      // The name keeps its own gap, so only text right after other text needs
++      // one.
++      let mut after_text = false;
++      for item in drawn {
++         node = match &symbols.text {
++            Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
++               let text = if after_text {
++                  format!(" {}", item.text)
++               } else {
++                  item.text
++               };
++               after_text = true;
++               append_text(node, symbols.child_node, fns, &text, item.color)
++            },
++            _ => {
++               after_text = false;
++               append_icons(
++                  node,
++                  symbols.svg_new,
++                  symbols.push_svg,
++                  symbols.svg_color,
++                  item
++                     .icons
++                     .into_iter()
++                     .map(|icon| (icon.path(), icon.color))
++                     .collect(),
++               )
++            },
++         };
++         if node.is_null() {
++            return node;
++         }
+       }
+    }
+-   node
++   match std::panic::catch_unwind(|| pills_for(message_id)) {
++      Ok(pills) if !pills.is_empty() => append_pills(node, symbols, pills),
++      _ => node,
++   }
+ }
+ 
+ /// Message header decorations on macOS arm64
+@@ -724,4 +1053,63 @@ mod tests {
+       let len = usize::from_ne_bytes(cut.0[16..].try_into().unwrap());
+       assert_eq!(len, SmolStr::MAX);
+    }
++
++   fn pill(text: &str) -> Pill {
++      Pill {
++         text:       text.to_owned(),
++         color:      None,
++         background: None,
++         icon:       None,
++      }
++   }
++
++   fn drawn(message_id: u64) -> Option<Vec<String>> {
++      PILLS.read().ok()?.get(message_id).map(|drawn| {
++         drawn
++            .pills
++            .iter()
++            .map(|(.., pill)| pill.text.clone())
++            .collect()
++      })
++   }
++
++   fn queue(message_id: u64) {
++      if let Ok(mut map) = PILLS.write() {
++         map.insert(message_id, Drawn::default());
++      }
++   }
++
++   // One test, since `clear_pills` clears every message.
++   #[test]
++   fn stale_asks_and_answers_are_dropped() {
++      let message_id = MIN_SNOWFLAKE + 1;
++      queue(message_id);
++      let Some(old) = claim(message_id) else {
++         panic!("a queued message gets an ask");
++      };
++      requeue(message_id);
++      let Some(new) = claim(message_id) else {
++         panic!("a requeued message gets a new ask");
++      };
++      assert_eq!(claim(message_id), None);
++      set_pill(message_id, new, 2, 0, Some(pill("b")));
++      set_pill(message_id, new, 1, 0, Some(pill("a")));
++      set_pill(message_id, old, 1, 0, Some(pill("old")));
++      assert_eq!(
++         drawn(message_id),
++         Some(vec!["a".to_owned(), "b".to_owned()])
++      );
++
++      let (updated, waiting, cleared) = (MIN_SNOWFLAKE + 2, MIN_SNOWFLAKE + 3, MIN_SNOWFLAKE + 4);
++      requeue(updated);
++      assert_eq!(claim(updated), None);
++      queue(waiting);
++      assert!(claim(waiting).is_some());
++      queue(cleared);
++
++      clear_pills();
++      set_pill(message_id, new, 1, 0, Some(pill("late")));
++      assert_eq!(drawn(message_id), None);
++      assert_eq!(claim(cleared), None);
++   }
+ }
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index 2741b2c..3ca4227 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -157,8 +157,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+    let before = list.len();
+    list.retain(|entry| entry.plugin != name);
+    if list.len() != before {
+-      accessories::set_active_count(list.len());
++      ui::count_accessories(&list);
+       accessories::clear_cache();
++      crate::headers::clear_pills();
+       accessories::invalidate_discord_windows();
+    }
+    drop(list);
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 2aed0db..5981e7d 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -29,6 +29,7 @@ use phoenix_runtime::{
+       },
+       checked_icon,
+       granted,
++      image_allowed,
+       restart_budget,
+    },
+    permissions::url_host,
+@@ -74,6 +75,10 @@ use crate::{
+    double_click,
+    emoji,
+    forward,
++   headers::{
++      self,
++      Pill,
++   },
+    icons,
+    js::{
+       Desktop,
+@@ -112,6 +117,16 @@ pub struct DesktopAccessory<'js> {
+    pub plugin:   String,
+    pub priority: i32,
+    pub render:   Function<'js>,
++   /// `placement: "author"`, drawn after the author's name by
++   /// [`crate::headers`] in place of under the content.
++   pub author:   bool,
++}
++
++/// Tells the content and author drawers how many accessories each has.
++pub fn count_accessories(list: &[DesktopAccessory<'_>]) {
++   let author = list.iter().filter(|entry| entry.author).count();
++   accessories::set_active_count(list.len() - author);
++   headers::set_author_count(author);
+ }
+ 
+ /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
+@@ -258,6 +273,16 @@ fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
+       .collect()
+ }
+ 
++fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js>> {
++   registry
++      .accessories
++      .borrow()
++      .iter()
++      .filter(|entry| !entry.author)
++      .cloned()
++      .collect()
++}
++
+ fn evaluate_accessories_in_ctx<'js>(
+    ctx: &Ctx<'js>,
+    message_id: u64,
+@@ -266,7 +291,7 @@ fn evaluate_accessories_in_ctx<'js>(
+    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+       return Vec::new();
+    };
+-   let snapshot: Vec<DesktopAccessory<'js>> = registry.accessories.borrow().clone();
++   let snapshot = content_accessories(&registry);
+    drop(registry);
+    if snapshot.is_empty() {
+       return Vec::new();
+@@ -325,7 +350,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
+    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+       return out;
+    };
+-   let snapshot: Vec<DesktopAccessory<'js>> = registry.accessories.borrow().clone();
++   let snapshot = content_accessories(&registry);
+    drop(registry);
+ 
+    let id_str = message_id.to_string();
+@@ -357,6 +382,121 @@ pub fn render_accessories(
+    engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
+ }
+ 
++/// What an author accessory returned, as a pill. An `icon` the plugin may not
++/// draw is dropped with an error.
++fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
++   if let Some(text) = value.as_string() {
++      let text = text.to_string().ok()?;
++      return (!text.is_empty()).then_some(Pill {
++         text,
++         color: None,
++         background: None,
++         icon: None,
++      });
++   }
++   let obj = value.as_object()?;
++   let argb = |key: &str| obj.get::<_, Option<f64>>(key).ok().flatten().map(to_argb);
++   let text = obj
++      .get::<_, Option<String>>("text")
++      .ok()
++      .flatten()
++      .unwrap_or_default();
++   let icon = obj
++      .get::<_, Option<String>>("icon")
++      .ok()
++      .flatten()
++      .filter(|uri| {
++         let allowed = image_allowed(ctx, plugin, uri);
++         if !allowed {
++            log::error!(
++               "[{plugin}] addMessageAccessory: {} is off Discord's CDN and the plugin lacks http",
++               url_host(uri).as_deref().unwrap_or("icon")
++            );
++         }
++         allowed
++      });
++   (!text.is_empty() || icon.is_some()).then(|| {
++      Pill {
++         text,
++         color: argb("color"),
++         background: argb("background"),
++         icon,
++      }
++   })
++}
++
++/// Asks every author accessory about `message_id`, storing each answer as it
++/// arrives.
++fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
++   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
++      return;
++   };
++   let snapshot = registry
++      .accessories
++      .borrow()
++      .iter()
++      .filter(|entry| entry.author)
++      .cloned()
++      .collect::<Vec<_>>();
++   drop(registry);
++   if snapshot.is_empty() {
++      return;
++   }
++   let Ok(arg) = build_message_context(ctx, message_id, 0, true) else {
++      return;
++   };
++   for acc in snapshot {
++      let (id, priority) = (acc.id, acc.priority);
++      restart_budget(ctx);
++      match acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx) {
++         Ok(val) if val.is_promise() => {
++            let Some(promise) = val.as_object() else {
++               continue;
++            };
++            let plugin = acc.plugin.clone();
++            let resolved = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
++               headers::set_pill(
++                  message_id,
++                  ask,
++                  id,
++                  priority,
++                  parse_pill(&ctx, &plugin, &value),
++               );
++            });
++            let plugin = acc.plugin.clone();
++            let rejected = Function::new(ctx.clone(), move |err: Value<'js>| {
++               log::error!("[{plugin}] addMessageAccessory render: {err:?}");
++               headers::set_pill(message_id, ask, id, priority, None);
++            });
++            if let (Ok(then), Ok(resolved), Ok(rejected)) =
++               (promise.get::<_, Function<'_>>("then"), resolved, rejected)
++            {
++               let _ = then.call::<_, Value<'_>>((This(promise.clone()), resolved, rejected));
++            }
++         },
++         Ok(val) => {
++            headers::set_pill(
++               message_id,
++               ask,
++               id,
++               priority,
++               parse_pill(ctx, &acc.plugin, &val),
++            );
++         },
++         Err(err) => {
++            log::error!("[{}] addMessageAccessory render: {err}", acc.plugin);
++            headers::set_pill(message_id, ask, id, priority, None);
++         },
++      }
++   }
++}
++
++/// Evaluates every `placement: "author"` accessory for `message_id`, keeping
++/// the answers to `ask`.
++pub fn render_author(engine: &Engine, message_id: u64, ask: u64) {
++   engine.with(|ctx| evaluate_author_in_ctx(&ctx, message_id, ask));
++}
++
+ /// The plugin API name registering `place`'s decorations.
+ const fn api_name(place: Place) -> &'static str {
+    match place {
+@@ -602,9 +742,19 @@ fn add_message_accessory<'js>(
+ 
+    let render = options.get::<_, Function<'js>>("render")?;
+    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
++   let author = options.get::<_, Option<String>>("placement")?.as_deref() == Some("author")
++      && headers::author_ready();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
++   let clear = move || {
++      if author {
++         headers::clear_pills();
++      } else {
++         accessories::clear_cache();
++      }
++      accessories::invalidate_discord_windows();
++   };
+ 
+-   let count = {
++   {
+       let registry = ctx
+          .userdata::<Desktop<'js>>()
+          .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+@@ -614,34 +764,37 @@ fn add_message_accessory<'js>(
+          plugin: plugin.to_owned(),
+          priority,
+          render,
++         author,
+       });
+-      list.len()
+-   };
+-   accessories::set_active_count(count);
+-   accessories::clear_cache();
++      count_accessories(&list);
++   }
++   clear();
+ 
+    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+          let mut list = registry.accessories.borrow_mut();
+          list.retain(|entry| entry.id != id);
+-         accessories::set_active_count(list.len());
+-         accessories::clear_cache();
+-         accessories::invalidate_discord_windows();
++         count_accessories(&list);
++         clear();
+       }
+    })?;
+    remove.set(
+       "update",
+-      Function::new(ctx.clone(), |ctx: Ctx<'js>, message_id: Opt<String>| {
+-         if let Some(mid) = message_id.0.and_then(|s| s.parse::<u64>().ok()) {
+-            if let Some(revision) = accessories::begin_render(mid) {
+-               let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
+-               accessories::set_rendered(mid, items, revision);
++      Function::new(
++         ctx.clone(),
++         move |ctx: Ctx<'js>, message_id: Opt<String>| {
++            match message_id.0.and_then(|s| s.parse::<u64>().ok()) {
++               Some(mid) if author => headers::requeue(mid),
++               Some(mid) => {
++                  if let Some(revision) = accessories::begin_render(mid) {
++                     let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
++                     accessories::set_rendered(mid, items, revision);
++                  }
++               },
++               None => clear(),
+             }
+-         } else {
+-            accessories::clear_cache();
+-            accessories::invalidate_discord_windows();
+-         }
+-      })?,
++         },
++      )?,
+    )?;
+    Ok(remove)
+ }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 752c09d..0c9fa9e 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1698,7 +1698,10 @@ declare namespace Phoenix {
+     /// draws only its icon inline after that mention, and its `name` in place of the one the
+     /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
+     /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
+-    /// press on the mention.
++    /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory draws its
++    /// text, icon and background as a pill. The pill ignores `detail`, `label` and `onPress`, and
++    /// leaves the icon untinted. Builds that cannot draw the pill draw only its text under the
++    /// content.
+     addMessageAccessory(options: {
+       placement?: "content" | "header" | "author" | "reply" | "mention";
+       priority?: number;
+diff --git a/crates/sigs/src/desktop.rs b/crates/sigs/src/desktop.rs
+index 6388a8c..d192cea 100644
+--- a/crates/sigs/src/desktop.rs
++++ b/crates/sigs/src/desktop.rs
+@@ -1836,9 +1836,13 @@ pub struct NameStyle {
+ /// A `call child_node` adding the name wrapper to a header row.
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct HeaderSite {
+-   pub site: usize,
++   pub site:          usize,
++   /// What the site calls, `child_node` or a copy of it.
++   pub callee:        usize,
+    /// `[frame+slot]` holds the message id at the call.
+-   pub slot: usize,
++   pub slot:          usize,
++   /// The function this builder calls to build the name wrapper.
++   pub name_producer: usize,
+ }
+ 
+ /// The app tag's element id template, loaded by the two header row builders.
+@@ -1916,12 +1920,17 @@ pub fn message_header(image: &Image<'_>, body: usize) -> Found<MessageHeader> {
+          })
+          .copied()
+          .collect::<Vec<_>>();
+-      let (site, callee, _) = one("header name add", &names)?;
++      let (site, callee, producer) = one("header name add", &names)?;
+       if child_node.is_some_and(|known| known != callee && !same_code(image, known, callee)) {
+          return Err("the header builders add children differently".to_owned());
+       }
+       child_node = Some(callee);
+-      sites.push(HeaderSite { site, slot: *slot });
++      sites.push(HeaderSite {
++         site,
++         callee,
++         slot: *slot,
++         name_producer: producer,
++      });
+    }
+    let child_node = child_node.ok_or("header child_node not found")?;
+    Ok(MessageHeader {
+@@ -1932,6 +1941,198 @@ pub fn message_header(image: &Image<'_>, body: usize) -> Found<MessageHeader> {
+    })
+ }
+ 
++/// Discord's node builders a header accessory is drawn with, beside
++/// [`NodeText`].
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct HeaderNodes {
++   /// `style_mut(&mut node) -> &mut StyleRefinement`.
++   pub style_mut:  usize,
++   /// The text color's offset in that `StyleRefinement`. When it matches
++   /// GPUI's, the node holds GPUI's `StyleRefinement`.
++   pub text_color: usize,
++   pub image:      NodeImage,
++}
++
++/// Discord's node image leaf, drawn from a URL as the avatar is.
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct NodeImage {
++   /// `image_new(out, &SharedString, 1, size: f32)`, writing the leaf.
++   pub new:  usize,
++   /// `push_image(node, &leaf) -> node`, moving the leaf into a child.
++   pub push: usize,
++   /// The leaf's size in bytes.
++   pub size: usize,
++}
++
++/// The cozy header's avatar trigger id template.
++const AVATAR_TRIGGER: &[u8] = b"\x17message-avatar-trigger-\xc0\x00";
++
++/// Locates [`HeaderNodes`] from the name wrapper [`message_header`] found and
++/// the cozy header's avatar, in System V code only.
++///
++/// Every header builder builds the name with the same function, which colors
++/// it through a setter that calls `style_mut` and writes `Some(Hsla)`.
++pub fn header_nodes(image: &Image<'_>, header: &MessageHeader) -> Found<HeaderNodes> {
++   let abi = Abi::of(image);
++   if abi != Abi::SysV {
++      return Err("header nodes are decoded in System V code only".to_owned());
++   }
++   let (arg0, arg1) = (reg_name(abi.arg(0)), reg_name(abi.arg(1)));
++   let mut producers = header
++      .sites
++      .iter()
++      .map(|site| site.name_producer)
++      .collect::<Vec<_>>();
++   producers.sort_unstable();
++   producers.dedup();
++   let name = one("header name producer", &producers)?;
++   let (style_mut, text_color) = text_color_setter(image, name, &arg0)?;
++   Ok(HeaderNodes {
++      style_mut,
++      text_color,
++      image: node_image(image, header.child_node, &arg0, &arg1)?,
++   })
++}
++
++/// `style_mut` and the text color's offset, from the setter that `name` calls
++/// to write `Some(Hsla)` through `style_mut`.
++fn text_color_setter(image: &Image<'_>, name: usize, arg0: &str) -> Found<(usize, usize)> {
++   let mut colors = straight_calls(image, name)
++      .into_iter()
++      .filter_map(|(_, setter)| {
++         let code = image.read(setter, 0x60)?;
++         let setter_lines = phoenix_hook::x86::disasm(code, setter, 16);
++         setter_lines.windows(4).find_map(|four| {
++            let field = hex_disp(
++               four[1]
++                  .text
++                  .strip_prefix("mov dword ptr [rax+")?
++                  .strip_suffix("],1")?,
++            )?;
++            let stored = four[2..].iter().find_map(|line| {
++               hex_disp(
++                  line
++                     .text
++                     .strip_prefix("movups [rax+")?
++                     .strip_suffix("],xmm0")?,
++               )
++            })?;
++            (stored == field + 4)
++               .then(|| Some((callee(image, &four[0])?, field)))
++               .flatten()
++         })
++      })
++      .collect::<Vec<_>>();
++   colors.sort_unstable();
++   colors.dedup();
++   let (style_mut, text_color) = one("header text color setter", &colors)?;
++   let style_head = phoenix_hook::x86::disasm(
++      image.read(style_mut, 0x20).ok_or("style_mut is unmapped")?,
++      style_mut,
++      4,
++   );
++   if style_head
++      .first()
++      .is_none_or(|line| line.text != "push rax")
++      || !style_head
++         .iter()
++         .any(|line| line.text.starts_with(&format!("lea {arg0},[rax+")))
++   {
++      return Err("header style accessor has an unknown shape".to_owned());
++   }
++   Ok((style_mut, text_color))
++}
++
++/// Locates [`NodeImage`] from the cozy header's avatar.
++///
++/// The avatar draws its image with `movss xmm0,size; call avatar; lea
++/// arg1,leaf; mov arg0,node; call push_image`. `avatar` builds the leaf with
++/// `image_new` on both of its paths and copies it to the caller with `mov
++/// ecx,size; mov rdi,out; mov rsi,leaf; rep movsb; mov rax,out`, or jumps to
++/// the other path's `rep movsb`, which gives the leaf's size.
++fn node_image(image: &Image<'_>, child_node: usize, arg0: &str, arg1: &str) -> Found<NodeImage> {
++   let anchor = one("avatar trigger template", &image.find_bytes(AVATAR_TRIGGER))?;
++   let mut builders = lea_refs(image, anchor)
++      .into_iter()
++      .filter_map(|lea| Some(image.function_bounds(lea)?.0))
++      .collect::<Vec<_>>();
++   builders.sort_unstable();
++   builders.dedup();
++   let add_child = straight_calls(image, child_node)
++      .last()
++      .map(|&(_, add)| add)
++      .ok_or("header child_node adds no child")?;
++   let mut images = Vec::new();
++   for builder in builders {
++      let lines = phoenix_hook::x86::disasm(
++         function_code(image, builder, "avatar builder")?,
++         builder,
++         usize::MAX,
++      );
++      for five in lines.windows(5) {
++         if !five[0].text.starts_with("movss xmm0,")
++            || !five[2].text.starts_with(&format!("lea {arg1},"))
++            || !five[3].text.starts_with(&format!("mov {arg0},"))
++         {
++            continue;
++         }
++         let (Some(avatar), Some(push)) = (callee(image, &five[1]), callee(image, &five[4])) else {
++            continue;
++         };
++         if straight_calls(image, push).last().map(|&(_, add)| add) != Some(add_child) {
++            continue;
++         }
++         let calls = straight_calls(image, avatar);
++         let Some(&(_, new)) = calls
++            .iter()
++            .find(|&&(_, new)| calls.iter().filter(|&&(_, other)| other == new).count() == 2)
++         else {
++            continue;
++         };
++         let sizes = phoenix_hook::x86::disasm(
++            image.read(new, 0x80).ok_or("image_new is unmapped")?,
++            new,
++            24,
++         )
++         .iter()
++         .filter(|line| {
++            line.text.starts_with(&format!("movss [{arg0}+")) && line.text.ends_with(",xmm0")
++         })
++         .count();
++         let avatar_lines =
++            phoenix_hook::x86::disasm(function_code(image, avatar, "avatar")?, avatar, usize::MAX);
++         let mut copies = avatar_lines
++            .windows(4)
++            .filter_map(|four| {
++               let size = hex_disp(four[0].text.strip_prefix("mov ecx,")?)?;
++               let out = four[1].text.strip_prefix("mov rdi,")?;
++               if !four[2].text.starts_with("mov rsi,") {
++                  return None;
++               }
++               let rep = if four[3].text.starts_with("jmp ") {
++                  four[3].target?
++               } else {
++                  four[3].addr
++               };
++               let at = avatar_lines
++                  .iter()
++                  .position(|line| line.addr == rep && line.text.starts_with("rep movsb"))?;
++               (avatar_lines.get(at + 1)?.text == format!("mov rax,{out}")).then_some(size)
++            })
++            .collect::<Vec<_>>();
++         copies.sort_unstable();
++         copies.dedup();
++         if let (2, &[size]) = (sizes, copies.as_slice()) {
++            images.push((new, push, size));
++         }
++      }
++   }
++   images.sort_unstable();
++   images.dedup();
++   let (new, push, size) = one("header image leaf", &images)?;
++   Ok(NodeImage { new, push, size })
++}
++
+ /// `(site, callee, producer)`: a `call child_node` adding what `producer`
+ /// returned.
+ type ChildAdd = (usize, usize, usize);
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index 228564b..b7c7ad6 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -533,6 +533,25 @@ fn check(
+                   )
+                }),
+          );
++         if abi == x86::Abi::SysV {
++            report(
++               "message header nodes",
++               header
++                  .as_ref()
++                  .map_err(|_| "needs the message header".to_owned())
++                  .and_then(|header| desktop::header_nodes(image, header))
++                  .map(|nodes| {
++                     format!(
++                        "style_mut {} (text color +{:#x}), image_new {}, push_image {}, leaf {:#x}",
++                        at(nodes.style_mut),
++                        nodes.text_color,
++                        at(nodes.image.new),
++                        at(nodes.image.push),
++                        nodes.image.size
++                     )
++                  }),
++            );
++         }
+       },
+       // Desktop Phoenix built for arm64, on macOS or Linux.
+       Machine::Aarch64 if !image.find_bytes(DESKTOP_GATE).is_empty() => {

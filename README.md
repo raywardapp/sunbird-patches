@@ -33,5 +33,5 @@ set -a && . ./build.env && set +a
 ./build.sh sunbird
 ```
 
-The Android loaders end up in `sunbird/target/<target>/release/libphoenix.so`, and the web patcher ends up in
+The Android and Linux loaders end up in `sunbird/target/<target>/release/libphoenix.so`, and the web patcher ends up in
 `sunbird/target/rayward-web/`.

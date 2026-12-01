@@ -1,0 +1,249 @@
+From fe905e044b42aff15e518ef1ef525537d4eb42a8 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 07:00:02 +0000
+Subject: [PATCH 50/50] sigs: find the build expiry state function on Linux
+ Desktop Phoenix
+
+On Linux Desktop Phoenix, the build reaches the build expiry state function only through a pointer. So the function is not among the callees of the functions that panic in build_expiry.rs. When the locator finds no match within two calls, it applies the same opening check to every function. It then checks for the 14-day and 7-day constants.
+
+That build also has no separate "not expiring" arm. The entry zeroes the tag register. All arms share one tail: a store through the return slot, a move of the slot into the return register, and the return. In that case, the locator keeps the zeroing at the entry. It gives the instruction after the zeroing as the place to write the shared store and return. The rewritten entry then stores the zero tag and returns.
+
+sigscan check finds the state function and the shared tail on the pinned build.
+---
+ crates/runtime-desktop/src/lib.rs      |   6 +-
+ crates/sigs/src/locate/build_expiry.rs | 160 +++++++++++++++++++++----
+ 2 files changed, 139 insertions(+), 27 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 87c7338..1c0c3df 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -549,7 +549,7 @@ fn open_notification_gate(image: &Image<'static>) {
+    }
+ }
+ 
+-/// Rewrites `build_expiry`'s state to its own "not expiring" path, so a build
++/// Rewrites `build_expiry`'s state to return "not expiring", so a build
+ /// past its 14-day window keeps connecting instead of dropping the gateway
+ /// and blocking on "Build expired".
+ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -562,8 +562,8 @@ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
+          return;
+       },
+    };
+-   // The function's own "not expiring" tail, which reads nothing relative to
+-   // where it runs.
++   // The function's own tail that stores the tag and returns, which reads
++   // nothing relative to where it runs.
+    let Some(never) = image.read(found.tail, found.len).map(<[u8]>::to_vec) else {
+       log::warn!("build expiry: the tail at {:#x} is not mapped, leaving it", found.tail);
+       return;
+diff --git a/crates/sigs/src/locate/build_expiry.rs b/crates/sigs/src/locate/build_expiry.rs
+index 9cffd7e..c201664 100644
+--- a/crates/sigs/src/locate/build_expiry.rs
++++ b/crates/sigs/src/locate/build_expiry.rs
+@@ -33,24 +33,30 @@ const ALPHA: u64 = 3;
+ /// walks 1, 2 and 3.
+ const OPENING: usize = 8;
+ 
+-/// `build_expiry`'s state function and its own "not expiring" tail.
++/// Where to rewrite `build_expiry`'s state function, and the tail of it to
++/// write there.
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct BuildExpiry {
+-   /// The function the runtime rewrites.
++   /// Where the runtime writes the tail: the function's entry, or the
++   /// instruction after the entry's zeroing of the tag register.
+    pub state: usize,
+-   /// Where the tail storing the "not expiring" tag and returning starts. It
+-   /// reads nothing relative to where it runs, so its bytes work at `state`.
++   /// Where the tail that stores the tag through the return slot and returns
++   /// starts. At `state`, the tag it stores is zero, "not expiring". It reads
++   /// nothing relative to where it runs, so its bytes work at `state`.
+    pub tail:  usize,
+    pub len:   usize,
+ }
+ 
+ /// Finds [`BuildExpiry`] among what the functions panicking in
+-/// `build_expiry.rs` call, two calls deep.
++/// `build_expiry.rs` call, two calls deep, or among every function when a
++/// build reaches the state function only through a pointer.
+ ///
+-/// The state function opens on the release channel against alpha, holds the
+-/// 14- and 7-day constants, and ends one arm storing the zero tag through the
+-/// return slot and returning: that arm is the tail the rewrite copies to its
+-/// entry, read from the shipped code rather than assumed.
++/// The state function opens on the release channel against alpha and holds the
++/// 14- and 7-day constants. Either one arm stores the zero tag through the
++/// return slot and returns, and the rewrite copies that arm to the entry, or
++/// the entry zeroes the tag register and every arm shares one store and
++/// return, and the rewrite writes that shared tail after the zeroing. Both
++/// are read from the shipped code rather than assumed.
+ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
+    let callees = |func: &Func<'_>| {
+       func
+@@ -67,11 +73,18 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
+    near.extend(near.iter().flat_map(callees).collect::<Vec<_>>());
+    near.sort_unstable_by_key(|func| func.start);
+    near.dedup_by_key(|func| func.start);
+-   let found = near
++   let mut found = near
+       .iter()
+       .filter(|func| opens(&func.head(OPENING)))
+       .filter_map(|func| expiry(ix, func))
+       .collect::<Vec<_>>();
++   if found.is_empty() {
++      found = ix
++         .heads(OPENING, opens)
++         .iter()
++         .filter_map(|func| expiry(ix, func))
++         .collect();
++   }
+    crate::one("build expiry state", &found)
+ }
+ 
+@@ -127,27 +140,79 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+       }
+    });
+    let zero = ix.isa.zero();
+-   tails.into_iter().find_map(|at| tail(&steps, at, slot, zero)).map(|(tail, len)| {
+-      BuildExpiry {
++   if let Some((tail, len)) = tails
++      .into_iter()
++      .find_map(|at| tail(&steps, at, slot, zero))
++   {
++      return Some(BuildExpiry {
+          state: func.start,
+          tail,
+          len,
+-      }
++      });
++   }
++   let (state, shared, len) = shared_tail(&steps, slot)?;
++   Some(BuildExpiry {
++      state,
++      tail: shared,
++      len,
+    })
+ }
+ 
++/// For a build that zeroes the tag register at the entry and shares one store
++/// with every arm: the instruction after that zeroing, where the rewrite
++/// writes the shared store and return, and that tail. On x86-64, the tail
++/// must also move the slot into the return register, because the code before
++/// it no longer runs.
++fn shared_tail(steps: &[Step], slot: u8) -> Option<(usize, usize, usize)> {
++   let Op::Imm { reg, value: 0 } = steps.first()?.op else {
++      return None;
++   };
++   let (shared, len) = (1..steps.len())
++      .filter(|&at| {
++         matches!(
++            steps[at].op,
++            Op::Store { value: Value::Reg(stored), base, offset: 0, size: 4 }
++               if stored == reg && base == slot
++         ) && steps
++            .get(at + 1)
++            .is_some_and(|next| next.op == Op::Move { dst: 0, src: slot })
++      })
++      .find_map(|at| tail(steps, at, slot, Some(reg)))?;
++   Some((steps[1].at, shared, len))
++}
++
+ /// The tail around the zero store at `steps[at]`: the zeroing of its register
+-/// right before it unless it stores the zero register, then nothing but
+-/// moving the slot into the return register until the return.
+-fn tail(steps: &[Step], at: usize, slot: u8, zero: Option<u8>) -> Option<(usize, usize)> {
+-   let start = match (at.checked_sub(1).map(|before| steps[before].op), steps[at].op) {
+-      (_, Op::Store { value: Value::Imm(0), .. }) => at,
+-      (_, Op::Store { value: Value::Reg(stored), .. }) if zero == Some(stored) => at,
+-      (Some(Op::Imm { reg, value: 0 }), Op::Store { value: Value::Reg(stored), .. })
+-         if reg == stored =>
+-      {
+-         at - 1
+-      },
++/// right before it unless it stores `zeroed`, then nothing but moving the
++/// slot into the return register until the return. `zeroed` is a register
++/// that is already zero where the tail runs, so the tail needs no zeroing of
++/// it: the ISA's zero register, or the register the entry zeroes before a
++/// shared tail.
++fn tail(steps: &[Step], at: usize, slot: u8, zeroed: Option<u8>) -> Option<(usize, usize)> {
++   let start = match (
++      at.checked_sub(1).map(|before| steps[before].op),
++      steps[at].op,
++   ) {
++      (
++         _,
++         Op::Store {
++            value: Value::Imm(0),
++            ..
++         },
++      ) => at,
++      (
++         _,
++         Op::Store {
++            value: Value::Reg(stored),
++            ..
++         },
++      ) if zeroed == Some(stored) => at,
++      (
++         Some(Op::Imm { reg, value: 0 }),
++         Op::Store {
++            value: Value::Reg(stored),
++            ..
++         },
++      ) if reg == stored => at - 1,
+       _ => return None,
+    };
+    let after = steps.get(at + 1..)?;
+@@ -161,3 +226,50 @@ fn tail(steps: &[Step], at: usize, slot: u8, zero: Option<u8>) -> Option<(usize,
+    let end = after[ret].at + usize::from(after[ret].len);
+    Some((steps[start].at, end - steps[start].at))
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::index::op::Native;
++
++   const RAX: u8 = 0;
++   const RCX: u8 = 1;
++   const RDI: u8 = 7;
++
++   const fn step(at: usize, len: u8, op: Op) -> Step {
++      Step {
++         at,
++         len,
++         op,
++         writeback: None,
++         writes: 0,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   #[test]
++   fn a_shared_tail_is_written_after_the_entry_zeroing() {
++      let mut steps = vec![
++         step(0x00, 2, Op::Imm {
++            reg:   RAX,
++            value: 0,
++         }),
++         step(0x02, 4, Op::Other),
++         step(0x23, 2, Op::Move { dst: RAX, src: RCX }),
++         step(0x25, 2, Op::Store {
++            value:  Value::Reg(RAX),
++            base:   RDI,
++            offset: 0,
++            size:   4,
++         }),
++         step(0x27, 3, Op::Move { dst: RAX, src: RDI }),
++         step(0x2A, 1, Op::Ret),
++      ];
++      assert_eq!(shared_tail(&steps, RDI), Some((0x02, 0x25, 6)));
++      let mut no_slot_move = steps.clone();
++      no_slot_move.remove(4);
++      assert_eq!(shared_tail(&no_slot_move, RDI), None);
++      steps[0].op = Op::Other;
++      assert_eq!(shared_tail(&steps, RDI), None);
++   }
++}

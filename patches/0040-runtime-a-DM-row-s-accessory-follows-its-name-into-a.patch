@@ -1,7 +1,7 @@
-From 6f783987ceba1cd5c79e707a91264315f24736e3 Mon Sep 17 00:00:00 2001
+From 82be8f4f55a82034ccad772aa5aa5ec950077c67 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 15:40:10 +0000
-Subject: [PATCH 40/42] runtime: a DM row's accessory follows its name into a
+Subject: [PATCH 40/50] runtime: a DM row's accessory follows its name into a
  new view
 
 Phoenix can draw a new DM row with the name and the time in one view. Later, Phoenix can put the name and the time in a new view above the message preview. The DM row keeps its accessibility id, so the runtime did not place the accessory again. The accessory stayed in the old view and showed on a line of its own between the name and the preview.
@@ -14,10 +14,10 @@ A user row is a row that shows a user, such as a DM row or a friend row. A batch
  3 files changed, 457 insertions(+), 14 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 54b1af5..a157d17 100644
+index e23f0e9..d84834e 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
-@@ -41,6 +41,7 @@ use crate::{
+@@ -42,6 +42,7 @@ use crate::{
        PAGE,
        Patches,
        ROOT_ID,
@@ -25,7 +25,7 @@ index 54b1af5..a157d17 100644
        SlotKind,
        aids,
        patches,
-@@ -51,6 +52,7 @@ use crate::{
+@@ -52,6 +53,7 @@ use crate::{
        props::apply_prop_patch,
        targets::{
           Target,
@@ -33,7 +33,7 @@ index 54b1af5..a157d17 100644
           profile_username,
        },
     },
-@@ -246,6 +248,7 @@ impl Patches {
+@@ -261,6 +263,7 @@ impl Patches {
              self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
           self.notify_watchers(&named);
           self.learn(&named, &ops, &created);
@@ -41,7 +41,7 @@ index 54b1af5..a157d17 100644
           self.unanchor(&renamed_ids, &mut mine, &mut touched);
           named.extend(renamed_ids);
           self.anchor(
-@@ -539,6 +542,95 @@ impl Patches {
+@@ -554,6 +557,95 @@ impl Patches {
        }
     }
  
@@ -137,7 +137,7 @@ index 54b1af5..a157d17 100644
     /// Drops the slots that each `renamed` node no longer places in the same
     /// parent, and forgets the node as an anchor of the targets it no longer
     /// matches. A recycled row can give a node another part to show, such as a
-@@ -578,22 +670,18 @@ impl Patches {
+@@ -593,22 +685,18 @@ impl Patches {
        if placements.is_empty() {
           return;
        }
@@ -166,7 +166,7 @@ index 54b1af5..a157d17 100644
     }
  
     fn anchor(
-@@ -728,6 +816,9 @@ impl Patches {
+@@ -743,6 +831,9 @@ impl Patches {
              set_prop(&mut props, HIDDEN, Some(Value::Bool(true)));
              out.push(Op::Update { id, props });
           },
@@ -176,7 +176,7 @@ index 54b1af5..a157d17 100644
           Op::Children { id, .. } | Op::ChildEdits { id, .. }
              if splice.slot_parents.contains(&id) =>
           {
-@@ -735,7 +826,6 @@ impl Patches {
+@@ -750,7 +841,6 @@ impl Patches {
                 id,
                 ids: self.merged(id),
              });
@@ -184,7 +184,7 @@ index 54b1af5..a157d17 100644
           },
           Op::Delete { mut ids } if !splice.extra_deletes.is_empty() => {
              ids.append(&mut splice.extra_deletes);
-@@ -799,6 +889,7 @@ mod tests {
+@@ -855,6 +945,7 @@ mod tests {
     };
  
     use phoenix_ui_mobile::{
@@ -192,7 +192,7 @@ index 54b1af5..a157d17 100644
        Op,
        Prop,
        Props,
-@@ -1527,6 +1618,355 @@ mod tests {
+@@ -1583,6 +1674,355 @@ mod tests {
        assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 6, .. })));
     }
  
@@ -575,7 +575,7 @@ index 473d344..c9df0dc 100644
           // A recycled row keeps its container, so the slot follows the
           // message its new anchor names instead of showing the old one's. A
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index 281020a..9ba9fd7 100644
+index b1154a9..31d5511 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
 @@ -36,6 +36,8 @@ use crate::patches::{

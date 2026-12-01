@@ -1,0 +1,255 @@
+From 6ecdf7851f86a5323eb52f82b8721104a75407a4 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 20:06:27 +0000
+Subject: [PATCH 44/50] runtime: phoenix.theme on desktop, from the theme
+ Discord shows
+
+Desktop plugins get the same phoenix.theme as mobile when the theme detour is installed. phoenix.theme.get returns light or dark for the theme Discord shows, with any Sunbird theme applied, so Ash, Dark and Onyx are all dark.
+
+After each switch between light and dark, the runtime calls each onChange handler with the current theme, which it reads before each call. Thus the last call to each handler has the theme that phoenix.theme.get returns. A handler can get the same theme twice in a row, for example when two switches are close together. A handler that subscribes while the call for an earlier switch is pending also gets that call.
+
+Mobile draws contributions again after a switch. On desktop, each plugin draws its own contributions again.
+
+The theme detour and the pending flush set the mode Discord shows. After a change, a new thread runs the onChange handlers, because the caller holds the theme lock and a handler that reads the theme locks it.
+
+When a flush matches no color tokens and restores the base colors, it now sets the base mode, as the theme detour already does. Before this change, the flush set the mode that the theme declared while Discord showed the base colors, and debug_tokens reported that mode.
+---
+ crates/runtime-desktop/src/js/mod.rs     |  8 +++
+ crates/runtime-desktop/src/js/theme.rs   | 83 ++++++++++++++++++++++++
+ crates/runtime-desktop/src/js/ui.rs      |  3 +
+ crates/runtime-desktop/src/mana_theme.rs | 37 ++++++++++-
+ crates/runtime/phoenix.d.ts              | 10 ++-
+ 5 files changed, 135 insertions(+), 6 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/js/theme.rs
+
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index 038ea40..2741b2c 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -4,6 +4,7 @@
+ pub mod commands;
+ pub mod fonts;
+ pub mod native;
++pub mod theme;
+ pub mod themes;
+ pub mod ui;
+ 
+@@ -82,6 +83,8 @@ pub struct Desktop<'js> {
+    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
+    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
++   /// `phoenix.theme.onChange` handlers by id and plugin.
++   pub theme_watchers:     RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.hide` holds by id and plugin.
+    pub hides:            RefCell<Vec<(u64, String)>>,
+    /// `phoenix.ui.collapseChannels` holds by id and plugin.
+@@ -205,6 +208,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+    double_click::set_active(!taps.is_empty());
+    drop(taps);
+ 
++   registry
++      .theme_watchers
++      .borrow_mut()
++      .retain(|(_, plugin, _)| plugin != name);
++
+    registry.hides.borrow_mut().retain(|(_, plugin)| {
+       let held = plugin == name;
+       if held {
+diff --git a/crates/runtime-desktop/src/js/theme.rs b/crates/runtime-desktop/src/js/theme.rs
+new file mode 100644
+index 0000000..6fb7ce3
+--- /dev/null
++++ b/crates/runtime-desktop/src/js/theme.rs
+@@ -0,0 +1,83 @@
++//! `phoenix.theme`, the light or dark theme Discord shows and a change event.
++
++use std::sync::atomic::{
++   AtomicU64,
++   Ordering,
++};
++
++use phoenix_runtime::js::{
++   Engine,
++   restart_budget,
++};
++use rquickjs::{
++   CatchResultExt,
++   Ctx,
++   Exception,
++   Function,
++   Object,
++   Value,
++};
++
++use crate::js::Desktop;
++
++const fn name(dark: bool) -> &'static str {
++   if dark { "dark" } else { "light" }
++}
++
++pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
++   static NEXT: AtomicU64 = AtomicU64::new(1);
++
++   let obj = Object::new(ctx.clone())?;
++   obj.set(
++      "get",
++      Function::new(ctx.clone(), || name(crate::mana_theme::dark()))?,
++   )?;
++   let plugin = plugin.to_owned();
++   obj.set(
++      "onChange",
++      Function::new(
++         ctx.clone(),
++         move |ctx: Ctx<'js>, function: Function<'js>| {
++            let id = NEXT.fetch_add(1, Ordering::Relaxed);
++            ctx.userdata::<Desktop<'js>>()
++               .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
++               .theme_watchers
++               .borrow_mut()
++               .push((id, plugin.clone(), function));
++            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
++               if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
++                  registry
++                     .theme_watchers
++                     .borrow_mut()
++                     .retain(|(held, ..)| *held != id);
++               }
++            })
++         },
++      )?,
++   )?;
++   Ok(obj)
++}
++
++/// Reads the theme before each call, so the last call to each handler passes
++/// what `get` returns, even when the threads for two switches run out of order.
++pub fn changed(engine: &Engine) {
++   engine.with(|ctx| {
++      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
++         return;
++      };
++      let handlers = registry
++         .theme_watchers
++         .borrow()
++         .iter()
++         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
++         .collect::<Vec<_>>();
++      drop(registry);
++      for (plugin, function) in handlers {
++         let theme = name(crate::mana_theme::dark());
++         restart_budget(&ctx);
++         if let Err(err) = function.call::<_, Value<'_>>((theme,)).catch(&ctx) {
++            log::error!("[{plugin}] theme.onChange: {err}");
++         }
++      }
++   });
++}
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index dfacf4f..2aed0db 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -2277,6 +2277,9 @@ pub fn desktop_patch_api<'js>(
+    )?;
+    api.set("commands", commands::object(ctx, plugin)?)?;
+    api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
++   if crate::mana_theme::hooked() {
++      api.set("theme", crate::js::theme::object(ctx, plugin)?)?;
++   }
+    api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
+    api.set("spotify", spotify_object(ctx, plugin)?)?;
+    api.set("ui", desktop_ui_object(ctx, plugin)?)
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index b52ec81..03c999c 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1163,7 +1163,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+          refresh_palette_cache(hooks, &colors);
+          state.flushed_radius_bits = radius_bits;
+          state.active_colors = Some(colors);
+-         state.active_mode = base_mode;
++         set_active_mode(&mut state, base_mode);
+          return;
+       }
+       let base_raw = base.raw.clone();
+@@ -1193,7 +1193,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+       refresh_palette_cache(hooks, &colors);
+       state.flushed_radius_bits = radius_bits;
+       state.active_colors = Some(colors);
+-      state.active_mode = mode;
++      set_active_mode(&mut state, if hits > 0 { mode } else { base_mode });
+       state.patched_installed = hits > 0;
+       drop(state);
+       patched
+@@ -1368,7 +1368,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+       };
+       refresh_palette_cache(hooks, &colors);
+       state.active_colors = Some(colors);
+-      state.active_mode = if hits > 0 { mode } else { base_mode };
++      set_active_mode(&mut state, if hits > 0 { mode } else { base_mode });
+       state.patched_installed = hits > 0;
+       PENDING_APPLY.store(false, Ordering::Release);
+       drop(state);
+@@ -1417,6 +1417,37 @@ fn read_semantic_colors(hooks: &Hooks, incoming: &[u8]) -> Option<AlignedBuf> {
+    Some(out)
+ }
+ 
++/// Whether the theme detour is installed. Without it, `dark` reads a default.
++#[must_use]
++pub fn hooked() -> bool {
++   HOOKS.get().is_some()
++}
++
++/// Whether Discord shows a dark theme, with any Sunbird theme applied.
++#[must_use]
++pub fn dark() -> bool {
++   STATE
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .active_mode
++      == ThemeMode::Dark
++}
++
++/// Sets the mode Discord shows. After a change, a new thread runs the
++/// `onChange` handlers, because the caller holds `STATE` and a handler that
++/// reads the theme locks it.
++fn set_active_mode(state: &mut ThemeState, mode: ThemeMode) {
++   if state.active_mode == mode {
++      return;
++   }
++   state.active_mode = mode;
++   std::thread::spawn(|| {
++      if let Some(engine) = phoenix_runtime::engine() {
++         crate::js::theme::changed(&engine);
++      }
++   });
++}
++
+ /// Detects whether Discord's base `SemanticColors` table is dark or light by
+ /// comparing `background-base-low` and `text-default` WCAG luminance.
+ fn detect_mode(hooks: &Hooks, base_colors: &AlignedBuf) -> ThemeMode {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 62d7d35..752c09d 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1135,14 +1135,18 @@ declare namespace Phoenix {
+     /// and rejects with what failed. One runs at a time, and the key is never saved. Present with
+     /// `hooks`.
+     rebuild?(options: RebuildOptions): Promise<void>;
+-    /// Mobile only. The app's theme. Ash, Dark and Onyx are all `"dark"`.
++    /// The app's theme. Ash, Dark and Onyx are all `"dark"`. On desktop it is present only
++    /// when the theme detour is installed.
+     readonly theme?: Theme;
+   }
+ 
+   interface Theme {
+     get(): "light" | "dark";
+-    /// Runs `handler` after each switch between light and dark, before
+-    /// contributions are drawn again. Returns a function that removes it.
++    /// Runs `handler` after each switch between light and dark. On mobile it gets the theme of
++    /// that switch and runs before contributions are drawn again. On desktop it gets the theme
++    /// when it runs, and the plugin draws its own contributions again. A desktop handler can get
++    /// the same theme twice in a row, and one that subscribes while a call is pending also gets
++    /// that call. Returns a function that removes it.
+     onChange(handler: (theme: "light" | "dark") => void): () => void;
+   }
+ 
