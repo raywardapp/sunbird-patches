@@ -1,0 +1,352 @@
+From 6c0403984ade0cdb3919306ee52f3c032f672370 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 11:04:28 +0000
+Subject: [PATCH 73/82] runtime: offer a crash report on desktop after an
+ unexpected close
+
+On Linux, Sunbird writes a file named running in its home before plugins load. Discord quits through _exit(0), so the runtime catches _exit and removes the file when the status is 0 and the process is the one that marked the run. A crash or a kill leaves the file, and the next start shows a banner that offers a crash report. A click on the banner saves a crash report and opens its folder. When Sunbird cannot draw the banner, a system notification tells the user where to save the report. The banner title, icon and duration are shared with Android.
+---
+ crates/runtime-desktop/src/crash.rs   | 122 ++++++++++++++++++++++++++
+ crates/runtime-desktop/src/js/ui.rs   |   6 +-
+ crates/runtime-desktop/src/lib.rs     |  18 ++--
+ crates/runtime-desktop/src/notices.rs |  64 +++++++++-----
+ crates/runtime-mobile/src/crash.rs    |   6 +-
+ crates/runtime/src/crash.rs           |   6 ++
+ 6 files changed, 186 insertions(+), 36 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/crash.rs b/crates/runtime-desktop/src/crash.rs
+index deac44c..f80b680 100644
+--- a/crates/runtime-desktop/src/crash.rs
++++ b/crates/runtime-desktop/src/crash.rs
+@@ -67,3 +67,125 @@ fn save() -> Result<(), String> {
+    crate::gpui_theme::open_dir(home);
+    Ok(())
+ }
++
++/// A file in phoenix's home that is there while Discord runs and goes when it
++/// quits, so a start that finds it knows the last run closed unexpectedly.
++#[cfg(target_os = "linux")]
++pub mod running {
++   use std::{
++      ffi::CString,
++      fs,
++      io::ErrorKind,
++      os::unix::ffi::OsStrExt,
++      path::Path,
++      sync::OnceLock,
++      time::Duration,
++   };
++
++   use phoenix_runtime::crash;
++
++   use crate::notices::{
++      self,
++      Notice,
++      Press,
++   };
++
++   const RUNNING: &str = "running";
++
++   /// The process that marked the run, so a forked child that exits leaves the
++   /// mark.
++   static MARKER: OnceLock<(libc::pid_t, CString)> = OnceLock::new();
++
++   pub fn mark(home: &Path) {
++      let marker = home.join(RUNNING);
++      let path = CString::new(marker.as_os_str().as_bytes()).expect("a path has no NUL");
++      // SAFETY: `getpid` has no preconditions.
++      let _ = MARKER.set((unsafe { libc::getpid() }, path));
++      match fs::File::create_new(&marker) {
++         Ok(_) => return,
++         Err(err) if err.kind() == ErrorKind::AlreadyExists => {},
++         Err(err) => {
++            log::warn!("crash: could not mark the run: {err}");
++            return;
++         },
++      }
++      if notices::show(Notice {
++         icon: Some(crash::UNEXPECTED_ICON.to_owned()),
++         duration: Some(Duration::from_millis(crash::UNEXPECTED_MS)),
++         press: Press::CrashReport,
++         ..Notice::plain(
++            "Sunbird",
++            crash::UNEXPECTED_TITLE,
++            Some("Click to save a crash report"),
++         )
++      })
++      .is_none()
++      {
++         phoenix_ui_desktop::notify(
++            crash::UNEXPECTED_TITLE,
++            Some("Open User Settings -> Sunbird to save a crash report"),
++         );
++      }
++   }
++
++   /// Discord quits through `_exit(0)`, which skips `atexit`, and a crash
++   /// re-raises its signal instead, so only a clean quit removes the mark.
++   #[unsafe(no_mangle)]
++   pub extern "C" fn _exit(status: libc::c_int) -> ! {
++      // SAFETY: `getpid`, `unlink` and `exit_group` are async-signal-safe, and
++      // the path is a NUL-terminated string that lives as long as the process.
++      unsafe {
++         if status == 0
++            && let Some((pid, marker)) = MARKER.get()
++            && *pid == libc::getpid()
++         {
++            libc::unlink(marker.as_ptr());
++         }
++         libc::syscall(libc::SYS_exit_group, status);
++      }
++      unreachable!("exit_group returned")
++   }
++
++   #[cfg(test)]
++   mod tests {
++      use std::path::Path;
++
++      /// Forks a child that runs `child` and then calls `_exit(status)`, and
++      /// returns whether the mark in `dir` is still there after the child
++      /// exits.
++      fn mark_after_child_exits(dir: &Path, child: impl FnOnce(), status: libc::c_int) -> bool {
++         // SAFETY: the child takes no lock but malloc's, which glibc resets in
++         // the child after `fork`, and then exits.
++         let pid = unsafe { libc::fork() };
++         if pid == 0 {
++            child();
++            // SAFETY: `_exit` resolves to the hook above and ends the child.
++            unsafe { libc::_exit(status) };
++         }
++         assert!(pid > 0);
++         let mut wait = 0;
++         // SAFETY: `pid` is this process's child.
++         assert_eq!(unsafe { libc::waitpid(pid, &raw mut wait, 0) }, pid);
++         assert!(libc::WIFEXITED(wait) && libc::WEXITSTATUS(wait) == status);
++         dir.join(super::RUNNING).exists()
++      }
++
++      #[test]
++      fn only_a_clean_exit_by_the_marking_process_removes_the_mark() {
++         let root = std::env::temp_dir().join(format!("sunbird-mark-{}", std::process::id()));
++         let [clean, crashed, forked] = ["clean", "crashed", "forked"].map(|name| root.join(name));
++         for dir in [&clean, &crashed, &forked] {
++            std::fs::create_dir_all(dir).unwrap();
++         }
++         assert!(!mark_after_child_exits(&clean, || super::mark(&clean), 0));
++         assert!(mark_after_child_exits(
++            &crashed,
++            || super::mark(&crashed),
++            1
++         ));
++         super::mark(&forked);
++         assert!(mark_after_child_exits(&forked, || {}, 0));
++         std::fs::remove_dir_all(&root).unwrap();
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 838a521..4ff2f35 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -2613,7 +2613,11 @@ fn notify<'js>(
+       icon,
+       accent,
+       duration,
+-      pressable: on_press.is_some(),
++      press: if on_press.is_some() {
++         notices::Press::Plugin
++      } else {
++         notices::Press::Close
++      },
+       toast: false,
+    }) else {
+       phoenix_ui_desktop::notify(&title, body.as_deref());
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index f9b0273..f1b9540 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1054,6 +1054,8 @@ impl Platform for Desktop {
+ 
+    fn before_plugins(&self, home: &Path) {
+       phoenix_runtime::crash::keep_log(home);
++      #[cfg(target_os = "linux")]
++      crash::running::mark(home);
+       // The desktop loader installs no panic hook, unlike Android's.
+       std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+    }
+@@ -1064,14 +1066,14 @@ impl Platform for Desktop {
+ 
+    fn banner(&self, plugin: &str, title: &str, body: Option<&str>, sticky: bool) {
+       let shown = notices::show(notices::Notice {
+-         source:    plugin.to_owned(),
+-         title:     title.to_owned(),
+-         body:      body.map(str::to_owned),
+-         icon:      None,
+-         accent:    None,
+-         duration:  (!sticky).then_some(notices::DURATION),
+-         pressable: false,
+-         toast:     false,
++         source:   plugin.to_owned(),
++         title:    title.to_owned(),
++         body:     body.map(str::to_owned),
++         icon:     None,
++         accent:   None,
++         duration: (!sticky).then_some(notices::DURATION),
++         press:    notices::Press::Close,
++         toast:    false,
+       });
+       if shown.is_none() {
+          phoenix_ui_desktop::notify(title, body);
+diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
+index eb204e9..dc4c0de 100644
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -84,24 +84,33 @@ const JUSTIFY_CENTER: u8 = 4;
+ /// `CursorStyle::PointingHand`, GPUI's sixth cursor.
+ const CURSOR_POINTING_HAND: u8 = 5;
+ 
++/// What a press on a notification does.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Press {
++   Close,
++   /// Runs the plugin's `onPress`.
++   Plugin,
++   #[cfg(target_os = "linux")]
++   CrashReport,
++}
++
+ #[derive(Clone)]
+ pub struct Notice {
+    /// The plugin that sent it, or Sunbird.
+-   pub source:    String,
+-   pub title:     String,
+-   pub body:      Option<String>,
++   pub source:   String,
++   pub title:    String,
++   pub body:     Option<String>,
+    /// A `res://` drawable, drawn as its Mana icon, or `None` for the puzzle
+    /// piece.
+-   pub icon:      Option<String>,
++   pub icon:     Option<String>,
+    /// Explicit ARGB accent, or `None` for Discord Blurple.
+-   pub accent:    Option<u32>,
++   pub accent:   Option<u32>,
+    /// How long it stays, or until it is dismissed.
+-   pub duration:  Option<Duration>,
+-   /// Whether a press on it also runs the plugin's `onPress`.
+-   pub pressable: bool,
++   pub duration: Option<Duration>,
++   pub press:    Press,
+    /// A toast shows at the bottom, as on a phone, and a notification at the
+    /// top.
+-   pub toast:     bool,
++   pub toast:    bool,
+ }
+ 
+ impl Notice {
+@@ -109,14 +118,14 @@ impl Notice {
+    /// [`DURATION`].
+    pub fn plain(source: &str, title: &str, body: Option<&str>) -> Self {
+       Self {
+-         source:    source.to_owned(),
+-         title:     title.to_owned(),
+-         body:      body.map(str::to_owned),
+-         icon:      None,
+-         accent:    None,
+-         duration:  Some(DURATION),
+-         pressable: false,
+-         toast:     false,
++         source:   source.to_owned(),
++         title:    title.to_owned(),
++         body:     body.map(str::to_owned),
++         icon:     None,
++         accent:   None,
++         duration: Some(DURATION),
++         press:    Press::Close,
++         toast:    false,
+       }
+    }
+ 
+@@ -247,10 +256,11 @@ pub fn is_shown(id: u64) -> bool {
+    shown().iter().any(|shown| shown.id == id)
+ }
+ 
+-fn pressable(id: u64) -> bool {
++fn press(id: u64) -> Press {
+    shown()
+       .iter()
+-      .any(|shown| shown.id == id && shown.notice.pressable)
++      .find(|shown| shown.id == id)
++      .map_or(Press::Close, |shown| shown.notice.press)
+ }
+ 
+ /// Drops the notices `plugin` sent.
+@@ -264,7 +274,7 @@ pub fn remove_plugin(plugin: &str) {
+    }
+ }
+ 
+-/// A click on a notification closes it, and runs its `onPress` if it has one.
++/// A click on a notification closes it and does what its [`Press`] says.
+ struct NotificationClick;
+ 
+ impl crate::modal::Click for NotificationClick {
+@@ -275,13 +285,19 @@ impl crate::modal::Click for NotificationClick {
+    }
+ 
+    fn click(id: u64, _window: *mut c_void, _app: *mut c_void) {
+-      if pressable(id) {
++      match press(id) {
+          // `press_notice` closes it, because a `notify` before then drops the
+          // `onPress` of a closed notification. It runs off the render thread,
+          // as the actions of modal page buttons do.
+-         std::thread::spawn(move || crate::js::ui::press_notice(id));
+-      } else {
+-         dismiss(id);
++         Press::Plugin => {
++            std::thread::spawn(move || crate::js::ui::press_notice(id));
++         },
++         #[cfg(target_os = "linux")]
++         Press::CrashReport => {
++            dismiss(id);
++            crate::crash::save_in_background();
++         },
++         Press::Close => dismiss(id),
+       }
+    }
+ }
+diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
+index a3b346a..7bcd0d9 100644
+--- a/crates/runtime-mobile/src/crash.rs
++++ b/crates/runtime-mobile/src/crash.rs
+@@ -86,11 +86,11 @@ pub fn offer_report() {
+       }
+       let _ = fs::write(home.join(OFFERED), last.timestamp.to_string());
+       banners::show_banner(
+-         "Rayward Phoenix closed unexpectedly".to_owned(),
++         crash::UNEXPECTED_TITLE.to_owned(),
+          Some("Tap to send a crash report".to_owned()),
+-         Some("res://ic_mana_angle_brackets".to_owned()),
++         Some(crash::UNEXPECTED_ICON.to_owned()),
+          None,
+-         10_000,
++         crash::UNEXPECTED_MS,
+          BannerAction::ShareCrashReport,
+       );
+    });
+diff --git a/crates/runtime/src/crash.rs b/crates/runtime/src/crash.rs
+index 2713961..1a0cfa8 100644
+--- a/crates/runtime/src/crash.rs
++++ b/crates/runtime/src/crash.rs
+@@ -22,6 +22,12 @@ use crate::{
+ };
+ 
+ const REPORT: &str = "rayward-crash-report.txt";
++
++// The banner that offers a report after the app closed unexpectedly.
++pub const UNEXPECTED_TITLE: &str = "Rayward Phoenix closed unexpectedly";
++pub const UNEXPECTED_ICON: &str = "res://ic_mana_angle_brackets";
++pub const UNEXPECTED_MS: u64 = 10_000;
++
+ /// The runtime's log directory in phoenix's home.
+ pub const LOGS: &str = "logs";
+ 

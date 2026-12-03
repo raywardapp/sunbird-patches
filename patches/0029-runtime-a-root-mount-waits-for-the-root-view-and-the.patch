@@ -1,7 +1,7 @@
-From da42d2274d4dd2a53ee503997866af2527e5a797 Mon Sep 17 00:00:00 2001
+From 45e1d7fbb9622eee629705665643217b05549d1f Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 13:43:29 +0000
-Subject: [PATCH 29/50] runtime: a root mount waits for the root view and the
+Subject: [PATCH 29/82] runtime: a root mount waits for the root view and the
  bridge
 
 During a cold start, a plugin can call phoenix.ui.mount on the root before Phoenix attaches its root view. The runtime logged a warning and discarded the mount, so a sheet that a plugin requested at startup did not appear.
@@ -18,10 +18,10 @@ If the plugin removes a waiting mount, the runtime discards it. If the plugin re
  5 files changed, 133 insertions(+), 6 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/bridge/jni.rs b/crates/runtime-mobile/src/bridge/jni.rs
-index 174a571..7112b3d 100644
+index 7976014..b5b5173 100644
 --- a/crates/runtime-mobile/src/bridge/jni.rs
 +++ b/crates/runtime-mobile/src/bridge/jni.rs
-@@ -439,7 +439,9 @@ unsafe fn remember_guest_host(env: *mut JNIEnv, obj: jobject, method: jmethodID)
+@@ -448,7 +448,9 @@ unsafe fn remember_guest_host(env: *mut JNIEnv, obj: jobject, method: jmethodID)
     // ponytail: the old global ref leaks (one per reopen), since another
     // thread may still be calling through it.
     GUEST_HOST.store(global, Ordering::Release);
@@ -47,10 +47,10 @@ index 0d49af3..f31d6e6 100644
           return;
        }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 2457f5b..53b4c28 100644
+index a91f0c4..daec4f3 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -78,6 +78,10 @@ use crate::{
+@@ -81,6 +81,10 @@ use crate::{
           BannerQueue,
        },
        commands::Command,
@@ -61,10 +61,10 @@ index 2457f5b..53b4c28 100644
        nodes::NodeMatch,
        props::PatchTarget,
        sink::PatchSink,
-@@ -496,6 +500,8 @@ struct Patches {
-    banner_queue:   BannerQueue,
-    /// Tap actions for currently visible in-app notification banners, by id.
+@@ -520,6 +524,8 @@ struct Patches {
     banner_actions: HashMap<u32, BannerAction>,
+    /// The tree drawn on each open wasm page, by page.
+    trees:          HashMap<u32, pages::Shown>,
 +   /// Root mounts that wait for the root view and the bridge.
 +   pending_mounts: Vec<(u32, MountBefore, MountNode)>,
     /// User ids by the username Phoenix's profile answers gave them.
@@ -254,10 +254,10 @@ index 92b044b..8d35381 100644
        let (_, deleted) = patches.mirror.apply(&[Op::Delete { ids: vec![1] }], false);
        assert_eq!(patches.drop_deleted(&deleted, &mut Vec::new()), [100]);
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index a247a84..6d5a781 100644
+index b020bac..2a5f21f 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -192,6 +192,8 @@ pub enum Job {
+@@ -219,6 +219,8 @@ pub enum Job {
     ShowBanner(BannerSpec),
     /// Show any banners queued while waiting for the root UI to settle.
     FlushBanners,
@@ -266,15 +266,15 @@ index a247a84..6d5a781 100644
     /// Dismiss in-app notification banner `id` if still visible.
     DismissBanner(u32),
     /// User tapped in-app notification banner `id`.
-@@ -339,6 +341,7 @@ pub fn run(job: Job) -> Vec<Op> {
-       },
+@@ -368,6 +370,7 @@ pub fn run(job: Job) -> Vec<Op> {
+       Job::NodeCreated { watchers, info } => node_created(&watchers, &info),
        Job::ShowBanner(spec) => patches().show_banner(spec),
        Job::FlushBanners => patches().flush_banners(),
 +      Job::FlushMounts => patches().flush_mounts(),
        Job::DismissBanner(id) => banners::dismiss(id),
        Job::BannerPressed(id) => banners::pressed(id),
        Job::Mount {
-@@ -346,7 +349,7 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -375,7 +378,7 @@ pub fn run(job: Job) -> Vec<Op> {
           parent,
           before,
           node,

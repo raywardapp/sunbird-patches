@@ -1,7 +1,7 @@
-From cc07c0f0998391801409a51d383cce2c074460f2 Mon Sep 17 00:00:00 2001
+From e67a36a690ca113a67fd9d764c18173c73677b30 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 07:13:10 +0000
-Subject: [PATCH 33/50] runtime: an accessory under a message's content can
+Subject: [PATCH 33/82] runtime: an accessory under a message's content can
  draw a view
 
 A message accessory could only draw text or a pill. A hint for the reader was then a line of text under the message. That line looked like a part of the message.
@@ -15,8 +15,9 @@ An accessory under a message's content can now return a view tree with its answe
  crates/runtime-mobile/src/patches/sink.rs    | 53 ++++++++++++++++++++
  crates/runtime-mobile/src/patches/tabs.rs    | 21 +++-----
  crates/runtime-mobile/src/patches/targets.rs |  8 ++-
+ crates/runtime-mobile/src/patches/wasm.rs    |  1 +
  crates/runtime/phoenix.d.ts                  |  7 +++
- 8 files changed, 145 insertions(+), 36 deletions(-)
+ 9 files changed, 146 insertions(+), 36 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
 index b4cb1c3..dfb2aaa 100644
@@ -62,7 +63,7 @@ index b4cb1c3..dfb2aaa 100644
     ctx: &Ctx<'js>,
     object: &Object<'js>,
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index dac6b89..c24ff17 100644
+index b2b4cbe..cfe20ab 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -11,6 +11,7 @@ use phoenix_runtime::{
@@ -135,10 +136,10 @@ index dac6b89..c24ff17 100644
  /// message accessory or profile tab, `update(id)` redraws one message or
  /// profile, and a profile tab's `open(id)` opens its page on that profile.
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 53b4c28..4945539 100644
+index daec4f3..ac2085c 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -168,7 +168,7 @@ impl Place {
+@@ -172,7 +172,7 @@ impl Place {
     }
  }
  
@@ -147,7 +148,7 @@ index 53b4c28..4945539 100644
  pub struct Rendered {
     pub text:       String,
     pub color:      Option<i64>,
-@@ -185,6 +185,8 @@ pub struct Rendered {
+@@ -189,6 +189,8 @@ pub struct Rendered {
     pub detail:     Option<String>,
     /// What a screen reader announces for a pill, for one drawn without text.
     pub label:      Option<String>,
@@ -280,7 +281,7 @@ index 16c8451..8ca015f 100644
     fn a_recycled_row_s_text_drops_the_old_message_s_marks_and_keeps_answers() {
        let mention = Value::Obj(vec![
 diff --git a/crates/runtime-mobile/src/patches/tabs.rs b/crates/runtime-mobile/src/patches/tabs.rs
-index 89b850b..8058033 100644
+index a1184e8..ee88ad2 100644
 --- a/crates/runtime-mobile/src/patches/tabs.rs
 +++ b/crates/runtime-mobile/src/patches/tabs.rs
 @@ -30,7 +30,10 @@ use crate::patches::{
@@ -292,10 +293,10 @@ index 89b850b..8058033 100644
 +      MountNode,
 +      into_draft,
 +   },
+    tree,
  };
  
- const DANGER: i64 = 4_294_475_386;
-@@ -300,19 +303,11 @@ fn draw(block: Block, contribution: ContributionId, colors: Palette) -> Draft {
+@@ -305,19 +308,11 @@ fn draw(block: Block, contribution: ContributionId, colors: Palette) -> Draft {
  }
  
  fn view_block(node: MountNode, contribution: ContributionId) -> Draft {
@@ -354,11 +355,23 @@ index cd2c0bc..b1154a9 100644
                       let mut node = pill(&self.accessory_props(), &rendered);
                       if matches!(target, Target::ProfileName | Target::UserName) {
                          node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
+diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
+index bd4b79e..6c27e8f 100644
+--- a/crates/runtime-mobile/src/patches/wasm.rs
++++ b/crates/runtime-mobile/src/patches/wasm.rs
+@@ -334,6 +334,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
+             icon:       None,
+             detail:     None,
+             label:      None,
++            view:       None,
+          }
+       });
+    Some(Outcome::Text(rendered))
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 8a54276..ce44661 100644
+index 797dfe1..b1b96b2 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1470,6 +1470,12 @@ declare namespace Phoenix {
+@@ -1479,6 +1479,12 @@ declare namespace Phoenix {
    /// decorations), and `text` shows everywhere else. `background` or `icon` (an image URL tinted
    /// with `color`) draw the text as a pill, with `detail` after it in a lighter weight. `label` is
    /// what a screen reader announces for the pill, which a pill with an icon and no text needs.
@@ -371,7 +384,7 @@ index 8a54276..ce44661 100644
    type Rendered =
      | string
      | {
-@@ -1482,6 +1488,7 @@ declare namespace Phoenix {
+@@ -1491,6 +1497,7 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;

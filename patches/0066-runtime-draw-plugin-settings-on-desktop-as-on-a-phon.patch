@@ -1,0 +1,2410 @@
+From 766f4965dd6a0be77fc99e17e95350a2bbe5b63b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:57:52 +0000
+Subject: [PATCH 66/82] runtime: draw plugin settings on desktop as on a phone
+
+On Desktop Phoenix, the plugin page now draws its settings in cards, grouped by section as on mobile. Switches, buttons, pages and views without a section share one "Settings" card above the rest. A select without a section is a card of its own, and so is each text, number or secret field. A card takes Discord's card fill, and its border color for the inset lines between its rows, as on a phone.
+
+Every row label takes the size and weight of a Mana switch label. A select shows its options as rows with a checkmark, and a page or a pressable button with a value shows a chevron. A multiselect shows its options the same way, with a checkmark on each chosen option, and a press ticks or unticks one. A long value wraps. A secret is a row with "Set" or "Not set", its description and a chevron, in place of an Edit button. Selects, buttons and pages do not draw their descriptions, as on mobile. The gear now shows for a plugin whose only settings are pages or views.
+
+A page setting opens its settings in the same modal, scrolled to the top, with a back row to the plugin's page. When a setting changes or the plugin defines its settings again, the modal draws the open page again and stays on it. When the open page setting is gone or the plugin turns off, the modal goes back to the plugin's page. A refresh never undoes a page turn. A page under a dialog or editor also takes the refresh. When the plugin is gone, the modal closes, but when Remove restores a bundled plugin, the modal stays open on that plugin's page.
+
+Desktop now parses view settings with the mounted tree parser and its image rules, and draws them at the width of their card, without presses. A view setting with an `onPress` or `onDismiss` now throws a `TypeError` on desktop, as on mobile. A view setting with a kind that only mobile draws, or a prop value that desktop cannot read, shows nothing on desktop, and the other settings still register. A kind that Phoenix does not know still throws, as on mobile. A switch with an image draws the image in place of its title, and keeps its title where desktop cannot draw images.
+---
+ Cargo.lock                               |   1 +
+ crates/runtime-desktop/Cargo.toml        |   1 +
+ crates/runtime-desktop/src/gpui.rs       | 751 +++++++++++++++--------
+ crates/runtime-desktop/src/js/mount.rs   | 186 +++++-
+ crates/runtime-desktop/src/js/ui.rs      |   7 +-
+ crates/runtime-desktop/src/lib.rs        |  14 +-
+ crates/runtime-desktop/src/mana_theme.rs |  21 +-
+ crates/runtime-desktop/src/modal.rs      | 557 +++++++++++++----
+ crates/runtime-desktop/src/onboarding.rs |   1 +
+ crates/runtime-desktop/src/sheet.rs      |  70 ++-
+ crates/runtime-mobile/src/lib.rs         |   7 +-
+ crates/runtime/phoenix.d.ts              |  11 +-
+ crates/runtime/src/js/settings.rs        |   2 +-
+ crates/runtime/src/lib.rs                |   2 +-
+ crates/runtime/src/platform.rs           |   7 +-
+ 15 files changed, 1167 insertions(+), 471 deletions(-)
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 35c274e..76866cb 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1331,6 +1331,7 @@ dependencies = [
+  "phoenix-sigs",
+  "phoenix-themes",
+  "phoenix-ui-desktop",
++ "phoenix-ui-mobile",
+  "rquickjs",
+  "serde",
+  "serde_json",
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index d0f17e9..edc5244 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -13,6 +13,7 @@ phoenix-runtime    = { features = [ "snapshot" ], workspace = true }
+ phoenix-sigs       = { workspace = true }
+ phoenix-themes     = { workspace = true }
+ phoenix-ui-desktop = { workspace = true }
++phoenix-ui-mobile  = { workspace = true }
+ rquickjs           = { workspace = true }
+ serde              = { workspace = true }
+ serde_json         = { workspace = true }
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 6679ba4..e121e39 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -5,7 +5,7 @@
+ //! `ActionRow`) builders from unique string anchors during [`crate::prepare`] —
+ //! no hardcoded addresses and no webview overlay. All controls render natively
+ //! inside Discord's GPUI render tree with category tabs, rounded bordered
+-//! cards, collapsible plugin settings dropdowns, and native select dropdowns.
++//! cards, plugin settings pages, and the plugin filter dropdowns.
+ 
+ use std::{
+    cell::Cell,
+@@ -19,6 +19,10 @@ use std::{
+       Mutex,
+       OnceLock,
+       PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
+    },
+ };
+ 
+@@ -49,6 +53,7 @@ use phoenix_sigs::{
+ 
+ use crate::modal::{
+    ModalButton,
++   ModalRow,
+    ModalSection,
+    PageModalSpec,
+    SettingField,
+@@ -373,7 +378,7 @@ unsafe impl Sync for GpuiSymbols {}
+ static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
+ 
+ // ---------------------------------------------------------------------------
+-// Interactive UI state (tabs, filters, collapsible dropdowns, open selects)
++// Interactive UI state (tabs and filters)
+ // ---------------------------------------------------------------------------
+ 
+ #[derive(Clone, Copy, PartialEq, Eq)]
+@@ -1118,15 +1123,14 @@ impl Builder {
+    }
+ 
+    /// A dropdown: a half-width picker showing `chosen` and, while `open`, a
+-   /// menu of `options` (label, whether chosen) to place under it, with a
+-   /// checkmark on chosen ones when `checks`. `clickable` makes the picker
+-   /// (`None`) and each option (`Some(index)`) pressable.
++   /// menu of `options` (label, whether chosen) to place under it.
++   /// `clickable` makes the picker (`None`) and each option (`Some(index)`)
++   /// pressable.
+    fn dropdown(
+       &self,
+       chosen: &str,
+       open: bool,
+       options: &[(&str, bool)],
+-      checks: bool,
+       clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
+    ) -> (RawDiv, Option<RawDiv>) {
+       let pal = crate::mana_theme::sunbird_palette();
+@@ -1153,20 +1157,11 @@ impl Builder {
+          s.length(s.at.size[0], fraction(0.5));
+       });
+       let chosen_bg = crate::mana_theme::color_to_hsla(pal.accent, Some(0.18));
+-      let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
+       for (at, &(label, chosen)) in options.iter().enumerate() {
+-         let Some(line) = self.text_line(label, if chosen { text } else { muted }, 14.0) else {
++         let Some(mut option) = self.text_line(label, if chosen { text } else { muted }, 14.0)
++         else {
+             continue;
+          };
+-         let mut option = if checks {
+-            let mut row = self.push_div(self.h_row(8.0, true), line);
+-            if chosen && let Some(check) = self.text_line("\u{2713}", accent, 14.0) {
+-               row = self.push_div(row, check);
+-            }
+-            row
+-         } else {
+-            line
+-         };
+          self.style_div(&mut option, |s| {
+             s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(8.0));
+             s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(10.0));
+@@ -1315,24 +1310,6 @@ pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
+    Some(Builder { sym }.h_row(gap_px, space_between))
+ }
+ 
+-/// [`Builder::dropdown`] for pages built outside this module, whose
+-/// `clickable` adds its own press listener with [`pointing`].
+-pub fn dropdown(
+-   chosen: &str,
+-   open: bool,
+-   options: &[(&str, bool)],
+-   checks: bool,
+-   clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
+-) -> Option<(RawDiv, Option<RawDiv>)> {
+-   let sym = SYMBOLS.get()?;
+-   Some(Builder { sym }.dropdown(chosen, open, options, checks, clickable))
+-}
+-
+-/// Shows the pointing hand over `div`, as over anything pressable.
+-pub fn pointing(div: &mut RawDiv) {
+-   style_div(div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+-}
+-
+ pub fn push_div(parent: RawDiv, child: RawDiv) -> RawDiv {
+    let Some(sym) = SYMBOLS.get() else {
+       return parent;
+@@ -2594,7 +2571,7 @@ fn render_filters(
+       .iter()
+       .map(|&(label, chosen, _)| (label, chosen))
+       .collect();
+-   let (picker, menu) = b.dropdown(dropdown.label, dropdown.open, &labels, false, |div, at| {
++   let (picker, menu) = b.dropdown(dropdown.label, dropdown.open, &labels, |div, at| {
+       let action = at.map_or_else(
+          || dropdown.toggle.clone(),
+          |at| dropdown.options[at].2.clone(),
+@@ -2789,7 +2766,7 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
+       desc.push_str(err);
+    }
+    let mut controls = b.h_row(8.0, false);
+-   let (svg, fallback) = if plugin.settings.iter().any(drawn) {
++   let (svg, fallback) = if plugin.settings.iter().any(|setting| setting.page.is_none()) {
+       (GEAR_SVG, "\u{2699}")
+    } else {
+       (INFO_SVG, "i")
+@@ -2935,22 +2912,20 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+    grid_card(b, &item.title, &desc, badge, controls)
+ }
+ 
+-/// The page the last gear or info icon opened and its plugin, rebuilt after
+-/// each change on it.
+-static PLUGIN_PAGE: Mutex<Option<(u64, String)>> = Mutex::new(None);
+-/// The plugin and setting key whose dropdown is open on a plugin's page.
+-static OPEN_SELECT: Mutex<OpenSelect> = Mutex::new(OpenSelect {
+-   opened: 0,
+-   select: None,
+-});
+-
+-struct OpenSelect {
+-   /// Counts plugin pages opened, so a toggle queued on a closed page does
+-   /// not open a dropdown on the next one.
+-   opened: u64,
+-   select: Option<(String, String)>,
++/// The plugin page the last gear or info icon opened, and the page of its
++/// settings it shows, rebuilt after each change on it.
++struct OpenPlugin {
++   id:     u64,
++   plugin: String,
++   /// The key of the page setting it shows, or `None` for the plugin's page.
++   page:   Option<String>,
+ }
+ 
++static PLUGIN_PAGE: Mutex<Option<OpenPlugin>> = Mutex::new(None);
++
++/// Whether a refresh worker waits to take the page lock.
++static REFRESH_WAITING: AtomicBool = AtomicBool::new(false);
++
+ fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
+    // Without text elements every label and option on the page would be blank.
+    if !supports_accessories() {
+@@ -2958,35 +2933,94 @@ fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
+       return;
+    }
+    crate::modal::refill_page_fields();
+-   {
+-      let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
+-      open.opened += 1;
+-      open.select = None;
+-   }
+-   if let Some(spec) = plugin_page(name) {
++   let mut open = PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
++   if let Some((_, spec)) = plugin_page(name, None) {
+       crate::modal::prime_page(&spec, app, window);
+-      *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
+-         Some((crate::modal::open_page(spec), name.to_owned()));
++      *open = Some(OpenPlugin {
++         id:     crate::modal::open_page(spec),
++         plugin: name.to_owned(),
++         page:   None,
++      });
+    }
+ }
+ 
+-/// The open plugin page's id, if it is `name`'s. A press handled after
+-/// another plugin's page opened must leave that page alone.
+-fn plugin_page_id(name: &str) -> Option<u64> {
+-   PLUGIN_PAGE
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .as_ref()
+-      .filter(|(_, owner)| owner == name)
+-      .map(|(id, _)| *id)
++/// Shows `page` of `name`'s settings, or its plugin page for `None`, in
++/// the plugin modal when it shows `name`.
++fn show_plugin_page(name: &str, page: Option<&str>) {
++   draw_plugin_page(name, |_| page.map(str::to_owned));
+ }
+ 
+-/// Shows `name`'s page again with what changed, and the cards under it.
++/// Shows `name`'s page again with what changed, on the page of its settings
++/// it shows.
+ fn refresh_plugin_page(name: &str) {
+-   if let (Some(id), Some(spec)) = (plugin_page_id(name), plugin_page(name)) {
+-      crate::modal::replace_page(id, spec);
++   draw_plugin_page(name, |shown| shown.page.clone());
++}
++
++/// Draws the page `pick` chooses in the plugin modal when it shows `name`.
++/// The lock stays held from the choice to the swap, so a refresh never undoes
++/// a page turn. A page that is gone draws the plugin's page. A plugin that is
++/// gone closes the modal. When Remove restores a bundled plugin, the modal
++/// stays open on that plugin's page.
++fn draw_plugin_page(name: &str, pick: impl FnOnce(&OpenPlugin) -> Option<String>) {
++   let mut open = PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
++   draw_locked(&mut open, name, pick);
++}
++
++/// [`draw_plugin_page`] on the page lock the caller holds.
++fn draw_locked(
++   open: &mut Option<OpenPlugin>,
++   name: &str,
++   pick: impl FnOnce(&OpenPlugin) -> Option<String>,
++) {
++   let Some(shown) = open.as_mut().filter(|open| open.plugin == name) else {
++      return;
++   };
++   let id = shown.id;
++   let Some((page, spec)) = plugin_page(name, pick(shown).as_deref()) else {
++      *open = None;
++      crate::modal::close_page(id);
++      return;
++   };
++   let swapped = if shown.page == page {
++      crate::modal::replace_page(shown.id, spec)
++   } else {
++      shown.page = page;
++      crate::modal::turn_page(shown.id, spec)
++   };
++   if !swapped {
++      *open = None;
++   }
++}
++
++/// Whether the plugin modal may still show a plugin's page. A busy lock counts
++/// as open, so this never blocks.
++fn plugin_page_open() -> bool {
++   !matches!(PLUGIN_PAGE.try_lock(), Ok(open) if open.is_none())
++}
++
++/// Starts a worker that shows the plugin modal again with what its plugin
++/// defined since, unless one already waits.
++pub fn queue_plugin_page_refresh() {
++   if claim_refresh() {
++      std::thread::spawn(refresh_open_plugin_page);
++   }
++}
++
++/// Marks a refresh worker as waiting. True when a plugin page may be open and
++/// no worker waited before, so the caller must start one.
++fn claim_refresh() -> bool {
++   plugin_page_open() && !REFRESH_WAITING.swap(true, Ordering::AcqRel)
++}
++
++/// Shows the plugin modal again with what its plugin defined since. It clears
++/// the flag while it holds the page lock, so only one worker waits, and before
++/// it reads the settings, so a later define starts the next pass.
++fn refresh_open_plugin_page() {
++   let mut open = PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
++   REFRESH_WAITING.store(false, Ordering::Release);
++   if let Some(name) = open.as_ref().map(|open| open.plugin.clone()) {
++      draw_locked(&mut open, &name, |shown| shown.page.clone());
+    }
+-   crate::modal::force_redraw();
+ }
+ 
+ fn page_button(
+@@ -3003,11 +3037,15 @@ fn page_button(
+ }
+ 
+ /// A plugin's modal: what it is and reaches, its actions, and its settings
+-/// while it is on.
+-fn plugin_page(name: &str) -> Option<PageModalSpec> {
++/// while it is on, or the settings on its page setting `page`, with the key
++/// of the page it draws.
++fn plugin_page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec)> {
+    let plugin = phoenix_runtime::plugins()
+       .into_iter()
+       .find(|p| p.name == name)?;
++   if let Some(spec) = page.and_then(|key| settings_page(&plugin, key)) {
++      return Some((page.map(str::to_owned), spec));
++   }
+    let mut sections = Vec::new();
+    if let Some(desc) = &plugin.header.description {
+       sections.push(ModalSection::Text {
+@@ -3072,9 +3110,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+          on_press: Arc::new(move || {
+             // Removing a plugin does not touch the GPUI window or app context.
+             run(Action::UninstallPlugin(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
+-            if let Some(id) = plugin_page_id(&owned) {
+-               crate::modal::close_page(id);
+-            }
++            refresh_plugin_page(&owned);
+          }),
+       });
+    }
+@@ -3084,78 +3120,244 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+       buttons: actions,
+    });
+ 
+-   if !plugin.settings.iter().any(drawn) {
+-      return Some(PageModalSpec {
+-         title: plugin.name,
+-         sections,
+-      });
+-   }
+-   if !plugin.state.is_on() {
+-      sections.push(ModalSection::Text {
+-         title: Some("Settings".to_owned()),
+-         text:  "Turn the plugin on to change them.".to_owned(),
+-      });
+-      return Some(PageModalSpec {
+-         title: plugin.name,
+-         sections,
+-      });
+-   }
+-   for setting in plugin.settings.iter().filter(|setting| drawn(setting)) {
+-      sections.push(setting_section(&plugin.name, setting));
++   let settings = || {
++      plugin
++         .settings
++         .iter()
++         .filter(|setting| setting.page.is_none())
++   };
++   if settings().next().is_some() {
++      if plugin.state.is_on() {
++         sections.extend(setting_sections(&plugin.name, settings()));
++      } else {
++         sections.push(ModalSection::Text {
++            title: Some("Settings".to_owned()),
++            text:  "Turn the plugin on to change them.".to_owned(),
++         });
++      }
+    }
+-   Some(PageModalSpec {
++   Some((None, PageModalSpec {
+       title: plugin.name,
+       sections,
+-   })
++      back: None,
++   }))
+ }
+ 
+-/// Whether desktop draws `setting`. Page settings, the settings on their pages
+-/// and view settings are drawn only on mobile.
+-const fn drawn(setting: &phoenix_runtime::Setting) -> bool {
+-   setting.page.is_none() && !matches!(setting.control, Control::Page(_) | Control::View(_))
++/// The page that `plugin`'s page setting `key` opens, with a back row to the
++/// plugin's page, while the plugin is on.
++fn settings_page(plugin: &phoenix_runtime::PluginInfo, key: &str) -> Option<PageModalSpec> {
++   if !plugin.state.is_on() {
++      return None;
++   }
++   let opener = plugin
++      .settings
++      .iter()
++      .find(|setting| setting.key == key && matches!(setting.control, Control::Page(_)))?;
++   let owned = plugin.name.clone();
++   Some(PageModalSpec {
++      title:    opener.title.clone(),
++      sections: setting_sections(
++         &plugin.name,
++         plugin
++            .settings
++            .iter()
++            .filter(|setting| setting.page.as_deref() == Some(key)),
++      ),
++      back:     Some((
++         plugin.name.clone(),
++         Arc::new(move || show_plugin_page(&owned, None)),
++      )),
++   })
+ }
+ 
+-/// One setting on a plugin's modal. Each change shows the page again.
+-fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
+-   let title = |shown: Option<&str>| {
+-      let mut line = setting.title.clone();
+-      for part in [setting.description.as_deref(), shown]
+-         .into_iter()
+-         .flatten()
++/// The sections that `settings` of `plugin` draw on one page, grouped as on a
++/// phone. A run of settings with the same section is one card under it.
++/// Switches, buttons, pages and views without a section share one "Settings"
++/// card above the rest, and every field, select and multiselect without a
++/// section is a section of its own.
++fn setting_sections<'a>(
++   plugin: &str,
++   settings: impl Iterator<Item = &'a phoenix_runtime::Setting>,
++) -> Vec<ModalSection> {
++   let settings = settings.filter(|setting| {
++      !matches!(&setting.control, Control::View(view) if !view.0.is::<crate::sheet::Node>())
++   });
++   let mut loose = Vec::new();
++   let mut sections = Vec::new();
++   let mut group: Option<(String, Vec<ModalRow>)> = None;
++   for setting in settings {
++      let field = field_section(plugin, setting);
++      let joined = setting.section.as_deref().filter(|_| field.is_none());
++      if group.as_ref().map(|(title, _)| title.as_str()) != joined
++         && let Some((title, rows)) = group.take()
+       {
+-         if !part.is_empty() {
+-            line.push_str(" · ");
+-            line.push_str(part);
+-         }
++         sections.push(ModalSection::Group {
++            title: Some(title),
++            rows,
++         });
+       }
+-      Some(line)
+-   };
++      if let Some(field) = field {
++         sections.push(field);
++         continue;
++      }
++      let rows = setting_rows(plugin, setting);
++      match joined {
++         Some(title) => {
++            group
++               .get_or_insert_with(|| (title.to_owned(), Vec::new()))
++               .1
++               .extend(rows);
++         },
++         None
++            if matches!(
++               setting.control,
++               Control::Select { .. } | Control::Multi { .. }
++            ) =>
++         {
++            sections.push(ModalSection::Group {
++               title: Some(setting.title.clone()),
++               rows,
++            });
++         },
++         None => loose.extend(rows),
++      }
++   }
++   if let Some((title, rows)) = group {
++      sections.push(ModalSection::Group {
++         title: Some(title),
++         rows,
++      });
++   }
++   if !loose.is_empty() {
++      sections.insert(0, ModalSection::Group {
++         title: Some("Settings".to_owned()),
++         rows:  loose,
++      });
++   }
++   sections
++}
++
++/// The rows of a setting that is not a field in its card. Each change shows
++/// the page again.
++fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRow> {
+    let (plugin, key) = (plugin.to_owned(), setting.key.clone());
+    match &setting.control {
+       Control::Switch(checked) => {
+-         ModalSection::Switch {
+-            id:          format!("sunbird-set-{plugin}-{key}"),
+-            label:       setting.title.clone(),
++         #[expect(clippy::cast_possible_truncation, reason = "a width over a height")]
++         let image = setting
++            .image
++            .as_ref()
++            .map(|image| (image.uri.clone(), image.aspect_ratio as f32));
++         vec![ModalRow::Switch {
++            id: format!("sunbird-set-{plugin}-{key}"),
++            label: setting.title.clone(),
+             description: setting.description.clone(),
+-            checked:     *checked,
+-            on_toggle:   Arc::new(move |on| {
++            image,
++            checked: *checked,
++            on_toggle: Arc::new(move |on| {
+                phoenix_runtime::set_setting(&plugin, &key, Chosen::Switch(on));
+                refresh_plugin_page(&plugin);
+             }),
+-         }
++         }]
+       },
+       Control::Select { options, chosen } => {
+-         select_section(&plugin, &key, setting, options, Picked::One(chosen))
++         options
++            .iter()
++            .map(|option| {
++               let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
++               ModalRow::Item {
++                  label:       option.label.clone(),
++                  description: None,
++                  value:       None,
++                  checked:     option.value == *chosen,
++                  opens:       false,
++                  on_press:    Some(Arc::new(move || {
++                     phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(value.clone()));
++                     refresh_plugin_page(&plugin);
++                  })),
++               }
++            })
++            .collect()
+       },
+       Control::Multi { options, chosen } => {
+-         select_section(&plugin, &key, setting, options, Picked::Many(chosen))
+-      },
+-      Control::Page(_) | Control::View(_) => {
+-         unreachable!("plugin_page skips what desktop does not draw")
++         options
++            .iter()
++            .map(|option| {
++               let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
++               ModalRow::Item {
++                  label:       option.label.clone(),
++                  description: None,
++                  value:       None,
++                  checked:     chosen.contains(&option.value),
++                  opens:       false,
++                  on_press:    Some(Arc::new(move || {
++                     toggle_choice(&plugin, &key, &value);
++                     refresh_plugin_page(&plugin);
++                  })),
++               }
++            })
++            .collect()
+       },
+       Control::Button { value, pressable } => {
+-         button_section(plugin, key, setting, value.as_deref(), *pressable)
++         vec![ModalRow::Item {
++            label:       setting.title.clone(),
++            description: None,
++            value:       value.clone(),
++            checked:     false,
++            opens:       *pressable && value.is_some(),
++            on_press:    pressable.then(|| {
++               Arc::new(move || phoenix_runtime::press(&plugin, &key))
++                  as Arc<dyn Fn() + Send + Sync>
++            }),
++         }]
++      },
++      Control::Page(value) => {
++         vec![ModalRow::Item {
++            label:       setting.title.clone(),
++            description: None,
++            value:       value.clone(),
++            checked:     false,
++            opens:       true,
++            on_press:    Some(Arc::new(move || show_plugin_page(&plugin, Some(&key)))),
++         }]
++      },
++      Control::View(view) => {
++         vec![ModalRow::View(
++            Arc::clone(&view.0)
++               .downcast::<crate::sheet::Node>()
++               .expect("setting_sections leaves out views desktop cannot read"),
++         )]
+       },
++      Control::Text(_) | Control::Secret(_) | Control::Number(_) => {
++         unreachable!("setting_sections draws fields as sections of their own")
++      },
++   }
++}
++
++/// Ticks or unticks `value` of `plugin`'s multiselect `key`. A second tick can
++/// land before the page rebuilds, so it reads what the setting holds then.
++fn toggle_choice(plugin: &str, key: &str, value: &str) {
++   let next = phoenix_runtime::plugins()
++      .into_iter()
++      .find(|info| info.name == plugin)
++      .and_then(|info| info.settings.into_iter().find(|setting| setting.key == key))
++      .and_then(|setting| {
++         let Control::Multi { options, .. } = &setting.control else {
++            return None;
++         };
++         let at = options.iter().position(|choice| choice.value == value)?;
++         setting.control.pick(at)
++      });
++   if let Some(next) = next {
++      phoenix_runtime::set_setting(plugin, key, next);
++   }
++}
++
++/// The section a text, number or secret setting draws as, or `None` for the
++/// other kinds.
++fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<ModalSection> {
++   let (plugin, key) = (plugin.to_owned(), setting.key.clone());
++   Some(match &setting.control {
+       Control::Text(value) => {
+          ModalSection::Field {
+             id:          format!("sunbird-set-{plugin}-{key}"),
+@@ -3188,7 +3390,7 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
+       // A secret is never drawn, so it is typed into the editor, which starts
+       // empty.
+       Control::Secret(value) => {
+-         let shown = if value.is_empty() { "not set" } else { "set" };
++         let shown = if value.is_empty() { "Not set" } else { "Set" };
+          let reopen = plugin.clone();
+          let field = SettingField {
+             plugin,
+@@ -3198,14 +3400,22 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
+             // value.
+             then: Some(Arc::new(move || refresh_plugin_page(&reopen))),
+          };
+-         ModalSection::Buttons {
+-            title:   title(Some(shown)),
+-            buttons: vec![page_button("Edit", false, move || {
+-               crate::modal::open_setting_editor(field.clone());
+-            })],
++         ModalSection::Group {
++            title: None,
++            rows:  vec![ModalRow::Item {
++               label:       setting.title.clone(),
++               description: setting.description.clone(),
++               value:       Some(shown.to_owned()),
++               checked:     false,
++               opens:       true,
++               on_press:    Some(Arc::new(move || {
++                  crate::modal::open_setting_editor(field.clone());
++               })),
++            }],
+          }
+       },
+-   }
++      _ => return None,
++   })
+ }
+ 
+ /// A muted heading above a card, so a long tab reads as groups.
+@@ -3218,140 +3428,6 @@ fn section_title(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
+    root
+ }
+ 
+-/// What a select (one value) or multiselect (any number) setting holds.
+-#[derive(Clone, Copy)]
+-enum Picked<'a> {
+-   One(&'a str),
+-   Many(&'a [String]),
+-}
+-
+-impl Picked<'_> {
+-   fn has(self, value: &str) -> bool {
+-      match self {
+-         Self::One(chosen) => chosen == value,
+-         Self::Many(chosen) => chosen.iter().any(|picked| picked == value),
+-      }
+-   }
+-}
+-
+-/// A select or multiselect setting as a dropdown, open while [`OPEN_SELECT`]
+-/// names it. A multiselect's menu stays open while options are ticked.
+-fn select_section(
+-   plugin: &str,
+-   key: &str,
+-   setting: &phoenix_runtime::Setting,
+-   options: &[phoenix_runtime::Choice],
+-   picked: Picked<'_>,
+-) -> ModalSection {
+-   let this = (plugin.to_owned(), key.to_owned());
+-   let (opened, open) = {
+-      let open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
+-      (open.opened, open.select.as_ref() == Some(&this))
+-   };
+-   let labels: Vec<&str> = options
+-      .iter()
+-      .filter(|option| picked.has(&option.value))
+-      .map(|option| option.label.as_str())
+-      .collect();
+-   let shown = match (picked, labels.as_slice()) {
+-      (Picked::One(chosen), []) => chosen.to_owned(),
+-      (Picked::Many(_), []) => "None".to_owned(),
+-      (_, [one]) => (*one).to_owned(),
+-      (_, [first, second]) => format!("{first}, {second}"),
+-      (_, [first, rest @ ..]) => format!("{first} and {} more", rest.len()),
+-   };
+-   let many = matches!(picked, Picked::Many(_));
+-   let options = options
+-      .iter()
+-      .map(|option| {
+-         let (plugin, key, value) = (plugin.to_owned(), key.to_owned(), option.value.clone());
+-         // A second tick can land before the page rebuilds, so the press reads
+-         // what the setting holds then, and finds its option by value.
+-         let pick: crate::modal::OnPress = Arc::new(move || {
+-            if !many {
+-               let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
+-               if open
+-                  .select
+-                  .as_ref()
+-                  .is_some_and(|(owner, open_key)| *owner == plugin && *open_key == key)
+-               {
+-                  open.select = None;
+-               }
+-               drop(open);
+-            }
+-            if let Some(next) = phoenix_runtime::plugins()
+-               .into_iter()
+-               .find(|info| info.name == plugin)
+-               .and_then(|info| info.settings.into_iter().find(|setting| setting.key == key))
+-               .and_then(|setting| {
+-                  let (Control::Select { options, .. } | Control::Multi { options, .. }) =
+-                     &setting.control
+-                  else {
+-                     return None;
+-                  };
+-                  let at = options.iter().position(|choice| choice.value == value)?;
+-                  setting.control.pick(at)
+-               })
+-            {
+-               phoenix_runtime::set_setting(&plugin, &key, next);
+-            }
+-            refresh_plugin_page(&plugin);
+-         });
+-         (option.label.clone(), picked.has(&option.value), pick)
+-      })
+-      .collect();
+-   ModalSection::Select {
+-      label: setting.title.clone(),
+-      description: setting.description.clone(),
+-      chosen: shown,
+-      open,
+-      checks: many,
+-      toggle: Arc::new(move || {
+-         let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
+-         if open.opened != opened {
+-            return;
+-         }
+-         open.select = if open.select.as_ref() == Some(&this) {
+-            None
+-         } else {
+-            Some(this.clone())
+-         };
+-         drop(open);
+-         refresh_plugin_page(&this.0);
+-      }),
+-      options,
+-   }
+-}
+-
+-/// A button setting. A pressable one is a row under its description and
+-/// value, and one without `onPress` shows that text under its title.
+-fn button_section(
+-   plugin: String,
+-   key: String,
+-   setting: &phoenix_runtime::Setting,
+-   value: Option<&str>,
+-   pressable: bool,
+-) -> ModalSection {
+-   let text = [setting.description.as_deref(), value]
+-      .into_iter()
+-      .flatten()
+-      .filter(|part| !part.is_empty())
+-      .collect::<Vec<_>>()
+-      .join(" · ");
+-   if !pressable {
+-      return ModalSection::Text {
+-         title: Some(setting.title.clone()),
+-         text,
+-      };
+-   }
+-   ModalSection::Buttons {
+-      title:   (!text.is_empty()).then_some(text),
+-      buttons: vec![page_button(&setting.title, false, move || {
+-         phoenix_runtime::press(&plugin, &key);
+-      })],
+-   }
+-}
+-
+ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
+    root = section_title(b, root, "Developer");
+    root = b.push_div(root, developer_card(b));
+@@ -3527,3 +3603,144 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+       Action::CheckUpdates,
+    )
+ }
++
++#[cfg(test)]
++mod tests {
++   use std::sync::PoisonError;
++
++   use phoenix_runtime::{
++      Choice,
++      Control,
++      Setting,
++   };
++
++   use crate::modal::{
++      ModalRow,
++      ModalSection,
++   };
++
++   #[test]
++   fn a_held_page_lock_counts_as_open_without_waiting() {
++      let _held = super::PLUGIN_PAGE
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner);
++      assert!(super::plugin_page_open());
++   }
++
++   #[test]
++   fn a_burst_of_refreshes_starts_one_waiting_worker() {
++      let held = super::PLUGIN_PAGE
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner);
++      let claimed = (0..5).filter(|_| super::claim_refresh()).count();
++      super::REFRESH_WAITING.store(false, super::Ordering::Release);
++      drop(held);
++      assert_eq!(claimed, 1);
++   }
++
++   fn setting(key: &str, section: Option<&str>, control: Control) -> Setting {
++      Setting {
++         key: key.to_owned(),
++         title: key.to_owned(),
++         description: None,
++         control,
++         multiline: false,
++         section: section.map(str::to_owned),
++         page: None,
++         image: None,
++      }
++   }
++
++   #[test]
++   fn a_view_desktop_cannot_read_leaves_its_neighbours_in_one_card() {
++      let unread = Control::View(phoenix_runtime::View(std::sync::Arc::new(())));
++      let settings = [
++         setting("a1", Some("A"), Control::Switch(true)),
++         setting("banner", Some("B"), unread),
++         setting("a2", Some("A"), Control::Switch(false)),
++      ];
++      let sections = super::setting_sections("p", settings.iter());
++      assert!(matches!(
++         sections.as_slice(),
++         [super::ModalSection::Group { title: Some(title), rows }] if title == "A" && rows.len() == 2
++      ));
++   }
++
++   fn button(key: &str, section: Option<&str>) -> Setting {
++      setting(key, section, Control::Button {
++         value:     None,
++         pressable: true,
++      })
++   }
++
++   /// Each section's title and row count, with `None` rows for a field.
++   fn shape(sections: &[ModalSection]) -> Vec<(Option<String>, Option<usize>)> {
++      sections
++         .iter()
++         .map(|section| {
++            match section {
++               ModalSection::Group { title, rows } => (title.clone(), Some(rows.len())),
++               ModalSection::Field { label, .. } => (Some(label.clone()), None),
++               _ => panic!("settings draw only as groups and fields"),
++            }
++         })
++         .collect()
++   }
++
++   #[test]
++   fn settings_group_as_on_a_phone() {
++      let settings = [
++         button("a1", Some("A")),
++         setting("loose", None, Control::Switch(true)),
++         button("a2", Some("A")),
++         setting("name", Some("A"), Control::Text(String::new())),
++         button("a3", Some("A")),
++         setting("mode", None, Control::Select {
++            options: ["x", "y"]
++               .map(|value| {
++                  Choice {
++                     value: value.to_owned(),
++                     label: value.to_owned(),
++                  }
++               })
++               .to_vec(),
++            chosen:  "x".to_owned(),
++         }),
++         button("bare", Some("")),
++      ];
++      let sections = super::setting_sections("p", settings.iter());
++      assert_eq!(shape(&sections), vec![
++         (Some("Settings".to_owned()), Some(1)),
++         (Some("A".to_owned()), Some(1)),
++         (Some("A".to_owned()), Some(1)),
++         (Some("name".to_owned()), None),
++         (Some("A".to_owned()), Some(1)),
++         (Some("mode".to_owned()), Some(2)),
++         (Some(String::new()), Some(1)),
++      ]);
++   }
++
++   #[test]
++   fn rows_that_open_something_show_a_chevron() {
++      let opens = |control: Control| {
++         let rows = super::setting_rows("p", &setting("k", None, control));
++         match rows.as_slice() {
++            [ModalRow::Item { opens, .. }] => *opens,
++            _ => panic!("one item row"),
++         }
++      };
++      assert!(opens(Control::Page(None)));
++      assert!(opens(Control::Button {
++         value:     Some("v".to_owned()),
++         pressable: true,
++      }));
++      assert!(!opens(Control::Button {
++         value:     None,
++         pressable: true,
++      }));
++      assert!(!opens(Control::Button {
++         value:     Some("v".to_owned()),
++         pressable: false,
++      }));
++   }
++}
+diff --git a/crates/runtime-desktop/src/js/mount.rs b/crates/runtime-desktop/src/js/mount.rs
+index 068e04f..ebec57e 100644
+--- a/crates/runtime-desktop/src/js/mount.rs
++++ b/crates/runtime-desktop/src/js/mount.rs
+@@ -14,7 +14,11 @@ use std::{
+    },
+ };
+ 
+-use phoenix_runtime::js::image_allowed;
++use phoenix_runtime::{
++   View,
++   js::image_allowed,
++};
++use phoenix_ui_mobile::ViewKind;
+ use rquickjs::{
+    CatchResultExt,
+    Ctx,
+@@ -107,18 +111,8 @@ pub fn mount<'js>(
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut handlers = Vec::new();
+-   let node = parse(ctx, plugin, tree, &mut handlers, 0)?;
+-   #[expect(
+-      clippy::cast_possible_truncation,
+-      reason = "mounted trees have few callbacks"
+-   )]
+-   let dismiss = tree
+-      .get::<_, Option<Function<'js>>>("onDismiss")?
+-      .map(|on_dismiss| {
+-         handlers.push(on_dismiss);
+-         handlers.len() as u32 - 1
+-      });
+-   let sheet = Sheet::new(id, node, dismiss).map_err(|err| Exception::throw_type(ctx, &err))?;
++   let node = sheet_node(ctx, plugin, tree, &mut handlers)?;
++   let sheet = Sheet::new(id, node).map_err(|err| Exception::throw_type(ctx, &err))?;
+    let mut mounted = Mounted {
+       plugin:    plugin.to_owned(),
+       callbacks: HashMap::new(),
+@@ -167,7 +161,7 @@ fn replace<'js>(
+    let mut added = Vec::new();
+    let mut kids = kids
+       .iter()
+-      .map(|kid| parse(ctx, plugin, kid, &mut added, 0))
++      .map(|kid| sheet_node(ctx, plugin, kid, &mut added))
+       .collect::<rquickjs::Result<Vec<_>>>()?;
+    // Parsing runs plugin code, which may mount, replace or unmount, so the
+    // mounts are borrowed again only after it.
+@@ -206,15 +200,53 @@ fn unmounted<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    Ok(remove)
+ }
+ 
+-/// Parses `object`, giving each `onPress` the index of its handler in
+-/// `handlers`. An image off Discord's CDN draws only for a plugin with `http`.
++/// Parses a "view" setting's tree, which takes no callbacks. A tree with a
++/// kind or prop value desktop cannot read keeps nothing, so desktop draws no
++/// row for it.
++pub fn setting_view<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   view: &Object<'js>,
++) -> rquickjs::Result<View> {
++   let mut handlers = Vec::new();
++   let node = parse(ctx, plugin, view, &mut handlers, 0, Tree::ViewSetting)?;
++   if !handlers.is_empty() {
++      return Err(Exception::throw_type(
++         ctx,
++         "a view setting takes no onPress or onDismiss",
++      ));
++   }
++   Ok(node.map_or_else(|| View(Arc::new(())), |node| View(Arc::new(node))))
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Tree {
++   Sheet,
++   ViewSetting,
++}
++
++fn sheet_node<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   object: &Object<'js>,
++   handlers: &mut Vec<Function<'js>>,
++) -> rquickjs::Result<Node> {
++   Ok(parse(ctx, plugin, object, handlers, 0, Tree::Sheet)?
++      .expect("a sheet throws for everything desktop cannot read"))
++}
++
++/// Parses `object`, giving each `onPress` and `onDismiss` the index of its
++/// handler in `handlers`. A kind or prop value desktop cannot read throws in a
++/// sheet, and gives `None` in a view setting unless no platform knows the kind.
++/// An image off Discord's CDN draws only for a plugin with `http`.
+ fn parse<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
+    object: &Object<'js>,
+    handlers: &mut Vec<Function<'js>>,
+    depth: usize,
+-) -> rquickjs::Result<Node> {
++   tree: Tree,
++) -> rquickjs::Result<Option<Node>> {
+    if depth == MAX_DEPTH {
+       return Err(Exception::throw_type(
+          ctx,
+@@ -224,23 +256,50 @@ fn parse<'js>(
+    let name = object
+       .get::<_, Option<String>>("kind")?
+       .unwrap_or_else(|| "view".to_owned());
+-   let kind = Kind::of(&name).ok_or_else(|| {
+-      Exception::throw_type(ctx, &format!("desktop cannot draw a {name:?} in a sheet"))
+-   })?;
++   let kind = Kind::of(&name);
++   if kind.is_none() {
++      if tree == Tree::Sheet {
++         return Err(Exception::throw_type(
++            ctx,
++            &format!("desktop cannot draw a {name:?} in a sheet"),
++         ));
++      }
++      if let ViewKind::Other(name) = ViewKind::from(name) {
++         return Err(Exception::throw_type(
++            ctx,
++            &format!("unknown Phoenix view kind {name:?}"),
++         ));
++      }
++   }
+    let mut props = match object.get::<_, Option<Object<'js>>>("props")? {
+       Some(props) => {
+-         let json = ctx
+-            .json_stringify(props)?
+-            .ok_or_else(|| Exception::throw_type(ctx, "props must be a plain object"))?
+-            .to_string()?;
+-         Props::parse(&json).map_err(|err| Exception::throw_type(ctx, &err))?
++         match ctx.json_stringify(props) {
++            Err(rquickjs::Error::Exception) if tree == Tree::ViewSetting => {
++               let exception = ctx.catch();
++               if exception.is_uncatchable_error() {
++                  return Err(ctx.throw(exception));
++               }
++               None
++            },
++            json => {
++               let json = json?
++                  .ok_or_else(|| Exception::throw_type(ctx, "props must be a plain object"))?
++                  .to_string()?;
++               match Props::parse(&json) {
++                  Ok(props) => Some(props),
++                  Err(_) if tree == Tree::ViewSetting => None,
++                  Err(err) => return Err(Exception::throw_type(ctx, &err)),
++               }
++            },
++         }
+       },
+-      None => Props::default(),
++      None => Some(Props::default()),
+    };
+-   if props
+-      .uri
+-      .as_deref()
+-      .is_some_and(|uri| !image_allowed(ctx, plugin, uri))
++   if let Some(props) = &mut props
++      && props
++         .uri
++         .as_deref()
++         .is_some_and(|uri| !image_allowed(ctx, plugin, uri))
+    {
+       props.uri = None;
+    }
+@@ -254,20 +313,36 @@ fn parse<'js>(
+          handlers.push(on_press);
+          handlers.len() as u32 - 1
+       });
++   #[expect(
++      clippy::cast_possible_truncation,
++      reason = "mounted trees have few callbacks"
++   )]
++   let dismiss = object
++      .get::<_, Option<Function<'js>>>("onDismiss")?
++      .map(|on_dismiss| {
++         handlers.push(on_dismiss);
++         handlers.len() as u32 - 1
++      });
+    let kids = object
+       .get::<_, Option<Vec<Object<'js>>>>("children")?
+       .unwrap_or_default()
+       .iter()
+-      .map(|kid| parse(ctx, plugin, kid, handlers, depth + 1))
++      .map(|kid| parse(ctx, plugin, kid, handlers, depth + 1, tree))
+       .collect::<rquickjs::Result<Vec<_>>>()?;
+-   Ok(Node {
++   let (Some(kind), Some(props), Some(kids)) =
++      (kind, props, kids.into_iter().collect::<Option<Vec<_>>>())
++   else {
++      return Ok(None);
++   };
++   Ok(Some(Node {
+       kind,
+       props,
+       kids,
+       press,
++      dismiss,
+       key: object.get::<_, Option<String>>("key")?,
+       id: next_node(),
+-   })
++   }))
+ }
+ 
+ fn run(mount: u32, index: u32) {
+@@ -321,3 +396,48 @@ pub fn unload(registry: &Desktop<'_>, plugin: &str) {
+       !held
+    });
+ }
++
++#[cfg(test)]
++mod tests {
++   use rquickjs::{
++      Context,
++      Object,
++      Runtime,
++   };
++
++   use crate::sheet::Node;
++
++   #[test]
++   fn a_view_desktop_cannot_read_parses_to_nothing() {
++      let runtime = Runtime::new().unwrap();
++      Context::full(&runtime).unwrap().with(|ctx| {
++         let tree = |source: &str| ctx.eval::<Object<'_>, _>(format!("({source})")).unwrap();
++         let banner = tree("{ children: [{ kind: 'text' }, { kind: 'banner' }] }");
++         let view = super::setting_view(&ctx, "p", &banner).expect("a banner view setting defines");
++         assert!(view.0.downcast_ref::<Node>().is_none());
++         let text = tree("{ children: [{ kind: 'text' }] }");
++         let view = super::setting_view(&ctx, "p", &text).unwrap();
++         assert!(view.0.downcast_ref::<Node>().is_some());
++         let between = tree("{ children: [{ props: { justify: 'between' } }] }");
++         let view =
++            super::setting_view(&ctx, "p", &between).expect("a between view setting defines");
++         assert!(view.0.downcast_ref::<Node>().is_none());
++         let props = tree(
++            "{ children: [{ kind: 'banner', props: { align: 'baseline', background: -1 } }] }",
++         );
++         let view =
++            super::setting_view(&ctx, "p", &props).expect("a banner with mobile props defines");
++         assert!(view.0.downcast_ref::<Node>().is_none());
++         let bigint = tree("{ children: [{ props: { padding: 1n } }] }");
++         let view = super::setting_view(&ctx, "p", &bigint).expect("a bigint view setting defines");
++         assert!(view.0.downcast_ref::<Node>().is_none());
++         assert!(!ctx.has_exception());
++         assert!(super::setting_view(&ctx, "p", &tree("{ kind: 'nope' }")).is_err());
++         let nested = tree("{ kind: 'banner', children: [{ kind: 'nope' }] }");
++         assert!(super::setting_view(&ctx, "p", &nested).is_err());
++         let mut handlers = Vec::new();
++         assert!(super::sheet_node(&ctx, "p", &tree("{ kind: 'banner' }"), &mut handlers).is_err());
++         assert!(super::sheet_node(&ctx, "p", &between, &mut handlers).is_err());
++      });
++   }
++}
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 15bc8d2..38968c7 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -1466,7 +1466,11 @@ fn open_page<'js>(
+       }
+    }
+ 
+-   let modal_id = modal::open_page(PageModalSpec { title, sections });
++   let modal_id = modal::open_page(PageModalSpec {
++      title,
++      sections,
++      back: None,
++   });
+    let obj = Object::new(ctx.clone())?;
+    obj.set(
+       "close",
+@@ -1624,6 +1628,7 @@ fn present_tab<'js>(
+    let spec = PageModalSpec {
+       title: tab.title.clone(),
+       sections,
++      back: None,
+    };
+ 
+    let previous = tab.shown.borrow().clone();
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index e6f7c88..b07aa66 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -163,6 +163,7 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+          root:     page.root.clone(),
+          on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+       }],
++      back:     None,
+    }
+ }
+ 
+@@ -980,9 +981,13 @@ impl Platform for Desktop {
+       phoenix.set("native", js::native::object(ctx)?)
+    }
+ 
+-   fn setting_view<'js>(&self, _ctx: &Ctx<'js>, _view: &Object<'js>) -> rquickjs::Result<View> {
+-      // Desktop does not draw view settings, so it keeps nothing of the tree.
+-      Ok(View(Arc::new(())))
++   fn setting_view<'js>(
++      &self,
++      ctx: &Ctx<'js>,
++      plugin: &str,
++      view: &Object<'js>,
++   ) -> rquickjs::Result<View> {
++      js::mount::setting_view(ctx, plugin, view)
+    }
+ 
+    fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
+@@ -1038,6 +1043,9 @@ impl Platform for Desktop {
+    }
+ 
+    fn refresh(&self) {
++      // The caller may hold the engine, which a page draw takes while it holds
++      // the page lock, so this thread neither waits for that lock nor draws.
++      gpui::queue_plugin_page_refresh();
+       modal::force_redraw();
+    }
+ 
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 9042e4c..d6f1f95 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -98,7 +98,7 @@ static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
+ /// Lock-free cached `SunbirdPalette` RGBA words, refreshed once whenever
+ /// `active_colors` changes so GPUI render passes never lock `STATE` or call
+ /// `SemanticColors::get_mut`.
+-static PALETTE_CACHE: [AtomicU32; 9] = {
++static PALETTE_CACHE: [AtomicU32; 11] = {
+    let d = SunbirdPalette::DEFAULT.to_rgba_words();
+    [
+       AtomicU32::new(d[0]),
+@@ -110,6 +110,8 @@ static PALETTE_CACHE: [AtomicU32; 9] = {
+       AtomicU32::new(d[6]),
+       AtomicU32::new(d[7]),
+       AtomicU32::new(d[8]),
++      AtomicU32::new(d[9]),
++      AtomicU32::new(d[10]),
+    ]
+ };
+ 
+@@ -914,6 +916,10 @@ pub struct SunbirdPalette {
+    pub positive:   Color,
+    /// Discord's own interactive icons, like the chat bar's.
+    pub icon:       Color,
++   /// The fill of a settings card, as on a phone.
++   pub card:       Color,
++   /// The lines between a settings card's rows, as on a phone.
++   pub divider:    Color,
+ }
+ 
+ impl SunbirdPalette {
+@@ -927,9 +933,11 @@ impl SunbirdPalette {
+       danger:     Color::rgb(0xFF, 0x7B, 0x72),
+       positive:   Color::rgb(0x7E, 0xE7, 0x87),
+       icon:       Color::rgb(0xB5, 0xBA, 0xC1),
++      card:       Color::rgba(0x97, 0x97, 0x9F, 0x1F),
++      divider:    Color::rgba(0x97, 0x97, 0x9F, 0x66),
+    };
+ 
+-   const fn to_rgba_words(self) -> [u32; 9] {
++   const fn to_rgba_words(self) -> [u32; 11] {
+       [
+          self.bg_surface.to_rgba_u32(),
+          self.bg_code.to_rgba_u32(),
+@@ -940,6 +948,8 @@ impl SunbirdPalette {
+          self.danger.to_rgba_u32(),
+          self.positive.to_rgba_u32(),
+          self.icon.to_rgba_u32(),
++         self.card.to_rgba_u32(),
++         self.divider.to_rgba_u32(),
+       ]
+    }
+ }
+@@ -981,6 +991,8 @@ pub fn sunbird_palette() -> SunbirdPalette {
+       danger:     Color::from_rgba_u32(PALETTE_CACHE[6].load(Ordering::Relaxed)),
+       positive:   Color::from_rgba_u32(PALETTE_CACHE[7].load(Ordering::Relaxed)),
+       icon:       Color::from_rgba_u32(PALETTE_CACHE[8].load(Ordering::Relaxed)),
++      card:       Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
++      divider:    Color::from_rgba_u32(PALETTE_CACHE[10].load(Ordering::Relaxed)),
+    }
+ }
+ 
+@@ -1027,6 +1039,11 @@ fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
+          &["interactive-icon-default", "interactive-normal"],
+          fallback.icon,
+       ),
++      card:       pick(
++         &["card-secondary-bg", "background-mod-subtle"],
++         fallback.card,
++      ),
++      divider:    pick(&["border-normal"], fallback.divider),
+    });
+ }
+ 
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 6729bf7..eed4f46 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -163,9 +163,6 @@ pub struct ModalButton {
+    pub on_press: Arc<dyn Fn() + Send + Sync>,
+ }
+ 
+-/// What pressing an element on a page does, run on a worker thread.
+-pub type OnPress = Arc<dyn Fn() + Send + Sync>;
+-
+ /// A section inside a native GPUI page modal (`phoenix.ui.openPage`).
+ #[derive(Clone)]
+ pub enum ModalSection {
+@@ -209,18 +206,39 @@ pub enum ModalSection {
+       root:     PageNode,
+       on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
+    },
+-   /// A dropdown showing `chosen`. `toggle` opens and closes its menu of
+-   /// `options` (label, whether chosen, what picking it does), drawn under it
+-   /// while `open`, with checkmarks on chosen options when `checks`.
+-   Select {
++   /// Rows in one card under `title`, like a settings group on a phone.
++   Group {
++      title: Option<String>,
++      rows:  Vec<ModalRow>,
++   },
++}
++
++/// One row of a [`ModalSection::Group`].
++#[derive(Clone)]
++pub enum ModalRow {
++   /// A Mana `Switch` row, with `image` (its URL and width over height) in
++   /// place of its label when set.
++   Switch {
++      id:          String,
++      label:       String,
++      description: Option<String>,
++      image:       Option<(String, f32)>,
++      checked:     bool,
++      on_toggle:   Arc<dyn Fn(bool) + Send + Sync>,
++   },
++   /// `label` over `description`, with `value` on its right, a checkmark
++   /// when `checked` and a chevron when it `opens` a page. A press anywhere
++   /// on it runs `on_press`.
++   Item {
+       label:       String,
+       description: Option<String>,
+-      chosen:      String,
+-      open:        bool,
+-      checks:      bool,
+-      toggle:      OnPress,
+-      options:     Vec<(String, bool, OnPress)>,
++      value:       Option<String>,
++      checked:     bool,
++      opens:       bool,
++      on_press:    Option<Arc<dyn Fn() + Send + Sync>>,
+    },
++   /// A tree drawn like a mounted sheet's, without presses.
++   View(Arc<crate::sheet::Node>),
+ }
+ 
+ /// Specification for a native GPUI plugin page (`phoenix.ui.openPage`).
+@@ -228,6 +246,8 @@ pub enum ModalSection {
+ pub struct PageModalSpec {
+    pub title:    String,
+    pub sections: Vec<ModalSection>,
++   /// A row above the sections that goes back to the page labeled with it.
++   pub back:     Option<(String, Arc<dyn Fn() + Send + Sync>)>,
+ }
+ 
+ /// A native `phoenix.ui.choose` / `showSheet` dialog whose answer a waiting
+@@ -738,6 +758,34 @@ impl ModalState {
+       self.active.is_some() || self.closing.is_some()
+    }
+ 
++   /// Swaps the sections of page `id`, on screen or under a dialog or editor,
++   /// as a new instance when `turned`. False when that page is gone.
++   fn swap_page(&mut self, id: u64, spec: PageModalSpec, turned: bool) -> bool {
++      let slot = match self.active.as_mut() {
++         Some(
++            ActiveModal::Page { id: cur, spec }
++            | ActiveModal::Choice {
++               under: Some((cur, spec)),
++               ..
++            }
++            | ActiveModal::InstallUrl(InstallUrlModal {
++               under: Some((cur, spec)),
++               ..
++            })
++            | ActiveModal::CodeEditor(CodeEditorModal {
++               under: Some((cur, spec)),
++               ..
++            }),
++         ) if *cur == id => spec,
++         _ => return false,
++      };
++      *slot = spec;
++      if turned {
++         self.instance_id = self.instance_id.wrapping_add(1).max(1);
++      }
++      true
++   }
++
+    fn sample_current(&self, now: Instant) -> (f32, f32) {
+       match self.transition {
+          Some(tr) => {
+@@ -763,6 +811,23 @@ impl ModalState {
+       self.active = Some(modal);
+    }
+ 
++   /// Closes page `id` on screen. Under a dialog or editor the page is
++   /// dropped, so the dialog stays and its close does not bring the page back.
++   fn close_page(&mut self, id: u64, now: Instant) -> bool {
++      match self.active.as_mut() {
++         Some(ActiveModal::Page { id: cur, .. }) if *cur == id => self.close(now),
++         Some(
++            ActiveModal::Choice { under, .. }
++            | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
++            | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
++         ) if under.as_ref().is_some_and(|(cur, _)| *cur == id) => {
++            *under = None;
++            false
++         },
++         _ => false,
++      }
++   }
++
+    fn close(&mut self, now: Instant) -> bool {
+       let Some(taken) = self.active.take() else {
+          return false;
+@@ -1265,18 +1330,6 @@ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+    extra:         ptr::null(),
+ };
+ 
+-/// A press on a plain element on a page, like a dropdown's picker. It is
+-/// zero-sized, so the [`ModalAction`]'s id plus one rides in its data pointer.
+-static MODAL_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+-   drop_in_place: noop_drop as *const c_void,
+-   size:          0,
+-   align:         1,
+-   call_once:     modal_press as *const c_void,
+-   call_mut:      modal_press as *const c_void,
+-   call:          modal_press as *const c_void,
+-   extra:         ptr::null(),
+-};
+-
+ pub const PHASE_BUBBLE: u8 = 0;
+ pub const PHASE_CAPTURE: u8 = 1;
+ 
+@@ -1432,31 +1485,6 @@ unsafe fn card_press(
+    });
+ }
+ 
+-/// Set once the missing listener for selects has been logged, since pages
+-/// are built every frame.
+-static SELECT_UNPRESSABLE: AtomicBool = AtomicBool::new(false);
+-
+-/// Runs the page action in `data` like a button press, see
+-/// [`MODAL_PRESS_VTBL`].
+-unsafe fn modal_press(
+-   data: *const u8,
+-   _event: *const c_void,
+-   phase: u8,
+-   hitbox: *const c_void,
+-   window: *const c_void,
+-   _app: *mut u8,
+-) {
+-   let _ = std::panic::catch_unwind(|| {
+-      if phase != PHASE_BUBBLE || !hovered(hitbox, window) || active_modal().active.is_none() {
+-         return;
+-      }
+-      if let Some(ModalAction::PageButton(cb)) = lookup_modal_action((data as u64).wrapping_sub(1))
+-      {
+-         page_work(move || cb());
+-      }
+-   });
+-}
+-
+ /// Ends a press on the element after its own listeners ran, so what lies
+ /// under it never sees the press.
+ unsafe fn swallow_press(
+@@ -1844,7 +1872,11 @@ pub fn open_choice(
+       });
+    }
+    set_active(ActiveModal::Choice {
+-      spec: PageModalSpec { title, sections },
++      spec: PageModalSpec {
++         title,
++         sections,
++         back: None,
++      },
+       choice: Arc::clone(&choice),
+       under,
+    });
+@@ -1918,22 +1950,22 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
+    }
+ }
+ 
+-/// Swaps the sections of page `id`, on screen or under a choose dialog.
++/// Swaps the sections of page `id`, on screen or under a dialog or editor.
+ /// False when that page is gone.
+ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
+-   let mut guard = active_modal();
+-   let slot = match guard.active.as_mut() {
+-      Some(
+-         ActiveModal::Page { id: cur, spec }
+-         | ActiveModal::Choice {
+-            under: Some((cur, spec)),
+-            ..
+-         },
+-      ) if *cur == id => spec,
+-      _ => return false,
+-   };
+-   *slot = spec;
+-   drop(guard);
++   swap_page(id, spec, false)
++}
++
++/// Shows `spec` in the open page modal `id` as a new page, scrolled to its
++/// top. False when that page is gone.
++pub fn turn_page(id: u64, spec: PageModalSpec) -> bool {
++   swap_page(id, spec, true)
++}
++
++fn swap_page(id: u64, spec: PageModalSpec, turned: bool) -> bool {
++   if !active_modal().swap_page(id, spec, turned) {
++      return false;
++   }
+    force_redraw();
+    true
+ }
+@@ -1941,9 +1973,7 @@ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
+ /// Closes an open page modal if its id still matches `id`.
+ pub fn close_page(id: u64) {
+    let mut guard = active_modal();
+-   if matches!(&guard.active, Some(ActiveModal::Page { id: cur, .. }) if *cur == id)
+-      && guard.close(Instant::now())
+-   {
++   if guard.close_page(id, Instant::now()) {
+       drop(guard);
+       force_redraw();
+    }
+@@ -2080,7 +2110,7 @@ fn close_active() {
+       Dismissed::Sheet(sheet) => {
+          crate::js::mount::send(crate::js::mount::Input::Dismiss {
+             mount:   sheet.id,
+-            dismiss: sheet.dismiss,
++            dismiss: sheet.dismiss(),
+          });
+       },
+    }
+@@ -2858,6 +2888,8 @@ const POSITION_ABSOLUTE: u8 = 1;
+ const DISPLAY_FLEX: u8 = 1;
+ const ALIGN_CENTER: u8 = 4;
+ const ALIGN_START: u8 = 2;
++const OVERFLOW_HIDDEN: u8 = 2;
++const CURSOR_POINTING_HAND: u8 = 5;
+ 
+ /// Lines the plugin code editor shows; it scrolls past them.
+ const EDITOR_ROWS: u8 = 30;
+@@ -3236,6 +3268,11 @@ fn build_page_body(
+    let muted = col_muted();
+    let mut body = gpui::v_stack(14.0)?;
+    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
++   if let Some((label, on_press)) = &spec.back
++      && let Some(back) = back_row(label, on_press)
++   {
++      body = gpui::push_div(body, back);
++   }
+    for (sec_idx, section) in spec.sections.iter().enumerate() {
+       match section {
+          ModalSection::Buttons { title, buttons } => {
+@@ -3325,51 +3362,6 @@ fn build_page_body(
+                body = gpui::push_div(body, row);
+             }
+          },
+-         ModalSection::Select {
+-            label,
+-            description,
+-            chosen,
+-            open,
+-            checks,
+-            toggle,
+-            options,
+-         } => {
+-            let mut block = gpui::v_stack(6.0)?;
+-            if let Some(hdr) = plain_text_div(label, None, 14.0) {
+-               block = gpui::push_div(block, hdr);
+-            }
+-            if let Some(desc) = description.as_deref().filter(|desc| !desc.is_empty())
+-               && let Some(line) = plain_text_div(desc, Some(muted), 12.0)
+-            {
+-               block = gpui::push_div(block, line);
+-            }
+-            let labels: Vec<(&str, bool)> = options
+-               .iter()
+-               .map(|(label, chosen, _)| (label.as_str(), *chosen))
+-               .collect();
+-            let pressable = |mut div: RawDiv, at: Option<usize>| {
+-               let press = at.map_or(toggle, |at| &options[at].2);
+-               let action = register_modal_action(ModalAction::PageButton(Arc::clone(press)));
+-               gpui::pointing(&mut div);
+-               // SAFETY: `MODAL_PRESS_VTBL` is zero-sized, and `action + 1` is
+-               // never 0.
+-               let listened = unsafe {
+-                  listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL)
+-               };
+-               if !listened && !SELECT_UNPRESSABLE.swap(true, Ordering::Relaxed) {
+-                  log::warn!("desktop modal: no mouse-down listener, selects can't be pressed");
+-               }
+-               div
+-            };
+-            if let Some((picker, menu)) = gpui::dropdown(chosen, *open, &labels, *checks, pressable)
+-            {
+-               block = gpui::push_div(block, picker);
+-               if let Some(menu) = menu {
+-                  block = gpui::push_div(block, menu);
+-               }
+-            }
+-            body = gpui::push_div(body, block);
+-         },
+          ModalSection::Field {
+             id,
+             label,
+@@ -3385,8 +3377,14 @@ fn build_page_body(
+                multiline: *multiline,
+                on_change,
+             };
+-            let block = field_block(window, app, label, description.as_deref(), &field)?;
+-            body = gpui::push_div(body, block);
++            let block = field_block(window, app, description.as_deref(), &field)?;
++            body = gpui::push_div(body, card_section(Some(label), [block])?);
++         },
++         ModalSection::Group { title, rows } => {
++            let rows = rows.iter().enumerate().filter_map(|(row_idx, row)| {
++               group_row(row, &format!("sunbird-group-{sec_idx}-{row_idx}"))
++            });
++            body = gpui::push_div(body, card_section(title.as_deref(), rows)?);
+          },
+          ModalSection::Tree {
+             page,
+@@ -3616,6 +3614,239 @@ const fn align_items(align: Align) -> u8 {
+    }
+ }
+ 
++/// `title` above a card of `rows`, with an inset line between rows, as a
++/// phone draws a settings section.
++fn card_section(title: Option<&str>, rows: impl IntoIterator<Item = RawDiv>) -> Option<RawDiv> {
++   let mut block = gpui::v_stack(8.0)?;
++   if let Some(t) = title.filter(|t| !t.is_empty())
++      && let Some(hdr) = plain_text_div(t, Some(col_muted()), ROW_LABEL_PX)
++   {
++      block = gpui::push_div(block, hdr);
++   }
++   let pal = crate::mana_theme::sunbird_palette();
++   let mut card = gpui::v_stack(0.0)?;
++   gpui::style_div(&mut card, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.lengths(&s.at.corner_radii, gpui_px(GROUP_RADIUS));
++      s.solid_background(crate::mana_theme::color_to_hsla(pal.card, None));
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++   });
++   for (row_idx, row) in rows.into_iter().enumerate() {
++      if row_idx > 0 {
++         let mut line = gpui::raw_div()?;
++         gpui::style_div(&mut line, |s| {
++            s.length(s.at.size[1], gpui_px(1.0));
++            s.length(s.at.margin[3], gpui_px(DIVIDER_INSET));
++            s.solid_background(crate::mana_theme::color_to_hsla(pal.divider, None));
++         });
++         card = gpui::push_div(card, line);
++      }
++      card = gpui::push_div(card, row);
++   }
++   Some(gpui::push_div(block, card))
++}
++
++/// A group card's corner radius in px, as measured on a phone.
++const GROUP_RADIUS: f32 = 10.0;
++/// How far a group card's row dividers start from its left edge in px, as
++/// measured on a phone.
++const DIVIDER_INSET: f32 = 56.0;
++
++/// One row of a [`ModalSection::Group`], drawn with element id `id`.
++fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
++   let mut div = match row {
++      ModalRow::Switch {
++         id: switch_id,
++         label,
++         description,
++         image,
++         checked,
++         on_toggle,
++      } => {
++         let action = register_modal_action(ModalAction::Switch(Arc::clone(on_toggle)));
++         let picture = image.as_ref().and_then(|(uri, aspect_ratio)| {
++            gpui::image_styled(uri, |s| {
++               s.length(s.at.size[0], gpui_px(ROW_IMAGE_HEIGHT * aspect_ratio));
++               s.length(s.at.size[1], gpui_px(ROW_IMAGE_HEIGHT));
++               s.length(s.at.max_size[0], gpui::fraction(0.5));
++               s.float(s.at.flex_shrink, 0.0);
++            })
++         });
++         // Mana leaves out an empty label and its knob then sits on the left,
++         // so the image's switch keeps a zero-width one.
++         let label = if picture.is_some() {
++            "\u{200B}"
++         } else {
++            label.as_str()
++         };
++         let switch = gpui::build_raw_switch(
++            switch_id,
++            label,
++            description.as_deref(),
++            *checked,
++            &raw const MODAL_SWITCH_VTBL,
++            action,
++         )?;
++         match picture {
++            Some(mut picture) => {
++               let mut line = gpui::h_row(12.0, true)?;
++               gpui::push_any(&mut line, &mut picture);
++               gpui::push_div(line, switch)
++            },
++            None => switch,
++         }
++      },
++      ModalRow::Item {
++         label,
++         description,
++         value,
++         checked,
++         opens,
++         on_press,
++      } => {
++         let mut line = gpui::h_row(12.0, true)?;
++         let mut title = plain_text_div(label, None, ROW_LABEL_PX)?;
++         gpui::style_div(&mut title, |s| {
++            if let Some(field) = s.at.font_weight {
++               s.float(field, ROW_LABEL_WEIGHT);
++            }
++         });
++         let mut lead = match description.as_deref().filter(|text| !text.is_empty()) {
++            Some(description) => {
++               let text = gpui::push_div(gpui::v_stack(2.0)?, title);
++               gpui::push_div(text, plain_text_div(description, Some(col_muted()), 13.0)?)
++            },
++            None => title,
++         };
++         gpui::style_div(&mut lead, |s| {
++            s.float(s.at.flex_shrink, 1.0);
++            s.length(s.at.min_size[0], gpui_px(0.0));
++         });
++         line = gpui::push_div(line, lead);
++         line = gpui::push_div(line, item_end(value.as_deref(), *checked, *opens)?);
++         if let Some(on_press) = on_press {
++            pressable_row(&mut line, on_press);
++         }
++         line
++      },
++      ModalRow::View(node) => {
++         let mut view = crate::sheet::view(node, id)?;
++         gpui::style_div(&mut view, |s| s.length(s.at.size[0], W_FULL));
++         return Some(view);
++      },
++   };
++   gpui::style_div(&mut div, |s| {
++      s.length(s.at.size[0], W_FULL);
++      s.length(s.at.padding[0], gpui_px(12.0));
++      s.length(s.at.padding[1], gpui_px(16.0));
++      s.length(s.at.padding[2], gpui_px(12.0));
++      s.length(s.at.padding[3], gpui_px(16.0));
++   });
++   Some(div)
++}
++
++/// The right end of a [`ModalRow::Item`]: its value, then its checkmark or
++/// chevron.
++fn item_end(value: Option<&str>, checked: bool, opens: bool) -> Option<RawDiv> {
++   let mut end = gpui::h_row(6.0, false)?;
++   gpui::style_div(&mut end, |s| {
++      s.float(s.at.flex_shrink, 0.0);
++      s.length(s.at.max_size[0], gpui::fraction(0.5));
++   });
++   if let Some(value) = value.filter(|value| !value.is_empty())
++      && let Some(mut text) = plain_text_div(value, Some(col_muted()), 14.0)
++   {
++      gpui::style_div(&mut text, |s| s.length(s.at.min_size[0], gpui_px(0.0)));
++      end = gpui::push_div(end, text);
++   }
++   let icon = if checked {
++      Some("icons/CheckmarkLarge.svg")
++   } else if opens {
++      Some("icons/ChevronSmallRight.svg")
++   } else {
++      None
++   };
++   match icon.and_then(|path| gpui::svg_any(path, gpui_px(18.0), argb_to_hsla(col_muted()))) {
++      Some(mut svg) => {
++         gpui::push_any(&mut end, &mut svg);
++      },
++      // The checkmark is the only mark of the chosen option.
++      None if checked => end = gpui::push_div(end, plain_text_div("\u{2713}", None, 14.0)?),
++      None => {},
++   }
++   Some(end)
++}
++
++/// The height of an image drawn in place of a switch's label, in px.
++const ROW_IMAGE_HEIGHT: f32 = 18.0;
++/// The size of a Mana switch's label in px, which every row's label matches.
++const ROW_LABEL_PX: f32 = 15.0;
++/// The weight of a Mana switch's label, which every row's label matches.
++const ROW_LABEL_WEIGHT: f32 = 500.0;
++
++/// The row above a page's sections that runs `on_press`, labeled `label`.
++fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>) -> Option<RawDiv> {
++   let mut row = gpui::h_row(4.0, false)?;
++   if let Some(mut svg) = gpui::svg_any(
++      "icons/ChevronSmallLeft.svg",
++      gpui_px(18.0),
++      argb_to_hsla(col_muted()),
++   ) {
++      gpui::push_any(&mut row, &mut svg);
++   }
++   row = gpui::push_div(row, plain_text_div(label, None, 14.0)?);
++   pressable_row(&mut row, on_press);
++   Some(row)
++}
++
++/// Makes a left press anywhere on `row` run `on_press` on a worker thread.
++fn pressable_row(row: &mut RawDiv, on_press: &Arc<dyn Fn() + Send + Sync>) {
++   let action = register_modal_action(ModalAction::PageButton(Arc::clone(on_press)));
++   gpui::style_div(row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
++   // SAFETY: `ROW_PRESS_VTBL` is zero-sized, so GPUI never reads or frees the
++   // data, which is the action id plus one and so never null.
++   unsafe { listen_mouse_down(row, (action + 1) as *mut u8, &ROW_PRESS_VTBL) };
++}
++
++/// A press on a row from [`pressable_row`], whose action id plus one rides
++/// in its data pointer.
++static ROW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
++   drop_in_place: noop_drop as *const c_void,
++   size:          0,
++   align:         1,
++   call_once:     row_press as *const c_void,
++   call_mut:      row_press as *const c_void,
++   call:          row_press as *const c_void,
++   extra:         ptr::null(),
++};
++
++/// Rust ABI like the `Fn::call` slot it fills, see [`scrim_press`].
++unsafe fn row_press(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase != PHASE_BUBBLE
++         // SAFETY: GPUI passes the live `MouseDownEvent`.
++         || !unsafe { crate::double_click::left_button(event) }
++         || !hovered(hitbox, window)
++         || active_modal().active.is_none()
++      {
++         return;
++      }
++      // SAFETY: GPUI passes listeners the live `&mut App`.
++      unsafe { stop_propagation(app) };
++      if let Some(ModalAction::PageButton(on_press)) = lookup_modal_action(data as u64 - 1) {
++         std::thread::spawn(move || on_press());
++      }
++   });
++}
++
+ /// What [`page_field`] draws and reports to.
+ struct PageFieldSpec<'a> {
+    id:          &'a str,
+@@ -3625,18 +3856,20 @@ struct PageFieldSpec<'a> {
+    on_change:   &'a Arc<dyn Fn(String) + Send + Sync>,
+ }
+ 
+-/// A [`ModalSection::Field`]: its label, description, and text box.
++/// The card body of a [`ModalSection::Field`]: its description and text box.
+ fn field_block(
+    window: *mut c_void,
+    app: *mut c_void,
+-   label: &str,
+    description: Option<&str>,
+    field: &PageFieldSpec<'_>,
+ ) -> Option<RawDiv> {
+    let mut block = gpui::v_stack(6.0)?;
+-   if let Some(hdr) = plain_text_div(label, None, 14.0) {
+-      block = gpui::push_div(block, hdr);
+-   }
++   gpui::style_div(&mut block, |s| {
++      s.length(s.at.padding[0], gpui_px(12.0));
++      s.length(s.at.padding[1], gpui_px(16.0));
++      s.length(s.at.padding[2], gpui_px(12.0));
++      s.length(s.at.padding[3], gpui_px(16.0));
++   });
+    if let Some(desc) = description.filter(|desc| !desc.is_empty())
+       && let Some(line) = plain_text_div(desc, Some(col_muted()), 12.0)
+    {
+@@ -4101,6 +4334,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+                s.float(s.at.opacity, alpha);
+             }
+          });
++         // Without ScaleFade the card carries the instance, so a new one
++         // drops the old one's scroll. Two ids keep the interned ids bounded.
++         card = div_with_id(msym, card, &format!("sunbird-modal-{}", instance_id % 2));
+          raw
+       },
+    };
+@@ -4210,20 +4446,22 @@ mod tests {
+ 
+    fn sheet(id: u32, dismiss: Option<u32>, props: &str) -> std::sync::Arc<crate::sheet::Sheet> {
+       let root = crate::sheet::Node {
+-         kind:  crate::sheet::Kind::Sheet,
++         kind: crate::sheet::Kind::Sheet,
+          props: crate::sheet::Props::parse(props).unwrap(),
+-         kids:  Vec::new(),
++         kids: Vec::new(),
+          press: None,
+-         key:   None,
+-         id:    crate::sheet::next_node(),
++         dismiss,
++         key: None,
++         id: crate::sheet::next_node(),
+       };
+-      std::sync::Arc::new(crate::sheet::Sheet::new(id, root, dismiss).unwrap())
++      std::sync::Arc::new(crate::sheet::Sheet::new(id, root).unwrap())
+    }
+ 
+    fn page() -> super::PageModalSpec {
+       super::PageModalSpec {
+          title:    "Settings".to_owned(),
+          sections: Vec::new(),
++         back:     None,
+       }
+    }
+ 
+@@ -4234,13 +4472,12 @@ mod tests {
+       }
+    }
+ 
+-   fn covers() -> [super::ActiveModal; 4] {
++   fn covering(under: Option<(u64, super::PageModalSpec)>) -> [super::ActiveModal; 3] {
+       [
+-         page_modal(),
+          super::ActiveModal::Choice {
+             spec:   page(),
+             choice: std::sync::Arc::new(super::Choice::new()),
+-            under:  None,
++            under:  under.clone(),
+          },
+          super::ActiveModal::CodeEditor(super::CodeEditorModal {
+             plugin:       "p".to_owned(),
+@@ -4248,17 +4485,22 @@ mod tests {
+             status:       super::FieldStatus::Idle,
+             excerpt:      None,
+             preview:      None,
+-            under:        None,
++            under:        under.clone(),
+          }),
+          super::ActiveModal::InstallUrl(super::InstallUrlModal {
+-            target:       super::FieldTarget::Install,
++            target: super::FieldTarget::Install,
+             pending_init: None,
+-            status:       super::FieldStatus::Idle,
+-            under:        None,
++            status: super::FieldStatus::Idle,
++            under,
+          }),
+       ]
+    }
+ 
++   fn covers() -> [super::ActiveModal; 4] {
++      let [choice, editor, install] = covering(None);
++      [page_modal(), choice, editor, install]
++   }
++
+    fn shown(state: &super::ModalState) -> Option<u32> {
+       match &state.active {
+          Some(super::ActiveModal::Sheet(sheet)) => Some(sheet.id),
+@@ -4266,6 +4508,53 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn only_a_turned_page_starts_a_new_instance() {
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), std::time::Instant::now());
++      let opened = state.instance_id;
++      assert!(state.swap_page(1, page(), false));
++      assert_eq!(state.instance_id, opened);
++      assert!(state.swap_page(1, page(), true));
++      assert_ne!(state.instance_id, opened);
++      assert!(!state.swap_page(2, page(), true));
++   }
++
++   #[test]
++   fn a_page_under_a_dialog_or_editor_takes_a_swap() {
++      let now = std::time::Instant::now();
++      for cover in covering(Some((1, page()))) {
++         let mut state = super::ModalState::empty();
++         state.open(cover, now);
++         let newer = super::PageModalSpec {
++            title: "Newer".to_owned(),
++            ..page()
++         };
++         assert!(state.swap_page(1, newer, false));
++         state.dismiss(now);
++         assert!(
++            matches!(&state.active, Some(super::ActiveModal::Page { spec, .. }) if spec.title == "Newer")
++         );
++      }
++   }
++
++   #[test]
++   fn a_page_closed_under_a_dialog_or_editor_stays_closed() {
++      let now = std::time::Instant::now();
++      for cover in covering(Some((1, page()))) {
++         let kind = std::mem::discriminant(&cover);
++         let mut state = super::ModalState::empty();
++         state.open(cover, now);
++         assert!(!state.close_page(1, now));
++         assert_eq!(
++            state.active.as_ref().map(std::mem::discriminant),
++            Some(kind)
++         );
++         state.close(now);
++         assert!(state.active.is_none());
++      }
++   }
++
+    #[test]
+    fn a_sheet_waits_behind_a_page_dialog_or_editor() {
+       let now = std::time::Instant::now();
+@@ -4364,12 +4653,12 @@ mod tests {
+       let super::Dismissed::Sheet(top) = state.dismiss(now) else {
+          panic!("the top sheet is dismissed");
+       };
+-      assert_eq!((top.id, top.dismiss), (2, Some(12)));
++      assert_eq!((top.id, top.dismiss()), (2, Some(12)));
+       assert_eq!(shown(&state), Some(1));
+       let super::Dismissed::Sheet(under) = state.dismiss(now) else {
+          panic!("the sheet under it is dismissed next");
+       };
+-      assert_eq!((under.id, under.dismiss), (1, Some(11)));
++      assert_eq!((under.id, under.dismiss()), (1, Some(11)));
+       assert!(state.active.is_none());
+       assert_eq!(state.sheets.len(), 0);
+       assert!(matches!(state.dismiss(now), super::Dismissed::Nothing));
+diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
+index 660b350..e0e180b 100644
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ b/crates/runtime-desktop/src/onboarding.rs
+@@ -125,6 +125,7 @@ fn spec() -> PageModalSpec {
+             }],
+          },
+       ],
++      back:     None,
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index f948db1..359670b 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -228,14 +228,17 @@ impl Props {
+ 
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Node {
+-   pub kind:  Kind,
+-   pub props: Props,
+-   pub kids:  Vec<Self>,
++   pub kind:    Kind,
++   pub props:   Props,
++   pub kids:    Vec<Self>,
+    /// The index of its `onPress` among the mount's callbacks.
+-   pub press: Option<u32>,
+-   pub key:   Option<String>,
++   pub press:   Option<u32>,
++   /// The index of its `onDismiss` among the mount's callbacks. Only a
++   /// sheet's root runs it.
++   pub dismiss: Option<u32>,
++   pub key:     Option<String>,
+    /// Unique to this node, from [`next_node`].
+-   pub id:    u64,
++   pub id:      u64,
+ }
+ 
+ /// How many levels a mounted tree may nest, counting the sheet, so a tree
+@@ -250,8 +253,8 @@ pub fn next_node() -> u64 {
+ impl Node {
+    /// Moves its callback indices and those of its subtree up by `by`.
+    pub fn offset(&mut self, by: u32) {
+-      if let Some(press) = &mut self.press {
+-         *press += by;
++      for index in [&mut self.press, &mut self.dismiss].into_iter().flatten() {
++         *index += by;
+       }
+       for kid in &mut self.kids {
+          kid.offset(by);
+@@ -280,10 +283,11 @@ impl Node {
+       }
+    }
+ 
+-   fn presses(&self, out: &mut Vec<u32>) {
++   fn callbacks(&self, out: &mut Vec<u32>) {
+       out.extend(self.press);
++      out.extend(self.dismiss);
+       for kid in &self.kids {
+-         kid.presses(out);
++         kid.callbacks(out);
+       }
+    }
+ 
+@@ -302,23 +306,27 @@ impl Node {
+    }
+ }
+ 
+-/// A mounted sheet: its tree, and the index of its `onDismiss`.
++/// A mounted sheet's tree.
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Sheet {
+-   pub id:      u32,
+-   pub dismiss: Option<u32>,
+-   root:        Node,
++   pub id: u32,
++   root:   Node,
+ }
+ 
+ impl Sheet {
+    /// Fails when two nodes share a key or a sheet holds a sheet.
+-   pub fn new(id: u32, root: Node, dismiss: Option<u32>) -> Result<Self, String> {
++   pub fn new(id: u32, root: Node) -> Result<Self, String> {
+       let mut taken = HashSet::new();
+       taken.extend(root.key.clone());
+       if let Some(err) = root.kids.iter().find_map(|kid| kid.invalid(&mut taken)) {
+          return Err(err);
+       }
+-      Ok(Self { id, dismiss, root })
++      Ok(Self { id, root })
++   }
++
++   /// The index of its root's `onDismiss` among the mount's callbacks.
++   pub const fn dismiss(&self) -> Option<u32> {
++      self.root.dismiss
+    }
+ 
+    /// Whether a press on the scrim or Escape closes it.
+@@ -363,7 +371,7 @@ impl Sheet {
+       }
+       let mut freed = Vec::new();
+       for kid in &node.kids {
+-         kid.presses(&mut freed);
++         kid.callbacks(&mut freed);
+       }
+       node.kids = kids;
+       Ok(Some(freed))
+@@ -509,6 +517,12 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
+    Some(div)
+ }
+ 
++/// `node`'s tree with element ids under `id`, without presses, as a view
++/// setting draws it.
++pub fn view(node: &Node, id: &str) -> Option<RawDiv> {
++   self::node(node, 0, id, false)
++}
++
+ /// A row when `row`, a column otherwise.
+ fn container(row: bool) -> Option<RawDiv> {
+    if row {
+@@ -702,6 +716,7 @@ mod tests {
+          props: Props::default(),
+          kids,
+          press,
++         dismiss: None,
+          key: key.map(str::to_owned),
+          id: next_node(),
+       }
+@@ -746,7 +761,7 @@ mod tests {
+    };
+ 
+    fn sheet(kids: Vec<Node>) -> Sheet {
+-      Sheet::new(1, node(Kind::Sheet, Some("sheet"), None, kids), None).unwrap()
++      Sheet::new(1, node(Kind::Sheet, Some("sheet"), None, kids)).unwrap()
+    }
+ 
+    // A byte that `apply` does not write stays `0xFF`, so an unset word reads
+@@ -848,7 +863,7 @@ mod tests {
+    fn a_scrim_takes_its_opacity() {
+       let mut root = node(Kind::Sheet, None, None, vec![]);
+       root.props = Props::parse(r#"{"scrimColor":4278190080,"scrimOpacity":0.5}"#).unwrap();
+-      let sheet = Sheet::new(1, root, None).unwrap();
++      let sheet = Sheet::new(1, root).unwrap();
+       assert_eq!(sheet.scrim([0.0; 4]), [0.0, 0.0, 0.0, 0.5]);
+       assert!(sheet.dismissible());
+    }
+@@ -859,9 +874,9 @@ mod tests {
+          node(Kind::View, Some("a"), None, vec![]),
+          node(Kind::Text, Some("a"), None, vec![]),
+       ];
+-      assert!(Sheet::new(1, node(Kind::Sheet, None, None, twice), None).is_err());
++      assert!(Sheet::new(1, node(Kind::Sheet, None, None, twice)).is_err());
+       let nested = vec![node(Kind::Sheet, None, None, vec![])];
+-      assert!(Sheet::new(1, node(Kind::Sheet, None, None, nested), None).is_err());
++      assert!(Sheet::new(1, node(Kind::Sheet, None, None, nested)).is_err());
+    }
+ 
+    #[test]
+@@ -877,6 +892,17 @@ mod tests {
+       assert_eq!(sheet.replace("body", vec![]).unwrap(), Some(vec![2]));
+    }
+ 
++   #[test]
++   fn a_replace_frees_a_nested_dismiss() {
++      let mut inner = node(Kind::Text, None, None, vec![]);
++      inner.dismiss = Some(0);
++      let mut added = node(Kind::View, None, None, vec![inner]);
++      added.offset(4);
++      let mut sheet = sheet(vec![node(Kind::View, Some("body"), None, vec![])]);
++      assert_eq!(sheet.replace("body", vec![added]).unwrap(), Some(vec![]));
++      assert_eq!(sheet.replace("body", vec![]).unwrap(), Some(vec![4]));
++   }
++
+    #[test]
+    fn a_replace_keeps_keys_unique() {
+       let mut sheet = sheet(vec![
+@@ -918,7 +944,7 @@ mod tests {
+    fn a_scrim_opacity_alone_dims_the_default_color() {
+       let mut root = node(Kind::Sheet, None, None, vec![]);
+       root.props = Props::parse(r#"{"scrimOpacity":0}"#).unwrap();
+-      let sheet = Sheet::new(1, root, None).unwrap();
++      let sheet = Sheet::new(1, root).unwrap();
+       assert_eq!(sheet.scrim([0.0, 0.0, 0.0, 0.68]), [0.0; 4]);
+    }
+ 
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 0980fe0..e82ca5b 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -168,7 +168,12 @@ impl Platform for Mobile {
+       Ok(())
+    }
+ 
+-   fn setting_view<'js>(&self, ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result<View> {
++   fn setting_view<'js>(
++      &self,
++      ctx: &Ctx<'js>,
++      _plugin: &str,
++      view: &Object<'js>,
++   ) -> rquickjs::Result<View> {
+       js::mount::setting_view(ctx, view)
+    }
+ 
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 7ed40f7..95e0606 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -978,9 +978,9 @@ declare namespace Phoenix {
+     | (SpecBase & {
+         type: "switch";
+         default?: boolean;
+-        /// On mobile, the switch draws this image in place of its title at the title's line height.
+-        /// The row's accessible label does not change. `aspectRatio` is the width divided by the
+-        /// height and must be a finite positive number. A `uri` off Discord's CDN needs `http`.
++        /// The switch draws this image in place of its title at the title's line height.
++        /// On mobile, the row's accessible label does not change. `aspectRatio` is the width divided
++        /// by the height and must be a finite positive number. A `uri` off Discord's CDN needs `http`.
+         image?: { uri: string; aspectRatio: number };
+         onChange?(value: boolean): void;
+       })
+@@ -1438,8 +1438,9 @@ declare namespace Phoenix {
+     key?: string;
+   }
+ 
+-  /// A view setting's tree: a `MountNode` without callbacks. On mobile, `settings.define`
+-  /// throws for a node with a callback or a kind it cannot draw.
++  /// A view setting's tree: a `MountNode` without callbacks. `settings.define` throws for a
++  /// node with a callback or a kind Phoenix does not know. On desktop, a tree with a kind that
++  /// only mobile draws, or a prop value that desktop cannot read, shows nothing.
+   interface SettingViewNode {
+     kind?: string;
+     props?: Record<string, unknown>;
+diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
+index 66bd8c4..304d5a8 100644
+--- a/crates/runtime/src/js/settings.rs
++++ b/crates/runtime/src/js/settings.rs
+@@ -285,7 +285,7 @@ fn setting_kind<'js>(
+             ));
+          }
+          let platform = platform().ok_or_else(|| Exception::throw_internal(ctx, "no platform"))?;
+-         Kind::View(platform.setting_view(ctx, &spec.get("view")?)?)
++         Kind::View(platform.setting_view(ctx, plugin, &spec.get("view")?)?)
+       },
+       other => {
+          return Err(Exception::throw_type(
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 122979b..2130766 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -312,7 +312,7 @@ pub struct Setting {
+    pub section:     Option<String>,
+    /// The key of the page setting it draws on, instead of the plugin's page.
+    pub page:        Option<String>,
+-   /// What a switch draws in place of its title on mobile.
++   /// What a switch draws in place of its title.
+    pub image:       Option<SettingImage>,
+ }
+ 
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 25d2a66..c3d488b 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -466,7 +466,12 @@ pub trait Platform: Sync {
+ 
+    /// Parses a "view" setting's tree, or throws a `TypeError` naming what it
+    /// cannot draw.
+-   fn setting_view<'js>(&self, ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result<View>;
++   fn setting_view<'js>(
++      &self,
++      ctx: &Ctx<'js>,
++      plugin: &str,
++      view: &Object<'js>,
++   ) -> rquickjs::Result<View>;
+ 
+    /// Adds what only the console prompt's `phoenix` object gets.
+    fn console<'js>(&self, _ctx: &Ctx<'js>, _phoenix: &Object<'js>) -> rquickjs::Result<()> {

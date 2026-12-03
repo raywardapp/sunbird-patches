@@ -1,7 +1,7 @@
-From c1765b2b93285a89966b827ef3cf800962fdbad7 Mon Sep 17 00:00:00 2001
+From d32a335132fd027358e1361071885b6f7744e631 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 21:06:52 +0000
-Subject: [PATCH 46/50] runtime: on desktop, phoenix.stores.sql sees commits
+Subject: [PATCH 46/82] runtime: on desktop, phoenix.stores.sql sees commits
  that are still in the WAL
 
 On Linux and macOS, phoenix.stores.sql opened Phoenix's database as immutable. That open misses every transaction that is still in the WAL. A plugin could then read an empty or old row until the next checkpoint. The query now runs on an in-memory copy of the database with the committed WAL frames laid over it. Windows already reads the WAL through its read-only open and does not change. This patch does not change mobile.
@@ -13,8 +13,8 @@ Each query reads the WAL again. The copy is kept while the last commit is the sa
  crates/runtime-desktop/Cargo.toml |   2 +-
  crates/runtime-desktop/src/lib.rs |   5 +-
  crates/runtime/Cargo.toml         |   3 +-
- crates/runtime/src/store.rs       | 707 ++++++++++++++++++++++++++++++
- 4 files changed, 714 insertions(+), 3 deletions(-)
+ crates/runtime/src/store.rs       | 703 ++++++++++++++++++++++++++++++
+ 4 files changed, 710 insertions(+), 3 deletions(-)
 
 diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
 index e56bb49..d0f17e9 100644
@@ -30,10 +30,10 @@ index e56bb49..d0f17e9 100644
  phoenix-themes     = { workspace = true }
  phoenix-ui-desktop = { workspace = true }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index db23f51..c2c0191 100644
+index 258bdfd..d5af7bb 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -581,7 +581,10 @@ impl Platform for Desktop {
+@@ -620,7 +620,10 @@ impl Platform for Desktop {
     }
  
     fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
@@ -46,10 +46,10 @@ index db23f51..c2c0191 100644
  
     fn discord(
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
-index 5cc8341..646f20c 100644
+index 3608685..1785a46 100644
 --- a/crates/runtime/Cargo.toml
 +++ b/crates/runtime/Cargo.toml
-@@ -27,7 +27,8 @@ rquickjs = { features = [ "bindgen" ], workspace = true }
+@@ -31,7 +31,8 @@ rquickjs = { features = [ "bindgen" ], workspace = true }
  libc = { workspace = true }
  
  [features]
@@ -60,11 +60,11 @@ index 5cc8341..646f20c 100644
  [lints]
  workspace = true
 diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
-index 05d259d..9c94bea 100644
+index 947b6a7..3727094 100644
 --- a/crates/runtime/src/store.rs
 +++ b/crates/runtime/src/store.rs
-@@ -11,7 +11,31 @@ use std::{
-       PathBuf,
+@@ -15,7 +15,27 @@ use std::{
+       PoisonError,
     },
  };
 +#[cfg(all(feature = "snapshot", not(windows)))]
@@ -76,10 +76,6 @@ index 05d259d..9c94bea 100644
 +      SeekFrom,
 +   },
 +   os::unix::fs::MetadataExt,
-+   sync::{
-+      Mutex,
-+      PoisonError,
-+   },
 +   time::{
 +      Instant,
 +      SystemTime,
@@ -95,7 +91,7 @@ index 05d259d..9c94bea 100644
  #[cfg(feature = "sqlite")]
  use rusqlite::{
     Connection,
-@@ -200,6 +224,338 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
+@@ -232,6 +252,338 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
  pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
     let conn = open(database)?;
     let _ = conn.busy_timeout(Duration::from_secs(3));
@@ -434,7 +430,7 @@ index 05d259d..9c94bea 100644
     let mut stmt = conn.prepare(sql)?;
     let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
     let col_count = columns.len();
-@@ -236,6 +592,8 @@ impl From<rusqlite::Error> for StoreError {
+@@ -268,6 +620,8 @@ impl From<rusqlite::Error> for StoreError {
  
  #[cfg(test)]
  mod tests {
@@ -443,7 +439,7 @@ index 05d259d..9c94bea 100644
     use std::time::{
        Duration,
        SystemTime,
-@@ -243,6 +601,355 @@ mod tests {
+@@ -275,6 +629,355 @@ mod tests {
  
     use super::*;
  

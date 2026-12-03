@@ -1,0 +1,1678 @@
+From 119740f39d30dfb9d843680ee00a04224ab3237c Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 02:13:35 +0000
+Subject: [PATCH 21/82] plugins: keep the JS builds of the plugins Rayward
+ offers
+
+Sunbird now builds its own plugins from Rust, but Rayward offers the JavaScript builds of clear-urls, dearrow, fix-embeds, global-badges, hide-composer-buttons, message-latency, message-logger, no-profile-themes, silent-typing, spoiler-mode, taptap and view-raw. Their manifest.ts and src/index.ts come back beside the Rust crates. Except for spoiler-mode, they are as they were in v0.5.0.
+
+In spoiler-mode, the settings switch kept its own value, which the runtime restored at launch over the composer button's value, so Spoiler Mode could turn off. A plugin cannot write a switch setting, so the composer button cannot keep the switch in step. The switch goes away, so the composer button is the only switch, and spoiler-mode's manifest version is now 1.3.1.
+---
+ plugins/clear-urls/manifest.ts             |   6 +
+ plugins/clear-urls/src/index.ts            |  59 +++
+ plugins/dearrow/manifest.ts                |   6 +
+ plugins/dearrow/src/index.ts               | 106 ++++++
+ plugins/fix-embeds/manifest.ts             |   6 +
+ plugins/fix-embeds/src/index.ts            | 145 ++++++++
+ plugins/global-badges/manifest.ts          |   7 +
+ plugins/global-badges/src/index.ts         | 225 ++++++++++++
+ plugins/hide-composer-buttons/manifest.ts  |   5 +
+ plugins/hide-composer-buttons/src/index.ts |  41 +++
+ plugins/message-latency/manifest.ts        |   6 +
+ plugins/message-latency/src/index.ts       |  32 ++
+ plugins/message-logger/manifest.ts         |   6 +
+ plugins/message-logger/src/index.ts        | 404 +++++++++++++++++++++
+ plugins/no-profile-themes/manifest.ts      |   6 +
+ plugins/no-profile-themes/src/index.ts     |  79 ++++
+ plugins/silent-typing/manifest.ts          |   6 +
+ plugins/silent-typing/src/index.ts         |  64 ++++
+ plugins/spoiler-mode/manifest.ts           |   6 +
+ plugins/spoiler-mode/src/index.ts          |  83 +++++
+ plugins/taptap/manifest.ts                 |   6 +
+ plugins/taptap/src/index.ts                |  76 ++++
+ plugins/view-raw/manifest.ts               |   6 +
+ plugins/view-raw/src/index.ts              |  88 +++++
+ 24 files changed, 1474 insertions(+)
+ create mode 100644 plugins/clear-urls/manifest.ts
+ create mode 100644 plugins/clear-urls/src/index.ts
+ create mode 100644 plugins/dearrow/manifest.ts
+ create mode 100644 plugins/dearrow/src/index.ts
+ create mode 100644 plugins/fix-embeds/manifest.ts
+ create mode 100644 plugins/fix-embeds/src/index.ts
+ create mode 100644 plugins/global-badges/manifest.ts
+ create mode 100644 plugins/global-badges/src/index.ts
+ create mode 100644 plugins/hide-composer-buttons/manifest.ts
+ create mode 100644 plugins/hide-composer-buttons/src/index.ts
+ create mode 100644 plugins/message-latency/manifest.ts
+ create mode 100644 plugins/message-latency/src/index.ts
+ create mode 100644 plugins/message-logger/manifest.ts
+ create mode 100644 plugins/message-logger/src/index.ts
+ create mode 100644 plugins/no-profile-themes/manifest.ts
+ create mode 100644 plugins/no-profile-themes/src/index.ts
+ create mode 100644 plugins/silent-typing/manifest.ts
+ create mode 100644 plugins/silent-typing/src/index.ts
+ create mode 100644 plugins/spoiler-mode/manifest.ts
+ create mode 100644 plugins/spoiler-mode/src/index.ts
+ create mode 100644 plugins/taptap/manifest.ts
+ create mode 100644 plugins/taptap/src/index.ts
+ create mode 100644 plugins/view-raw/manifest.ts
+ create mode 100644 plugins/view-raw/src/index.ts
+
+diff --git a/plugins/clear-urls/manifest.ts b/plugins/clear-urls/manifest.ts
+new file mode 100644
+index 0000000..c8c0d0d
+--- /dev/null
++++ b/plugins/clear-urls/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Removes tracking parameters from links you send and receive",
++   version: "0.1.3",
++   author: "amaanq",
++   permissions: ["gateway", "messages"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/clear-urls/src/index.ts b/plugins/clear-urls/src/index.ts
+new file mode 100644
+index 0000000..b1c05ae
+--- /dev/null
++++ b/plugins/clear-urls/src/index.ts
+@@ -0,0 +1,59 @@
++const { gateway } = phoenix;
++
++const TRACKERS = [
++  /^utm_/,
++  /^(ref_src|ref_url|fbclid|gclid|dclid|gbraid|wbraid|msclkid|yclid|twclid|ttclid|igshid|igsh|mc_eid|mc_cid)$/,
++  /^(_hsenc|_hsmi|mkt_tok|oly_anon_id|oly_enc_id|vero_id|wickedid|__s)$/,
++];
++
++// Short parameter names are tracking only on these hosts. Elsewhere they are
++// often real parameters, such as a YouTube start time.
++const SOCIAL = /(^|\.)(twitter\.com|x\.com|tiktok\.com)$/;
++const YOUTUBE = /(^|\.)(youtube\.com|youtu\.be)$/;
++const SCOPED = new Map([
++  ["s", SOCIAL],
++  ["t", SOCIAL],
++  ["feature", YOUTUBE],
++  ["pp", YOUTUBE],
++  ["si", /(^|\.)(youtube\.com|youtu\.be|spotify\.com|soundcloud\.com)$/],
++]);
++
++const isTracker = (key: string, host: string) =>
++  SCOPED.get(key)?.test(host) ?? TRACKERS.some((tracker) => tracker.test(key));
++
++const clean = (url: string) => {
++  const query = url.indexOf("?");
++  const hash = url.indexOf("#");
++  if (query === -1 || (hash !== -1 && hash < query)) return url;
++  const end = hash === -1 ? url.length : hash;
++  const authority = url.slice(url.indexOf("//") + 2).split(/[/?#]/)[0];
++  const host = authority.slice(authority.lastIndexOf("@") + 1).split(":")[0].toLowerCase().replace(/\.$/, "");
++  const pairs = url.slice(query + 1, end).split("&");
++  const kept = pairs.filter((pair) => {
++    if (!pair) return false;
++    let key: string;
++    try {
++      key = decodeURIComponent(pair.split("=")[0]);
++    } catch {
++      return true;
++    }
++    return !isTracker(key, host);
++  });
++  if (kept.length === pairs.length) return url;
++  return url.slice(0, query) + (kept.length ? `?${kept.join("&")}` : "") + url.slice(end);
++};
++
++const cleanLinks = (text: string) => text.replace(/https?:\/\/(?:[^\s<>()`|]|\([^\s<>()`|]*\))+/gi, (url) => {
++  const suffix = url.match(/(?:[.,!?;:\]]|\*\*|~~)+$/)?.[0] ?? "";
++  const link = suffix ? url.slice(0, -suffix.length) : url;
++  return clean(link) + suffix;
++});
++
++const rewrite = (message: { content?: string }) => {
++  if (typeof message.content !== "string" || !message.content.includes("?")) return;
++  message.content = cleanLinks(message.content);
++};
++
++phoenix.hook(gateway.messageCreate, { before: rewrite });
++phoenix.hook(gateway.messageUpdate, { before: rewrite });
++phoenix.messages.onSend((text) => (text.includes("?") ? cleanLinks(text) : undefined));
+diff --git a/plugins/dearrow/manifest.ts b/plugins/dearrow/manifest.ts
+new file mode 100644
+index 0000000..d98f75f
+--- /dev/null
++++ b/plugins/dearrow/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Replaces YouTube titles and thumbnails in embeds using DeArrow",
++   version: "0.2.1",
++   author: "amaanq",
++   permissions: ["gateway", "discord", "http"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/dearrow/src/index.ts b/plugins/dearrow/src/index.ts
+new file mode 100644
+index 0000000..6bab586
+--- /dev/null
++++ b/plugins/dearrow/src/index.ts
+@@ -0,0 +1,106 @@
++const { gateway } = phoenix;
++
++const settings = phoenix.settings.define({
++  titles: {
++    type: "switch",
++    title: "Replace titles",
++    description: "Use crowdsourced titles from DeArrow",
++    default: true,
++  },
++  thumbnails: {
++    type: "switch",
++    title: "Replace thumbnails",
++    description: "Use crowdsourced thumbnails from DeArrow",
++    default: true,
++  },
++});
++
++interface Branding {
++  titles: { title: string; original: boolean; votes: number; locked: boolean }[];
++  thumbnails: { timestamp: number | null; original: boolean; votes: number; locked: boolean }[];
++}
++
++interface Replacement {
++  title?: string;
++  thumbnail?: string;
++}
++
++const cache = new Map<string, Promise<Replacement>>();
++
++const videoId = (url: string | undefined) =>
++  url?.match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|shorts\/)|youtu\.be\/)([\w-]{11})/)?.[1];
++
++const trusted = (entry: { original: boolean; votes: number; locked: boolean }) =>
++  !entry.original && (entry.votes >= 0 || entry.locked);
++
++const lookup = (id: string) => {
++  let pending = cache.get(id);
++  if (!pending) {
++    pending = phoenix
++      .fetch(`https://sponsor.ajay.app/api/branding?videoID=${id}`)
++      .then((response) => {
++        if (!response.ok) return {};
++        const branding = response.json<Branding>();
++        const title = branding.titles.find(trusted)?.title.replace(/(^|\s)>(\S)/g, "$1$2");
++        const thumbnail = branding.thumbnails.find(trusted);
++        return {
++          title,
++          thumbnail:
++            thumbnail?.timestamp == null
++              ? undefined
++              : `https://dearrow-thumb.ajay.app/api/v1/getThumbnail?videoID=${id}&time=${thumbnail.timestamp}`,
++        };
++      })
++      .catch((err) => {
++        cache.delete(id);
++        phoenix.log.warn(`dearrow ${id}: ${err}`);
++        return {};
++      });
++    // One entry per video seen, so drop the oldest past a few hundred.
++    if (cache.size >= 512) cache.delete(cache.keys().next().value!);
++    cache.set(id, pending);
++  }
++  return pending;
++};
++
++// Rewrites the YouTube embeds in place, and says whether any changed.
++const apply = async (embeds: Phoenix.Embed[] | undefined) => {
++  let changed = false;
++  for (const embed of embeds ?? []) {
++    const id = videoId(embed.url);
++    if (!id) continue;
++    const { title, thumbnail } = await lookup(id);
++    if (title && settings.titles && embed.title !== title) {
++      embed.title = title;
++      changed = true;
++    }
++    if (thumbnail && settings.thumbnails && embed.thumbnail && embed.thumbnail.url !== thumbnail) {
++      embed.thumbnail = { ...embed.thumbnail, url: thumbnail, proxy_url: thumbnail };
++      changed = true;
++    }
++  }
++  return changed;
++};
++
++const rebrand = async (message: Phoenix.GatewayMessage) => {
++  const embeds = message.embeds;
++  if (!(await apply(embeds))) return;
++  phoenix.enqueue(gateway.messageUpdate, {
++    id: message.id,
++    channel_id: message.channel_id,
++    ...(message.guild_id ? { guild_id: message.guild_id } : {}),
++    embeds,
++  });
++};
++
++phoenix.on(gateway.messageCreate, rebrand);
++phoenix.on(gateway.messageUpdate, rebrand);
++
++// Desktop loads message history over HTTP, past the gateway.
++phoenix.discord.onResponse({ method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" }, async (res) => {
++  if (res.status !== 200 || !/youtu\.?be/.test(res.body)) return;
++  const messages = res.json<Phoenix.GatewayMessage[]>();
++  if (!Array.isArray(messages)) return;
++  const changed = await Promise.all(messages.map((message) => apply(message.embeds)));
++  if (changed.some(Boolean)) return { body: JSON.stringify(messages) };
++});
+diff --git a/plugins/fix-embeds/manifest.ts b/plugins/fix-embeds/manifest.ts
+new file mode 100644
+index 0000000..2a7b849
+--- /dev/null
++++ b/plugins/fix-embeds/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds",
++   version: "1.2.2",
++   author: "cmdr-chara",
++   permissions: ["messages"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/fix-embeds/src/index.ts b/plugins/fix-embeds/src/index.ts
+new file mode 100644
+index 0000000..2dd3fe0
+--- /dev/null
++++ b/plugins/fix-embeds/src/index.ts
+@@ -0,0 +1,145 @@
++const settings = phoenix.settings.define({
++  twitter: {
++    type: "switch",
++    title: "X / Twitter",
++    description: "Rewrite x.com and twitter.com links",
++    default: true,
++  },
++  twitterDomain: {
++    type: "select",
++    title: "X / Twitter mirror",
++    description: "Preset replacement domain",
++    options: [
++      { value: "fixupx.com", label: "fixupx.com" },
++      { value: "goyimx.com", label: "goyimx.com" },
++      { value: "fxtwitter.com", label: "fxtwitter.com" },
++      { value: "vxtwitter.com", label: "vxtwitter.com" },
++      { value: "custom", label: "Custom (use textbox below)" },
++    ],
++    default: "fixupx.com",
++  },
++  customTwitterDomain: {
++    type: "text",
++    title: "Custom X / Twitter domain",
++    description: "Overrides preset when non-empty (e.g. goyimx.com)",
++    default: "",
++  },
++  instagram: {
++    type: "switch",
++    title: "Instagram",
++    description: "Rewrite instagram.com links",
++    default: true,
++  },
++  instagramDomain: {
++    type: "select",
++    title: "Instagram mirror",
++    description: "Preset replacement domain",
++    options: [
++      { value: "kkinstagram.com", label: "kkinstagram.com" },
++      { value: "kirkstagram.com", label: "kirkstagram.com" },
++      { value: "eeinstagram.com", label: "eeinstagram.com" },
++      { value: "vxinstagram.com", label: "vxinstagram.com" },
++      { value: "instagramez.com", label: "instagramez.com" },
++      { value: "custom", label: "Custom (use textbox below)" },
++    ],
++    default: "kkinstagram.com",
++  },
++  customInstagramDomain: {
++    type: "text",
++    title: "Custom Instagram domain",
++    description: "Overrides preset when non-empty",
++    default: "",
++  },
++  tiktok: {
++    type: "switch",
++    title: "TikTok",
++    description: "Rewrite tiktok.com links",
++    default: true,
++  },
++  tiktokDomain: {
++    type: "select",
++    title: "TikTok mirror",
++    description: "Preset replacement domain",
++    options: [
++      { value: "tnktok.com", label: "tnktok.com" },
++      { value: "vxtiktok.com", label: "vxtiktok.com" },
++      { value: "tfxktok.com", label: "tfxktok.com" },
++      { value: "custom", label: "Custom (use textbox below)" },
++    ],
++    default: "tnktok.com",
++  },
++  customTiktokDomain: {
++    type: "text",
++    title: "Custom TikTok domain",
++    description: "Overrides preset when non-empty",
++    default: "",
++  },
++  customRules: {
++    type: "text",
++    title: "Custom domain rewrites",
++    description: "Comma-separated from=to pairs (e.g. reddit.com=rxddit.com, bsky.app=bskx.app)",
++    default: "",
++  },
++});
++
++const TWITTER_HOST = /^(www\.|mobile\.)?(twitter\.com|x\.com)$/i;
++const INSTAGRAM_HOST = /^(www\.|m\.)?instagram\.com$/i;
++const TIKTOK_HOST = /^(www\.|m\.|vm\.|vt\.)?tiktok\.com$/i;
++
++const cleanHost = (value: string) =>
++  value
++    .trim()
++    .replace(/^https?:\/\//i, "")
++    .replace(/\/.*$/, "");
++
++const pickDomain = (custom: string, preset: string, fallback: string) => {
++  const cleaned = cleanHost(custom);
++  if (cleaned) return cleaned;
++  return preset === "custom" ? fallback : preset;
++};
++
++const parseCustomRules = (): [string, string][] => {
++  const raw = settings.customRules.trim();
++  if (!raw) return [];
++  const rules: [string, string][] = [];
++  for (const part of raw.split(",")) {
++    const eq = part.indexOf("=");
++    if (eq <= 0) continue;
++    const from = cleanHost(part.slice(0, eq)).toLowerCase();
++    const to = cleanHost(part.slice(eq + 1));
++    if (from && to) rules.push([from, to]);
++  }
++  return rules;
++};
++
++const rewriteHost = (host: string, customRules: [string, string][]): string | null => {
++  if (settings.twitter && TWITTER_HOST.test(host)) {
++    return pickDomain(settings.customTwitterDomain, settings.twitterDomain, "fixupx.com");
++  }
++  if (settings.instagram && INSTAGRAM_HOST.test(host)) {
++    return pickDomain(settings.customInstagramDomain, settings.instagramDomain, "kkinstagram.com");
++  }
++  if (settings.tiktok && TIKTOK_HOST.test(host)) {
++    const target = pickDomain(settings.customTiktokDomain, settings.tiktokDomain, "tnktok.com");
++    const sub = /^(vm\.|vt\.)/i.exec(host)?.[1]?.toLowerCase() ?? "";
++    return `${sub}${target}`;
++  }
++  const lower = host.toLowerCase();
++  const bare = lower.replace(/^(www\.|m\.|mobile\.)/, "");
++  for (const [from, to] of customRules) {
++    if (lower === from || bare === from) return to;
++  }
++  return null;
++};
++
++const fix = (text: string) => {
++  const customRules = parseCustomRules();
++  return text.replace(/https?:\/\/[^\s<>()]+/gi, (url) => {
++    const match = /^https?:\/\/([^/?#:]+)/i.exec(url);
++    if (!match) return url;
++    const next = rewriteHost(match[1], customRules);
++    return next ? url.replace(match[1], next) : url;
++  });
++};
++
++phoenix.messages.onSend((text) => (/http/i.test(text) ? fix(text) : undefined));
+diff --git a/plugins/global-badges/manifest.ts b/plugins/global-badges/manifest.ts
+new file mode 100644
+index 0000000..743a9db
+--- /dev/null
++++ b/plugins/global-badges/manifest.ts
+@@ -0,0 +1,7 @@
++export default {
++   description: "Shows user badges from other Discord client mods on profiles",
++   version: "0.5.8",
++   author: "iFlex0x, wolfieeeeeeee",
++   warning: "Fetches badges from Equibadges (badges.equicord.org)",
++   permissions: ["discord", "http"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/global-badges/src/index.ts b/plugins/global-badges/src/index.ts
+new file mode 100644
+index 0000000..699d49d
+--- /dev/null
++++ b/plugins/global-badges/src/index.ts
+@@ -0,0 +1,225 @@
++const API = "https://badges.equicord.org/users";
++const TTL = 6 * 60 * 60 * 1000;
++const RETRY_DELAY = 30 * 1000;
++const BADGE_ID_BASE = 900_000;
++const CACHE_KEY = "equibadges";
++
++// Badges whose art Equibadges still serves in its old form, keyed mod:name.
++const ART_OVERRIDES: Record<string, string> = {
++  "vencord:vencord contributor":
++    "https://cdn.discordapp.com/emojis/1562267648857997356.webp?size=128",
++};
++
++type Badge = { uri: string; name: string; source: string };
++
++// The art hosts of the badge sources Equibadges collects.
++const ART_HOSTS = [
++  "*.equicord.org",
++  "badges.vencord.dev",
++  "gb.obamabot.me",
++  "nekocord.dev",
++  "codeberg.org",
++  "paicord.llsc12.me",
++];
++
++function allowedArt(uri: string): boolean {
++  const host = uri.match(/^https:\/\/([^/:?#]+)/i)?.[1]?.toLowerCase();
++  if (!host) return false;
++  return host === "cdn.discordapp.com" || ART_HOSTS.some((allowed) =>
++    allowed.startsWith("*.") ? host.endsWith(allowed.slice(1)) : host === allowed);
++}
++
++const settings = phoenix.settings.define({
++  showCustom: {
++    type: "switch",
++    title: "Badge source",
++    description: "Show where community badges came from in Badge Directory",
++    default: true,
++  },
++  badgeVault: {
++    type: "switch",
++    title: "BadgeVault badges",
++    description: "Show BadgeVault badges, which any user can make",
++    default: false,
++  },
++});
++
++let users: Record<string, unknown> = {};
++let refreshAt = 0;
++let refreshing: Promise<void> | undefined;
++
++const providerNames = new Map(Object.entries({
++  aliucord: "Aliucord", equicord: "Equicord",
++  nekocord: "Nekocord", raincord: "Raincord", replugged: "Replugged",
++  reviewdb: "ReviewDB", vencord: "Vencord", enmity: "Enmity",
++  velocity: "Velocity", aero: "Aero",
++  goosemod: "GooseMod", vendroidenhanced: "Vendroid Enhanced", paicord: "Paicord",
++  revenge: "Revenge", betterdiscord: "BetterDiscord", record: "ReCord",
++  bunny: "Bunny",
++}));
++
++function toHex(text: string): string {
++  let out = "";
++  for (let i = 0; i < text.length; i++) {
++    out += text.charCodeAt(i).toString(16).padStart(2, "0");
++  }
++  return out;
++}
++
++// Phoenix caches badge details by id, so each image needs its own.
++function badgeId(uri: string): number {
++  let hash = 2166136261;
++  for (let i = 0; i < uri.length; i++) {
++    hash ^= uri.charCodeAt(i);
++    hash = Math.imul(hash, 16777619);
++  }
++  return BADGE_ID_BASE + ((hash >>> 0) % 1_000_000_000);
++}
++
++// The runtime unwraps this URL and clamps the art to the static badge size.
++function badgeUrl(uri: string, animated = false): string {
++  return `https://cdn.discordapp.com/badge-icons/phx_u_${toHex(uri)}${animated ? ".gif" : ".png"}`;
++}
++
++async function userIdFromPath(path: string): Promise<string | null> {
++  const m = path.match(/^\/users\/(@me|\d+)\/(?:profile|badges)(?:[?#]|$)/);
++  if (!m) return null;
++  return m[1] === "@me" ? ((await phoenix.discord.me())?.id ?? null) : m[1];
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null && !Array.isArray(value);
++}
++
++function parseBadges(entries: unknown): Badge[] {
++  if (!Array.isArray(entries)) return [];
++
++  const badges: Badge[] = [];
++  const seen = new Set<string>();
++  for (const entry of entries) {
++    if (!isRecord(entry) || typeof entry.mod !== "string" ||
++      typeof entry.badge !== "string" || typeof entry.tooltip !== "string") continue;
++    const mod = entry.mod.trim().toLowerCase();
++    if (!mod || mod === "discord" || (mod === "badgevault" && !settings.badgeVault)) continue;
++    const source = providerNames.get(mod) ?? entry.mod.trim();
++    const name = entry.tooltip.trim();
++    const uri = ART_OVERRIDES[`${mod}:${name.toLowerCase()}`] ?? entry.badge.trim();
++    if (!name || !allowedArt(uri) || seen.has(uri)) continue;
++    seen.add(uri);
++    badges.push({ uri, name, source });
++  }
++  return badges;
++}
++
++async function refreshUsers(): Promise<void> {
++  if (!refreshing) {
++    refreshing = (async () => {
++      const res = await phoenix.fetch(API);
++      if (!res.ok) throw new Error(`Equibadges HTTP ${res.status}`);
++      const body = res.json<unknown>();
++      if (!isRecord(body) || !isRecord(body.users)) throw new Error("Invalid Equibadges response");
++      if (!Object.keys(body.users).length) throw new Error("Empty Equibadges response");
++      users = body.users;
++      refreshAt = Date.now() + TTL;
++      // Survive restarts: the bulk map takes ~7 seconds, longer than the
++      // loader's 4 second onResponse cutoff, so a warm start must not fetch.
++      try {
++        phoenix.storage.set(CACHE_KEY, { at: Date.now(), users });
++      } catch {}
++    })()
++      .catch(() => { refreshAt = Date.now() + RETRY_DELAY; })
++      .finally(() => { refreshing = undefined; });
++  }
++  return refreshing;
++}
++
++function readCache(): void {
++  try {
++    const cached = phoenix.storage.get<{ at?: unknown; users?: unknown }>(CACHE_KEY);
++    if (!cached || typeof cached.at !== "number" || !isRecord(cached.users)) return;
++    if (!Object.keys(cached.users).length) return;
++    users = cached.users;
++    refreshAt = cached.at + TTL;
++  } catch {}
++}
++
++async function badgesFor(userId: string): Promise<Badge[]> {
++  // Never hold a profile hook for the bulk download: the cached map covers
++  // every restart after the first, and a cold start catches up next open.
++  if (Date.now() >= refreshAt) void refreshUsers();
++  return parseBadges(users[userId]);
++}
++
++// Team and role badges read as generic on their own ("Contributor", "Donor"),
++// so they keep the mod name. Personal badges like BadgeVault ones do not.
++const ROLE_BADGE =
++  /\b(contributor|early user|developer|dev|donor|donator|staff|team)\b/i;
++
++function displayName({ name, source }: Badge): string {
++  return ROLE_BADGE.test(name) && !name.toLowerCase().startsWith(source.toLowerCase())
++    ? `${source} ${name}`
++    : name;
++}
++
++// Serve the stored map first so the first profile after a restart is instant,
++// then refresh only when it is missing or past its TTL.
++readCache();
++if (Date.now() >= refreshAt) void refreshUsers();
++
++phoenix.discord.onResponse(
++  { method: "GET", pathPrefix: "/users/", pathSuffix: "/profile" },
++  async (res) => {
++    if (res.status < 200 || res.status >= 300) return;
++    const userId = await userIdFromPath(res.path);
++    if (!userId) return;
++    const data = res.json<Record<string, unknown>>();
++    if (!isRecord(data)) return;
++    const extra = await badgesFor(userId);
++    if (!extra.length) return;
++    const existing = Array.isArray(data.badges) ? data.badges : [];
++    const injected = extra.map((b) => ({
++      id: String(badgeId(b.uri)),
++      description: displayName(b),
++      icon: `phx_u_${toHex(b.uri)}`,
++      simple_icon_url: b.uri,
++    }));
++    data.badges = [...injected, ...existing];
++    return { body: data };
++  }
++);
++
++phoenix.discord.onResponse(
++  { method: "GET", pathPrefix: "/users/", pathSuffix: "/badges" },
++  async (res) => {
++    // `/users/@me/badges` is the directory where you order and hide your own
++    // badges, and saves back to Discord, which rejects ids it never issued.
++    if (res.path.startsWith("/users/@me/")) return;
++    // Discord 404s this endpoint when the user has no badges of its own, which
++    // leaves the badge window erroring. Give it a 200 with ours instead.
++    const noBadges = res.status === 404;
++    if (!noBadges && (res.status < 200 || res.status >= 300)) return;
++    const userId = await userIdFromPath(res.path);
++    if (!userId) return;
++    const extra = await badgesFor(userId);
++    if (!extra.length) return;
++    const data = noBadges ? {} : res.json<Record<string, unknown>>();
++    if (!isRecord(data)) return;
++    const existing = Array.isArray(data.badges) ? data.badges : [];
++    const injected = extra.map((b) => ({
++      badge_id: badgeId(b.uri),
++      name: displayName(b),
++      description: settings.showCustom ? `Badge from ${b.source}.` : "",
++      ...(settings.showCustom ? { info_label: b.source } : {}),
++      rarity: 5,
++      simple_icon_url: badgeUrl(b.uri),
++      simple_icon_raster_url: badgeUrl(b.uri),
++      complex_icon_static_url: badgeUrl(b.uri),
++      ...(/(\.gif|\.webp)(?:[?#]|$)/i.test(b.uri) ? { complex_icon_animated_url: badgeUrl(b.uri, true) } : {}),
++      is_earnable: true,
++      owned: true,
++      hidden: false,
++    }));
++    data.badges = [...injected, ...existing];
++    return noBadges ? { status: 200, body: data } : { body: data };
++  }
++);
+diff --git a/plugins/hide-composer-buttons/manifest.ts b/plugins/hide-composer-buttons/manifest.ts
+new file mode 100644
+index 0000000..7199fba
+--- /dev/null
++++ b/plugins/hide-composer-buttons/manifest.ts
+@@ -0,0 +1,5 @@
++export default {
++   description: "Hides extra buttons in the message bar (Gift, Voice Message, etc.)",
++   version: "1.0.0",
++   author: "mantikafasi",
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/hide-composer-buttons/src/index.ts b/plugins/hide-composer-buttons/src/index.ts
+new file mode 100644
+index 0000000..dd2fcbe
+--- /dev/null
++++ b/plugins/hide-composer-buttons/src/index.ts
+@@ -0,0 +1,41 @@
++const GIFT_ID = "composer.gift";
++const VOICE_ID = "Record Voice Message";
++
++let hideGift: Phoenix.Remover | null = null;
++let hideVoice: Phoenix.Remover | null = null;
++
++const syncGift = (on: boolean) => {
++  if (on && !hideGift) hideGift = phoenix.ui.hide(GIFT_ID);
++  else if (!on && hideGift) {
++    hideGift();
++    hideGift = null;
++  }
++};
++
++const syncVoice = (on: boolean) => {
++  if (on && !hideVoice) hideVoice = phoenix.ui.hide(VOICE_ID);
++  else if (!on && hideVoice) {
++    hideVoice();
++    hideVoice = null;
++  }
++};
++
++const settings = phoenix.settings.define({
++  gift: {
++    type: "switch",
++    title: "Hide Gift button",
++    description: "Remove the Nitro Gift button from the chat composer",
++    default: true,
++    onChange: syncGift,
++  },
++  voice: {
++    type: "switch",
++    title: "Hide Voice Message button",
++    description: "Remove the Record Voice Message button from the chat composer",
++    default: false,
++    onChange: syncVoice,
++  },
++});
++
++syncGift(settings.gift);
++syncVoice(settings.voice);
+diff --git a/plugins/message-latency/manifest.ts b/plugins/message-latency/manifest.ts
+new file mode 100644
+index 0000000..ad5bfc0
+--- /dev/null
++++ b/plugins/message-latency/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Flags messages with high send latency",
++   version: "0.1.1",
++   author: "amaanq",
++   permissions: ["gateway"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/message-latency/src/index.ts b/plugins/message-latency/src/index.ts
+new file mode 100644
+index 0000000..0692c6a
+--- /dev/null
++++ b/plugins/message-latency/src/index.ts
+@@ -0,0 +1,32 @@
++const { gateway } = phoenix;
++
++const settings = phoenix.settings.define({
++  threshold: {
++    type: "number",
++    title: "Threshold",
++    description: "Seconds a message must take to get marked",
++    default: 2,
++  },
++  showBots: {
++    type: "switch",
++    title: "Mark bots",
++    description: "Also mark messages sent by bots",
++    default: false,
++  },
++});
++
++const DISCORD_EPOCH = 1420070400000n;
++const DAY = 86_400_000;
++
++const sentAt = (snowflake: string) => Number((BigInt(snowflake) >> 22n) + DISCORD_EPOCH);
++
++phoenix.hook(gateway.messageCreate, {
++  before(message) {
++    if (!settings.showBots && message.author?.bot) return;
++    const nonce = typeof message.nonce === "number" ? String(message.nonce) : message.nonce;
++    if (!nonce || !/^\d{17,20}$/.test(nonce) || !/^\d{17,20}$/.test(message.id)) return;
++    const delay = sentAt(message.id) - sentAt(nonce);
++    if (delay < settings.threshold * 1000 || delay > DAY) return;
++    message.content += `\n-# took ${(delay / 1000).toFixed(1)}s to send`;
++  },
++});
+diff --git a/plugins/message-logger/manifest.ts b/plugins/message-logger/manifest.ts
+new file mode 100644
+index 0000000..df1fc5c
+--- /dev/null
++++ b/plugins/message-logger/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Keeps deleted messages and edit history",
++   version: "0.4.0",
++   author: "amaanq",
++   permissions: ["gateway", "discord"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/message-logger/src/index.ts b/plugins/message-logger/src/index.ts
+new file mode 100644
+index 0000000..4f65cfd
+--- /dev/null
++++ b/plugins/message-logger/src/index.ts
+@@ -0,0 +1,404 @@
++const { gateway } = phoenix;
++
++const settings = phoenix.settings.define({
++  keepDeleted: {
++    type: "switch",
++    title: "Keep deleted messages",
++    description: "Keep deleted messages, in red",
++    default: true,
++  },
++  keepEdits: {
++    type: "switch",
++    title: "Keep edit history",
++    description: "Show earlier versions under edited messages",
++    default: true,
++  },
++  keepAttachments: {
++    type: "switch",
++    title: "Keep removed attachments",
++    description: "Leave attachments an edit took off the message in place",
++    default: true,
++  },
++  ignoreBots: {
++    type: "switch",
++    title: "Ignore bots",
++    description: "Skip messages sent by bots",
++    default: true,
++  },
++  ignoreUsers: {
++    type: "text",
++    title: "Ignored users",
++    description: "User IDs separated by commas or spaces",
++    default: "",
++  },
++  ignoreChannels: {
++    type: "text",
++    title: "Ignored channels",
++    description: "Channel IDs separated by commas or spaces",
++    default: "",
++  },
++  ignoreGuilds: {
++    type: "text",
++    title: "Ignored servers",
++    description: "Server IDs separated by commas or spaces",
++    default: "",
++  },
++  keepAcrossRestarts: {
++    type: "switch",
++    title: "Keep history across restarts",
++    description: "Save deleted messages and edit history on this device. Turning it off erases what was saved",
++    default: false,
++    onChange: (on) => (on ? save() : erase()),
++  },
++  daysToKeep: {
++    type: "number",
++    title: "Days to keep saved history",
++    description: "0 keeps it until newer history pushes it out",
++    default: 30,
++    onChange: () => save(),
++  },
++  clearSaved: {
++    type: "button",
++    title: "Clear saved history",
++    onPress: () => clearSaved(),
++  },
++});
++
++interface Change {
++  /// The text before an edit, or the attachments an edit removed.
++  text: string;
++  removed: boolean;
++  at: number;
++}
++
++interface Seen {
++  content: string;
++  attachments: Phoenix.Attachment[];
++  changes: Change[];
++  deletedAt?: number;
++  repainted?: boolean;
++  /// The whole message, to show a deleted one again.
++  message?: Phoenix.GatewayMessage;
++  channel?: string;
++  guild?: string;
++  author?: string;
++}
++
++type Saved = Omit<Seen, "repainted"> & { id: string };
++
++const isDesktop = phoenix.platform !== "android" && phoenix.platform !== "ios";
++
++const EPHEMERAL = 64;
++const RED = 0xfff23f43;
++const limit = 8192;
++const seen = new Map<string, Seen>();
++
++const ids = (list: string) => list.split(/[\s,]+/).filter(Boolean);
++
++const ignoredPlace = (author?: string, channel?: string, guild?: string) =>
++  (author !== undefined && ids(settings.ignoreUsers).includes(author)) ||
++  (channel !== undefined && ids(settings.ignoreChannels).includes(channel)) ||
++  (guild !== undefined && ids(settings.ignoreGuilds).includes(guild));
++
++const ignored = (message: Phoenix.GatewayMessage) =>
++  (message.flags & EPHEMERAL) !== 0 ||
++  (settings.ignoreBots && message.author?.bot === true) ||
++  ignoredPlace(message.author?.id, message.channel_id, message.guild_id);
++
++const remember = (message: Phoenix.GatewayMessage) => {
++  let entry = seen.get(message.id);
++  if (!entry) {
++    entry = { content: message.content, attachments: [], changes: [] };
++    seen.set(message.id, entry);
++    if (seen.size > limit) seen.delete(seen.keys().next().value!);
++  }
++  entry.content = message.content;
++  entry.attachments = message.attachments ?? entry.attachments;
++  entry.channel = message.channel_id ?? entry.channel;
++  entry.guild = message.guild_id ?? entry.guild;
++  entry.author = message.author?.id ?? entry.author;
++  entry.message = message;
++  return entry;
++};
++
++// Storage rewrites its whole file on every set, so the saved history stays small.
++const SAVED = "history:";
++const SAVED_LIMIT = 512;
++const SAVED_CHARS = 1_000_000;
++const DAY = 86_400_000;
++let account: string | undefined;
++
++const lastAt = (entry: Seen) => Math.max(entry.deletedAt ?? 0, ...entry.changes.map((change) => change.at));
++const hasHistory = (entry: Seen) => entry.deletedAt !== undefined || entry.changes.length > 0;
++
++const save = () => {
++  if (!account || !settings.keepAcrossRestarts) return;
++  const days = Number.isFinite(settings.daysToKeep) ? Math.max(0, Math.floor(settings.daysToKeep)) : 30;
++  const cutoff = days > 0 ? Date.now() - days * DAY : 0;
++  let rows = [...seen]
++    .filter(([, entry]) => hasHistory(entry) && lastAt(entry) >= cutoff)
++    .sort(([, a], [, b]) => lastAt(a) - lastAt(b))
++    .slice(-SAVED_LIMIT)
++    .map(([id, { repainted: _, ...entry }]): Saved => ({
++      ...entry,
++      id,
++      message: entry.deletedAt === undefined ? undefined : entry.message,
++    }));
++  while (rows.length && JSON.stringify(rows).length > SAVED_CHARS) rows = rows.slice(Math.ceil(rows.length / 8));
++  try {
++    if (rows.length) phoenix.storage.set(SAVED + account, rows);
++    else phoenix.storage.delete(SAVED + account);
++  } catch (err) {
++    phoenix.log.warn(`saving history: ${err}`);
++  }
++};
++
++const erase = () => {
++  for (const key of phoenix.storage.keys()) if (key.startsWith(SAVED)) phoenix.storage.delete(key);
++};
++
++const isChange = (change: unknown): change is Change =>
++  !!change &&
++  typeof (change as Change).text === "string" &&
++  typeof (change as Change).removed === "boolean" &&
++  Number.isFinite((change as Change).at);
++
++// Desktop switches accounts without reloading plugins.
++const bind = (id: string | null | undefined) => {
++  if (!id || id === account) return;
++  if (account !== undefined) seen.clear();
++  account = id;
++  if (!settings.keepAcrossRestarts) return;
++  const rows = phoenix.storage.get<Saved[]>(SAVED + id);
++  if (!Array.isArray(rows)) return;
++  for (const row of rows) {
++    if (!row || typeof row.id !== "string" || seen.has(row.id) || typeof row.content !== "string") continue;
++    if (!Array.isArray(row.changes) || !row.changes.every(isChange)) continue;
++    if (ignoredPlace(row.author, row.channel, row.guild)) continue;
++    seen.set(row.id, {
++      content: row.content,
++      attachments: Array.isArray(row.attachments) ? row.attachments : [],
++      changes: row.changes,
++      deletedAt: Number.isFinite(row.deletedAt) ? row.deletedAt : undefined,
++      channel: row.channel,
++      guild: row.guild,
++      author: row.author,
++      message: row.message?.id === row.id ? row.message : undefined,
++    });
++  }
++};
++
++const readAccount = () =>
++  phoenix.discord
++    .me()
++    .then((me) => bind(me?.id))
++    .catch(() => {});
++if (!settings.keepAcrossRestarts) erase();
++readAccount();
++// READY skips the event registry on mobile, so this only fires on Desktop.
++if (gateway.ready) phoenix.on(gateway.ready, (ready) => bind(ready.user?.id));
++if (gateway.readySupplemental) phoenix.on(gateway.readySupplemental, readAccount);
++
++const pad = (n: number) => String(n).padStart(2, "0");
++const clock = (at: number) => {
++  const date = new Date(at);
++  return `${pad(date.getHours())}:${pad(date.getMinutes())}`;
++};
++
++// Earlier versions under the message, oldest first, in the accessory's muted style.
++const history = phoenix.ui.addMessageAccessory({
++  priority: 1,
++  render({ messageId, currentUserId }) {
++    bind(currentUserId);
++    const entry = seen.get(messageId);
++    if (!settings.keepEdits || !entry?.changes.length) return null;
++    const text = entry.changes
++      .map((change) =>
++        change.removed
++          ? `Removed ${change.text} · ${clock(change.at)}`
++          : `${change.text || "(empty)"} · edited ${clock(change.at)}`,
++      )
++      .join("\n");
++    // Red with the rest of a deleted message.
++    return entry.deletedAt === undefined ? text : { text, color: RED };
++  },
++});
++
++const deleted = phoenix.ui.addMessageAccessory({
++  render({ messageId }) {
++    const at = seen.get(messageId)?.deletedAt;
++    return at === undefined ? null : { text: `Deleted · ${clock(at)}`, color: RED, tint: RED };
++  },
++});
++
++// Phoenix still shows a kept deleted message; clearing only drops its red mark.
++const clearSaved = () => {
++  for (const [id, entry] of [...seen]) {
++    if (!hasHistory(entry)) continue;
++    seen.delete(id);
++    history.update?.(id);
++    deleted.update?.(id);
++  }
++  if (account) phoenix.storage.delete(SAVED + account);
++  phoenix.ui.toast("Cleared the saved history");
++};
++
++const query = (path: string) =>
++  new Map((path.split("?")[1] ?? "").split("&").map((pair) => pair.split("=") as [string, string]));
++
++const newestFirst = (a: Phoenix.GatewayMessage, b: Phoenix.GatewayMessage) => {
++  const [x, y] = [BigInt(a.id), BigInt(b.id)];
++  return x === y ? 0 : x > y ? -1 : 1;
++};
++
++// The server leaves deleted messages out of history, so kept ones go back in.
++const deletedIn = (channelId: string, page: Phoenix.GatewayMessage[], params: Map<string, string>) => {
++  if (!settings.keepDeleted) return [];
++  const span = page.map((message) => BigInt(message.id));
++  const full = page.length >= Number(params.get("limit") || 50);
++  const oldest = span.length ? span.reduce((a, b) => (a < b ? a : b)) : undefined;
++  const newest = span.length ? span.reduce((a, b) => (a > b ? a : b)) : undefined;
++  const before = params.get("before");
++  const after = params.get("after");
++  let low = full ? oldest : undefined;
++  let high: bigint | undefined;
++  if (after) [low, high] = [BigInt(after), full ? newest : undefined];
++  else if (before) high = BigInt(before);
++  else if (params.get("around")) [low, high] = [oldest, newest];
++  const shown = new Set(page.map((message) => message.id));
++  return [...seen]
++    .filter(([id, entry]) => {
++      if (entry.deletedAt === undefined || entry.message?.channel_id !== channelId || shown.has(id)) return false;
++      const at = BigInt(id);
++      return (low === undefined || at > low) && (high === undefined || at < high);
++    })
++    .map(([, entry]) => entry.message!);
++};
++
++// So edits and deletes of messages from before startup are caught too.
++phoenix.discord.onResponse({ method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" }, (res) => {
++  if (res.status < 200 || res.status >= 300) return;
++  const list = res.json<unknown>();
++  if (!Array.isArray(list)) return;
++  const page: Phoenix.GatewayMessage[] = [];
++  for (const item of list) {
++    const msg = item as Phoenix.GatewayMessage;
++    if (!msg?.id || typeof msg.content !== "string") continue;
++    page.push(msg);
++    if (!ignored(msg) && !seen.has(msg.id)) remember(msg);
++  }
++  if (page.length !== list.length) return;
++  const channelId = res.path.split("?")[0].split("/")[2];
++  try {
++    const kept = deletedIn(channelId, page, query(res.path));
++    if (kept.length) return { body: [...page, ...kept].sort(newestFirst) };
++  } catch (err) {
++    phoenix.log.warn(`restoring deleted messages: ${err}`);
++  }
++});
++
++phoenix.hook(gateway.messageCreate, {
++  before(message) {
++    if (!message.id || typeof message.content !== "string" || ignored(message)) return;
++    // A create whose nonce names an existing message replaces that message in
++    // place, which would erase it without a delete event.
++    const nonce = message.nonce === undefined ? undefined : String(message.nonce);
++    if (nonce && nonce !== message.id && seen.has(nonce)) delete message.nonce;
++    remember(message);
++  },
++});
++
++phoenix.hook(gateway.messageUpdate, {
++  before(message) {
++    // Embed-only updates carry no content.
++    if (!message.id || !message.channel_id || typeof message.content !== "string") return;
++    if (ignored(message)) return;
++    const old = seen.get(message.id);
++    const at = message.edited_timestamp ? Date.parse(message.edited_timestamp) : Date.now();
++    const removed = old?.attachments.filter(
++      (attachment) => !message.attachments?.some((kept) => kept.id === attachment.id),
++    ) ?? [];
++    const changes = old?.changes ?? [];
++    const known = changes.length;
++    if (old && old.content !== message.content) changes.push({ text: old.content, removed: false, at });
++    if (removed.length && settings.keepAttachments) {
++      message.attachments = [...(message.attachments ?? []), ...removed];
++      changes.push({ text: removed.map((attachment) => attachment.filename).join(", "), removed: true, at });
++    }
++    remember(message).changes = changes;
++    if (old) history.update?.(message.id);
++    if (changes.length !== known) save();
++  },
++});
++
++// Keep deleted messages marked. On desktop, also handle messages loaded from
++// local cache before startup (absent from `seen`) as long as their channel and
++// server aren't ignored, and trigger a content-free MESSAGE_UPDATE so GPUI
++// repaints the row immediately with its native accessory.
++const markDeleted = (id: string, channelId?: string, guildId?: string) => {
++  let entry = seen.get(id);
++  if (!entry) {
++    if (!isDesktop) return false;
++    if (
++      (channelId && ids(settings.ignoreChannels).includes(channelId)) ||
++      (guildId && ids(settings.ignoreGuilds).includes(guildId))
++    ) {
++      return false;
++    }
++    entry = { content: "", attachments: [], changes: [] };
++    seen.set(id, entry);
++    if (seen.size > limit) seen.delete(seen.keys().next().value!);
++  }
++  if (entry.deletedAt === undefined) {
++    entry.deletedAt = Date.now();
++    deleted.update?.(id);
++    if (entry.changes.length) history.update?.(id);
++  }
++  if (isDesktop && channelId && !entry.repainted) {
++    try {
++      phoenix.dispatch(gateway.messageUpdate, {
++        id,
++        channel_id: channelId,
++        ...(guildId ? { guild_id: guildId } : {}),
++      });
++      entry.repainted = true;
++    } catch {
++      // Runs outside a gateway hook during same-client optimistic delete;
++      // the follow-up MESSAGE_DELETE gateway event will trigger the repaint.
++    }
++  }
++  return true;
++};
++
++phoenix.hook(gateway.messageDelete, {
++  before(message) {
++    if (settings.keepDeleted && markDeleted(message.id, message.channel_id, message.guild_id)) {
++      save();
++      return false;
++    }
++  },
++});
++
++// Desktop drops a message this client deletes before any gateway event, so
++// once Discord confirms the delete, the message goes back in and is marked.
++if (isDesktop) {
++  phoenix.discord.onResponse({ method: "DELETE", pathPrefix: "/channels/", pathIncludes: "/messages/" }, (res) => {
++    const [, channelId, , id, rest] = res.path.split("?")[0].split("/").slice(1);
++    if (res.status < 200 || res.status >= 300 || rest !== undefined || !settings.keepDeleted) return;
++    const message = seen.get(id)?.message;
++    if (!message || message.channel_id !== channelId || !markDeleted(id)) return;
++    save();
++    const { nonce: _, ...restored } = message;
++    phoenix.enqueue(gateway.messageCreate, restored);
++  });
++}
++
++phoenix.hook(gateway.messageDeleteBulk, {
++  before(bulk) {
++    if (!settings.keepDeleted) return;
++    const count = bulk.ids.length;
++    bulk.ids = bulk.ids.filter((id) => !markDeleted(id, bulk.channel_id, bulk.guild_id));
++    if (bulk.ids.length !== count) save();
++    if (!bulk.ids.length) return false;
++  },
++});
+diff --git a/plugins/no-profile-themes/manifest.ts b/plugins/no-profile-themes/manifest.ts
+new file mode 100644
+index 0000000..802f5b2
+--- /dev/null
++++ b/plugins/no-profile-themes/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Strips profile themes, effects, avatar decorations, and name styles",
++   version: "0.2.1",
++   author: "amaanq",
++   permissions: ["gateway", "discord"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/no-profile-themes/src/index.ts b/plugins/no-profile-themes/src/index.ts
+new file mode 100644
+index 0000000..c1a9134
+--- /dev/null
++++ b/plugins/no-profile-themes/src/index.ts
+@@ -0,0 +1,79 @@
++const { gateway } = phoenix;
++
++const settings = phoenix.settings.define({
++  keepOwn: {
++    type: "switch",
++    title: "Keep my own",
++    description: "Leave your own profile theming in place",
++    default: true,
++  },
++});
++
++const THEMING = [
++  "avatar_decoration_data",
++  "collectibles",
++  "display_name_styles",
++  "theme_colors",
++  "profile_effect",
++];
++
++let self: string | undefined;
++
++type Node = Record<string, unknown>;
++
++// A profile keeps its `theme_colors` in `user_profile`, beside the `user` that
++// owns it, so nodes without an owner take their parent's.
++const strip = (value: unknown, parent?: unknown) => {
++  if (Array.isArray(value)) {
++    for (const item of value) strip(item, parent);
++    return;
++  }
++  if (typeof value !== "object" || value === null) return;
++  const node = value as Node;
++  const owner = (node.user as Node | undefined)?.id ?? node.id ?? parent;
++  const keep = settings.keepOwn && self !== undefined && owner === self;
++  for (const key of Object.keys(node)) {
++    if (!keep && THEMING.includes(key)) delete node[key];
++    else strip(node[key], owner);
++  }
++};
++
++const readSelf = () =>
++  phoenix.discord
++    .me()
++    .then((user) => (self = user?.id))
++    .catch((err) => phoenix.log.warn(`reading the account: ${err}`));
++readSelf();
++if (gateway.readySupplemental) phoenix.on(gateway.readySupplemental, readSelf);
++
++const events = [
++  gateway.readySupplemental,
++  gateway.initialGuild,
++  gateway.guildCreate,
++  gateway.messageCreate,
++  gateway.messageUpdate,
++  gateway.guildMemberAdd,
++  gateway.guildMemberUpdate,
++  gateway.guildMembersChunk,
++  gateway.guildMemberListUpdate,
++  gateway.presenceUpdate,
++  gateway.presencesReplace,
++  gateway.threadMembersUpdate,
++  gateway.channelCreate,
++  gateway.relationshipAdd,
++  gateway.relationshipUpdate,
++];
++for (const sig of events) {
++  if (sig) phoenix.hook(sig, { before: (payload) => strip(payload) });
++}
++
++// Desktop fetches profiles and message history over HTTP, past the gateway.
++const fromResponse = (res: Phoenix.InterceptedResponse) => {
++  if (res.status < 200 || res.status >= 300 || !THEMING.some((key) => res.body.includes(key))) return;
++  const body = res.json();
++  if (body === null) return;
++  strip(body);
++  return { body: JSON.stringify(body) };
++};
++phoenix.discord.onResponse({ method: "GET", pathPrefix: "/users/", pathSuffix: "/profile" }, fromResponse);
++phoenix.discord.onResponse({ method: "GET", pathPrefix: "/channels/", pathSuffix: "/messages" }, fromResponse);
+diff --git a/plugins/silent-typing/manifest.ts b/plugins/silent-typing/manifest.ts
+new file mode 100644
+index 0000000..c20a36a
+--- /dev/null
++++ b/plugins/silent-typing/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Prevents Discord from sending typing indicators",
++   version: "1.1.0",
++   author: "mantikafasi",
++   permissions: ["discord"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/silent-typing/src/index.ts b/plugins/silent-typing/src/index.ts
+new file mode 100644
+index 0000000..3c0b070
+--- /dev/null
++++ b/plugins/silent-typing/src/index.ts
+@@ -0,0 +1,64 @@
++const KEY = "enabled";
++const TINT_ON = 0xff5865f2;
++// Desktop draws composer icons from SVG, a keyboard. Phones have no Mana keyboard icon, so they keep the setting.
++const DESKTOP = phoenix.platform === "windows" || phoenix.platform === "linux" || phoenix.platform === "macos";
++// A filled glyph filling the chat bar's 20px box, a little past Mana's 16px
++// since an outline reads lighter, or the same struck through with a gap cut
++// around the line, as Discord draws its off states.
++const glyph = (d: string, struck: boolean) =>
++  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g>' +
++  (struck
++    ? '<defs><mask id="cut"><rect width="24" height="24" fill="#fff"/><path d="M3 3 21 21" stroke="#000" stroke-width="5" stroke-linecap="round"/></mask></defs><g mask="url(#cut)">'
++    : "<g>") +
++  `<path fill="#000" fill-rule="evenodd" d="${d}"/></g>` +
++  (struck ? '<path d="M3 3 21 21" stroke="#000" stroke-width="2" stroke-linecap="round"/>' : "") +
++  "</g></svg>";
++const KEYBOARD =
++  "M3.5 4.5h17a2.5 2.5 0 0 1 2.5 2.5v10a2.5 2.5 0 0 1-2.5 2.5h-17A2.5 2.5 0 0 1 1 17V7a2.5 2.5 0 0 1 2.5-2.5Z" +
++  // Five keys, four keys offset under them, then the space bar.
++  "M4 7.5h2v2H4Z M7.5 7.5h2v2h-2Z M11 7.5h2v2h-2Z M14.5 7.5h2v2h-2Z M18 7.5h2v2h-2Z" +
++  "M5.75 11h2v2h-2Z M9.25 11h2v2h-2Z M12.75 11h2v2h-2Z M16.25 11h2v2h-2Z" +
++  "M7 14.5h10v2H7Z";
++// Struck through while typing is hidden, the way others see it.
++const icon = (on: boolean) => glyph(KEYBOARD, on);
++
++let on = phoenix.storage.get<boolean>(KEY) ?? true;
++
++const look = () => ({
++  icon: icon(on),
++  label: on ? "Silent typing (on)" : "Silent typing (off)",
++  tint: on ? TINT_ON : null,
++});
++
++const button = DESKTOP
++  ? phoenix.ui.addComposerButton({
++      ...look(),
++      tint: on ? TINT_ON : undefined,
++      onPress() {
++        on = !on;
++        phoenix.storage.set(KEY, on);
++        button?.update(look());
++      },
++    })
++  : undefined;
++
++const settings = phoenix.settings.define({
++  enabled: {
++    type: "switch",
++    title: "Silent typing",
++    description: "Keep others from seeing that you are typing",
++    default: on,
++    onChange(value) {
++      on = value;
++      phoenix.storage.set(KEY, on);
++      button?.update(look());
++    },
++  },
++});
++
++on = settings.enabled;
++
++phoenix.discord.onRequest(
++  { method: "POST", pathPrefix: "/channels/", pathSuffix: "/typing" },
++  () => (on ? false : undefined),
++);
+diff --git a/plugins/spoiler-mode/manifest.ts b/plugins/spoiler-mode/manifest.ts
+new file mode 100644
+index 0000000..80677c2
+--- /dev/null
++++ b/plugins/spoiler-mode/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Adds a toggle to automatically spoiler everything you send",
++   version: "1.3.1",
++   author: "cmdr-chara",
++   permissions: ["discord", "messages"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/spoiler-mode/src/index.ts b/plugins/spoiler-mode/src/index.ts
+new file mode 100644
+index 0000000..ee71b42
+--- /dev/null
++++ b/plugins/spoiler-mode/src/index.ts
+@@ -0,0 +1,83 @@
++const KEY = "enabled";
++const LIMIT = 2000;
++// Desktop draws composer icons from SVG, not Mana's `res://` names: an eye,
++// struck through while spoiler mode is off.
++const DESKTOP = phoenix.platform === "windows" || phoenix.platform === "linux" || phoenix.platform === "macos";
++// A filled glyph filling the chat bar's 20px box, a little past Mana's 16px
++// since an outline reads lighter, or the same struck through with a gap cut
++// around the line, as Discord draws its off states.
++const glyph = (d: string, struck: boolean) =>
++  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g>' +
++  (struck
++    ? '<defs><mask id="cut"><rect width="24" height="24" fill="#fff"/><path d="M3 3 21 21" stroke="#000" stroke-width="5" stroke-linecap="round"/></mask></defs><g mask="url(#cut)">'
++    : "<g>") +
++  `<path fill="#000" fill-rule="evenodd" d="${d}"/></g>` +
++  (struck ? '<path d="M3 3 21 21" stroke="#000" stroke-width="2" stroke-linecap="round"/>' : "") +
++  "</g></svg>";
++const EYE =
++  "M12 4.5C6.9 4.5 3 7.9 1.3 11.3a1.6 1.6 0 0 0 0 1.4C3 16.1 6.9 19.5 12 19.5s9-3.4 10.7-6.8a1.6 1.6 0 0 0 0-1.4C21 7.9 17.1 4.5 12 4.5Z" +
++  "M12 16.5a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9Z" +
++  "M12 14.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5Z";
++const icon = (on: boolean) => (DESKTOP ? glyph(EYE, !on) : "res://ic_mana_image_spoiler");
++const TINT_ON = 0xff5865f2;
++
++let on = phoenix.storage.get<boolean>(KEY) ?? false;
++
++const syncButton = () => {
++  button.update({
++    icon: icon(on),
++    label: on ? "Spoiler mode (on)" : "Spoiler mode (off)",
++    tint: on ? TINT_ON : null,
++  });
++};
++
++const wrapText = (text: string): string | undefined => {
++  if (!text.trim() || text.includes("||")) return;
++  if (text.length + 4 > LIMIT) {
++    phoenix.ui.toast("Message too long to wrap in spoilers");
++    return;
++  }
++  return `||${text}||`;
++};
++
++const button = phoenix.ui.addComposerButton({
++  icon: icon(on),
++  label: on ? "Spoiler mode (on)" : "Spoiler mode (off)",
++  tint: on ? TINT_ON : undefined,
++  onPress() {
++    on = !on;
++    phoenix.storage.set(KEY, on);
++    syncButton();
++  },
++});
++
++phoenix.messages.onSend((text) => {
++  if (!on) return;
++  return wrapText(text);
++});
++
++phoenix.discord.onRequest(
++  { method: "POST", pathPrefix: "/channels/", pathSuffix: "/messages" },
++  (req) => {
++    if (!on) return;
++    const payload = req.json<Phoenix.SendPayload>();
++    if (!payload) return;
++    let changed = false;
++    if (typeof payload.content === "string") {
++      const wrapped = wrapText(payload.content);
++      if (wrapped !== undefined) {
++        payload.content = wrapped;
++        changed = true;
++      }
++    }
++    if (Array.isArray(payload.attachments)) {
++      for (const attachment of payload.attachments) {
++        if (typeof attachment.filename === "string" && !attachment.filename.startsWith("SPOILER_")) {
++          attachment.filename = `SPOILER_${attachment.filename}`;
++          changed = true;
++        }
++      }
++    }
++    return changed ? { body: payload } : undefined;
++  },
++);
+diff --git a/plugins/taptap/manifest.ts b/plugins/taptap/manifest.ts
+new file mode 100644
+index 0000000..eaf1bd1
+--- /dev/null
++++ b/plugins/taptap/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Double-tap a message to reply, or your own to edit",
++   version: "1.1.0",
++   author: "mantikafasi",
++   permissions: ["hooks"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/taptap/src/index.ts b/plugins/taptap/src/index.ts
+new file mode 100644
+index 0000000..ad5f80e
+--- /dev/null
++++ b/plugins/taptap/src/index.ts
+@@ -0,0 +1,76 @@
++const settings = phoenix.settings.define({
++  reply: {
++    type: "switch",
++    title: "Double-tap to reply",
++    description: "Double-tap any message to start replying to it",
++    default: true,
++  },
++  editOwn: {
++    type: "switch",
++    title: "Edit own messages",
++    description: "Double-tap your own messages to edit them instead of replying",
++    default: true,
++  },
++});
++
++// Enable native rowDoubleTap events on chat message lists (applied in Rust, zero JS per frame).
++phoenix.ui.patchProps(
++  { prefix: "message.content:" },
++  { addOn: ["rowDoubleTap"] },
++  { target: "list" },
++);
++
++let pendingAction: string | null = null;
++let pendingUntil = 0;
++
++phoenix.ui.onEvent(
++  "rowDoubleTap",
++  (ev) => {
++    if (!ev.messageId) return false;
++    const isOwn =
++      ev.currentUserId != null &&
++      ev.message?.author?.id === ev.currentUserId;
++
++    const action =
++      isOwn && settings.editOwn
++        ? "message.actions.edit"
++        : settings.reply
++          ? "message.actions.reply"
++          : null;
++    if (!action) return false;
++    if (ev.press) {
++      ev.press(action);
++      return true;
++    }
++
++    pendingAction = action;
++    pendingUntil = Date.now() + 2000;
++    // Hide the transient action sheet synchronously in Rust so there is no visual flash.
++    phoenix.ui.patchProps(
++      "message.actions.root",
++      { hidden: true, opacity: 0, scrimOpacity: 0 },
++      { target: "sheet", once: true, timeoutMs: 2000 },
++    );
++    phoenix.ui.dispatch(
++      ev.node,
++      "rowLongPress",
++      (ev.payload as Record<string, unknown>) ?? {},
++    );
++    return true;
++  },
++  { intercept: true },
++);
++
++phoenix.ui.onNode("message.actions.root", (node) => {
++  if (!pendingAction) return;
++  const action = pendingAction;
++  pendingAction = null;
++  if (Date.now() > pendingUntil) return;
++
++  const btn = phoenix.ui.findDown(node.id, action, 8);
++  if (btn != null) {
++    phoenix.ui.dispatch(btn, "press");
++  } else if (node.sheet != null) {
++    phoenix.ui.dispatch(node.sheet, "dismiss");
++  }
++});
+diff --git a/plugins/view-raw/manifest.ts b/plugins/view-raw/manifest.ts
+new file mode 100644
+index 0000000..d8d9fff
+--- /dev/null
++++ b/plugins/view-raw/manifest.ts
+@@ -0,0 +1,6 @@
++export default {
++   description: "Opens a message's raw text and JSON in a viewer",
++   version: "1.2.2",
++   author: "cmdr-chara",
++   permissions: ["discord"],
++} satisfies Phoenix.Manifest;
+diff --git a/plugins/view-raw/src/index.ts b/plugins/view-raw/src/index.ts
+new file mode 100644
+index 0000000..c60b31e
+--- /dev/null
++++ b/plugins/view-raw/src/index.ts
+@@ -0,0 +1,88 @@
++const show = (msg: Phoenix.Message) => {
++  const json = JSON.stringify(msg, null, 2) ?? "null";
++  const raw = msg.content ?? "";
++  const author = msg.author?.global_name || msg.author?.username;
++  const title = author ? `View Raw · ${author}` : "View Raw";
++
++  const buttons: Phoenix.PageButton[] = [];
++  if (raw.length > 0) {
++    buttons.push({
++      label: "Copy raw message",
++      icon: "message.actions.copy_text",
++      onPress() {
++        phoenix.ui.copy(raw);
++        phoenix.ui.toast("Copied raw message");
++      },
++    });
++  }
++  buttons.push({
++    label: "Copy raw JSON",
++    icon: "res://ic_mana_angle_brackets",
++    onPress() {
++      phoenix.ui.copy(json);
++      phoenix.ui.toast("Copied raw JSON");
++    },
++  });
++  buttons.push({
++    label: "Copy message ID",
++    icon: "message.actions.copy_id",
++    onPress() {
++      phoenix.ui.copy(msg.id);
++      phoenix.ui.toast("Copied message ID");
++    },
++  });
++
++  const sections: Phoenix.PageSection[] = [{ type: "buttons", title: "Actions", buttons }];
++  if (raw.length > 0) {
++    sections.push({
++      type: "code",
++      title: "Raw message",
++      text: raw,
++      monospace: true,
++      highlight: false,
++    });
++  }
++  sections.push({
++    type: "code",
++    title: "Raw JSON",
++    text: json,
++    monospace: true,
++    highlight: true,
++  });
++
++  phoenix.ui.openPage({ title, sections });
++};
++
++phoenix.ui.addMessageAction({
++  label: "View raw",
++  icon: "res://ic_mana_angle_brackets",
++  onPress(ctx) {
++    if (ctx.message) {
++      show(ctx.message);
++      return;
++    }
++    if (!ctx.channelId || !ctx.messageId) {
++      phoenix.ui.toast("Message is not cached, nothing to show");
++      return;
++    }
++    phoenix.discord
++      .get(`/channels/${ctx.channelId}/messages?around=${ctx.messageId}&limit=1`)
++      .then((res) => {
++        if (!res.ok) {
++          phoenix.ui.toast(`Failed to fetch message (${res.status})`);
++          return;
++        }
++        const list = res.json<Phoenix.Message[]>();
++        const found = list.find((m) => m.id === ctx.messageId);
++        if (!found) {
++          phoenix.ui.toast("Message not found");
++          return;
++        }
++        show(found);
++      })
++      .catch((err) => {
++        phoenix.log.error("fetch message failed:", err);
++        phoenix.ui.toast("Could not load raw message");
++      });
++  },
++});

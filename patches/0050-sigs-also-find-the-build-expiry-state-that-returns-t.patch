@@ -1,0 +1,277 @@
+From acd749537a472f5e293a32c98d06a6fae82ff70b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:23:21 +0000
+Subject: [PATCH 50/82] sigs: also find the build expiry state that returns
+ through memory on Linux Desktop Phoenix
+
+On Linux Desktop Phoenix, build_expiry has a second state function besides the one that returns in registers. This function returns the state through memory, and the build reaches it only through a pointer. So it is not among the callees of the functions that panic in build_expiry.rs. A second locator applies the same opening check to every function. It then checks for the 14-day and 7-day constants.
+
+That function has no separate "not expiring" arm. The entry zeroes the tag register. All arms share one tail: a store through the return slot, a move of the slot into the return register, and the return. The locator gives the instruction after the zeroing as the place to write the shared store and return. The rewritten entry then stores the zero tag and returns.
+
+On Linux x86-64, the runtime rewrites both state functions.
+
+sigscan check finds the state function and the shared tail on the pinned build.
+---
+ crates/runtime-desktop/src/lib.rs      |  36 ++++++--
+ crates/runtime-desktop/src/located.rs  |   7 ++
+ crates/sigs/src/locate.rs              |  12 +++
+ crates/sigs/src/locate/build_expiry.rs | 112 +++++++++++++++++++++++--
+ 4 files changed, 153 insertions(+), 14 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index ebb2cc6..3f6874d 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -591,28 +591,46 @@ fn open_notification_gate(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+    }
+ }
+ 
+-/// Rewrites `build_expiry`'s state to its own "not expiring" path, so a build
++/// Rewrites `build_expiry`'s state to return "not expiring", so a build
+ /// past its 14-day window keeps connecting instead of dropping the gateway
+-/// and blocking on "Build expired".
++/// and blocking on "Build expired". Linux x86-64 also has a state function
++/// that returns through memory, and it gets the same rewrite.
+ fn remove_build_expiry(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-   let found = match located::BUILD_EXPIRY.get(ix) {
++   rewrite_build_expiry(image, "build expiry", located::BUILD_EXPIRY.get(ix));
++   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++   rewrite_build_expiry(
++      image,
++      "build expiry in memory",
++      located::BUILD_EXPIRY_MEMORY.get(ix),
++   );
++}
++
++fn rewrite_build_expiry(
++   image: &Image<'static>,
++   what: &str,
++   found: phoenix_sigs::Found<phoenix_sigs::locate::build_expiry::BuildExpiry>,
++) {
++   let found = match found {
+       Ok(found) => found,
+       Err(err) => {
+-         log::warn!("build expiry: {err}, leaving it");
++         log::warn!("{what}: {err}, leaving it");
+          return;
+       },
+    };
+-   // The function's own "not expiring" tail, which reads nothing relative to
+-   // where it runs.
++   // The function's own tail that stores the tag and returns, which reads
++   // nothing relative to where it runs.
+    let Some(never) = image.read(found.tail, found.len).map(<[u8]>::to_vec) else {
+-      log::warn!("build expiry: the tail at {:#x} is not mapped, leaving it", found.tail);
++      log::warn!(
++         "{what}: the tail at {:#x} is not mapped, leaving it",
++         found.tail
++      );
+       return;
+    };
+    // SAFETY: Discord's own code, written from `DllMain` or the constructor
+    // before it runs.
+    match unsafe { image.write_code(found.state, &never) } {
+-      Ok(()) => log::info!("build expiry: off"),
+-      Err(err) => log::error!("build expiry: {err}"),
++      Ok(()) => log::info!("{what}: off"),
++      Err(err) => log::error!("{what}: {err}"),
+    }
+ }
+ 
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index f1d2389..94d799d 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -229,6 +229,11 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
+ });
+ pub static BUILD_EXPIRY: Locator<BuildExpiry> =
+    Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
++#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++pub static BUILD_EXPIRY_MEMORY: Locator<BuildExpiry> =
++   Locator::new("build_expiry::memory_state", |ix| {
++      build_expiry::memory_state(ix)
++   });
+ pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
+ pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
+    gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
+@@ -310,6 +315,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &WAYLAND_FRAME,
+       &SUBMENU,
+       &BUILD_EXPIRY,
++      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++      &BUILD_EXPIRY_MEMORY,
+       &MANA_THEME,
+       &COMMANDS,
+       &GUILD_AFK,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index fdb2d34..54e602d 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -427,6 +427,18 @@ pub const LOCATORS: &[Locator] = &[
+       families: DESKTOP,
+       run:      |ix| build_expiry::state(ix).map(|found| format!("{found:x?}")),
+    },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "build expiry in memory",
++      families: DESKTOP,
++      run:      |ix| {
++         if ix.isa == (crate::index::Isa::X86_64 { win64: false }) {
++            build_expiry::memory_state(ix).map(|found| format!("{found:x?}"))
++         } else {
++            Ok("not x86-64 System V code".to_owned())
++         }
++      },
++   },
+    Locator {
+       name:     "media fetch",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/build_expiry.rs b/crates/sigs/src/locate/build_expiry.rs
+index 94a5edb..0596b69 100644
+--- a/crates/sigs/src/locate/build_expiry.rs
++++ b/crates/sigs/src/locate/build_expiry.rs
+@@ -74,6 +74,31 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
+    crate::one("build expiry state", &found)
+ }
+ 
++/// Finds the second state function of Linux Desktop Phoenix, which returns
++/// through memory.
++///
++/// The build reaches it only through a pointer, so it is not among the
++/// callees [`state`] reads, and every function that opens on the channel is
++/// checked instead. Its entry zeroes the tag register and every arm shares
++/// one store through the return slot and return. The rewrite writes that
++/// shared tail after the zeroing, so the entry stores the zero tag and
++/// returns.
++pub fn memory_state(ix: &Index<'_>) -> Found<BuildExpiry> {
++   let found = ix
++      .heads(OPENING, opens)
++      .iter()
++      .filter_map(|func| {
++         let steps = func.steps();
++         if !dates(&steps) {
++            return None;
++         }
++         let (state, tail, len) = shared_tail(&steps, ix.isa.slot()?)?;
++         Some(BuildExpiry { state, tail, len })
++      })
++      .collect::<Vec<_>>();
++   crate::one("build expiry state in memory", &found)
++}
++
+ /// A one-byte load of the channel, then a compare on it.
+ fn opens(head: &[Step]) -> bool {
+    let Some(load) = head.iter().position(|step| {
+@@ -86,8 +111,8 @@ fn opens(head: &[Step]) -> bool {
+       .any(|step| matches!(step.op, Op::Cmp { .. }))
+ }
+ 
+-fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+-   let steps = func.steps();
++/// Whether `steps` hold the 14- and 7-day constants.
++fn dates(steps: &[Step]) -> bool {
+    // x86 adds the 14 days to a register and compares with the 7; arm64 builds
+    // both with `mov` and `movk`.
+    let holds = |want: u64| {
+@@ -99,7 +124,12 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+          }
+       })
+    };
+-   if !holds(EXPIRY) || !holds(NAG) {
++   holds(EXPIRY) && holds(NAG)
++}
++
++fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
++   let steps = func.steps();
++   if !dates(&steps) {
+       return None;
+    }
+    let slot = ix.isa.slot()?;
+@@ -144,9 +174,34 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+    })
+ }
+ 
++/// For a function that zeroes the tag register at the entry and shares one
++/// store with every arm: the instruction after that zeroing, where the
++/// rewrite writes the shared store and return, and that tail. On x86-64, the
++/// tail must also move the slot into the return register, because the code
++/// before it no longer runs.
++fn shared_tail(steps: &[Step], slot: u8) -> Option<(usize, usize, usize)> {
++   let Op::Imm { reg, value: 0 } = steps.first()?.op else {
++      return None;
++   };
++   let (shared, len) = (1..steps.len())
++      .filter(|&at| {
++         matches!(
++            steps[at].op,
++            Op::Store { value: Value::Reg(stored), base, offset: 0, size: 4 }
++               if stored == reg && base == slot
++         ) && steps
++            .get(at + 1)
++            .is_some_and(|next| next.op == Op::Move { dst: 0, src: slot })
++      })
++      .find_map(|at| tail(steps, at, slot, Some(reg)))?;
++   Some((steps[1].at, shared, len))
++}
++
+ /// The tail around the zero store at `steps[at]`: the zeroing of its register
+-/// right before it unless it stores the zero register, then nothing but
+-/// moving the slot into the return register until the return.
++/// right before it unless it stores `zero`, then nothing but moving the slot
++/// into the return register until the return. `zero` is a register that is
++/// already zero where the tail runs: the ISA's zero register, or the register
++/// the entry zeroes before a shared tail.
+ fn tail(steps: &[Step], at: usize, slot: u8, zero: Option<u8>) -> Option<(usize, usize)> {
+    let start = match (at.checked_sub(1).map(|before| steps[before].op), steps[at].op) {
+       (_, Op::Store { value: Value::Imm(0), .. }) => at,
+@@ -169,3 +224,50 @@ fn tail(steps: &[Step], at: usize, slot: u8, zero: Option<u8>) -> Option<(usize,
+    let end = after[ret].at + usize::from(after[ret].len);
+    Some((steps[start].at, end - steps[start].at))
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::index::op::Native;
++
++   const RAX: u8 = 0;
++   const RCX: u8 = 1;
++   const RDI: u8 = 7;
++
++   const fn step(at: usize, len: u8, op: Op) -> Step {
++      Step {
++         at,
++         len,
++         op,
++         writeback: None,
++         writes: 0,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   #[test]
++   fn a_shared_tail_is_written_after_the_entry_zeroing() {
++      let mut steps = vec![
++         step(0x00, 2, Op::Imm {
++            reg:   RAX,
++            value: 0,
++         }),
++         step(0x02, 4, Op::Other),
++         step(0x23, 2, Op::Move { dst: RAX, src: RCX }),
++         step(0x25, 2, Op::Store {
++            value:  Value::Reg(RAX),
++            base:   RDI,
++            offset: 0,
++            size:   4,
++         }),
++         step(0x27, 3, Op::Move { dst: RAX, src: RDI }),
++         step(0x2A, 1, Op::Ret),
++      ];
++      assert_eq!(shared_tail(&steps, RDI), Some((0x02, 0x25, 6)));
++      let mut no_slot_move = steps.clone();
++      no_slot_move.remove(4);
++      assert_eq!(shared_tail(&no_slot_move, RDI), None);
++      steps[0].op = Op::Other;
++      assert_eq!(shared_tail(&steps, RDI), None);
++   }
++}

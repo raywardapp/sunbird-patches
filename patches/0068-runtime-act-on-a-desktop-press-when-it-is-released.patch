@@ -1,0 +1,1019 @@
+From 0e702a32bf373fd777ce520f96a9ac99cbf18598 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 04:15:49 +0000
+Subject: [PATCH 68/82] runtime: act on a desktop press when it is released
+
+The icon buttons and the plugin filter menu now act on a click, as Discord's controls do. A left press starts the click, and a left release over the same control runs it. A release away from the control ends the press without an action. When controls are nested, the innermost control under the press acts. The click is keyed on the control's action, so a redraw between the press and the release cannot run another control's action.
+
+The runtime finds the list of mouse-up listeners of an element from the listeners that GPUI adds for a release outside an element. Where Discord is not an x86-64 build, or the runtime cannot find that list, a left press on these controls runs the action. That press does not go to the parent controls. A press of another mouse button does nothing.
+
+The scrim and the sheet rows still act on the press.
+---
+ crates/runtime-desktop/src/double_click.rs |   2 +-
+ crates/runtime-desktop/src/gpui.rs         | 101 ++++---
+ crates/runtime-desktop/src/lib.rs          |   1 +
+ crates/runtime-desktop/src/modal.rs        | 314 +++++++++++++++++++--
+ crates/runtime/src/update.rs               |   2 +-
+ crates/sigs/src/locate.rs                  |   3 +-
+ crates/sigs/src/locate/mouse_up.rs         | 272 ++++++++++++++++++
+ crates/sigs/src/locate/scroll.rs           |   4 +-
+ crates/sigscan/src/main.rs                 |  34 ++-
+ 9 files changed, 659 insertions(+), 74 deletions(-)
+ create mode 100644 crates/sigs/src/locate/mouse_up.rs
+
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index c529954..cc8c4bf 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -35,7 +35,7 @@ use crate::{
+ /// `Navigate` niches.
+ const CLICK_COUNT: usize = 0x8;
+ const BUTTON: usize = 0x10;
+-const LEFT: u8 = 2;
++pub const LEFT: u8 = 2;
+ const RIGHT: u8 = 3;
+ const PRESS_WINDOW: Duration = Duration::from_secs(2);
+ 
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index e36ee5b..d437423 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -286,40 +286,23 @@ pub fn fraction(f: f32) -> u64 {
+ /// `CursorStyle::PointingHand`.
+ const CURSOR_POINTING_HAND: u8 = 5;
+ 
+-/// A press on a plain element made clickable by [`Builder::clickable`]. It is
+-/// zero-sized, so the action's id plus one rides in its data pointer, which
+-/// GPUI never reads or frees.
+-static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+-   drop_in_place: noop_drop as *const c_void,
+-   size:          0,
+-   align:         1,
+-   call_once:     element_press as *const c_void,
+-   call_mut:      element_press as *const c_void,
+-   call:          element_press as *const c_void,
+-   extra:         ptr::null(),
+-};
++/// A plain element made clickable by [`Builder::clickable`], keyed on its
++/// action, because the action ids change when a frame draws other controls.
++struct ElementClick;
+ 
+-const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
++impl crate::modal::Click for ElementClick {
++   type Key = Action;
+ 
+-/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+-unsafe fn element_press(
+-   data: *const u8,
+-   _event: *mut u8,
+-   phase: u8,
+-   hitbox: *const c_void,
+-   window: *const c_void,
+-   app: *mut u8,
+-) {
+-   let _ = std::panic::catch_unwind(|| {
+-      if phase == crate::modal::PHASE_BUBBLE
+-         && crate::modal::hovered(hitbox, window)
+-         && let Some(action) = lookup_action((data as u64).wrapping_sub(1))
+-      {
+-         run(action, window.cast_mut().cast(), app.cast());
+-         crate::modal::force_redraw();
+-      }
+-   });
++   fn key(id: u64) -> Option<Action> {
++      lookup_action(id)
++   }
++
++   fn click(action: Action, window: *mut c_void, app: *mut c_void) {
++      run(action, window, app);
++      crate::modal::force_redraw();
++   }
+ }
++
+ type DivNewFn = unsafe extern "C" fn(*mut RawDiv, *const c_void) -> *mut RawDiv;
+ type DivMutFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv) -> *mut RawDiv;
+ type DivStyleMutFn = unsafe extern "C" fn(*mut RawDiv) -> *mut u8;
+@@ -427,7 +410,7 @@ impl Default for UiState {
+ 
+ static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
+ 
+-#[derive(Clone)]
++#[derive(Clone, PartialEq)]
+ enum Action {
+    SetTab(Tab),
+    SetFilter(PluginFilter),
+@@ -436,7 +419,7 @@ enum Action {
+    ToggleCatalogFilterMenu,
+    OpenPlugin(String),
+    ToggleStaff,
+-   SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
++   SetStartupSetting(Setter),
+    ReloadAll,
+    OpenDevTools,
+    JoinServer,
+@@ -451,6 +434,16 @@ enum Action {
+    InstallCatalog(Listed),
+ }
+ 
++/// A startup setting's setter, which `Action`'s equality compares by address.
++#[derive(Clone, Copy)]
++struct Setter(fn(&mut crate::config::LauncherConfig, bool));
++
++impl PartialEq for Setter {
++   fn eq(&self, other: &Self) -> bool {
++      std::ptr::fn_addr_eq(self.0, other.0)
++   }
++}
++
+ static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+ 
+ fn register_action(action: Action) -> u64 {
+@@ -488,7 +481,7 @@ unsafe fn switch_callback(
+       };
+       match action {
+          Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
+-         Action::SetStartupSetting(set) => {
++         Action::SetStartupSetting(Setter(set)) => {
+             crate::config::update(|config| set(config, on));
+             // The login entry is the registry or a file, so it is written off
+             // Discord's UI thread.
+@@ -1114,12 +1107,11 @@ impl Builder {
+       true
+    }
+ 
+-   /// `div`, running `action` when pressed.
++   /// `div`, running `action` when clicked.
+    fn clickable(&self, mut div: RawDiv, action: Action) -> RawDiv {
+       let id = register_action(action);
+       self.style_div(&mut div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+-      // SAFETY: `PRESS_VTBL` is zero-sized, and `id + 1` is never 0.
+-      unsafe { crate::modal::listen_mouse_down(&mut div, (id + 1) as *mut u8, &PRESS_VTBL) };
++      crate::modal::listen_click::<ElementClick>(&mut div, id);
+       div
+    }
+ 
+@@ -1194,7 +1186,7 @@ impl Builder {
+    }
+ 
+    /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
+-   /// be drawn, running `action` when pressed.
++   /// be drawn, running `action` when clicked.
+    fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
+       let pal = crate::mana_theme::sunbird_palette();
+       let color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+@@ -3469,7 +3461,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+          "Start Sunbird on login",
+          Some("Open Discord with Sunbird when you sign in to your computer."),
+          config.auto_start,
+-         Action::SetStartupSetting(|config, on| config.auto_start = on),
++         Action::SetStartupSetting(Setter(|config, on| config.auto_start = on)),
+       ),
+    );
+    #[cfg(windows)]
+@@ -3482,7 +3474,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+             "Start minimized on login",
+             Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
+             config.start_minimized,
+-            Action::SetStartupSetting(|config, on| config.start_minimized = on),
++            Action::SetStartupSetting(Setter(|config, on| config.start_minimized = on)),
+          ),
+       );
+    }
+@@ -3494,7 +3486,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+          "Auto-update Sunbird on launch",
+          Some("Download the newest Sunbird loader each time the launcher starts Discord."),
+          config.auto_update,
+-         Action::SetStartupSetting(|config, on| config.auto_update = on),
++         Action::SetStartupSetting(Setter(|config, on| config.auto_update = on)),
+       ),
+    );
+    let failed = crate::health::snapshot().feature_failures();
+@@ -3590,6 +3582,33 @@ mod tests {
+ 
+    use crate::modal::ModalRow;
+ 
++   #[test]
++   fn a_release_runs_only_the_action_its_press_started_on() {
++      use crate::modal::Click;
++      let redraw = |actions: Vec<super::Action>| {
++         let mut list = super::ACTIONS
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner);
++         *list = actions;
++      };
++      let toggle = super::Action::TogglePlugin("a".to_owned());
++      let uninstall = super::Action::UninstallPlugin("b".to_owned());
++      redraw(vec![toggle.clone(), uninstall.clone()]);
++      let mut pressed = None;
++      crate::modal::press(&mut pressed, super::ElementClick::key(0).unwrap());
++      redraw(vec![uninstall, toggle]);
++      assert!(!crate::modal::release(
++         &mut pressed,
++         &super::ElementClick::key(0).unwrap(),
++         true
++      ));
++      assert!(crate::modal::release(
++         &mut pressed,
++         &super::ElementClick::key(1).unwrap(),
++         true
++      ));
++   }
++
+    #[test]
+    fn a_held_page_lock_counts_as_open_without_waiting() {
+       let _held = super::PLUGIN_PAGE
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index b07aa66..cc044a1 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -322,6 +322,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    modal::install(&image, &ix);
+    feature("modal_dismiss", || modal::install_dismiss(&ix));
+    if X86_CODE {
++      feature("mouse_up", || modal::install_mouse_up(&ix));
+       selectable::install(&ix);
+       edge_scroll::install(&ix);
+    }
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index eed4f46..20b3d48 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -8,8 +8,10 @@
+ //! overlays.
+ 
+ use std::{
++   any::Any,
+    collections::HashMap,
+    ffi::c_void,
++   marker::PhantomData,
+    mem::MaybeUninit,
+    ops::{
+       Deref,
+@@ -56,15 +58,12 @@ use phoenix_runtime::{
+    },
+    js::At,
+ };
+-#[cfg(arm64_desktop)]
+-use phoenix_sigs::locate::{
+-   gpui_layout::DivLayout,
+-   modal,
+-};
++#[cfg(arm64_desktop)] use phoenix_sigs::locate::modal;
+ use phoenix_sigs::{
+    layout,
+    locate::{
+       fields::FieldLayout,
++      gpui_layout::DivLayout,
+       modal::{
+          Dismiss,
+          ModalLayout,
+@@ -525,10 +524,19 @@ struct DismissSymbols {
+    is_hovered:           IsHoveredFn,
+    /// `Div` offset of its `Box<Interactivity>`.
+    interactivity:        usize,
++   interactivity_size:   usize,
+    mouse_down_listeners: usize,
+    propagate_event:      usize,
+ }
+ 
++/// Where a `Div`'s mouse-up listeners go, for [`listen_click`].
++struct MouseUpSymbols {
++   push:      ListenerPushFn,
++   listeners: usize,
++   /// `MouseUpEvent::button`.
++   button:    usize,
++}
++
+ /// `build(out, name, len, kind, closure)` of a dismiss stack entry's config.
+ type DismissBuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u8, *const u8);
+ /// `register(config, window, cx)`, which takes the config.
+@@ -616,6 +624,7 @@ fn epoch_ms() -> u64 {
+ static MODAL_SYM: OnceLock<ModalSymbols> = OnceLock::new();
+ static FIELD_SYM: OnceLock<TextFieldSymbols> = OnceLock::new();
+ static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
++static MOUSE_UP_SYM: OnceLock<MouseUpSymbols> = OnceLock::new();
+ static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
+ static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
+ static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
+@@ -1610,22 +1619,240 @@ unsafe fn push_mouse_down(
+    vtbl: &'static RcFnVtbl,
+    data: impl FnOnce() -> Option<*mut u8>,
+ ) -> bool {
+-   let (Some(sym), Some(interactivity)) = (DISMISS_SYM.get(), interactivity(div)) else {
++   let Some(sym) = DISMISS_SYM.get() else {
++      return false;
++   };
++   // SAFETY: the caller's contract, for the mouse-down listeners.
++   unsafe { push_listener(div, sym.mouse_down_listeners, sym.push, vtbl, data) }
++}
++
++/// Adds the listener that `vtbl` describes to the listener `Vec` at
++/// `Interactivity` offset `list`, with Discord's own `push` for it.
++///
++/// # Safety
++///
++/// As [`push_mouse_down`], for the listeners at `list`.
++unsafe fn push_listener(
++   div: &mut RawDiv,
++   list: usize,
++   push: ListenerPushFn,
++   vtbl: &'static RcFnVtbl,
++   data: impl FnOnce() -> Option<*mut u8>,
++) -> bool {
++   let Some(interactivity) = interactivity(div) else {
+       return false;
+    };
+    let Some(data) = data() else {
+       return false;
+    };
+    // SAFETY: `interactivity` is the div's live `Interactivity`, and `push` is
+-   // Discord's own `Vec<Box<dyn ..>>::push` for its mouse-down listeners.
++   // Discord's own `Vec<Box<dyn ..>>::push` for the listeners at `list`.
++   unsafe { push(interactivity.add(list).cast::<c_void>(), data, vtbl) };
++   true
++}
++
++/// An element that [`listen_click`] makes clickable by its id.
++pub trait Click: 'static {
++   /// What the element with `id` acts for. A release clicks only when its
++   /// key equals the press's, so it must stay equal across frames whatever
++   /// the id is. Keys of two `Click` types never match. No two elements drawn
++   /// in one frame may share a key, because a release away from an element
++   /// ends the press.
++   type Key: PartialEq + Send + 'static;
++
++   fn key(id: u64) -> Option<Self::Key>;
++
++   /// Runs the click of `key`, with the live `&mut Window` and `&mut App`.
++   fn click(key: Self::Key, window: *mut c_void, app: *mut c_void);
++}
++
++/// The key of the element that the last left press started on.
++static PRESSED: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(None);
++
++/// Runs `C::click` when a left press that started on `div` is released over
++/// it, as a GPUI click does. Of nested elements, the innermost one under the
++/// press clicks. Where the mouse-up listeners are not located, a left press
++/// runs it and goes no further. Returns whether it added the listeners.
++pub fn listen_click<C: Click>(div: &mut RawDiv, id: u64) -> bool {
++   // The listener is zero-sized, so `id + 1` rides in its data pointer, which
++   // GPUI never reads or frees.
++   let data = id.checked_add(1).expect("an element id is below u64::MAX") as *mut u8;
++   let Some(up) = MOUSE_UP_SYM.get() else {
++      // SAFETY: a zero-sized mouse-down listener, and `id + 1` is never 0.
++      return unsafe { listen_mouse_down(div, data, const { &click_vtbl(click_now::<C> as _) }) };
++   };
++   // SAFETY: zero-sized mouse-down and mouse-up listeners, which take the same
++   // arguments, and `id + 1` is never 0.
+    unsafe {
+-      (sym.push)(
+-         interactivity.add(sym.mouse_down_listeners).cast::<c_void>(),
+-         data,
+-         vtbl,
+-      );
++      listen_mouse_down(div, data, const { &click_vtbl(click_down::<C> as _) })
++         && push_listener(
++            div,
++            up.listeners,
++            up.push,
++            const { &click_vtbl(click_up::<C> as _) },
++            || Some(data),
++         )
++   }
++}
++
++const fn click_vtbl(call: *const c_void) -> RcFnVtbl {
++   RcFnVtbl {
++      drop_in_place: ptr::null(),
++      size: 0,
++      align: 1,
++      call_once: call,
++      call_mut: call,
++      call,
++      extra: ptr::null(),
++   }
++}
++
++fn pressed() -> MutexGuard<'static, Option<Box<dyn Any + Send>>> {
++   PRESSED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// A press of any button, on its way down, ends the last press, so a press
++/// that misses every clickable element leaves nothing to release.
++fn press_started(pressed: &mut Option<Box<dyn Any + Send>>) {
++   *pressed = None;
++}
++
++/// A left press on the element with `key`. The innermost element under it
++/// bubbles first, so the first key kept wins.
++pub fn press<K: Any + Send>(pressed: &mut Option<Box<dyn Any + Send>>, key: K) {
++   pressed.get_or_insert_with(|| Box::new(key));
++}
++
++/// A left release on the element with `key`. It ends the press that started
++/// on that element, and clicks it when the release is `over` it.
++pub fn release<K: PartialEq + Any>(
++   pressed: &mut Option<Box<dyn Any + Send>>,
++   key: &K,
++   over: bool,
++) -> bool {
++   if pressed.as_ref().and_then(|held| held.downcast_ref::<K>()) != Some(key) {
++      return false;
++   }
++   *pressed = None;
++   over
++}
++
++/// Whether a mouse-down listener got a left press over its element on the
++/// way up.
++///
++/// # Safety
++///
++/// The arguments are those GPUI passed a mouse-down listener.
++unsafe fn left_press(
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++) -> bool {
++   // SAFETY: GPUI passes the live `MouseDownEvent`.
++   phase == PHASE_BUBBLE
++      && unsafe { crate::double_click::left_button(event) }
++      && hovered(hitbox, window)
++}
++
++/// Rust ABI like the `Fn::call` slot it fills, see `scrim_press`.
++unsafe fn click_down<C: Click>(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   _app: *mut c_void,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase == PHASE_CAPTURE {
++         press_started(&mut pressed());
++         return;
++      }
++      // SAFETY: GPUI passes a mouse-down listener these.
++      if unsafe { left_press(event, phase, hitbox, window) }
++         && let Some(key) = C::key((data as u64).wrapping_sub(1))
++      {
++         press(&mut pressed(), (PhantomData::<fn() -> C>, key));
++      }
++   });
++}
++
++unsafe fn click_up<C: Click>(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *mut c_void,
++   app: *mut c_void,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      let Some(up) = MOUSE_UP_SYM.get() else {
++         return;
++      };
++      // SAFETY: GPUI passes the live `MouseUpEvent`.
++      let left = unsafe { event.add(up.button).read() } == crate::double_click::LEFT;
++      if phase != PHASE_BUBBLE || !left {
++         return;
++      }
++      let Some(key) = C::key((data as u64).wrapping_sub(1)) else {
++         return;
++      };
++      let key = (PhantomData::<fn() -> C>, key);
++      if release(&mut pressed(), &key, hovered(hitbox, window)) {
++         C::click(key.1, window, app);
++      }
++   });
++}
++
++/// [`click_up`] on the press, where the mouse-up listeners are not located.
++unsafe fn click_now<C: Click>(
++   data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *mut c_void,
++   app: *mut c_void,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      // SAFETY: GPUI passes a mouse-down listener these.
++      if !unsafe { left_press(event, phase, hitbox, window) } {
++         return;
++      }
++      // SAFETY: GPUI passes listeners the live `&mut App`.
++      unsafe { stop_propagation(app.cast()) };
++      if let Some(key) = C::key((data as u64).wrapping_sub(1)) {
++         C::click(key, window, app);
++      }
++   });
++}
++
++/// Locates a `Div`'s mouse-up listeners for [`listen_click`], after
++/// [`install`] found its mouse-down ones.
++pub fn install_mouse_up(ix: &crate::located::LazyIndex<'_>) {
++   let Some(sym) = DISMISS_SYM.get() else {
++      return;
++   };
++   let found = crate::located::get("mouse_up::mouse_up", || {
++      phoenix_sigs::locate::mouse_up::mouse_up(
++         ix,
++         sym.is_hovered as usize,
++         sym.mouse_down_listeners,
++         sym.interactivity_size,
++      )
++   });
++   match found {
++      Ok(found) => {
++         log::info!("desktop mouse_up: resolved {found:x?}");
++         // SAFETY: resolved and shape-checked against Discord by `sigs`.
++         let _ = MOUSE_UP_SYM.set(MouseUpSymbols {
++            push:      unsafe { std::mem::transmute::<usize, ListenerPushFn>(found.push) },
++            listeners: found.listeners,
++            button:    found.button,
++         });
++      },
++      Err(err) => log::warn!("desktop mouse_up: {err}, clicks act on the press"),
+    }
+-   true
+ }
+ 
+ /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
+@@ -2226,15 +2453,16 @@ pub fn sret_wrap(addr: usize) -> Result<usize, &'static str> {
+    }
+ }
+ 
+-fn set_dismiss(found: &Dismiss, interactivity: usize) {
++fn set_dismiss(found: &Dismiss, div: &DivLayout) {
+    // SAFETY: resolved and shape-checked against Discord by `sigs`.
+    let _ = DISMISS_SYM.set(unsafe {
+       DismissSymbols {
+-         push: std::mem::transmute::<usize, ListenerPushFn>(found.listener_push),
+-         is_hovered: std::mem::transmute::<usize, IsHoveredFn>(found.hitbox_is_hovered),
+-         interactivity,
++         push:                 std::mem::transmute::<usize, ListenerPushFn>(found.listener_push),
++         is_hovered:           std::mem::transmute::<usize, IsHoveredFn>(found.hitbox_is_hovered),
++         interactivity:        div.interactivity,
++         interactivity_size:   div.interactivity_size,
+          mouse_down_listeners: found.mouse_down_listeners,
+-         propagate_event: found.propagate_event,
++         propagate_event:      found.propagate_event,
+       }
+    });
+ }
+@@ -2245,7 +2473,7 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
+ fn install_mouse_down_fallback(ix: &LazyIndex<'_>, div: &DivLayout) {
+    match crate::located::get("modal::dismiss", || modal::dismiss(ix, div)) {
+       Ok(found) => {
+-         set_dismiss(&found, div.interactivity);
++         set_dismiss(&found, div);
+          log::info!("desktop mouse_down: resolved {found:x?}");
+       },
+       Err(err) => log::warn!("desktop mouse_down: {err}, rowDoubleTap disabled"),
+@@ -2274,7 +2502,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+          return;
+       },
+    };
+-   set_dismiss(&found.dismiss, gpui_layout.div.interactivity);
++   set_dismiss(&found.dismiss, &gpui_layout.div);
+ 
+    let modal_sym = match (|| -> Result<ModalSymbols, &'static str> {
+       let modal_new = sret_wrap(found.modal_new)?;
+@@ -4372,6 +4600,52 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+ 
+ #[cfg(test)]
+ mod tests {
++   use std::any::Any;
++
++   use super::{
++      press,
++      press_started,
++      release,
++   };
++
++   type Pressed = Option<Box<dyn Any + Send>>;
++
++   #[test]
++   fn the_innermost_press_clicks() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, 1_u64);
++      press(&mut pressed, 2_u64);
++      assert!(!release(&mut pressed, &2_u64, true));
++      assert!(release(&mut pressed, &1_u64, true));
++   }
++
++   #[test]
++   fn a_release_off_the_element_ends_the_press_without_a_click() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, 1_u64);
++      assert!(!release(&mut pressed, &2_u64, true));
++      assert!(!release(&mut pressed, &1_u64, false));
++      assert!(!release(&mut pressed, &1_u64, true));
++   }
++
++   #[test]
++   fn one_press_clicks_once() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, 1_u64);
++      assert!(release(&mut pressed, &1_u64, true));
++      assert!(!release(&mut pressed, &1_u64, true));
++   }
++
++   #[test]
++   fn a_new_press_replaces_an_unreleased_one() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, 1_u64);
++      press_started(&mut pressed);
++      press(&mut pressed, 2_u64);
++      assert!(!release(&mut pressed, &1_u64, true));
++      assert!(release(&mut pressed, &2_u64, true));
++   }
++
+    #[test]
+    fn coalesce_folds_whitespace_and_same_colors() {
+       let tokens = [
+diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
+index 0f1662f..9ef71b6 100644
+--- a/crates/runtime/src/update.rs
++++ b/crates/runtime/src/update.rs
+@@ -79,7 +79,7 @@ impl Update {
+ }
+ 
+ /// A plugin the site offers, as `index.json` lists it.
+-#[derive(Clone, serde::Deserialize, serde::Serialize)]
++#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+ pub struct Listed {
+    pub name:        String,
+    pub title:       String,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index d8e4a63..25b5c40 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -37,11 +37,12 @@ pub mod image;
+ pub mod macos;
+ #[cfg(desktop_locators)]
+ pub mod media_viewer;
++pub mod menu;
+ #[cfg(desktop_locators)]
+ pub mod message;
+ #[cfg(desktop_locators)]
+ pub mod modal;
+-pub mod menu;
++#[cfg(desktop_locators)] pub mod mouse_up;
+ #[cfg(desktop_locators)]
+ pub mod rail;
+ #[cfg(desktop_locators)]
+diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
+new file mode 100644
+index 0000000..82fd340
+--- /dev/null
++++ b/crates/sigs/src/locate/mouse_up.rs
+@@ -0,0 +1,272 @@
++//! An `Interactivity`'s mouse-up listeners, for a press that acts when it is
++//! released, as a GPUI click does.
++//!
++//! GPUI's `on_mouse_up` and `on_mouse_up_out` box a closure that holds the
++//! button and push it into the listener `Vec`. Its wrapper compares the
++//! event's button byte with the held one and asks the hitbox whether it is
++//! hovered. Only the mouse-down and mouse-up wrappers do this, so the
++//! mouse-down list is left out. x86-64 only, like [`super::scroll`].
++
++use std::collections::HashMap;
++
++use super::{
++   scroll::{
++      LISTENERS,
++      x86,
++   },
++   selectable::{
++      accesses,
++      holders,
++   },
++};
++use crate::{
++   Found,
++   index::{
++      Index,
++      Op,
++      Reg,
++      Step,
++      flow::{
++         self,
++         Val,
++      },
++   },
++};
++
++/// `Fn::call`'s slot in a boxed closure's vtable.
++const CALL_SLOT: usize = 5;
++/// How far before a `push` the listener `Vec`'s address is taken, through
++/// the moves that bring it to the first argument.
++const REACH: usize = 12;
++/// A `Vec`'s pointer, capacity and length.
++const VEC_SIZE: usize = 0x18;
++
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct MouseUp {
++   /// `Interactivity` offset of the listener `Vec<Box<dyn Fn(..)>>`, whose
++   /// listeners take the arguments of a mouse-down listener.
++   pub listeners: usize,
++   /// The listener `Vec`'s `push(vec, data, vtable)`.
++   pub push:      usize,
++   /// `MouseUpEvent::button`, one byte.
++   pub button:    usize,
++}
++
++/// Finds the mouse-up listeners from the wrappers that call `is_hovered`.
++///
++/// `is_hovered` is the `Hitbox::is_hovered` that the mouse-down listeners
++/// use, and the mouse-down listeners at `mouse_down` are left out. The `Vec`
++/// must fit in an `Interactivity` of `interactivity_size` bytes.
++pub fn mouse_up(
++   ix: &Index<'_>,
++   is_hovered: usize,
++   mouse_down: usize,
++   interactivity_size: usize,
++) -> Found<MouseUp> {
++   x86(ix)?;
++   let (Some(this), Some(event), Some(vtable)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2))
++   else {
++      return Err("no argument registers".to_owned());
++   };
++   let width = ix.image.pointer_width;
++   let mut found = Vec::new();
++   for wrapper in ix.func(is_hovered)?.callers().iter() {
++      let steps = wrapper.steps();
++      let (events, selves) = (
++         holders(ix.isa, &steps, event),
++         holders(ix.isa, &steps, this),
++      );
++      let mut button = None;
++      let mut held = false;
++      for ((step, events), selves) in steps.iter().zip(events).zip(selves) {
++         for access in accesses(ix, step)
++            .into_iter()
++            .filter(|access| !access.write && access.size == 1)
++         {
++            if events & 1 << access.base != 0 {
++               button = button.or_else(|| usize::try_from(access.offset).ok());
++            } else if selves & 1 << access.base != 0 {
++               held = true;
++            }
++         }
++      }
++      let (Some(button), true) = (button, held) else {
++         continue;
++      };
++      for slot in ix.image.pointers_to(wrapper.start) {
++         let table = slot - CALL_SLOT * width;
++         for pusher in ix.loaders(table..table + 1).iter() {
++            let steps = pusher.steps();
++            let selves = holders(ix.isa, &steps, this);
++            let inside = pusher.start..pusher.end;
++            flow::walk(ix.isa, &steps, |at, step, regs| {
++               let push = match step.op {
++                  Op::Call(push) => push,
++                  Op::Jump(push) if !inside.contains(&push) => push,
++                  _ => return,
++               };
++               if regs[usize::from(vtable)] != Val::Addr(table) {
++                  return;
++               }
++               let field = vec_field(&steps, &selves, at, this)
++                  .filter(|offset| LISTENERS.contains(offset))
++                  .and_then(|offset| usize::try_from(offset).ok())
++                  .filter(|&field| field != mouse_down && field + VEC_SIZE <= interactivity_size);
++               if let Some(field) = field {
++                  found.push((field, push, button));
++               }
++            });
++         }
++      }
++   }
++   let mut fields = found
++      .iter()
++      .map(|&(field, _, button)| (field, button))
++      .collect::<Vec<_>>();
++   fields.sort_unstable();
++   fields.dedup();
++   let [(listeners, button)] = fields[..] else {
++      return Err(format!("mouse-up wrappers disagree: {fields:x?}"));
++   };
++   // ELF builds keep identical copies of a `push` across codegen units, and
++   // Windows a few more. Take the target that most mouse-up pushes call, and
++   // reject a tie.
++   let mut counts = HashMap::<usize, usize>::new();
++   for &(_, push, _) in &found {
++      *counts.entry(push).or_default() += 1;
++   }
++   let mut ranked = counts
++      .into_iter()
++      .map(|(push, count)| (count, push))
++      .collect::<Vec<_>>();
++   ranked.sort_unstable_by(|a, b| b.cmp(a));
++   let push = match ranked[..] {
++      [(_, push)] => push,
++      [(top, push), (next, _), ..] if top > next => push,
++      _ => return Err(format!("mouse-up pushes tie: {ranked:x?}")),
++   };
++   Ok(MouseUp {
++      listeners,
++      push,
++      button,
++   })
++}
++
++/// The `Interactivity` offset of the `Vec` in `vec` at the push at step `at`,
++/// set within [`REACH`] steps before it. `selves` has, before each step, the
++/// registers that hold the pusher's receiver, and the offset counts only from
++/// one of them.
++fn vec_field(steps: &[Step], selves: &[u32], at: usize, mut vec: Reg) -> Option<isize> {
++   let start = at.saturating_sub(REACH);
++   steps[start..at]
++      .iter()
++      .zip(&selves[start..at])
++      .rev()
++      .find_map(|(step, &held)| {
++         match step.op {
++            Op::Offset { reg, base, offset } if reg == vec => {
++               Some((held & 1 << base != 0).then_some(offset))
++            },
++            Op::Move { dst, src } if dst == vec => {
++               vec = src;
++               None
++            },
++            _ if flow::calls(step) || step.writes & 1 << vec != 0 => Some(None),
++            _ => None,
++         }
++      })
++      .flatten()
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      holders,
++      vec_field,
++   };
++   use crate::index::{
++      Isa,
++      Native,
++      Op,
++      Reg,
++      Step,
++   };
++
++   const RBX: Reg = 3;
++   const RSP: Reg = 4;
++   const RDI: Reg = 7;
++
++   const fn step(op: Op, writes: u32) -> Step {
++      Step {
++         at: 0,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   fn offset(reg: Reg, base: Reg) -> Step {
++      step(
++         Op::Offset {
++            reg,
++            base,
++            offset: 0x1B0,
++         },
++         1 << reg,
++      )
++   }
++
++   fn mov(dst: Reg, src: Reg) -> Step {
++      step(Op::Move { dst, src }, 1 << dst)
++   }
++
++   fn call() -> Step {
++      step(Op::Call(0), 0)
++   }
++
++   fn field(steps: &[Step], at: usize) -> Option<isize> {
++      let selves = holders(Isa::X86_64 { win64: false }, steps, RDI);
++      vec_field(steps, &selves, at, RDI)
++   }
++
++   #[test]
++   fn the_field_is_an_offset_from_the_pushers_receiver() {
++      let steps = [mov(RBX, RDI), offset(RBX, RBX), mov(RDI, RBX), call()];
++      assert_eq!(field(&steps, 3), Some(0x1B0));
++   }
++
++   #[test]
++   fn a_stack_address_is_rejected() {
++      let steps = [offset(RDI, RSP), call()];
++      assert_eq!(field(&steps, 1), None);
++   }
++
++   #[test]
++   fn a_field_of_another_object_is_rejected() {
++      let load = step(
++         Op::Load {
++            reg:    RBX,
++            base:   RDI,
++            offset: 8,
++            size:   8,
++         },
++         1 << RBX,
++      );
++      let steps = [load, offset(RDI, RBX), call()];
++      assert_eq!(field(&steps, 2), None);
++   }
++
++   #[test]
++   fn the_receiver_register_after_a_call_is_rejected() {
++      let steps = [call(), offset(RDI, RDI), call()];
++      assert_eq!(field(&steps, 2), None);
++   }
++
++   #[test]
++   fn an_offset_before_a_call_is_rejected() {
++      let steps = [offset(RDI, RDI), call(), call()];
++      assert_eq!(field(&steps, 2), None);
++   }
++}
+diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
+index 88b7463..06f8bbc 100644
+--- a/crates/sigs/src/locate/scroll.rs
++++ b/crates/sigs/src/locate/scroll.rs
+@@ -39,7 +39,7 @@ const SHORT: usize = 0x100;
+ const NEIGHBOURS: usize = 16;
+ 
+ /// Where `Interactivity` keeps its listener `Vec`s.
+-const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
++pub(super) const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
+ 
+ /// A `RefCell` borrow taken this many steps after the load of its `Rc`.
+ const BORROW_REACH: usize = 8;
+@@ -96,7 +96,7 @@ fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
+       .ok_or_else(|| format!("no argument register {index}"))
+ }
+ 
+-fn x86(ix: &Index<'_>) -> Found<()> {
++pub(super) fn x86(ix: &Index<'_>) -> Found<()> {
+    if matches!(ix.isa, Isa::X86_64 { .. }) {
+       Ok(())
+    } else {
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index 40baaa7..d3d6719 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -410,18 +410,36 @@ fn check(
+             "icon names",
+             locate::menu::icon_names(image).map(|names| format!("{} names", names.len())),
+          );
++         let modal = gpui
++            .as_ref()
++            .map_err(|_| "needs the builders".to_owned())
++            .and_then(|gpui| {
++               let layouts = layouts
++                  .as_ref()
++                  .map_err(|_| "needs the layouts".to_owned())?;
++               locate::modal::modal(ix, gpui.div_into_any, &layouts.div).map(|m| (m, layouts.div))
++            });
+          report(
+             "native modal",
+-            gpui
++            modal
+                .as_ref()
+-               .map_err(|_| "needs the builders".to_owned())
+-               .and_then(|gpui| {
+-                  let layouts = layouts
+-                     .as_ref()
+-                     .map_err(|_| "needs the layouts".to_owned())?;
+-                  locate::modal::modal(ix, gpui.div_into_any, &layouts.div)
++               .map_err(Clone::clone)
++               .map(|(m, _)| modal_line(m)),
++         );
++         report(
++            "mouse up",
++            modal
++               .as_ref()
++               .map_err(Clone::clone)
++               .and_then(|(m, div)| {
++                  locate::mouse_up::mouse_up(
++                     ix,
++                     m.dismiss.hitbox_is_hovered,
++                     m.dismiss.mouse_down_listeners,
++                     div.interactivity_size,
++                  )
+                })
+-               .map(|found| modal_line(&found)),
++               .map(|found| format!("{found:x?}")),
+          );
+          let header = locate::header::message_header(ix);
+          report(

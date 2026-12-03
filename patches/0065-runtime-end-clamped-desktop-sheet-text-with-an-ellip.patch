@@ -1,0 +1,339 @@
+From 8eed16417b07ae0f1544ef721f73c35bb9dcb7d7 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 23:21:36 +0000
+Subject: [PATCH 65/82] runtime: end clamped desktop sheet text with an
+ ellipsis
+
+On x86-64 Linux, a sheet `text` clamped by `maxLines` now ends its last line with an ellipsis when `ellipsize` is `"end"`, as on mobile. The runtime sets GPUI's text overflow to truncate with a static ellipsis string. A text without `maxLines` keeps wrapping, and another `ellipsize` value clips the text as before.
+
+The style locator now also finds the text overflow field of GPUI's text style, and drops it when it does not fit in the style. A second check reads the printer of the overflow type. It confirms that the value starts with a 64-bit tag, that the tag of truncation is 0, and that the string starts 8 bytes after the tag. If either check fails, sheets draw without the ellipsis, and on x86-64 Linux `sigscan check` fails. On Windows and on arm64, the runtime does not check that printer, so sheets draw without the ellipsis.
+---
+ crates/runtime-desktop/src/gpui.rs    |   8 ++
+ crates/runtime-desktop/src/sheet.rs   |  38 ++++++++
+ crates/runtime/phoenix.d.ts           |  19 ++--
+ crates/sigs/src/locate/gpui_layout.rs | 124 +++++++++++++++++++++++++-
+ crates/sigscan/src/main.rs            |  14 +++
+ 5 files changed, 195 insertions(+), 8 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index c9b08ba..6679ba4 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -825,6 +825,14 @@ impl Style {
+       }
+    }
+ 
++   /// `Some(TextOverflow::Truncate("…"))`: variant `0`, then the ellipsis.
++   pub fn ellipsis(&self, field: usize) {
++      if field + 32 <= self.at.bytes {
++         self.put(field, 0u64);
++         self.put(field + 8, SharedString::from_static("…"));
++      }
++   }
++
+    /// `Some(f32)`: a `u32` tag, then the value.
+    pub fn float(&self, field: usize, value: f32) {
+       if field + 8 <= self.at.bytes {
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index ce676f7..f948db1 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -119,6 +119,14 @@ enum TextAlign {
+    End,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "lowercase")]
++enum Ellipsize {
++   End,
++   #[serde(other)]
++   Clip,
++}
++
+ /// `padding` and `margin`: one value for every side, or
+ /// `[left, top, right, bottom]`.
+ #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+@@ -203,6 +211,7 @@ pub struct Props {
+    color:            Option<u32>,
+    text_align:       Option<TextAlign>,
+    max_lines:        Option<NonZeroUsize>,
++   ellipsize:        Option<Ellipsize>,
+    pub uri:          Option<String>,
+    dismissible:      Option<bool>,
+    #[serde(default)]
+@@ -657,6 +666,9 @@ fn text(s: &Style, props: &Props) {
+       s.count(field, lines.get());
+       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+       s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++      if let (Some(field), Some(Ellipsize::End)) = (s.at.text_overflow, props.ellipsize) {
++         s.ellipsis(field);
++      }
+    }
+ }
+ 
+@@ -705,6 +717,7 @@ mod tests {
+       white_space:     0x1E0,
+       text_align:      0x230,
+       line_clamp:      Some(0x1040),
++      text_overflow:   Some(0x1050),
+       flex_grow:       0x280,
+       flex_shrink:     0x2D0,
+       flex_basis:      0x320,
+@@ -783,6 +796,31 @@ mod tests {
+       assert!(Props::parse(r#"{"maxLines":1.5}"#).is_err());
+    }
+ 
++   #[test]
++   fn ellipsize_end_truncates_the_text() {
++      let at = AT.text_overflow.unwrap();
++      let raw = styled(r#"{"maxLines":1,"ellipsize":"end"}"#, text);
++      assert_eq!(u64::from_ne_bytes(raw[at..at + 8].try_into().unwrap()), 0);
++      // SAFETY: the 24 bytes after the variant hold the `SharedString` written
++      // there.
++      let string = unsafe {
++         raw.as_ptr()
++            .add(at + 8)
++            .cast::<gpui::SharedString>()
++            .read_unaligned()
++      };
++      assert_eq!(string.tag, gpui::SharedString::STATIC);
++      // SAFETY: a `STATIC` `SharedString` points at a `&'static str`.
++      assert_eq!(unsafe { string.text() }, Some("…"));
++      for json in [
++         r#"{"fontSize":12}"#,
++         r#"{"ellipsize":"end"}"#,
++         r#"{"maxLines":1,"ellipsize":"start"}"#,
++      ] {
++         assert_eq!(&styled(json, text)[at..at + 32], &[0xFF; 32], "{json}");
++      }
++   }
++
+    #[test]
+    fn props_take_the_shapes_plugins_pass() {
+       let props = Props::parse(
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 6139f7d..7ed40f7 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1942,13 +1942,18 @@ declare namespace Phoenix {
+     /// `margin`, `radius`, `radiusTopLeft`, `radiusTopRight`, `background`, `borderWidth`,
+     /// `borderColor`, `width`, `height`, `minHeight`, `maxWidth`, `flex`, `shrink`, `opacity`,
+     /// `clip`, `absolute`, and on a `text`, `text`, `fontSize`, `fontWeight`, `lineHeight`,
+-    /// `color`, `textAlign` and `maxLines`, on an `image`, `uri`, and on a `spinner`, `color`.
+-    /// Other props, such as `activeBackground` and `tint`, are ignored. A `text` with `maxLines`, a
+-    /// positive integer, draws at most that number of lines. A value desktop cannot read in a prop
+-    /// it draws, such as a `width` string other than `"fill"`, throws a `TypeError` for the whole
+-    /// tree, in `mount` and in `replace`. So does a tree more than 64 levels deep, counting the
+-    /// sheet. A `replace` that throws leaves the sheet as it was. An image off Discord's CDN draws
+-    /// only for a plugin with `http`. Any other tree draws nothing, and its remover does nothing.
++    /// `color`, `textAlign`, `maxLines` and `ellipsize`, on an `image`, `uri`, and on a `spinner`,
++    /// `color`. Other props, such as `activeBackground` and `tint`, are ignored. A `text` with
++    /// `maxLines`, a positive integer, draws at most that number of lines. With `ellipsize` set to
++    /// `"end"`, a clamped text that does not fit ends its last line with an ellipsis. On desktop,
++    /// only x86-64 Linux draws the ellipsis, and only on a Discord build where the runtime can
++    /// confirm GPUI's text overflow. Otherwise, the text is clipped without an ellipsis. Desktop
++    /// also clips a text with another `ellipsize` value, such as `"start"` or `"middle"`. A value
++    /// desktop cannot read in a prop it draws, such as a `width` string other than `"fill"`, throws
++    /// a `TypeError` for the whole tree, in `mount` and in `replace`. So does a tree more than 64
++    /// levels deep, counting the sheet. A `replace` that throws leaves the sheet as it was. An
++    /// image off Discord's CDN draws only for a plugin with `http`. Any other tree draws nothing,
++    /// and its remover does nothing.
+     mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
+     /// Shows a native Discord in-app notification banner at the top of the screen, or in the
+     /// bottom right corner on desktop, under the plugin's name. Desktop shows the three newest at
+diff --git a/crates/sigs/src/locate/gpui_layout.rs b/crates/sigs/src/locate/gpui_layout.rs
+index 1593e8d..3668608 100644
+--- a/crates/sigs/src/locate/gpui_layout.rs
++++ b/crates/sigs/src/locate/gpui_layout.rs
+@@ -2,10 +2,18 @@
+ //! off the builders [`crate::locate::gpui::gpui`] finds.
+ 
+ use std::collections::{
++   BTreeSet,
+    HashMap,
+    HashSet,
+ };
+ 
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Instruction,
++   Mnemonic,
++   OpKind,
++};
+ use phoenix_hook::arm64::Insn;
+ 
+ use crate::{
+@@ -13,6 +21,7 @@ use crate::{
+    index::{
+       Func,
+       Index,
++      Isa,
+       Native,
+       Op,
+       Reg,
+@@ -54,6 +63,11 @@ pub struct StyleOffsets {
+    /// GPUI's `Option<usize>`, the most lines a text draws. Without it, text
+    /// draws unclamped and `sigscan check` fails.
+    pub line_clamp:      Option<usize>,
++   /// GPUI's `Option<TextOverflow>`: a `u64` variant, `Truncate` is `0`, then a
++   /// `SharedString`. `Some` only when `Truncate` is confirmed as variant `0`,
++   /// which only x86-64 Linux checks. Without it, text draws without an
++   /// ellipsis, and on x86-64 Linux `sigscan check` fails.
++   pub text_overflow:   Option<usize>,
+    pub flex_grow:       usize,
+    pub flex_shrink:     usize,
+    pub flex_basis:      usize,
+@@ -611,6 +625,10 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
+       white_space: get("text.white_space")?,
+       text_align: get("text.text_align")?,
+       line_clamp: fields.get("text.line_clamp").copied(),
++      text_overflow: fields
++         .get("text.text_overflow")
++         .copied()
++         .filter(|&at| at + 32 <= bytes),
+       flex_grow: get("flex_grow")?,
+       flex_shrink: get("flex_shrink")?,
+       flex_basis: get("flex_basis")?,
+@@ -831,7 +849,11 @@ pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
+       scale,
+    };
+ 
+-   let style = style_offsets(ix, style_bytes(ix, gpui.div_new)?)?;
++   let mut style = style_offsets(ix, style_bytes(ix, gpui.div_new)?)?;
++   // Only x86-64 Linux builds have had their `TextOverflow` printer checked.
++   if ix.isa != (Isa::X86_64 { win64: false }) || truncate_is_first(ix).is_err() {
++      style.text_overflow = None;
++   }
+    Ok(GpuiLayout {
+       style,
+       div,
+@@ -839,3 +861,103 @@ pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
+       button,
+    })
+ }
++
++/// Checks that `TextOverflow::Truncate` is variant `0`, in x86-64 code.
++///
++/// The `Debug` printer loads a 64-bit tag from the start of the value, steps 8
++/// bytes to the string, and prints `Truncate` on the branch taken when the
++/// tag is zero.
++pub fn truncate_is_first(ix: &Index<'_>) -> Found<()> {
++   let (Some(name_arg), Some(len_arg)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
++      return Err("no argument registers".to_owned());
++   };
++   let hits = [b"TruncateStart".as_slice(), b"TruncateMiddle"]
++      .into_iter()
++      .flat_map(|needle| ix.text(needle))
++      .collect::<HashSet<_>>();
++   let funcs = hits
++      .iter()
++      .flat_map(|&hit| ix.loaders(hit..hit + 1))
++      .map(|func| func.start)
++      .collect::<BTreeSet<_>>();
++   let func = crate::one("TextOverflow Debug", &funcs.into_iter().collect::<Vec<_>>())?;
++   let steps = ix.func(func)?.steps();
++   let zero = steps
++      .windows(2)
++      .enumerate()
++      .find_map(|(at, pair)| {
++         let test = decode(ix, &pair[0]).filter(|insn| insn.mnemonic() == Mnemonic::Test)?;
++         let tag = test.op0_register();
++         if test.op_kinds().any(|kind| kind != OpKind::Register)
++            || test.op1_register() != tag
++            || !tag.is_gpr64()
++            || !matches!(pair[1].native, Native::X86(Mnemonic::Je))
++         {
++            return None;
++         }
++         let Op::Branch(target) = pair[1].op else {
++            return None;
++         };
++         let tag = Reg::try_from(tag.number()).ok()?;
++         let (load, value) = steps[..at]
++            .iter()
++            .enumerate()
++            .rev()
++            .find_map(|(load, step)| {
++               match step.op {
++                  Op::Load {
++                     reg,
++                     base,
++                     offset: 0,
++                     size: 8,
++                  } if reg == tag => Some((load, base)),
++                  _ => None,
++               }
++            })?;
++         steps[load + 1..at]
++            .iter()
++            .any(|step| {
++               step.op
++                  == Op::Offset {
++                     reg:    value,
++                     base:   value,
++                     offset: 8,
++                  }
++            })
++            .then_some(target)
++      })
++      .ok_or("TextOverflow Debug tests no 64-bit tag at +0 with its payload at +8")?;
++   let name_args = steps
++      .iter()
++      .skip_while(|step| step.at != zero)
++      .take_while(|step| {
++         !matches!(
++            step.native,
++            Native::X86(Mnemonic::Call | Mnemonic::Jmp | Mnemonic::Ret)
++         )
++      })
++      .collect::<Vec<_>>();
++   let loads_truncate = name_args.iter().any(|step| {
++      matches!(step.op, Op::Addr { reg, target } if reg == name_arg
++         && !hits.contains(&target)
++         && ix.image.read(target, 8) == Some(b"Truncate"))
++   });
++   let len_set = name_args.iter().any(|step| {
++      step.op
++         == Op::Imm {
++            reg:   len_arg,
++            value: 8,
++         }
++   });
++   if loads_truncate && len_set {
++      Ok(())
++   } else {
++      Err("TextOverflow variant 0 is not Truncate".to_owned())
++   }
++}
++
++fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
++   let code = ix.image.read(step.at, usize::from(step.len))?;
++   let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
++   (!insn.is_invalid()).then_some(insn)
++}
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index d9ecb20..40baaa7 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -373,6 +373,20 @@ fn check(
+                   Ok(format!("{:x?}", l.style))
+                }),
+          );
++         if abi == x86::Abi::SysV {
++            report(
++               "text overflow",
++               locate::gpui_layout::truncate_is_first(ix).and_then(|()| {
++                  match layouts.as_ref().map(|l| l.style.text_overflow) {
++                     Ok(Some(at)) => Ok(format!("+{at:#x}, Truncate is variant 0")),
++                     Ok(None) => {
++                        Err("StyleRefinement has no text.text_overflow that fits".to_owned())
++                     },
++                     Err(_) => Err("needs the layouts".to_owned()),
++                  }
++               }),
++            );
++         }
+          if abi == x86::Abi::Win64 {
+             report(
+                "hover style",

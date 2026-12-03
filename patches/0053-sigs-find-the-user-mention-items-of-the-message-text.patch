@@ -1,0 +1,767 @@
+From 5622cdff23ea9ead003121b63270592007abdeb6 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 10:15:29 +0000
+Subject: [PATCH 53/82] sigs: find the user mention items of the message text
+ on Linux Desktop Phoenix
+
+The text builder of Phoenix pushes each inline item of a message's text through one call. The new locator finds that call and the call that adds an inline child to an item. It also finds the handler fields that mark an item as a user mention. It starts from the user-mention id template. It checks that the handler closure is 8 bytes.
+
+The locator also reads the size of an item and the size of an inline child. It reads where the child holds its URL, id, margins, text offset and icon size. It also reads the source tags, the values in the first word of the child that tag the icon's image source. A runtime can compare them with the layout it expects. sigscan shows the result.
+---
+ crates/sigs/src/locate.rs         |  15 +
+ crates/sigs/src/locate/message.rs | 693 +++++++++++++++++++++++++++++-
+ 2 files changed, 707 insertions(+), 1 deletion(-)
+
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 54e602d..72984da 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -710,6 +710,21 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "message mentions",
++      families: DESKTOP,
++      // The argument and stack slot reads fit System V x86-64 only.
++      run:      |ix| {
++         if ix.image.format != phoenix_hook::image::Format::Elf {
++            Ok("not a Linux build".to_owned())
++         } else if ix.isa == crate::index::Isa::Aarch64 {
++            Ok("arm64 not supported yet".to_owned())
++         } else {
++            message::message_mentions(ix).map(|found| format!("{found:x?}"))
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "settings label",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
+index f818fe2..7ee8fac 100644
+--- a/crates/sigs/src/locate/message.rs
++++ b/crates/sigs/src/locate/message.rs
+@@ -6,11 +6,22 @@ use std::{
+    ops::Range,
+ };
+ 
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Instruction,
++   InstructionInfoFactory,
++   Mnemonic,
++   OpAccess,
++   OpKind,
++   Register,
++};
+ use phoenix_hook::arm64::{
+    self,
+    Insn,
+ };
+ 
++use super::selectable::holders;
+ use crate::{
+    Found,
+    index::{
+@@ -20,7 +31,11 @@ use crate::{
+       Op,
+       Reg,
+       Step,
+-      flow,
++      Value,
++      flow::{
++         self,
++         Val,
++      },
+    },
+ };
+ 
+@@ -31,6 +46,24 @@ const FIELD: Range<isize> = 0x100..0x2000;
+ /// `&message.id` helper on Linux branches between two templates in between.
+ const ARG_REACH: usize = 32;
+ 
++/// How many steps before a call the text builder sets its arguments.
++const ARG_SETUP: usize = 8;
++
++/// The size of an inline child's id, a `SharedString`.
++const ID_BYTES: usize = 24;
++
++/// The size of an inline child's four `f32` margins.
++const MARGINS_BYTES: usize = 16;
++
++/// The tag bytes of a `SharedString`: an inline length, `Static` or `Arc`.
++const SHARED_STRING_TAGS: Range<u64> = 0..0x1A;
++
++/// The register `rep movsb` copies from.
++const RSI: Reg = 6;
++
++/// The register holding how many bytes `rep movsb` copies.
++const RCX: Reg = 1;
++
+ /// `MessageRow::render`, and both paths from its row to the message id.
+ #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+ pub struct MessageRow {
+@@ -516,3 +549,661 @@ fn shape(func: &Func<'_>) -> Vec<(u8, Op)> {
+       })
+       .collect()
+ }
++
++/// The user mentions in a message's text.
++///
++/// The text builder pushes each inline item through one call, an item takes
++/// inline children through another, and an item keeps the handler that marks
++/// it a user mention.
++#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
++pub struct MessageMentions {
++   /// The call site pushing an item, `push(&mut items, item)`.
++   pub push_site:       usize,
++   /// The entry of `add_child(out, item, child) -> out`, the item moved in and
++   /// out.
++   pub add_child:       usize,
++   /// `item + state` holds the item's boxed state.
++   pub state:           usize,
++   /// `state + handler` holds the `Rc` data of the item's id handler, and its
++   /// vtable follows it.
++   pub handler:         usize,
++   /// The vtable of the handler formatting `user-mention:{id}`. The handler
++   /// closure is 8 bytes.
++   pub vtable:          usize,
++   /// An item's size, the bytes the builder copies out of `add_child`'s
++   /// `out`.
++   pub item_bytes:      usize,
++   /// `child + child_id` holds an inline child's id, and the id's text pointer
++   /// is its second word. It is read from the game mention icon's child.
++   pub child_id:        usize,
++   /// `child + child_margin` holds an inline child's margins, the first one
++   /// `3.0`. It is read from the game mention icon's child.
++   pub child_margin:    usize,
++   /// An inline child's size, the bytes `add_child` copies from its child.
++   pub child_bytes:     usize,
++   /// The source tags of the game mention icon's child: the values the builder
++   /// stores in its first word, which tag the icon's image source, sorted.
++   pub child_tags:      Vec<u64>,
++   /// `child + child_url` holds the icon's URL, a `SharedString`. Its tag
++   /// byte is the one byte the builder stores in the child's second word.
++   pub child_url:       usize,
++   /// `child + child_text_at` holds where an inline child sits in the item's
++   /// text. `add_child` passes its address to its first call.
++   pub child_text_at:   usize,
++   /// `child + child_icon_size` holds the icon size, the one `f32` the
++   /// builder stores in the game mention icon's child outside its margins.
++   pub child_icon_size: usize,
++}
++
++/// A call in the text builder, and what its first three arguments were set
++/// to.
++struct Call {
++   index:  usize,
++   at:     usize,
++   target: usize,
++   out:    Arg,
++   item:   Arg,
++   child:  Arg,
++}
++
++/// Finds [`MessageMentions`] from the `user-mention:{id}` template.
++///
++/// The vtable of the closure formatting the template is stored by one setter,
++/// which the text builder calls on a user mention's item. Every item leaves the
++/// builder through one call taking the item and a stack slot no builder method
++/// writes to, and the game mention's icon is added to its item by the first
++/// call after its id is loaded.
++#[expect(
++   clippy::too_many_lines,
++   reason = "one pass over the text builder's calls"
++)]
++pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
++   let vtable = handler_vtable(ix)?;
++   // A vtable keeps its closure's size in its second word.
++   if ix.image.read_usize(vtable + 8) != Some(8) {
++      return Err("the user mention handler closure is not 8 bytes".to_owned());
++   }
++   let setter = ix
++      .loaders(vtable..vtable + 1)
++      .one("user mention handler setter")?;
++   let (state, handler) = handler_slots(ix, &setter, vtable)?;
++   let builder = setter.callers().one("message text builder")?;
++
++   let (out, item, child) = (
++      ix.isa.arg(0).ok_or("no first argument register")?,
++      ix.isa.arg(1).ok_or("no second argument register")?,
++      ix.isa.arg(2).ok_or("no third argument register")?,
++   );
++   let steps = builder.flat_steps();
++   let calls = steps
++      .iter()
++      .enumerate()
++      .filter_map(|(index, step)| {
++         let Op::Call(target) = step.op else {
++            return None;
++         };
++         let before = &steps[index.saturating_sub(ARG_SETUP)..index];
++         let before = before
++            .iter()
++            .rposition(flow::calls)
++            .map_or(before, |call| &before[call + 1..]);
++         Some(Call {
++            index,
++            at: step.at,
++            target,
++            out: set_by(ix, before, out),
++            item: set_by(ix, before, item),
++            child: set_by(ix, before, child),
++         })
++      })
++      .collect::<Vec<_>>();
++   let setter_call = calls
++      .iter()
++      .find(|call| call.target == setter.start)
++      .ok_or("user mention handler setter call not found")?;
++   let (Arg::Slot(_), Arg::Reg(_)) = (setter_call.out, setter_call.item) else {
++      return Err(
++         "the user mention setter does not take a stack slot and a register copy".to_owned(),
++      );
++   };
++   let pushes = calls
++      .iter()
++      .filter(|call| {
++         call.item == setter_call.item
++            && matches!(call.out, Arg::Slot(_))
++            && !calls
++               .iter()
++               .any(|other| other.target == call.target && other.out == setter_call.out)
++      })
++      .map(|call| call.at)
++      .collect::<Vec<_>>();
++   let [push_site] = pushes[..] else {
++      return Err(format!("{} item pushes in the text builder", pushes.len()));
++   };
++
++   let icon = ix.text(b"game-mention-icon");
++   let icon_load = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Addr { target, .. } if icon.contains(&target)))
++      .ok_or("game mention icon id not loaded by the text builder")?;
++   let (first_call, _) = steps
++      .iter()
++      .enumerate()
++      .skip(icon_load + 1)
++      .find(|(_, step)| flow::calls(step))
++      .ok_or("no call after the game mention icon id")?;
++   let add_child = calls
++      .iter()
++      .find(|call| call.index == first_call)
++      .ok_or("the first call after the game mention icon id has no known target")?;
++   if add_child.item != setter_call.item {
++      return Err("the call after the game mention icon id does not take the item".to_owned());
++   }
++   let (child_bytes, child_text_at) = child_copy(ix, add_child.target)?;
++   let ItemLayout {
++      item_bytes,
++      child_id,
++      child_margin,
++      child_tags,
++      child_url,
++      child_icon_size,
++   } = item_layout(ix, &steps, add_child, &icon, child_bytes)?;
++
++   Ok(MessageMentions {
++      push_site,
++      add_child: add_child.target,
++      state,
++      handler,
++      vtable,
++      item_bytes,
++      child_id,
++      child_margin,
++      child_bytes,
++      child_tags,
++      child_url,
++      child_text_at,
++      child_icon_size,
++   })
++}
++
++/// The bytes `add_child` copies from its child with `rep movsb`, and the
++/// offset of the child field whose address an argument register holds at its
++/// first call.
++fn child_copy(ix: &Index<'_>, add_child: usize) -> Found<(usize, usize)> {
++   let child = ix.isa.arg(2).ok_or("no third argument register")?;
++   let steps = ix.func(add_child)?.steps();
++   let first_call = steps
++      .iter()
++      .position(flow::calls)
++      .ok_or("add_child makes no call")?;
++   let held = holders(ix.isa, &steps, child);
++   let mut fields = [None; 32];
++   let mut passed = Vec::new();
++   let mut bytes = None;
++   flow::walk(ix.isa, &steps, |index, step, regs| {
++      let holds = |reg: Reg| held[index] & 1 << reg != 0;
++      if index == first_call {
++         passed = (0..)
++            .map_while(|arg| ix.isa.arg(arg))
++            .filter_map(|reg| fields[usize::from(reg)])
++            .collect();
++      }
++      if bytes.is_none()
++         && rep_movsb(ix, step)
++         && holds(RSI)
++         && let Val::Imm(count) = regs[usize::from(RCX)]
++      {
++         bytes = usize::try_from(count).ok();
++      }
++      if index >= first_call {
++         return;
++      }
++      for (reg, field) in fields.iter_mut().enumerate() {
++         if step.writes & 1 << reg != 0 {
++            *field = None;
++         }
++      }
++      if let Op::Offset { reg, base, offset } = step.op
++         && holds(base)
++      {
++         fields[usize::from(reg)] = usize::try_from(offset).ok();
++      }
++   });
++   let bytes = bytes.ok_or("add_child copies no child with rep movsb")?;
++   let [text_at] = passed[..] else {
++      return Err(format!(
++         "add_child passes {} child fields to its first call",
++         passed.len()
++      ));
++   };
++   Ok((bytes, text_at))
++}
++
++/// The vtable of the closure formatting the `user-mention:{id}` template.
++fn handler_vtable(ix: &Index<'_>) -> Found<usize> {
++   // Where a closure's vtable keeps `call_once`, `call_mut` and `call`.
++   const METHODS: [usize; 3] = [0x18, 0x20, 0x28];
++   let format = ix
++      .literal(b"\x0duser-mention:")
++      .one("user mention id formatter")?;
++   let mut vtables = ix
++      .image
++      .pointers_to(format.start)
++      .into_iter()
++      .flat_map(|slot| {
++         METHODS
++            .into_iter()
++            .filter_map(move |method| slot.checked_sub(method))
++      })
++      .filter(|&vtable| closure_vtable(ix, vtable))
++      .collect::<Vec<_>>();
++   vtables.sort_unstable();
++   vtables.dedup();
++   let [vtable] = vtables[..] else {
++      return Err(format!("{} user mention handler vtables", vtables.len()));
++   };
++   Ok(vtable)
++}
++
++/// The item size the text builder copies from `add`'s `out`, and the layout
++/// of the game mention icon's child that `add` takes: its id, margins, source
++/// tags and icon size. The child is `child_bytes` long.
++///
++/// The copy is the first call or `rep movsb` after the add, and must read the
++/// `out` the add took. The child's stores are the ones since the call before
++/// the add.
++fn item_layout(
++   ix: &Index<'_>,
++   steps: &[Step],
++   add: &Call,
++   icon: &[usize],
++   child_bytes: usize,
++) -> Found<ItemLayout> {
++   // The bits of the `3.0` margin, the low half of an 8-byte store.
++   const MARGIN: u64 = 0x4040_0000;
++   let (out, from, len) = (
++      ix.isa.arg(0).ok_or("no first argument register")?,
++      ix.isa.arg(1).ok_or("no second argument register")?,
++      ix.isa.arg(2).ok_or("no third argument register")?,
++   );
++   let Arg::Slot(child) = add.child else {
++      return Err("the game mention icon's child is not a stack slot".to_owned());
++   };
++   let (copy, _) = steps
++      .iter()
++      .enumerate()
++      .skip(add.index + 1)
++      .find(|(_, step)| flow::calls(step) || rep_movsb(ix, step))
++      .ok_or("no item copy after the inline child add")?;
++   let start = steps[..add.index]
++      .iter()
++      .rposition(flow::calls)
++      .map_or(0, |call| call + 1);
++   let sp = ix.isa.sp();
++   let mut moved = Val::Unknown;
++   let mut item_bytes = None;
++   let mut ids = Vec::new();
++   let mut margins = Vec::new();
++   flow::walk(ix.isa, steps, |index, step, regs| {
++      let of = |reg: Reg| regs[usize::from(reg)];
++      if index == add.index {
++         moved = of(out);
++      }
++      if index == copy {
++         let (src, count) = if flow::calls(step) {
++            (from, len)
++         } else {
++            (RSI, RCX)
++         };
++         if let Val::Imm(bytes) = of(count)
++            && matches!(moved, Val::Stack(_))
++            && of(src) == moved
++         {
++            item_bytes = usize::try_from(bytes).ok();
++         }
++      }
++      if !(start..add.index).contains(&index) {
++         return;
++      }
++      match step.op {
++         Op::Store {
++            value: Value::Reg(value),
++            base,
++            offset,
++            size: 8,
++         } if base == sp && matches!(of(value), Val::Addr(target) if icon.contains(&target)) => {
++            ids.extend(within(offset - child - 8, ID_BYTES, child_bytes));
++         },
++         Op::Store {
++            value: Value::Imm(MARGIN),
++            base,
++            offset,
++            size: 8,
++         } if base == sp => margins.extend(within(offset - child, MARGINS_BYTES, child_bytes)),
++         _ => {},
++      }
++   });
++   let item_bytes = item_bytes
++      .ok_or("the first call or rep movsb after the inline child add does not copy its out")?;
++   ids.sort_unstable();
++   ids.dedup();
++   let [child_id] = ids[..] else {
++      return Err(format!(
++         "{} game mention icon id offsets in its child",
++         ids.len()
++      ));
++   };
++   margins.sort_unstable();
++   margins.dedup();
++   let [child_margin] = margins[..] else {
++      return Err(format!(
++         "{} game mention icon margin offsets in its child",
++         margins.len()
++      ));
++   };
++   let (child_tags, child_url, child_icon_size) = icon_fields(
++      ix,
++      steps,
++      start..add.index,
++      child,
++      child_margin,
++      child_bytes,
++   )?;
++   Ok(ItemLayout {
++      item_bytes,
++      child_id,
++      child_margin,
++      child_tags,
++      child_url,
++      child_icon_size,
++   })
++}
++
++/// `at` as an offset in a child of `child_bytes`, when its `len` bytes fit.
++fn within(at: isize, len: usize, child_bytes: usize) -> Option<usize> {
++   usize::try_from(at)
++      .ok()
++      .filter(|at| at + len <= child_bytes)
++}
++
++/// The source tags of the game mention icon's `child`, and the offsets of
++/// its URL and icon size, from the vector moves in `built`. The child's
++/// first 16 bytes are copied through an `xmm` from a stack slot. The tags are
++/// the 8-byte values stored in that slot before the load, and the URL's tag
++/// is the one byte stored in its second word.
++fn icon_fields(
++   ix: &Index<'_>,
++   steps: &[Step],
++   built: Range<usize>,
++   child: isize,
++   child_margin: usize,
++   child_bytes: usize,
++) -> Found<(Vec<u64>, usize, usize)> {
++   let sp = ix.isa.sp();
++   let vectors = built
++      .filter_map(|index| vector_move(ix, index, &steps[index]))
++      .collect::<Vec<_>>();
++   let store = vectors
++      .iter()
++      .position(|copy| copy.store && copy.size == 16 && copy.offset == child)
++      .ok_or("no 16-byte store at the start of the game mention icon's child")?;
++   let load = vectors[..store]
++      .iter()
++      .rev()
++      .find(|copy| !copy.store && copy.size == 16 && copy.xmm == vectors[store].xmm)
++      .ok_or("the start of the game mention icon's child is not loaded from the stack")?;
++   let store = &vectors[store];
++   let mut info = InstructionInfoFactory::new();
++   if steps[load.index + 1..store.index]
++      .iter()
++      .any(|step| writes_register(ix, &mut info, step, load.xmm))
++   {
++      return Err(
++         "the register holding the start of the game mention icon's child is written before the \
++          store"
++            .to_owned(),
++      );
++   }
++   let mut child_tags = steps[..load.index]
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::Store {
++               value: Value::Imm(tag),
++               base,
++               offset,
++               size: 8,
++            } if base == sp && offset == load.offset => Some(tag),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   if child_tags.is_empty() {
++      return Err("no source tag is stored for the game mention icon's child".to_owned());
++   }
++   child_tags.sort_unstable();
++   child_tags.dedup();
++   let mut urls = steps[..load.index]
++      .iter()
++      .filter_map(|step| {
++         match step.op {
++            Op::Store {
++               value: Value::Imm(tag),
++               base,
++               offset,
++               size: 1,
++            } if base == sp && SHARED_STRING_TAGS.contains(&tag) => {
++               usize::try_from(offset - load.offset)
++                  .ok()
++                  .filter(|at| (8..16).contains(at))
++            },
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
++   urls.sort_unstable();
++   urls.dedup();
++   let [child_url] = urls[..] else {
++      return Err(format!(
++         "{} URL tag offsets in the game mention icon's child",
++         urls.len()
++      ));
++   };
++   let sizes = vectors
++      .iter()
++      .filter(|copy| copy.store && copy.size == 4)
++      .filter_map(|copy| within(copy.offset - child, 4, child_bytes))
++      .filter(|at| !(child_margin..child_margin + MARGINS_BYTES).contains(at))
++      .collect::<Vec<_>>();
++   let [child_icon_size] = sizes[..] else {
++      return Err(format!(
++         "{} icon size stores in the game mention icon's child",
++         sizes.len()
++      ));
++   };
++   Ok((child_tags, child_url, child_icon_size))
++}
++
++/// A move at step `index` between an `xmm` register and `[rsp + offset]`,
++/// `size` bytes.
++struct VectorMove {
++   index:  usize,
++   offset: isize,
++   size:   usize,
++   xmm:    Register,
++   store:  bool,
++}
++
++/// `step`, at `index`, as a [`VectorMove`], when it is one.
++fn vector_move(ix: &Index<'_>, index: usize, step: &Step) -> Option<VectorMove> {
++   let Native::X86(Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movss) = step.native else {
++      return None;
++   };
++   let insn = decode(ix, step)?;
++   let store = insn.op0_kind() == OpKind::Memory;
++   let xmm = insn.op_register(u32::from(store));
++   if insn.memory_base() != Register::RSP || insn.memory_index() != Register::None || !xmm.is_xmm()
++   {
++      return None;
++   }
++   Some(VectorMove {
++      index,
++      offset: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
++      size: insn.memory_size().size(),
++      xmm,
++      store,
++   })
++}
++
++/// Whether `step` writes `register` or a wider register holding it.
++fn writes_register(
++   ix: &Index<'_>,
++   info: &mut InstructionInfoFactory,
++   step: &Step,
++   register: Register,
++) -> bool {
++   decode(ix, step).is_some_and(|insn| {
++      info.info(&insn).used_registers().iter().any(|used| {
++         used.register().full_register() == register.full_register()
++            && matches!(
++               used.access(),
++               OpAccess::Write
++                  | OpAccess::CondWrite
++                  | OpAccess::ReadWrite
++                  | OpAccess::ReadCondWrite
++            )
++      })
++   })
++}
++
++/// `step` decoded by iced.
++fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
++   ix.image
++      .read(step.at, usize::from(step.len))
++      .map(|code| Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode())
++}
++
++/// Whether `step` is a `rep movsb`.
++fn rep_movsb(ix: &Index<'_>, step: &Step) -> bool {
++   matches!(step.native, Native::X86(Mnemonic::Movsb))
++      && decode(ix, step).is_some_and(|insn| insn.has_rep_prefix())
++}
++
++/// What [`item_layout`] finds, as [`MessageMentions`] keeps it.
++struct ItemLayout {
++   item_bytes:      usize,
++   child_id:        usize,
++   child_margin:    usize,
++   child_tags:      Vec<u64>,
++   child_url:       usize,
++   child_icon_size: usize,
++}
++
++/// What a call's argument register was last set to in the steps before it.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Arg {
++   /// The address of the stack slot at this offset.
++   Slot(isize),
++   /// A copy of this register.
++   Reg(Reg),
++   Unknown,
++}
++
++fn set_by(ix: &Index<'_>, before: &[Step], reg: Reg) -> Arg {
++   let sp = ix.isa.sp();
++   before
++      .iter()
++      .rev()
++      .find(|step| step.writes & 1 << reg != 0)
++      .map_or(Arg::Unknown, |step| {
++         match step.op {
++            Op::Offset { base, offset, .. } if base == sp => Arg::Slot(offset),
++            Op::Move { src, .. } => Arg::Reg(src),
++            _ => Arg::Unknown,
++         }
++      })
++}
++
++/// Whether `vtable` heads a closure's vtable: no drop or a function, then a
++/// small size and a power-of-two align. Rust leaves out the drop of a closure
++/// that needs none.
++fn closure_vtable(ix: &Index<'_>, vtable: usize) -> bool {
++   let (Some(drop), Some(size), Some(align)) = (
++      ix.image.read_usize(vtable),
++      ix.image.read_usize(vtable + 8),
++      ix.image.read_usize(vtable + 16),
++   ) else {
++      return false;
++   };
++   (drop == 0 || ix.image.is_function(drop))
++      && (1..=0x100).contains(&size)
++      && align.is_power_of_two()
++      && align <= 64
++}
++
++/// Where the setter stores the handler: the item field holding the boxed
++/// state, and the state field the `Rc` data goes to, the vtable after it. The
++/// handler's store must go through the state that field points to.
++fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usize, usize)> {
++   let item = ix.isa.arg(1).ok_or("no second argument register")?;
++   let steps = setter.flat_steps();
++   let after = |at: usize| {
++      let index = steps
++         .iter()
++         .position(|step| step.at == at)
++         .expect("a step of steps");
++      &steps[index + 1..]
++   };
++   let mut field = None;
++   flow::follow(ix.isa, &steps, item, |step, holds| {
++      if let Op::Offset { reg, base, offset } = step.op
++         && field.is_none()
++         && holds(base)
++         && let Ok(offset) = usize::try_from(offset)
++      {
++         field = Some((step.at, reg, offset));
++      }
++   });
++   let (field_at, field, state) = field.ok_or("user mention state field not found")?;
++   let mut loaded = None;
++   flow::follow(ix.isa, after(field_at), field, |step, holds| {
++      if let Op::Load {
++         reg,
++         base,
++         offset: 0,
++         size: 8,
++      } = step.op
++         && loaded.is_none()
++         && holds(base)
++      {
++         loaded = Some((step.at, reg));
++      }
++   });
++   let (loaded_at, state_ptr) = loaded.ok_or("user mention state not loaded from its field")?;
++   let mut stores = Vec::new();
++   flow::walk(ix.isa, &steps, |_, step, regs| {
++      if let Op::Store {
++         value: Value::Reg(value),
++         size: 8,
++         ..
++      } = step.op
++         && regs[usize::from(value)] == Val::Addr(vtable)
++      {
++         stores.push(step.at);
++      }
++   });
++   let mut handler = None;
++   flow::follow(ix.isa, after(loaded_at), state_ptr, |step, holds| {
++      if let Op::Store { base, offset, .. } = step.op
++         && handler.is_none()
++         && holds(base)
++         && stores.contains(&step.at)
++      {
++         handler = usize::try_from(offset - 8).ok();
++      }
++   });
++   Ok((
++      state,
++      handler.ok_or("user mention handler store not found")?,
++   ))
++}

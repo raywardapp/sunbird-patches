@@ -1,0 +1,1093 @@
+From 5a983e03c98e1939431881d1651a65a3937c441c Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 17:27:18 +0000
+Subject: [PATCH 54/82] runtime: draw mention accessories after user mentions
+ on desktop
+
+On Desktop Phoenix for Linux x86_64, an accessory with the mention placement draws its icon after each user mention in a message's text, as on a phone. While Phoenix builds a message body, the runtime records the user id and name of each user mention. It then calls each mention accessory with the name, the index of the mention among mentions with that name, and their count. Phoenix draws the icon of the highest-priority accessory that returns one, the same way it draws the icon of a game mention. An icon stays after a mention only while the mention at that place has the same user and name. The user id comes from the mention's id handler. When a plugin updates a message, the runtime asks again the next time Phoenix builds its body.
+
+A message accessory's spot becomes a placement of content, header or mention, and the body tint takes the message id that the mentions also use. The runtime draws the icon only when the locator confirms the item size, the child size and the URL source tag. It also confirms the offsets of the child's URL, id, text offset, icon size and margins. The builder does not write the label of a game mention icon, so the runtime leaves the label unset. The `SharedString` text reader moves from the font hook to `gpui`, so both callers use it.
+---
+ crates/runtime-desktop/src/accessories.rs |  55 +-
+ crates/runtime-desktop/src/gpui.rs        |  24 +
+ crates/runtime-desktop/src/gpui_font.rs   |  28 +-
+ crates/runtime-desktop/src/js/mod.rs      |   1 +
+ crates/runtime-desktop/src/js/ui.rs       | 163 +++++-
+ crates/runtime-desktop/src/lib.rs         |   4 +
+ crates/runtime-desktop/src/mentions.rs    | 611 ++++++++++++++++++++++
+ crates/runtime/phoenix.d.ts               |   7 +-
+ 8 files changed, 823 insertions(+), 70 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/mentions.rs
+
+diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
+index 33e2887..addc092 100644
+--- a/crates/runtime-desktop/src/accessories.rs
++++ b/crates/runtime-desktop/src/accessories.rs
+@@ -162,6 +162,12 @@ static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+ /// JS plugins' `addMessageAccessory` registrations.
+ static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+ 
++/// Whether the message body hook is in place, which mention accessories draw
++/// through.
++pub fn body_hooked() -> bool {
++   ORIG_BUILD_BODY.get().is_some()
++}
++
+ /// Whether any plugin draws message accessories.
+ pub fn active() -> bool {
+    ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
+@@ -565,26 +571,45 @@ unsafe extern "C" fn build_body_detour(
+    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
+       return ptr::null_mut();
+    };
+-   // SAFETY: these are the body builder's own arguments, forwarded verbatim.
+-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1)) }
++   // SAFETY: `msg` is the body builder's own argument.
++   let message_id = unsafe { body_message_id(msg) };
++   crate::mentions::drawing(message_id, || {
++      // SAFETY: these are the body builder's own arguments, forwarded verbatim.
++      unsafe { tinting_body(message_id, config, || orig(msg, config, a2, a3, s0, s1)) }
++   })
++}
++
++/// The id of the message `msg` views, or 0 without one.
++///
++/// # Safety
++///
++/// `msg` is null or the live `&MessageViewData` the body builder takes.
++unsafe fn body_message_id(msg: *const c_void) -> u64 {
++   if msg.is_null() {
++      return 0;
++   }
++   // SAFETY: the offset was decoded from `build_message_body`'s own
++   // `message_id` read.
++   unsafe {
++      ptr::read_unaligned(
++         msg.cast::<u8>()
++            .add(BODY_MSG_ID_OFFSET.load(Ordering::Relaxed))
++            .cast::<u64>(),
++      )
++   }
+ }
+ 
+-/// Runs `build` with the body text colors set to the tint of the message
+-/// `msg` views, if it has one.
++/// Runs `build` with the body text colors set to the tint of message
++/// `message_id`, if it has one.
+ ///
+ /// # Safety
+ ///
+-/// `msg` and `config` are the live arguments `build` passes to the body
+-/// builder.
+-unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
+-   if !active() || msg.is_null() || config.is_null() {
++/// `config` is the live argument `build` passes to the body builder.
++unsafe fn tinting_body<R>(message_id: u64, config: *mut c_void, build: impl FnOnce() -> R) -> R {
++   if !active() || config.is_null() {
+       return build();
+    }
+ 
+-   let msg_off = BODY_MSG_ID_OFFSET.load(Ordering::Relaxed);
+-   // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
+-   // decoded from `build_message_body`'s own `message_id` read.
+-   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
+    let Some(argb) = (message_id != 0)
+       .then(|| lookup_cached_tint(message_id))
+       .flatten()
+@@ -905,7 +930,11 @@ mod arm64 {
+    ) -> Returned {
+       let orig = *BODY.get().expect("the detour only runs once BODY is set");
+       // SAFETY: these are the body builder's own arguments, forwarded verbatim.
+-      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5)) }
++      unsafe {
++         super::tinting_body(super::body_message_id(view), config, || {
++            orig(view, config, a2, a3, a4, a5)
++         })
++      }
+    }
+ 
+    /// The message the row renders, `row.rc -> Rc<Message>`, and its id.
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index f3e6627..c7952a3 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -105,6 +105,30 @@ impl SharedString {
+          len:  s.len(),
+       }
+    }
++
++   /// The string's text, borrowed from it.
++   ///
++   /// # Safety
++   ///
++   /// `self` is a live `SharedString`.
++   pub unsafe fn text(&self) -> Option<&str> {
++      // Below `STATIC` the tag is the length of text stored inline after it.
++      let (bytes, len) = match self.tag {
++         len @ 0..Self::STATIC => {
++            let inline = ptr::from_ref(self).cast::<u8>().wrapping_add(1);
++            (inline, len.into())
++         },
++         Self::STATIC => (self.ptr, self.len),
++         // SAFETY: an `Arc<str>`'s bytes follow its two counts.
++         Self::ARC => (unsafe { self.ptr.add(16) }, self.len),
++         _ => return None,
++      };
++      if bytes.is_null() {
++         return None;
++      }
++      // SAFETY: the string's own bytes, live as long as `self`.
++      std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
++   }
+ }
+ 
+ /// Process-lifetime strings for element IDs and badge URLs, which Discord
+diff --git a/crates/runtime-desktop/src/gpui_font.rs b/crates/runtime-desktop/src/gpui_font.rs
+index 74f766d..da59a64 100644
+--- a/crates/runtime-desktop/src/gpui_font.rs
++++ b/crates/runtime-desktop/src/gpui_font.rs
+@@ -377,32 +377,6 @@ mod hook {
+       }
+    }
+ 
+-   /// The family's text, borrowed from `family`.
+-   ///
+-   /// # Safety
+-   ///
+-   /// `family` is a live `SharedString`.
+-   unsafe fn text(family: &SharedString) -> Option<&str> {
+-      // `SharedString` tags, as [`SharedString`] documents them. Below `STATIC`
+-      // the tag is the length of text stored inline after it.
+-      let (bytes, len) = match family.tag {
+-         // `gg sans` and its siblings are short enough to sit inline.
+-         len @ 0..SharedString::STATIC => {
+-            let inline = std::ptr::from_ref(family).cast::<u8>().wrapping_add(1);
+-            (inline, len.into())
+-         },
+-         SharedString::STATIC => (family.ptr, family.len),
+-         // SAFETY: an `Arc<str>`'s bytes follow its two counts.
+-         SharedString::ARC => (unsafe { family.ptr.add(16) }, family.len),
+-         _ => return None,
+-      };
+-      if bytes.is_null() || len > 256 {
+-         return None;
+-      }
+-      // SAFETY: the string's own bytes, live as long as `family`.
+-      std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
+-   }
+-
+    /// `resolve_font(self, font)`: rewrites `font.family`, its first field.
+    extern "C" fn on_resolve_font(system: *const u8, family: *mut SharedString) -> usize {
+       let fonts = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
+@@ -413,7 +387,7 @@ mod hook {
+          }
+          // SAFETY: `resolve_font` received a live `&Font` whose `family` starts
+          // it.
+-         let Some(role) = (unsafe { text(&*family) }).and_then(Role::of) else {
++         let Some(role) = (unsafe { (*family).text() }).and_then(Role::of) else {
+             return;
+          };
+          let to = match role {
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index e5064b3..138db33 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -136,6 +136,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+       ui::count_accessories(&list);
+       accessories::clear_cache();
+       crate::headers::clear_pills();
++      crate::mentions::clear();
+       accessories::invalidate_discord_windows();
+    }
+    drop(list);
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 675f37b..40bb882 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -87,6 +87,7 @@ use crate::{
+       },
+    },
+    members::Place,
++   mentions,
+    modal::{
+       self,
+       ModalButton,
+@@ -113,21 +114,38 @@ use crate::{
+ 
+ #[derive(Clone)]
+ pub struct DesktopAccessory<'js> {
+-   pub id:       u64,
+-   pub plugin:   String,
+-   pub priority: i32,
+-   pub render:   Function<'js>,
++   pub id:        u64,
++   pub plugin:    String,
++   pub priority:  i32,
++   pub render:    Function<'js>,
++   pub placement: Placement,
++}
++
++/// Where a message accessory draws.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Placement {
++   /// Under the content.
++   Content,
+    /// `placement: "author"` or `"reply"`, drawn after the author's name or the
+-   /// reply preview's name by [`crate::headers`] in place of under the content.
+-   pub spot:     Option<Spot>,
++   /// reply preview's name by [`crate::headers`].
++   Header(Spot),
++   /// `placement: "mention"`, an icon after each user mention by
++   /// [`crate::mentions`].
++   Mention,
+ }
+ 
+-/// Tells the content, author and reply drawers how many accessories each has.
++/// Tells each drawer how many accessories it has.
+ pub fn count_accessories(list: &[DesktopAccessory<'_>]) {
+-   let count = |spot| list.iter().filter(|entry| entry.spot == spot).count();
+-   accessories::set_active_count(count(None));
+-   headers::set_count(Spot::Author, count(Some(Spot::Author)));
+-   headers::set_count(Spot::Reply, count(Some(Spot::Reply)));
++   let count = |placement| {
++      list
++         .iter()
++         .filter(|entry| entry.placement == placement)
++         .count()
++   };
++   accessories::set_active_count(count(Placement::Content));
++   headers::set_count(Spot::Author, count(Placement::Header(Spot::Author)));
++   headers::set_count(Spot::Reply, count(Placement::Header(Spot::Reply)));
++   mentions::set_count(count(Placement::Mention));
+ }
+ 
+ /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
+@@ -282,7 +300,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
+       .accessories
+       .borrow()
+       .iter()
+-      .filter(|entry| entry.spot.is_none())
++      .filter(|entry| entry.placement == Placement::Content)
+       .cloned()
+       .collect()
+ }
+@@ -443,7 +461,7 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+       .accessories
+       .borrow()
+       .iter()
+-      .filter(|entry| entry.spot == Some(key.1))
++      .filter(|entry| entry.placement == Placement::Header(key.1))
+       .cloned()
+       .collect::<Vec<_>>();
+    drop(registry);
+@@ -499,6 +517,91 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+    }
+ }
+ 
++/// Asks every mention accessory about each user mention of `message_id`.
++pub fn render_mentions(engine: &Engine, message_id: u64) {
++   engine.with(|ctx| evaluate_mentions_in_ctx(&ctx, message_id));
++}
++
++fn evaluate_mentions_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) {
++   let Some((ask, places)) = mentions::claim(message_id) else {
++      return;
++   };
++   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
++      return;
++   };
++   let renders = registry
++      .accessories
++      .borrow()
++      .iter()
++      .filter(|entry| entry.placement == Placement::Mention)
++      .map(|entry| {
++         DesktopMember {
++            id:       entry.id,
++            plugin:   entry.plugin.clone(),
++            priority: entry.priority,
++            render:   entry.render.clone(),
++            end:      false,
++            on_press: None,
++         }
++      })
++      .collect::<Vec<_>>();
++   drop(registry);
++   let base = match mention_context(ctx, message_id) {
++      Ok(base) => base,
++      Err(err) => {
++         log::warn!("desktop mentions: no context for message {message_id}: {err}");
++         return;
++      },
++   };
++   for (at, mention) in places.into_iter().enumerate() {
++      let arg = Object::new(ctx.clone()).and_then(|arg| {
++         for prop in base.props::<String, Value<'js>>() {
++            let (key, value) = prop?;
++            arg.set(key, value)?;
++         }
++         arg.set("mention", mention.name)?;
++         arg.set("mentionIndex", mention.index)?;
++         arg.set("mentionCount", mention.count)?;
++         Ok(arg)
++      });
++      let arg = match arg {
++         Ok(arg) => arg,
++         Err(err) => {
++            log::warn!("desktop mentions: no context for mention {at} of {message_id}: {err}");
++            return;
++         },
++      };
++      ask_pills(
++         ctx,
++         "addMessageAccessory",
++         renders.clone(),
++         &arg,
++         move |id, priority, pill| {
++            mentions::set_icon(
++               message_id,
++               ask,
++               at,
++               id,
++               priority,
++               pill.and_then(|pill| pill.icon),
++            );
++         },
++      );
++   }
++}
++
++/// The context every mention of `message_id` shares, with the channel the
++/// message is in.
++fn mention_context<'js>(ctx: &Ctx<'js>, message_id: u64) -> rquickjs::Result<Object<'js>> {
++   let base = build_message_context(ctx, message_id, 0, true)?;
++   if let Ok(message) = base.get::<_, Object<'js>>("message")
++      && let Ok(channel_id) = message.get::<_, String>("channel_id")
++   {
++      base.set("channelId", channel_id)?;
++   }
++   Ok(base)
++}
++
+ /// Evaluates every accessory of `key`'s spot for its message, keeping the
+ /// answers to `ask`.
+ pub fn render_spot(engine: &Engine, key: Key, ask: u64) {
+@@ -935,18 +1038,18 @@ fn add_message_accessory<'js>(
+ 
+    let render = options.get::<_, Function<'js>>("render")?;
+    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+-   let spot = match options.get::<_, Option<String>>("placement")?.as_deref() {
+-      Some("author") => Some(Spot::Author),
+-      Some("reply") => Some(Spot::Reply),
+-      _ => None,
+-   }
+-   .filter(|&spot| headers::ready(spot));
++   let placement = match options.get::<_, Option<String>>("placement")?.as_deref() {
++      Some("author") if headers::ready(Spot::Author) => Placement::Header(Spot::Author),
++      Some("reply") if headers::ready(Spot::Reply) => Placement::Header(Spot::Reply),
++      Some("mention") if mentions::ready() => Placement::Mention,
++      _ => Placement::Content,
++   };
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let clear = move || {
+-      if let Some(spot) = spot {
+-         headers::clear_spot(spot);
+-      } else {
+-         accessories::clear_cache();
++      match placement {
++         Placement::Content => accessories::clear_cache(),
++         Placement::Header(spot) => headers::clear_spot(spot),
++         Placement::Mention => mentions::clear(),
+       }
+       accessories::invalidate_discord_windows();
+    };
+@@ -961,7 +1064,7 @@ fn add_message_accessory<'js>(
+          plugin: plugin.to_owned(),
+          priority,
+          render,
+-         spot,
++         placement,
+       });
+       count_accessories(&list);
+    }
+@@ -980,15 +1083,19 @@ fn add_message_accessory<'js>(
+       Function::new(
+          ctx.clone(),
+          move |ctx: Ctx<'js>, message_id: Opt<Option<String>>| {
+-            match message_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
+-               Some(mid) if let Some(spot) = spot => headers::requeue((mid, spot)),
+-               Some(mid) => {
++            match (
++               message_id.0.flatten().and_then(|s| s.parse::<u64>().ok()),
++               placement,
++            ) {
++               (Some(mid), Placement::Header(spot)) => headers::requeue((mid, spot)),
++               (Some(mid), Placement::Mention) => mentions::requeue(mid),
++               (Some(mid), Placement::Content) => {
+                   if let Some(revision) = accessories::begin_render(mid) {
+                      let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
+                      accessories::set_rendered(mid, items, revision);
+                   }
+                },
+-               None => clear(),
++               (None, _) => clear(),
+             }
+          },
+       )?,
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 3f6874d..7906793 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -37,6 +37,7 @@ mod located;
+ mod looks;
+ pub mod mana_theme;
+ mod members;
++mod mentions;
+ mod message;
+ mod modal;
+ mod notices;
+@@ -330,6 +331,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("client_commands", || client_commands::install(&image, &ix));
+    let header = X86_CODE.then(|| headers::locate(&image, &ix));
+    feature("accessories", || accessories::install(&image, &ix));
++   if X86_CODE && accessories::body_hooked() {
++      feature("mentions", || mentions::install(&image, &ix));
++   }
+    feature("members", || members::install(&image, &ix));
+    feature("channels", || channels::install(&image, &ix));
+    if let Some(header) = header {
+diff --git a/crates/runtime-desktop/src/mentions.rs b/crates/runtime-desktop/src/mentions.rs
+new file mode 100644
+index 0000000..8dd70de
+--- /dev/null
++++ b/crates/runtime-desktop/src/mentions.rs
+@@ -0,0 +1,611 @@
++//! Mention accessories (`placement: "mention"`) on Desktop Phoenix: an icon
++//! drawn inline after a user mention in a message's text. Discord's text
++//! builder pushes each inline item of a message's text through one call, which
++//! is pointed at [`push_detour`]. While [`crate::accessories`] builds a
++//! message body, the detour notes each user mention's user id and name, and
++//! adds the icon the accessories drew for it the way Discord adds the game
++//! mention's icon.
++//! Once Phoenix builds the body, the runtime asks the accessories about a
++//! message whose mentions changed.
++
++use std::{
++   cell::RefCell,
++   cmp::Reverse,
++   ffi::c_void,
++   panic,
++   ptr,
++   sync::{
++      LazyLock,
++      OnceLock,
++      RwLock,
++      atomic::{
++         AtomicU64,
++         AtomicUsize,
++         Ordering,
++      },
++      mpsc,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::message::{
++   self,
++   MessageMentions,
++};
++
++use crate::{
++   accessories::invalidate_discord_windows,
++   cache::BoundedCache,
++   gpui::SharedString,
++   members::MIN_SNOWFLAKE,
++};
++
++/// A user mention's user id and name.
++type MentionKey = (u64, String);
++type PushFn = unsafe extern "C" fn(items: *mut c_void, item: *mut c_void);
++type AddChildFn =
++   unsafe extern "C" fn(out: *mut c_void, item: *mut c_void, child: *const c_void) -> *mut c_void;
++
++/// An inline item's text, a `SharedString`, follows its first word.
++const ITEM_TEXT: usize = 8;
++/// The id handler's closure, the 8 bytes of the user id it formats, follows
++/// the two counts of its `Rc` allocation.
++const HANDLER_USER: usize = 16;
++/// An inline item's size, checked against the text builder's copy of one.
++const ITEM_BYTES: usize = 0xA8;
++/// An inline child is `0x98` bytes, laid out as Discord's game mention icon:
++/// the image source tag and its URL, an unset label and id, the text offset
++/// the child follows, an unset tint, the size and the margins. The locator
++/// checks the child's size, source tag and the offsets of its URL, id, text
++/// offset, icon size and margins against the game mention's own child.
++const CHILD_BYTES: usize = 0x98;
++const CHILD_URI: u64 = 7;
++const CHILD_URL: usize = 8;
++const CHILD_LABEL: usize = 0x38;
++const CHILD_ID: usize = 0x50;
++const CHILD_TEXT_AT: usize = 0x68;
++const CHILD_ICON_SIZE: usize = 0x84;
++const CHILD_MARGIN: usize = 0x88;
++/// What an unset label or id holds.
++const UNSET: u8 = 0xFF;
++const ICON_SIZE: f32 = 16.0;
++const ICON_MARGIN: f32 = 3.0;
++const MAX_MESSAGES: usize = 4096;
++
++#[repr(C, align(8))]
++struct Child([u8; CHILD_BYTES]);
++
++#[repr(C, align(8))]
++struct Item([u8; ITEM_BYTES]);
++
++struct Symbols {
++   push:      PushFn,
++   add_child: AddChildFn,
++   state:     usize,
++   handler:   usize,
++   vtable:    usize,
++}
++
++/// The user ids and names of a message's user mentions in the order its text
++/// shows them, and the icons the accessories drew after each.
++struct Drawn {
++   mentions: Vec<MentionKey>,
++   /// Per mention, by accessory id and priority, the highest priority first.
++   icons:    Vec<Vec<(u64, i32, String)>>,
++   /// The latest ask, the only one whose answers are kept, or `0` while the
++   /// message waits for the worker.
++   asked:    u64,
++   /// Asked to run again when Phoenix next builds the body, so a message off
++   /// screen is never looked up.
++   stale:    bool,
++}
++
++/// A user mention to ask about: its name, and how many mentions with that
++/// name come before it and are in the message.
++pub struct Mention {
++   pub name:  String,
++   pub index: usize,
++   pub count: usize,
++}
++
++static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
++static DRAWN: LazyLock<RwLock<BoundedCache<Drawn>>> =
++   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_MESSAGES)));
++static COUNT: AtomicUsize = AtomicUsize::new(0);
++static NEXT_ASK: AtomicU64 = AtomicU64::new(1);
++static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
++
++std::thread_local! {
++   /// The message whose body this thread builds, and its mentions so far.
++   static BODY: RefCell<Option<(u64, Vec<MentionKey>)>> = const { RefCell::new(None) };
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::get("message::message_mentions", || {
++      message::message_mentions(ix)
++   }) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("desktop mentions: {err}, skipping");
++         return;
++      },
++   };
++   let MessageMentions {
++      push_site,
++      add_child,
++      state,
++      handler,
++      vtable,
++      item_bytes,
++      child_id,
++      child_margin,
++      child_bytes,
++      child_tags,
++      child_url,
++      child_text_at,
++      child_icon_size,
++   } = found;
++   if item_bytes != ITEM_BYTES
++      || child_id != CHILD_ID
++      || child_margin != CHILD_MARGIN
++      || child_bytes != CHILD_BYTES
++      || !child_tags.contains(&CHILD_URI)
++      || child_url != CHILD_URL
++      || child_text_at != CHILD_TEXT_AT
++      || child_icon_size != CHILD_ICON_SIZE
++   {
++      log::warn!(
++         "desktop mentions: items of {item_bytes:#x} bytes and children of {child_bytes:#x} bytes \
++          with the tags {child_tags:?}, the URL at {child_url:#x}, the id at {child_id:#x}, the \
++          text offset at {child_text_at:#x}, the icon size at {child_icon_size:#x} and the \
++          margins at {child_margin:#x} are not the layout drawn here, skipping"
++      );
++      return;
++   }
++   // SAFETY: runs from `prepare` before Discord threads execute; the detour
++   // takes the push's two arguments and calls the original push itself.
++   let target = match unsafe { image.hook_call(push_site, &[], push_detour as *const () as usize) }
++   {
++      Ok(target) => target,
++      Err(err) => {
++         log::warn!("desktop mentions: the item push hook failed: {err}");
++         return;
++      },
++   };
++   // SAFETY: `target` is the push the site called, and `add_child` the call
++   // the text builder adds the game mention's icon with, both found by their
++   // calls in the text builder.
++   let symbols = unsafe {
++      Symbols {
++         push: std::mem::transmute::<usize, PushFn>(target),
++         add_child: std::mem::transmute::<usize, AddChildFn>(add_child),
++         state,
++         handler,
++         vtable,
++      }
++   };
++   let _ = SYMBOLS.set(symbols);
++   log::info!("desktop mentions: hooked the text item push @ {push_site:#x}");
++}
++
++/// Whether mention accessories can draw on this build.
++pub fn ready() -> bool {
++   SYMBOLS.get().is_some()
++}
++
++pub fn set_count(count: usize) {
++   COUNT.store(count, Ordering::Release);
++   if count > 0 {
++      worker();
++   }
++}
++
++pub fn clear() {
++   if let Ok(mut map) = DRAWN.write() {
++      map.clear();
++   }
++}
++
++/// Marks `message_id` to ask the accessories again when Phoenix next builds
++/// its body, and redraws. Its icons stay until the new answers arrive.
++pub fn requeue(message_id: u64) {
++   let marked = DRAWN.write().is_ok_and(|mut map| {
++      map.get_mut(message_id)
++         .is_some_and(|drawn| !std::mem::replace(&mut drawn.stale, true))
++   });
++   if marked {
++      invalidate_discord_windows();
++   }
++}
++
++/// Runs `build`, the body builder of `message_id`, noting its user mentions,
++/// and asks about the message when they changed or it is stale.
++pub fn drawing<R>(message_id: u64, build: impl FnOnce() -> R) -> R {
++   if !ready() || COUNT.load(Ordering::Relaxed) == 0 || message_id < MIN_SNOWFLAKE {
++      return build();
++   }
++   let outer = BODY.replace(Some((message_id, Vec::new())));
++   let out = build();
++   let (_, mentions) = BODY
++      .replace(outer)
++      .expect("the body set above is still there");
++   let _ = panic::catch_unwind(|| {
++      if seen(message_id, mentions) {
++         let _ = worker().send(message_id);
++      }
++   });
++   out
++}
++
++/// Records the `mentions` Phoenix drew for `message_id`, and returns whether
++/// the message needs a new job. Changed mentions drop the icons, and a stale
++/// message that has no job waiting gets one.
++fn seen(message_id: u64, mentions: Vec<MentionKey>) -> bool {
++   let same = DRAWN.read().is_ok_and(|map| {
++      map.get(message_id).map_or(mentions.is_empty(), |drawn| {
++         drawn.mentions == mentions && !drawn.stale
++      })
++   });
++   if same {
++      return false;
++   }
++   let (queue, redraw) = DRAWN.write().map_or((false, false), |mut map| {
++      if let Some(drawn) = map
++         .get_mut(message_id)
++         .filter(|drawn| drawn.mentions == mentions)
++      {
++         let queue = std::mem::replace(&mut drawn.stale, false)
++            && std::mem::replace(&mut drawn.asked, 0) != 0;
++         return (queue, false);
++      }
++      let had_icons = map
++         .get(message_id)
++         .is_some_and(|drawn| drawn.icons.iter().any(|icons| !icons.is_empty()));
++      if mentions.is_empty() {
++         map.remove(message_id);
++         return (false, had_icons);
++      }
++      let icons = vec![Vec::new(); mentions.len()];
++      map.insert(message_id, Drawn {
++         mentions,
++         icons,
++         asked: 0,
++         stale: false,
++      });
++      (true, had_icons)
++   });
++   if redraw {
++      invalidate_discord_windows();
++   }
++   queue
++}
++
++/// Starts the ask whose answers [`set_icon`] keeps for `message_id`, but
++/// only while it waits for a job, and returns each mention to ask about: its
++/// name, how many mentions with that name come before it and how many there
++/// are.
++pub fn claim(message_id: u64) -> Option<(u64, Vec<Mention>)> {
++   let ask = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
++   let mut map = DRAWN.write().ok()?;
++   let drawn = map.get_mut(message_id).filter(|drawn| drawn.asked == 0)?;
++   drawn.asked = ask;
++   drawn.stale = false;
++   let names = drawn
++      .mentions
++      .iter()
++      .map(|(_, name)| name.clone())
++      .collect::<Vec<_>>();
++   drop(map);
++   let places = names
++      .iter()
++      .enumerate()
++      .map(|(at, name)| {
++         let same = |other: &&String| *other == name;
++         Mention {
++            name:  name.clone(),
++            index: names[..at].iter().filter(same).count(),
++            count: names.iter().filter(same).count(),
++         }
++      })
++      .collect();
++   Some((ask, places))
++}
++
++/// Stores the icon accessory `id` drew after mention `at` of `message_id`
++/// for `ask`, and redraws when it changed. An answer to an older ask, or one
++/// for a message marked stale, is dropped.
++pub fn set_icon(
++   message_id: u64,
++   ask: u64,
++   at: usize,
++   id: u64,
++   priority: i32,
++   icon: Option<String>,
++) {
++   let changed = DRAWN.write().is_ok_and(|mut map| {
++      let Some(icons) = map
++         .get_mut(message_id)
++         .filter(|drawn| drawn.asked == ask && !drawn.stale)
++         .and_then(|drawn| drawn.icons.get_mut(at))
++      else {
++         return false;
++      };
++      let before = icons.clone();
++      icons.retain(|&(other, ..)| other != id);
++      if let Some(icon) = icon {
++         icons.push((id, priority, icon));
++         icons.sort_by_key(|&(id, priority, _)| (Reverse(priority), id));
++      }
++      *icons != before
++   });
++   if changed {
++      invalidate_discord_windows();
++   }
++}
++
++fn worker() -> &'static mpsc::Sender<u64> {
++   WORKER.get_or_init(|| {
++      let (tx, rx) = mpsc::channel::<u64>();
++      let _ = std::thread::Builder::new()
++         .name("sunbird-mentions".to_owned())
++         .spawn(move || {
++            while let Ok(message_id) = rx.recv() {
++               if COUNT.load(Ordering::Acquire) == 0 {
++                  continue;
++               }
++               if let Some(engine) = phoenix_runtime::engine() {
++                  crate::js::ui::render_mentions(&engine, message_id);
++               }
++            }
++         });
++      tx
++   })
++}
++
++/// The icon drawn after the next user mention of the body this thread
++/// builds, the mention of `user_id` as `name`. Icons follow a mention only
++/// while the mention at its place has the same user and name.
++fn next_icon(user_id: u64, name: String) -> Option<String> {
++   BODY.with_borrow_mut(|body| {
++      let (message_id, mentions) = body.as_mut()?;
++      mentions.push((user_id, name));
++      let at = mentions.len() - 1;
++      DRAWN.read().ok().and_then(|map| {
++         let drawn = map.get(*message_id)?;
++         if drawn.mentions.get(at) != Some(&mentions[at]) {
++            return None;
++         }
++         drawn.icons.get(at)?.first().map(|(.., icon)| icon.clone())
++      })
++   })
++}
++
++/// The user id and the name without its `@` of a user mention's item, and
++/// the length of the item's text, or `None` for any other item.
++///
++/// # Safety
++///
++/// `item` is a live inline item the text builder is pushing.
++unsafe fn mention_text(symbols: &Symbols, item: *const u8) -> Option<(u64, String, usize)> {
++   // SAFETY: the item keeps its boxed state at `state`, which holds the id
++   // handler's `Rc` allocation at `handler` with its vtable after it, as the
++   // user mention's setter stores them. The handler closure, 8 bytes as the
++   // locator checks, holds the user id. The text is a `SharedString`.
++   unsafe {
++      let state = item.add(symbols.state).cast::<*const u8>().read_unaligned();
++      if state.is_null() {
++         return None;
++      }
++      // A null `Rc` marks an item without a handler.
++      let rc = state
++         .add(symbols.handler)
++         .cast::<*const u8>()
++         .read_unaligned();
++      if rc.is_null()
++         || state
++            .add(symbols.handler + 8)
++            .cast::<usize>()
++            .read_unaligned()
++            != symbols.vtable
++      {
++         return None;
++      }
++      let user_id = rc.add(HANDLER_USER).cast::<u64>().read_unaligned();
++      #[expect(
++         clippy::cast_ptr_alignment,
++         reason = "an item and its text are word-aligned"
++      )]
++      let text = item.add(ITEM_TEXT).cast::<SharedString>();
++      (*text).text().map(|text| {
++         (
++            user_id,
++            text.strip_prefix('@').unwrap_or(text).to_owned(),
++            text.len(),
++         )
++      })
++   }
++}
++
++/// An image child drawing `url` after the first `after` bytes of an item's
++/// text.
++fn icon_child(url: &str, after: usize) -> Child {
++   let mut child = Child([0; CHILD_BYTES]);
++   let mut put = |at: usize, bytes: &[u8]| child.0[at..at + bytes.len()].copy_from_slice(bytes);
++   put(0, &CHILD_URI.to_le_bytes());
++   put(CHILD_LABEL, &[UNSET]);
++   put(CHILD_ID, &[UNSET]);
++   put(CHILD_TEXT_AT, &after.to_le_bytes());
++   put(CHILD_ICON_SIZE, &ICON_SIZE.to_le_bytes());
++   put(CHILD_MARGIN, &ICON_MARGIN.to_le_bytes());
++   // SAFETY: the URL's 24 bytes fit at `CHILD_URL`, and the child, moved into
++   // the item, hands the `Arc` to Discord, which frees it.
++   unsafe {
++      ptr::write_unaligned(
++         child.0.as_mut_ptr().add(CHILD_URL).cast::<SharedString>(),
++         SharedString::from_str(url),
++      );
++   }
++   child
++}
++
++unsafe extern "C" fn push_detour(items: *mut c_void, item: *mut c_void) {
++   let symbols = SYMBOLS
++      .get()
++      .expect("the detour only runs once SYMBOLS is set");
++   let text = if BODY.with_borrow(Option::is_some) {
++      // SAFETY: `item` is the item the text builder pushes.
++      unsafe { mention_text(symbols, item.cast()) }
++   } else {
++      None
++   };
++   let icon = text.and_then(|(user_id, name, len)| {
++      panic::catch_unwind(|| next_icon(user_id, name))
++         .ok()
++         .flatten()
++         .map(|icon| (icon, len))
++   });
++   let Some((icon, len)) = icon else {
++      // SAFETY: the push's own arguments, forwarded.
++      unsafe { (symbols.push)(items, item) };
++      return;
++   };
++   let child = icon_child(&icon, len);
++   let mut out = Item([0; ITEM_BYTES]);
++   // SAFETY: `add_child` moves the item into `out`, an item's size checked at
++   // install, with the child added, and the push moves `out` in its place.
++   unsafe {
++      (symbols.add_child)((&raw mut out).cast(), item, (&raw const child).cast());
++      (symbols.push)(items, (&raw mut out).cast());
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn mention(user_id: u64, name: &str) -> MentionKey {
++      (user_id, name.to_owned())
++   }
++
++   fn icons(message_id: u64) -> Option<Vec<Vec<u64>>> {
++      DRAWN.read().ok()?.get(message_id).map(|drawn| {
++         drawn
++            .icons
++            .iter()
++            .map(|icons| icons.iter().map(|&(id, ..)| id).collect())
++            .collect()
++      })
++   }
++
++   #[test]
++   fn seen_queues_only_changes() {
++      let id = 101;
++      assert!(seen(id, vec![mention(1, "a")]), "new mentions queue");
++      let (ask, _) = claim(id).expect("a queued message gets an ask");
++      set_icon(id, ask, 0, 7, 0, Some("x".to_owned()));
++      assert!(
++         !seen(id, vec![mention(1, "a")]),
++         "unchanged mentions queue nothing"
++      );
++      assert_eq!(
++         icons(id),
++         Some(vec![vec![7]]),
++         "unchanged mentions keep the icons"
++      );
++      assert!(
++         seen(id, vec![mention(2, "a")]),
++         "another user with the same name is a change"
++      );
++      assert_eq!(icons(id), Some(vec![vec![]]));
++      assert!(!seen(id, Vec::new()));
++      assert_eq!(icons(id), None, "an emptied list removes the message");
++   }
++
++   #[test]
++   fn claim_counts_repeated_names() {
++      let id = 102;
++      seen(id, vec![mention(1, "a"), mention(2, "b"), mention(1, "a")]);
++      let (_, places) = claim(id).expect("a queued message gets an ask");
++      let places = places
++         .iter()
++         .map(|mention| (mention.name.as_str(), mention.index, mention.count))
++         .collect::<Vec<_>>();
++      assert_eq!(places, [("a", 0, 2), ("b", 0, 1), ("a", 1, 2)]);
++      assert!(claim(id).is_none(), "a message has one job per ask");
++   }
++
++   #[test]
++   fn requeue_waits_for_the_next_build() {
++      let id = 103;
++      seen(id, vec![mention(1, "a")]);
++      let (old, _) = claim(id).expect("a queued message gets an ask");
++      requeue(id);
++      set_icon(id, old, 0, 7, 0, Some("old".to_owned()));
++      assert_eq!(
++         icons(id),
++         Some(vec![vec![]]),
++         "an answer for a stale message is dropped"
++      );
++      assert!(
++         claim(id).is_none(),
++         "a requeued message waits until it is built"
++      );
++      assert!(
++         seen(id, vec![mention(1, "a")]),
++         "building a stale message queues it"
++      );
++      let (new, _) = claim(id).expect("a built stale message gets a new ask");
++      set_icon(id, new, 0, 7, 0, Some("new".to_owned()));
++      set_icon(id, old, 0, 8, 0, Some("older".to_owned()));
++      assert_eq!(
++         icons(id),
++         Some(vec![vec![7]]),
++         "an older ask's answer is dropped"
++      );
++   }
++
++   #[test]
++   fn set_icon_sorts_and_removes() {
++      let id = 104;
++      seen(id, vec![mention(1, "a")]);
++      let (ask, _) = claim(id).expect("a queued message gets an ask");
++      set_icon(id, ask, 0, 1, 0, Some("low".to_owned()));
++      set_icon(id, ask, 0, 2, 5, Some("high".to_owned()));
++      set_icon(id, ask, 1, 3, 9, Some("past".to_owned()));
++      assert_eq!(
++         icons(id),
++         Some(vec![vec![2, 1]]),
++         "the highest priority sorts first"
++      );
++      set_icon(id, ask, 0, 2, 5, None);
++      assert_eq!(
++         icons(id),
++         Some(vec![vec![1]]),
++         "no icon removes the old one"
++      );
++   }
++
++   #[test]
++   fn next_icon_needs_the_same_user_and_name() {
++      let id = 105;
++      seen(id, vec![mention(1, "a"), mention(2, "b")]);
++      let (ask, _) = claim(id).expect("a queued message gets an ask");
++      set_icon(id, ask, 0, 1, 0, Some("first".to_owned()));
++      set_icon(id, ask, 1, 1, 0, Some("second".to_owned()));
++      BODY.replace(Some((id, Vec::new())));
++      assert_eq!(next_icon(1, "a".to_owned()), Some("first".to_owned()));
++      assert_eq!(
++         next_icon(3, "b".to_owned()),
++         None,
++         "another user at the same place draws no icon"
++      );
++      BODY.replace(Some((id, Vec::new())));
++      next_icon(1, "a".to_owned());
++      assert_eq!(
++         next_icon(2, "c".to_owned()),
++         None,
++         "another name draws no icon"
++      );
++      BODY.replace(None);
++   }
++}
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 8b4467a..7fc0d54 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1712,8 +1712,11 @@ declare namespace Phoenix {
+     /// the phone pill, and one with neither draws its text alone. The pill ignores `label` and
+     /// `onPress`, and leaves the icon untinted. A reply accessory draws only its icon, untinted,
+     /// after the name in the reply preview. It ignores `text`, `label` and `onPress`, so one
+-    /// without an icon draws nothing. A build that cannot draw the pill or the reply icon draws the
+-    /// accessory's text under the content.
++    /// without an icon draws nothing. A mention accessory draws its icon, untinted, at the end of
++    /// the mention's highlight, and keeps the name Phoenix shows. Phoenix draws at most one icon
++    /// per mention, from the highest-priority accessory that returns one. A build that cannot draw
++    /// the pill, the reply icon or the mention icon draws the accessory's text under the content,
++    /// and calls a mention accessory once per message without `mention`.
+     addMessageAccessory(options: {
+       placement?: "content" | "header" | "author" | "reply" | "mention";
+       priority?: number;

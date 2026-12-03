@@ -1,32 +1,21 @@
-From d73d15da4c53edb0063eade27cd4f9ed070392f6 Mon Sep 17 00:00:00 2001
+From cfb432917d01a027ef434ccf895b6babcc232ead Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 10:22:36 +0000
-Subject: [PATCH 11/50] runtime: render callbacks get the cached message and
+Subject: [PATCH 11/82] runtime: render callbacks get the cached message and
  the signed-in user
 
 A render callback got only the channel, message and user ids, so the plugin had to read the message from the cache itself. Every accessory now gets the same context as a press, which includes the cached message and the user that is signed in.
 ---
- crates/runtime-mobile/src/patches/worker.rs | 26 ++++-----------------
- 1 file changed, 4 insertions(+), 22 deletions(-)
+ crates/runtime-mobile/src/patches/worker.rs | 20 +-------------------
+ 1 file changed, 1 insertion(+), 19 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 600abe3..8173629 100644
+index 8b95f79..cb96467 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -343,33 +343,15 @@ fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
- }
- 
- fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
--   let target = patches()
-+   let decorates = patches()
-       .contributions
-       .iter()
-       .find(|known| known.id == contribution)
--      .map(|known| known.target);
--   if target.is_some_and(Target::decorates) {
-+      .is_some_and(|known| known.target.decorates());
-+   if decorates {
-       return decorate(contribution, place);
+@@ -404,25 +404,7 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
+    {
+       return Vec::new();
     }
 -   // A message action's `visible` decides on the message, so it gets the
 -   // same context as the press.
@@ -48,6 +37,6 @@ index 600abe3..8173629 100644
 -      }
 -   };
 +   let context = press_context(&place);
-    let outcome = phoenix_runtime::engine()
-       .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context));
-    outcome.map_or_else(Vec::new, |outcome| {
+    let owned = match &place {
+       _ if target == Some(Target::Action) => {
+          wasm::visible(contribution, context.message.as_deref())

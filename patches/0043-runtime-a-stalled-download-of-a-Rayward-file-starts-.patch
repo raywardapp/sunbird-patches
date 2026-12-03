@@ -1,7 +1,7 @@
-From 11d46b6fb489c8db0c8a69e7874754959e319efc Mon Sep 17 00:00:00 2001
+From 1ee9b0338ae28e1e7d626faaced1faea4f2cc63e Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
-Date: Mon, 30 Nov 2026 17:58:03 +0000
-Subject: [PATCH 43/50] runtime: a stalled download of a Rayward file starts
+Date: Wed, 2 Dec 2026 18:32:25 +0000
+Subject: [PATCH 43/82] runtime: a stalled download of a Rayward file starts
  again where it stopped
 
 A rebuild downloads the runtime libraries, the notices and the plugin from Rayward before the Discord splits. Each file came in one request with a read timeout of 15 seconds, so one stall on a slow network stopped the rebuild.
@@ -17,7 +17,7 @@ onProgress also reports this phase as `fetch`, with the bytes of the Rayward fil
  4 files changed, 414 insertions(+), 46 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/fetch.rs b/crates/runtime-mobile/src/fetch.rs
-index 30f8824..be2b67a 100644
+index e0b4d84..cdeb9e7 100644
 --- a/crates/runtime-mobile/src/fetch.rs
 +++ b/crates/runtime-mobile/src/fetch.rs
 @@ -15,6 +15,7 @@ use jni_sys::{
@@ -28,7 +28,7 @@ index 30f8824..be2b67a 100644
     LIMIT,
     Request,
     Response,
-@@ -60,25 +61,25 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
+@@ -65,25 +66,25 @@ fn send_here(request: &Request) -> Result<Response, FetchError> {
     }
  }
  
@@ -57,18 +57,18 @@ index 30f8824..be2b67a 100644
 +      headers.push(("Range".to_owned(), format!("bytes={from}-")));
 +   }
     let request = Request {
--      url:     url.to_owned(),
--      method:  "GET".to_owned(),
--      headers: vec![("Accept-Encoding".to_owned(), "identity".to_owned())],
--      body:    None,
+-      url:              url.to_owned(),
+-      method:           "GET".to_owned(),
+-      headers:          vec![("Accept-Encoding".to_owned(), "identity".to_owned())],
+-      body:             None,
 +      url: url.to_owned(),
 +      method: "GET".to_owned(),
 +      headers,
 +      body: None,
+       follow_redirects: false,
     };
     // SAFETY: as in `send`, every reference lives in the frame popped below.
-    unsafe {
-@@ -97,7 +98,7 @@ pub fn stream<E>(
+@@ -103,7 +104,7 @@ pub fn stream<E>(
  unsafe fn stream_in_frame<E>(
     env: *mut JNIEnv,
     request: &Request,
@@ -77,21 +77,21 @@ index 30f8824..be2b67a 100644
  ) -> Result<ControlFlow<E, Head>, FetchError> {
     let url = request.url.as_str();
     // SAFETY: forwarded from the caller.
-@@ -122,9 +123,10 @@ unsafe fn stream_in_frame<E>(
+@@ -115,9 +116,10 @@ unsafe fn stream_in_frame<E>(
           if jni!(env, ExceptionCheck) {
              return Err(java_error(env, url));
           }
--         let location = read_headers(env, connection, http_class, url)?
+-         let location = read_headers(env, connection, http_class)?
 -            .into_iter()
--            .find_map(|(name, value)| (name == "location").then_some(value));
+-            .find_map(|(name, value)| name.eq_ignore_ascii_case("location").then_some(value));
 +         let head = Head {
 +            status,
-+            headers: read_headers(env, connection, http_class, url)?,
++            headers: read_headers(env, connection, http_class)?,
 +         };
           let flow = if (200..300).contains(&status) {
              let input = method(
                 env,
-@@ -136,11 +138,11 @@ unsafe fn stream_in_frame<E>(
+@@ -129,11 +131,11 @@ unsafe fn stream_in_frame<E>(
              if stream.is_null() || jni!(env, ExceptionCheck) {
                 return Err(java_error(env, url));
              }
@@ -106,10 +106,10 @@ index 30f8824..be2b67a 100644
        let disconnect = method(env, http_class, c"disconnect", signature!(() -> void))?;
        jni!(env, CallVoidMethodA, connection, disconnect, ptr::null());
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
-index af755a4..00e67b1 100644
+index 931e1a8..fdca3c9 100644
 --- a/crates/runtime-mobile/src/rebuild.rs
 +++ b/crates/runtime-mobile/src/rebuild.rs
-@@ -52,6 +52,7 @@ use phoenix_runtime::{
+@@ -53,6 +53,7 @@ use phoenix_runtime::{
     fetch::{
        FetchError,
        Request,
@@ -117,7 +117,7 @@ index af755a4..00e67b1 100644
     },
     js::background::{
        Settlement,
-@@ -99,6 +100,11 @@ const STEP_STARTS: [&str; 3] = ["added ", "manifest:", "signing"];
+@@ -97,6 +98,11 @@ const STEP_STARTS: [&str; 3] = ["added ", "manifest:", "signing"];
  /// Hashing a kept split outpaces any download, so its progress is reported by
  /// time rather than per MiB.
  const CHECK_REPORT_INTERVAL: Duration = Duration::from_millis(100);
@@ -129,7 +129,7 @@ index af755a4..00e67b1 100644
  
  /// This ABI's Google Play split.
  const ABI_SPLIT: &str = if cfg!(target_arch = "x86_64") {
-@@ -215,6 +221,9 @@ fn secret<'de, D: Deserializer<'de>>(input: D) -> Result<Zeroizing<String>, D::E
+@@ -213,6 +219,9 @@ fn secret<'de, D: Deserializer<'de>>(input: D) -> Result<Zeroizing<String>, D::E
  }
  
  enum Progress {
@@ -139,7 +139,7 @@ index af755a4..00e67b1 100644
     Check {
        split:  String,
        loaded: u64,
-@@ -291,13 +300,23 @@ fn build(
+@@ -289,13 +298,23 @@ fn build(
  ) -> Result<PathBuf, String> {
     let key = signing_key(&plan.key)?;
     let package = current_package()?;
@@ -164,7 +164,7 @@ index af755a4..00e67b1 100644
        libraries.push(Library::new(*name, bytes).map_err(|err| format!("{file}: {err}"))?);
     }
     let mut assets = BTreeMap::new();
-@@ -306,10 +325,10 @@ fn build(
+@@ -304,10 +323,10 @@ fn build(
           .notices
           .get(*file)
           .ok_or_else(|| format!("The release has no {file}."))?;
@@ -175,9 +175,9 @@ index af755a4..00e67b1 100644
 -   let source = fetch_pinned(&plan.plugin.url, &plan.plugin.sha256)?;
 +   let source = fetch_file(&plan.plugin.url, &plan.plugin.sha256)?;
     let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
-    let mut plugins = phoenix_runtime::bundled_plugins();
-    plugins.insert(plan.plugin.name.clone(), source);
-@@ -438,26 +457,27 @@ fn current_package() -> Result<PackageName, String> {
+    let mut plugins = phoenix_runtime::bundled_plugins()
+       .into_iter()
+@@ -440,26 +459,27 @@ fn current_package() -> Result<PackageName, String> {
     name.parse().map_err(|err: patcher::Error| err.to_string())
  }
  
@@ -193,7 +193,7 @@ index af755a4..00e67b1 100644
     }
 -   let mut body = Vec::new();
 -   let flow = fetch::stream(url, &mut |chunk| {
--      if chunk.len() > FILE_LIMIT - body.len() {
+-      if chunk.len() > phoenix_runtime::fetch::LIMIT - body.len() {
 -         return ControlFlow::Break(());
 -      }
 -      body.extend_from_slice(chunk);
@@ -209,7 +209,7 @@ index af755a4..00e67b1 100644
 +   let mut reported = None::<u64>;
 +   let body = resume(
 +      url,
-+      FILE_LIMIT,
++      phoenix_runtime::fetch::LIMIT,
 +      RETRY_PAUSE,
 +      &mut |loaded| {
 +         if reported.is_none_or(|at| loaded.abs_diff(at) >= FETCH_REPORT_BYTES) {
@@ -222,7 +222,7 @@ index af755a4..00e67b1 100644
     if phoenix_runtime::sha256_hex(&body) != sha256 {
        return Err(format!("{url} is not the pinned file."));
     }
-@@ -579,7 +599,7 @@ fn save_split(
+@@ -581,7 +601,7 @@ fn save_split(
     let mut loaded = 0_u64;
     let mut reported = 0_u64;
     for _ in 0..=HOPS {
@@ -231,7 +231,7 @@ index af755a4..00e67b1 100644
           loaded += chunk.len() as u64;
           if loaded > pin.size {
              return ControlFlow::Break("is larger than the pinned version".to_owned());
-@@ -611,8 +631,9 @@ fn save_split(
+@@ -613,8 +633,9 @@ fn save_split(
        };
        if (300..400).contains(&head.status) {
           let next = head
@@ -243,7 +243,7 @@ index af755a4..00e67b1 100644
           if !allowed(&next) {
              return Err(failed("came from an unexpected place"));
           }
-@@ -743,6 +764,10 @@ fn report(event: Option<&Progress>) {
+@@ -745,6 +766,10 @@ fn report(event: Option<&Progress>) {
  fn progress_object<'js>(ctx: &Ctx<'js>, event: &Progress) -> rquickjs::Result<Object<'js>> {
     let object = Object::new(ctx.clone())?;
     match event {
@@ -255,10 +255,10 @@ index af755a4..00e67b1 100644
           split,
           loaded,
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 3c27730..62d7d35 100644
+index 3aaf8da..f4bb894 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1055,10 +1055,13 @@ declare namespace Phoenix {
+@@ -1064,10 +1064,13 @@ declare namespace Phoenix {
      onProgress?(event: RebuildProgress): void;
    }
  
@@ -276,10 +276,10 @@ index 3c27730..62d7d35 100644
      | { kind: "download"; split: string; loaded: number; size: number }
      | { kind: "verified"; split: string }
 diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
-index 89e36d3..3183c01 100644
+index 356c4bb..d548821 100644
 --- a/crates/runtime/src/fetch.rs
 +++ b/crates/runtime/src/fetch.rs
-@@ -1,9 +1,17 @@
+@@ -1,10 +1,18 @@
  //! HTTP through the platform's own stack, so requests follow the system's
  //! certificates, proxy and VPN, and phoenix ships no TLS code.
  
@@ -288,8 +288,9 @@ index 89e36d3..3183c01 100644
 +   time::Duration,
 +};
 +
- /// Plugin bundles are a few hundred KiB, so anything far larger is a wrong URL.
- pub const LIMIT: usize = 8 << 20;
+ /// The largest response body that plugin bundles, the index, plugin fetches and
+ /// the rebuild's runtime files and notices can have.
+ pub const LIMIT: usize = 64 << 20;
  pub const TIMEOUT_MS: i32 = 15_000;
 +/// Failed attempts in a row, after the first, that add nothing to the most
 +/// bytes the download has had before [`resume`] gives up.
@@ -297,12 +298,12 @@ index 89e36d3..3183c01 100644
  
  #[derive(Debug, flub::Error)]
  pub enum FetchError {
-@@ -66,3 +74,333 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
-    })?;
-    platform.send(request)
+@@ -160,3 +168,333 @@ fn resolve(base: &str, location: &str) -> String {
+    let dir = path.rfind('/').map_or("/", |at| &path[..=at]);
+    format!("{scheme}://{authority}{dir}{location}")
  }
 +
-+/// What a streamed GET answered. Header names are in lowercase.
++/// What a streamed GET answered.
 +pub struct Head {
 +   pub status:  i32,
 +   pub headers: Vec<(String, String)>,
@@ -314,7 +315,7 @@ index 89e36d3..3183c01 100644
 +      self
 +         .headers
 +         .iter()
-+         .find_map(|(key, value)| (key == name).then_some(value.as_str()))
++         .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value.as_str()))
 +   }
 +}
 +

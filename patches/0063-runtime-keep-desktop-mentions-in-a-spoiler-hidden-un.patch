@@ -1,0 +1,756 @@
+From 3428d629b21b49d72ed85ab7a5ad919752eaad9a Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:19:17 +0000
+Subject: [PATCH 63/82] runtime: keep desktop mentions in a spoiler hidden
+ until it opens
+
+On Desktop Phoenix, a user mention in a spoiler that is still hidden now gets no icon. The runtime does not ask the accessories about it. The mention still counts toward the index and the count of the mentions with its name, as on mobile. When the user reveals the spoiler, the runtime asks the accessories about the mention. Phoenix can draw one message in more than one view, and a mention that one view reveals stays revealed for the message.
+
+An ask covers a mention that a draw showed since the first draw after the message was last marked stale. A draw that shows a mention that is not covered, while no job waits, removes the mentions it hides from the next ask.
+
+The text builder gives a mention in a hidden spoiler no press handler. The user mention locator now also finds the state field of that handler.
+---
+ crates/runtime-desktop/src/js/ui.rs    |   3 +-
+ crates/runtime-desktop/src/mentions.rs | 324 +++++++++++++++++++++----
+ crates/sigs/src/locate/message.rs      | 184 +++++++++++---
+ 3 files changed, 425 insertions(+), 86 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index d30130f..15bc8d2 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -553,7 +553,8 @@ fn evaluate_mentions_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) {
+          return;
+       },
+    };
+-   for (at, mention) in places.into_iter().enumerate() {
++   for mention in places {
++      let at = mention.at;
+       let arg = Object::new(ctx.clone()).and_then(|arg| {
+          for prop in base.props::<String, Value<'js>>() {
+             let (key, value) = prop?;
+diff --git a/crates/runtime-desktop/src/mentions.rs b/crates/runtime-desktop/src/mentions.rs
+index 8dd70de..8fc78fa 100644
+--- a/crates/runtime-desktop/src/mentions.rs
++++ b/crates/runtime-desktop/src/mentions.rs
+@@ -40,8 +40,6 @@ use crate::{
+    members::MIN_SNOWFLAKE,
+ };
+ 
+-/// A user mention's user id and name.
+-type MentionKey = (u64, String);
+ type PushFn = unsafe extern "C" fn(items: *mut c_void, item: *mut c_void);
+ type AddChildFn =
+    unsafe extern "C" fn(out: *mut c_void, item: *mut c_void, child: *const c_void) -> *mut c_void;
+@@ -72,6 +70,16 @@ const ICON_SIZE: f32 = 16.0;
+ const ICON_MARGIN: f32 = 3.0;
+ const MAX_MESSAGES: usize = 4096;
+ 
++/// A user mention Phoenix drew: its user id, its name without its `@`, and
++/// whether it is in a spoiler that is still hidden. When [`Drawn`] holds it,
++/// hidden means hidden in every copy drawn so far.
++#[derive(Clone, PartialEq, Eq)]
++struct DrawnMention {
++   user_id: u64,
++   name:    String,
++   hidden:  bool,
++}
++
+ #[repr(C, align(8))]
+ struct Child([u8; CHILD_BYTES]);
+ 
+@@ -84,12 +92,17 @@ struct Symbols {
+    state:     usize,
+    handler:   usize,
+    vtable:    usize,
++   press:     usize,
+ }
+ 
+-/// The user ids and names of a message's user mentions in the order its text
+-/// shows them, and the icons the accessories drew after each.
++/// The user mentions of a message in the order its text shows them, and the
++/// icons the accessories drew after each.
+ struct Drawn {
+-   mentions: Vec<MentionKey>,
++   mentions: Vec<DrawnMention>,
++   /// Per mention, whether a draw showed it since the first draw of the message
++   /// after it was last marked stale, and no draw that showed an uncovered
++   /// mention hid it while no job waited. An ask covers only these.
++   covered:  Vec<bool>,
+    /// Per mention, by accessory id and priority, the highest priority first.
+    icons:    Vec<Vec<(u64, i32, String)>>,
+    /// The latest ask, the only one whose answers are kept, or `0` while the
+@@ -100,9 +113,11 @@ struct Drawn {
+    stale:    bool,
+ }
+ 
+-/// A user mention to ask about: its name, and how many mentions with that
+-/// name come before it and are in the message.
++/// A user mention to ask about: its place among the message's mentions, its
++/// name, and how many mentions with that name come before it and are in the
++/// message, hidden ones included.
+ pub struct Mention {
++   pub at:    usize,
+    pub name:  String,
+    pub index: usize,
+    pub count: usize,
+@@ -117,7 +132,7 @@ static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+ 
+ std::thread_local! {
+    /// The message whose body this thread builds, and its mentions so far.
+-   static BODY: RefCell<Option<(u64, Vec<MentionKey>)>> = const { RefCell::new(None) };
++   static BODY: RefCell<Option<(u64, Vec<DrawnMention>)>> = const { RefCell::new(None) };
+ }
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -136,6 +151,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       state,
+       handler,
+       vtable,
++      press,
+       item_bytes,
+       child_id,
+       child_margin,
+@@ -182,6 +198,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          state,
+          handler,
+          vtable,
++         press,
+       }
+    };
+    let _ = SYMBOLS.set(symbols);
+@@ -238,12 +255,27 @@ pub fn drawing<R>(message_id: u64, build: impl FnOnce() -> R) -> R {
+ }
+ 
+ /// Records the `mentions` Phoenix drew for `message_id`, and returns whether
+-/// the message needs a new job. Changed mentions drop the icons, and a stale
+-/// message that has no job waiting gets one.
+-fn seen(message_id: u64, mentions: Vec<MentionKey>) -> bool {
++/// the message needs a new job. Changed mentions drop the icons. A mention
++/// stays revealed once any copy of the message reveals it, because Phoenix can
++/// draw one message in more than one view. Unless a job already waits, a new
++/// one goes to a stale message and to one that shows a mention that is not
++/// covered. A draw that shows a mention that is not covered also uncovers the
++/// mentions it hides, unless a job already waits. The other mentions keep their
++/// icons.
++fn seen(message_id: u64, mentions: Vec<DrawnMention>) -> bool {
++   fn key(mention: &DrawnMention) -> (u64, &str) {
++      (mention.user_id, &mention.name)
++   }
++   let any_shown = mentions.iter().any(|mention| !mention.hidden);
+    let same = DRAWN.read().is_ok_and(|map| {
+-      map.get(message_id).map_or(mentions.is_empty(), |drawn| {
+-         drawn.mentions == mentions && !drawn.stale
++      map.get(message_id).map_or(!any_shown, |drawn| {
++         !drawn.stale
++            && drawn.mentions.iter().map(key).eq(mentions.iter().map(key))
++            && drawn
++               .covered
++               .iter()
++               .zip(&mentions)
++               .all(|(&covered, mention)| covered || mention.hidden)
+       })
+    });
+    if same {
+@@ -252,21 +284,40 @@ fn seen(message_id: u64, mentions: Vec<MentionKey>) -> bool {
+    let (queue, redraw) = DRAWN.write().map_or((false, false), |mut map| {
+       if let Some(drawn) = map
+          .get_mut(message_id)
+-         .filter(|drawn| drawn.mentions == mentions)
++         .filter(|drawn| drawn.mentions.iter().map(key).eq(mentions.iter().map(key)))
+       {
+-         let queue = std::mem::replace(&mut drawn.stale, false)
+-            && std::mem::replace(&mut drawn.asked, 0) != 0;
++         for (old, new) in drawn.mentions.iter_mut().zip(&mentions) {
++            old.hidden &= new.hidden;
++         }
++         let need = if std::mem::replace(&mut drawn.stale, false) {
++            drawn.covered = mentions.iter().map(|mention| !mention.hidden).collect();
++            true
++         } else {
++            let waiting = drawn.asked == 0;
++            let mut need = false;
++            for (covered, mention) in drawn.covered.iter_mut().zip(&mentions) {
++               if mention.hidden {
++                  *covered &= waiting;
++               } else if !*covered {
++                  *covered = true;
++                  need = true;
++               }
++            }
++            need
++         };
++         let queue = need && std::mem::replace(&mut drawn.asked, 0) != 0;
+          return (queue, false);
+       }
+       let had_icons = map
+          .get(message_id)
+          .is_some_and(|drawn| drawn.icons.iter().any(|icons| !icons.is_empty()));
+-      if mentions.is_empty() {
++      if !any_shown {
+          map.remove(message_id);
+          return (false, had_icons);
+       }
+       let icons = vec![Vec::new(); mentions.len()];
+       map.insert(message_id, Drawn {
++         covered: mentions.iter().map(|mention| !mention.hidden).collect(),
+          mentions,
+          icons,
+          asked: 0,
+@@ -281,30 +332,28 @@ fn seen(message_id: u64, mentions: Vec<MentionKey>) -> bool {
+ }
+ 
+ /// Starts the ask whose answers [`set_icon`] keeps for `message_id`, but
+-/// only while it waits for a job, and returns each mention to ask about: its
+-/// name, how many mentions with that name come before it and how many there
+-/// are.
++/// only while it waits for a job, and returns each mention that is covered, as
++/// [`Drawn::covered`] says.
+ pub fn claim(message_id: u64) -> Option<(u64, Vec<Mention>)> {
+    let ask = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
+    let mut map = DRAWN.write().ok()?;
+    let drawn = map.get_mut(message_id).filter(|drawn| drawn.asked == 0)?;
+    drawn.asked = ask;
+    drawn.stale = false;
+-   let names = drawn
+-      .mentions
+-      .iter()
+-      .map(|(_, name)| name.clone())
+-      .collect::<Vec<_>>();
++   let mentions = drawn.mentions.clone();
++   let covered = drawn.covered.clone();
+    drop(map);
+-   let places = names
++   let places = mentions
+       .iter()
+       .enumerate()
+-      .map(|(at, name)| {
+-         let same = |other: &&String| *other == name;
++      .filter(|&(at, _)| covered[at])
++      .map(|(at, mention)| {
++         let same = |other: &&DrawnMention| other.name == mention.name;
+          Mention {
+-            name:  name.clone(),
+-            index: names[..at].iter().filter(same).count(),
+-            count: names.iter().filter(same).count(),
++            at,
++            name: mention.name.clone(),
++            index: mentions[..at].iter().filter(same).count(),
++            count: mentions.iter().filter(same).count(),
+          }
+       })
+       .collect();
+@@ -363,12 +412,12 @@ fn worker() -> &'static mpsc::Sender<u64> {
+ }
+ 
+ /// The icon drawn after the next user mention of the body this thread
+-/// builds, the mention of `user_id` as `name`. Icons follow a mention only
+-/// while the mention at its place has the same user and name.
+-fn next_icon(user_id: u64, name: String) -> Option<String> {
++/// builds. Icons follow a mention only while the mention at its place has the
++/// same user and name and is not in a hidden spoiler.
++fn next_icon(mention: DrawnMention) -> Option<String> {
+    BODY.with_borrow_mut(|body| {
+       let (message_id, mentions) = body.as_mut()?;
+-      mentions.push((user_id, name));
++      mentions.push(mention);
+       let at = mentions.len() - 1;
+       DRAWN.read().ok().and_then(|map| {
+          let drawn = map.get(*message_id)?;
+@@ -380,17 +429,19 @@ fn next_icon(user_id: u64, name: String) -> Option<String> {
+    })
+ }
+ 
+-/// The user id and the name without its `@` of a user mention's item, and
+-/// the length of the item's text, or `None` for any other item.
++/// The user mention of an item and the length of the item's text, or `None`
++/// for any other item.
+ ///
+ /// # Safety
+ ///
+ /// `item` is a live inline item the text builder is pushing.
+-unsafe fn mention_text(symbols: &Symbols, item: *const u8) -> Option<(u64, String, usize)> {
++unsafe fn mention_text(symbols: &Symbols, item: *const u8) -> Option<(DrawnMention, usize)> {
+    // SAFETY: the item keeps its boxed state at `state`, which holds the id
+    // handler's `Rc` allocation at `handler` with its vtable after it, as the
+    // user mention's setter stores them. The handler closure, 8 bytes as the
+-   // locator checks, holds the user id. The text is a `SharedString`.
++   // locator checks, holds the user id. The state holds the press handler's
++   // `Rc` data at `press`, which is null when the item has no press handler.
++   // The text is a `SharedString`.
+    unsafe {
+       let state = item.add(symbols.state).cast::<*const u8>().read_unaligned();
+       if state.is_null() {
+@@ -411,17 +462,23 @@ unsafe fn mention_text(symbols: &Symbols, item: *const u8) -> Option<(u64, Strin
+          return None;
+       }
+       let user_id = rc.add(HANDLER_USER).cast::<u64>().read_unaligned();
++      let hidden = state
++         .add(symbols.press)
++         .cast::<*const u8>()
++         .read_unaligned()
++         .is_null();
+       #[expect(
+          clippy::cast_ptr_alignment,
+          reason = "an item and its text are word-aligned"
+       )]
+       let text = item.add(ITEM_TEXT).cast::<SharedString>();
+       (*text).text().map(|text| {
+-         (
++         let mention = DrawnMention {
+             user_id,
+-            text.strip_prefix('@').unwrap_or(text).to_owned(),
+-            text.len(),
+-         )
++            name: text.strip_prefix('@').unwrap_or(text).to_owned(),
++            hidden,
++         };
++         (mention, text.len())
+       })
+    }
+ }
+@@ -458,8 +515,8 @@ unsafe extern "C" fn push_detour(items: *mut c_void, item: *mut c_void) {
+    } else {
+       None
+    };
+-   let icon = text.and_then(|(user_id, name, len)| {
+-      panic::catch_unwind(|| next_icon(user_id, name))
++   let icon = text.and_then(|(mention, len)| {
++      panic::catch_unwind(|| next_icon(mention))
+          .ok()
+          .flatten()
+          .map(|icon| (icon, len))
+@@ -483,8 +540,19 @@ unsafe extern "C" fn push_detour(items: *mut c_void, item: *mut c_void) {
+ mod tests {
+    use super::*;
+ 
+-   fn mention(user_id: u64, name: &str) -> MentionKey {
+-      (user_id, name.to_owned())
++   fn mention(user_id: u64, name: &str) -> DrawnMention {
++      DrawnMention {
++         user_id,
++         name: name.to_owned(),
++         hidden: false,
++      }
++   }
++
++   fn hidden(user_id: u64, name: &str) -> DrawnMention {
++      DrawnMention {
++         hidden: true,
++         ..mention(user_id, name)
++      }
+    }
+ 
+    fn icons(message_id: u64) -> Option<Vec<Vec<u64>>> {
+@@ -585,6 +653,160 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn a_hidden_spoiler_mention_is_counted_but_not_asked_until_revealed() {
++      let id = 106;
++      assert!(
++         !seen(id, vec![hidden(1, "a")]),
++         "only hidden mentions ask nothing"
++      );
++      seen(id, vec![hidden(1, "a"), mention(2, "a")]);
++      let (ask, places) = claim(id).expect("a shown mention gets an ask");
++      let places = places
++         .iter()
++         .map(|mention| {
++            (
++               mention.at,
++               mention.name.as_str(),
++               mention.index,
++               mention.count,
++            )
++         })
++         .collect::<Vec<_>>();
++      assert_eq!(places, [(1, "a", 1, 2)]);
++      set_icon(id, ask, 1, 7, 0, Some("x".to_owned()));
++      BODY.replace(Some((id, Vec::new())));
++      assert_eq!(next_icon(hidden(1, "a")), None);
++      assert_eq!(next_icon(mention(2, "a")), Some("x".to_owned()));
++      BODY.replace(None);
++      assert!(
++         seen(id, vec![mention(1, "a"), mention(2, "a")]),
++         "revealing the spoiler asks again"
++      );
++      assert_eq!(
++         icons(id),
++         Some(vec![vec![], vec![7]]),
++         "a shown mention keeps its icon while the revealed one is asked about"
++      );
++      let (_, places) = claim(id).expect("a revealed message gets a new ask");
++      assert_eq!(places.len(), 2);
++   }
++
++   #[test]
++   fn a_reveal_while_the_job_waits_queues_no_second_job() {
++      let id = 109;
++      assert!(seen(id, vec![hidden(1, "a"), mention(2, "a")]));
++      assert!(
++         !seen(id, vec![mention(1, "a"), mention(2, "a")]),
++         "a reveal while the job waits queues no second job"
++      );
++      let (_, places) = claim(id).expect("the waiting job gets the ask");
++      assert_eq!(places.len(), 2);
++   }
++
++   #[test]
++   fn a_reveal_skips_a_mention_hidden_after_its_ask() {
++      let id = 110;
++      seen(id, vec![mention(1, "a"), hidden(2, "b")]);
++      claim(id).expect("a queued message gets an ask");
++      assert!(!seen(id, vec![hidden(1, "a"), hidden(2, "b")]));
++      assert!(
++         seen(id, vec![hidden(1, "a"), mention(2, "b")]),
++         "revealing b asks again"
++      );
++      let (_, places) = claim(id).expect("the reveal gets an ask");
++      let at = places.iter().map(|mention| mention.at).collect::<Vec<_>>();
++      assert_eq!(at, [1], "a was hidden again after its ask");
++   }
++
++   #[test]
++   fn a_mention_hidden_before_the_claim_is_still_asked_about() {
++      let id = 111;
++      assert!(seen(id, vec![mention(1, "a")]));
++      assert!(!seen(id, vec![hidden(1, "a")]), "the job still waits");
++      let (_, places) = claim(id).expect("the waiting job gets the ask");
++      assert_eq!(places.len(), 1, "a copy showed a before the claim");
++   }
++
++   #[test]
++   fn a_stale_message_asks_only_about_the_mentions_its_next_draw_shows() {
++      let id = 112;
++      seen(id, vec![mention(1, "a"), mention(2, "b")]);
++      claim(id).expect("a queued message gets an ask");
++      requeue(id);
++      assert!(seen(id, vec![hidden(1, "a"), mention(2, "b")]));
++      let (_, places) = claim(id).expect("the stale message gets an ask");
++      let at = places.iter().map(|mention| mention.at).collect::<Vec<_>>();
++      assert_eq!(
++         at,
++         [1],
++         "a, hidden in the first draw after the stale mark, is not asked about"
++      );
++      assert!(
++         seen(id, vec![mention(1, "a"), mention(2, "b")]),
++         "revealing a again queues an ask"
++      );
++   }
++
++   #[test]
++   fn a_revealed_mention_draws_its_icon() {
++      let id = 113;
++      seen(id, vec![hidden(1, "a"), mention(2, "b")]);
++      seen(id, vec![mention(1, "a"), mention(2, "b")]);
++      let (ask, _) = claim(id).expect("the waiting job gets the ask");
++      set_icon(id, ask, 0, 7, 0, Some("x".to_owned()));
++      BODY.replace(Some((id, Vec::new())));
++      assert_eq!(next_icon(mention(1, "a")), Some("x".to_owned()));
++      BODY.replace(None);
++   }
++
++   #[test]
++   fn a_mention_hidden_while_its_job_waits_is_still_asked_about() {
++      let id = 114;
++      assert!(seen(id, vec![mention(1, "a"), hidden(2, "b")]));
++      assert!(
++         !seen(id, vec![hidden(1, "a"), mention(2, "b")]),
++         "a reveal while the job waits queues no second job"
++      );
++      let (_, places) = claim(id).expect("the waiting job gets the ask");
++      assert_eq!(places.len(), 2, "a stays in the ask that waited for it");
++   }
++
++   #[test]
++   fn copies_with_different_spoiler_states_ask_once() {
++      let id = 108;
++      assert!(seen(id, vec![mention(1, "a")]));
++      let (ask, _) = claim(id).expect("a queued message gets an ask");
++      set_icon(id, ask, 0, 7, 0, Some("x".to_owned()));
++      for _ in 0..2 {
++         assert!(
++            !seen(id, vec![hidden(1, "a")]),
++            "a hidden copy keeps the shown mention"
++         );
++         assert!(
++            !seen(id, vec![mention(1, "a")]),
++            "the shown copy asks nothing new"
++         );
++      }
++      assert_eq!(icons(id), Some(vec![vec![7]]));
++      assert!(claim(id).is_none(), "the answered ask stands");
++   }
++
++   #[test]
++   fn a_mention_drawn_hidden_again_draws_no_icon() {
++      let id = 107;
++      seen(id, vec![mention(1, "a")]);
++      let (ask, _) = claim(id).expect("a queued message gets an ask");
++      set_icon(id, ask, 0, 7, 0, Some("first".to_owned()));
++      BODY.replace(Some((id, Vec::new())));
++      assert_eq!(
++         next_icon(hidden(1, "a")),
++         None,
++         "the cached icon is for the shown mention"
++      );
++      BODY.replace(None);
++   }
++
+    #[test]
+    fn next_icon_needs_the_same_user_and_name() {
+       let id = 105;
+@@ -593,16 +815,16 @@ mod tests {
+       set_icon(id, ask, 0, 1, 0, Some("first".to_owned()));
+       set_icon(id, ask, 1, 1, 0, Some("second".to_owned()));
+       BODY.replace(Some((id, Vec::new())));
+-      assert_eq!(next_icon(1, "a".to_owned()), Some("first".to_owned()));
++      assert_eq!(next_icon(mention(1, "a")), Some("first".to_owned()));
+       assert_eq!(
+-         next_icon(3, "b".to_owned()),
++         next_icon(mention(3, "b")),
+          None,
+          "another user at the same place draws no icon"
+       );
+       BODY.replace(Some((id, Vec::new())));
+-      next_icon(1, "a".to_owned());
++      next_icon(mention(1, "a"));
+       assert_eq!(
+-         next_icon(2, "c".to_owned()),
++         next_icon(mention(2, "c")),
+          None,
+          "another name draws no icon"
+       );
+diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
+index 7ee8fac..39f7ba3 100644
+--- a/crates/sigs/src/locate/message.rs
++++ b/crates/sigs/src/locate/message.rs
+@@ -570,6 +570,10 @@ pub struct MessageMentions {
+    /// The vtable of the handler formatting `user-mention:{id}`. The handler
+    /// closure is 8 bytes.
+    pub vtable:          usize,
++   /// `state + press` holds the `Rc` data of the item's press handler, and
++   /// its vtable follows it. The builder gives no press handler to a mention
++   /// in a spoiler that is still hidden.
++   pub press:           usize,
+    /// An item's size, the bytes the builder copies out of `add_child`'s
+    /// `out`.
+    pub item_bytes:      usize,
+@@ -666,6 +670,10 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+          "the user mention setter does not take a stack slot and a register copy".to_owned(),
+       );
+    };
++   let press = press_slot(ix, &calls, setter_call, state, handler)?;
++   if press == handler {
++      return Err("the press handler shares the id handler's state field".to_owned());
++   }
+    let pushes = calls
+       .iter()
+       .filter(|call| {
+@@ -715,6 +723,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+       state,
+       handler,
+       vtable,
++      press,
+       item_bytes,
+       child_id,
+       child_margin,
+@@ -726,6 +735,145 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    })
+ }
+ 
++/// The state field an item's press handler goes to.
++///
++/// The press setter is the nearest call on the item before the id handler's
++/// setter, apart from the setters that store a handler at the same state field
++/// as the id handler. It passes one function to a call, the store
++/// `store(item, rc, vtable)`, which puts the handler's `Rc` data and its
++/// vtable through the item's state, as the id handler's setter does.
++fn press_slot(
++   ix: &Index<'_>,
++   calls: &[Call],
++   setter_call: &Call,
++   state: usize,
++   handler: usize,
++) -> Found<usize> {
++   let id_setter = |setter: &Func<'_>| {
++      setter.flat_steps().iter().any(|step| {
++         matches!(step.op, Op::Addr { target, .. }
++            if closure_vtable(ix, target)
++               && handler_slots(ix, setter, target).is_ok_and(|slots| slots == (state, handler)))
++      })
++   };
++   for call in calls
++      .iter()
++      .rev()
++      .filter(|call| call.index < setter_call.index && call.item == setter_call.item)
++   {
++      let setter = ix.func(call.target)?;
++      if id_setter(&setter) {
++         continue;
++      }
++      let mut functions = Vec::new();
++      flow::walk(ix.isa, &setter.flat_steps(), |_, step, regs| {
++         if !flow::calls(step)
++            && !matches!(step.op, Op::Jump(target) if ix.image.is_function(target))
++         {
++            return;
++         }
++         functions.extend((0..).map_while(|arg| ix.isa.arg(arg)).filter_map(|reg| {
++            match regs[usize::from(reg)] {
++               Val::Addr(at) if ix.image.is_function(at) => Some(at),
++               _ => None,
++            }
++         }));
++      });
++      functions.sort_unstable();
++      functions.dedup();
++      let [store] = functions[..] else {
++         return Err(format!(
++            "the press setter passes {} functions to its calls",
++            functions.len()
++         ));
++      };
++      return stored_rc(ix, &ix.func(store)?, state);
++   }
++   Err("no press setter on the item before the id handler's setter".to_owned())
++}
++
++/// The state field `store(item, rc, vtable)` puts `rc` at, with `vtable` after
++/// it, through the boxed state at `item + state`.
++fn stored_rc(ix: &Index<'_>, store: &Func<'_>, state: usize) -> Found<usize> {
++   let item = ix.isa.arg(0).ok_or("no first argument register")?;
++   let rc = ix.isa.arg(1).ok_or("no second argument register")?;
++   let vtable = ix.isa.arg(2).ok_or("no third argument register")?;
++   let steps = store.flat_steps();
++   let (field, state_ptr, from) = state_load(ix, &steps, item)?;
++   if field != state {
++      return Err(format!(
++         "the press store reaches the item state through {field:#x}, not {state:#x}"
++      ));
++   }
++   let state_masks = holders(ix.isa, &steps[from..], state_ptr);
++   let stored = |value: Reg| {
++      let value_masks = holders(ix.isa, &steps, value);
++      steps[from..]
++         .iter()
++         .zip(&state_masks)
++         .zip(&value_masks[from..])
++         .find_map(|((step, &state_mask), &value_mask)| {
++            let Op::Store {
++               value: Value::Reg(stored),
++               base,
++               offset,
++               size: 8,
++            } = step.op
++            else {
++               return None;
++            };
++            if state_mask & 1 << base == 0 || value_mask & 1 << stored == 0 {
++               return None;
++            }
++            usize::try_from(offset).ok()
++         })
++   };
++   let at = stored(rc).ok_or("the press store puts no Rc through the item state")?;
++   if stored(vtable) != Some(at + 8) {
++      return Err("the press store puts no vtable after its Rc".to_owned());
++   }
++   Ok(at)
++}
++
++/// The item field holding the boxed state, the register `steps` load the state
++/// into from that field, and the index of the step after that load.
++fn state_load(ix: &Index<'_>, steps: &[Step], item: Reg) -> Found<(usize, Reg, usize)> {
++   let item_masks = holders(ix.isa, steps, item);
++   let (field_at, field, state) = steps
++      .iter()
++      .zip(&item_masks)
++      .enumerate()
++      .find_map(|(index, (step, &item_mask))| {
++         let Op::Offset { reg, base, offset } = step.op else {
++            return None;
++         };
++         if item_mask & 1 << base == 0 {
++            return None;
++         }
++         Some((index, reg, usize::try_from(offset).ok()?))
++      })
++      .ok_or("user mention state field not found")?;
++   let from = field_at + 1;
++   let field_masks = holders(ix.isa, &steps[from..], field);
++   let (from, state_ptr) = steps[from..]
++      .iter()
++      .zip(&field_masks)
++      .enumerate()
++      .find_map(|(index, (step, &field_mask))| {
++         match step.op {
++            Op::Load {
++               reg,
++               base,
++               offset: 0,
++               size: 8,
++            } if field_mask & 1 << base != 0 => Some((from + index + 1, reg)),
++            _ => None,
++         }
++      })
++      .ok_or("user mention state not loaded from its field")?;
++   Ok((state, state_ptr, from))
++}
++
+ /// The bytes `add_child` copies from its child with `rep movsb`, and the
+ /// offset of the child field whose address an argument register holds at its
+ /// first call.
+@@ -1147,39 +1295,7 @@ fn closure_vtable(ix: &Index<'_>, vtable: usize) -> bool {
+ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usize, usize)> {
+    let item = ix.isa.arg(1).ok_or("no second argument register")?;
+    let steps = setter.flat_steps();
+-   let after = |at: usize| {
+-      let index = steps
+-         .iter()
+-         .position(|step| step.at == at)
+-         .expect("a step of steps");
+-      &steps[index + 1..]
+-   };
+-   let mut field = None;
+-   flow::follow(ix.isa, &steps, item, |step, holds| {
+-      if let Op::Offset { reg, base, offset } = step.op
+-         && field.is_none()
+-         && holds(base)
+-         && let Ok(offset) = usize::try_from(offset)
+-      {
+-         field = Some((step.at, reg, offset));
+-      }
+-   });
+-   let (field_at, field, state) = field.ok_or("user mention state field not found")?;
+-   let mut loaded = None;
+-   flow::follow(ix.isa, after(field_at), field, |step, holds| {
+-      if let Op::Load {
+-         reg,
+-         base,
+-         offset: 0,
+-         size: 8,
+-      } = step.op
+-         && loaded.is_none()
+-         && holds(base)
+-      {
+-         loaded = Some((step.at, reg));
+-      }
+-   });
+-   let (loaded_at, state_ptr) = loaded.ok_or("user mention state not loaded from its field")?;
++   let (state, state_ptr, from) = state_load(ix, &steps, item)?;
+    let mut stores = Vec::new();
+    flow::walk(ix.isa, &steps, |_, step, regs| {
+       if let Op::Store {
+@@ -1193,7 +1309,7 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
+       }
+    });
+    let mut handler = None;
+-   flow::follow(ix.isa, after(loaded_at), state_ptr, |step, holds| {
++   flow::follow(ix.isa, &steps[from..], state_ptr, |step, holds| {
+       if let Op::Store { base, offset, .. } = step.op
+          && handler.is_none()
+          && holds(base)

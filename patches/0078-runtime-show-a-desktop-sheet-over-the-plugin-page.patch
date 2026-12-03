@@ -1,0 +1,948 @@
+From 403ce251fa28393eddbaacde517ed00ee9f56003 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 20:42:58 +0000
+Subject: [PATCH 78/82] runtime: show a desktop sheet over the plugin page
+
+On desktop, a sheet that a plugin mounted while its settings page was
+open did not show until the page closed, so Changelog and View guide
+showed nothing. The newest mounted sheet now always shows over the page,
+also when the page opens after the sheet. The page stays on screen under
+the sheet and does not accept input, and it shows again when the sheet
+closes. If a dialog or editor is open, the sheet waits until the dialog
+or editor closes. Then it shows over the page that was under the dialog
+or editor.
+---
+ crates/runtime-desktop/src/modal.rs | 524 ++++++++++++++++++++--------
+ crates/runtime/phoenix.d.ts         |  21 +-
+ 2 files changed, 391 insertions(+), 154 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index a158d76..05e2a62 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -422,7 +422,11 @@ enum ActiveModal {
+    },
+    CodeEditor(CodeEditorModal),
+    InstallUrl(InstallUrlModal),
+-   Sheet(Arc<Sheet>),
++   /// A mounted sheet, over the page it returns to when it closes.
++   Sheet {
++      sheet: Arc<Sheet>,
++      under: Option<(u64, PageModalSpec)>,
++   },
+ }
+ 
+ /// The active modal copied out of the state lock for one render pass. A choose
+@@ -431,7 +435,7 @@ enum Snapshot {
+    Page(PageModalSpec),
+    CodeEditor(CodeEditorModal),
+    InstallUrl(InstallUrlModal),
+-   Sheet(Arc<Sheet>),
++   Sheet(Arc<Sheet>, Option<PageModalSpec>),
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -757,8 +761,8 @@ struct ModalState {
+    /// The root page while a subpage shows, with its instance, kept rendered
+    /// out of sight so Back shows it at the scroll it had.
+    root:        Option<(u64, PageModalSpec)>,
+-   /// Mounted sheets, oldest first. The newest shows when no page, dialog or
+-   /// editor is open.
++   /// Mounted sheets, oldest first. The newest always shows over the page,
++   /// and waits while a dialog or editor is open.
+    sheets:      Vec<Arc<Sheet>>,
+ }
+ 
+@@ -778,12 +782,16 @@ impl ModalState {
+       self.active.is_some() || self.closing.is_some()
+    }
+ 
+-   /// Swaps the sections of page `id`, on screen or under a dialog or editor.
+-   /// A turn on screen starts a new instance, or takes the kept root's instance
+-   /// again on the way back to it. A turn under a dialog or editor keeps the
+-   /// dialog's instance and keeps no new root. False when that page is gone.
++   /// Swaps the sections of page `id`, on screen or under a cover. A turn on
++   /// screen or under a sheet starts a new instance, or takes the kept root's
++   /// instance again on the way back to it. A turn under a dialog or editor
++   /// keeps the dialog's instance and keeps no new root. False when that page
++   /// is gone.
+    fn swap_page(&mut self, id: u64, spec: PageModalSpec, turned: bool) -> bool {
+-      let covered = !matches!(self.active, Some(ActiveModal::Page { .. }));
++      let covered = !matches!(
++         self.active,
++         Some(ActiveModal::Page { .. } | ActiveModal::Sheet { .. })
++      );
+       let slot = match self.active.as_mut() {
+          Some(
+             ActiveModal::Page { id: cur, spec }
+@@ -798,7 +806,11 @@ impl ModalState {
+             | ActiveModal::CodeEditor(CodeEditorModal {
+                under: Some((cur, spec)),
+                ..
+-            }),
++            })
++            | ActiveModal::Sheet {
++               under: Some((cur, spec)),
++               ..
++            },
+          ) if *cur == id => spec,
+          _ => return false,
+       };
+@@ -818,6 +830,15 @@ impl ModalState {
+       true
+    }
+ 
++   /// The page on screen, or the one under the dialog, editor or sheet on
++   /// screen.
++   fn page(&self) -> Option<(u64, PageModalSpec)> {
++      match self.active.as_ref()? {
++         ActiveModal::Page { id, spec } => Some((*id, spec.clone())),
++         cover => under(cover),
++      }
++   }
++
+    fn sample_current(&self, now: Instant) -> (f32, f32) {
+       match self.transition {
+          Some(tr) => {
+@@ -839,18 +860,37 @@ impl ModalState {
+             self.transition = Some(Transition::open(now));
+          }
+       }
+-      if matches!(modal, ActiveModal::Page { .. }) {
+-         self.root = None;
+-      }
++      let modal = match modal {
++         ActiveModal::Page { id, spec } => {
++            self.root = None;
++            match self.sheets.last() {
++               Some(sheet) => {
++                  ActiveModal::Sheet {
++                     sheet: Arc::clone(sheet),
++                     under: Some((id, spec)),
++                  }
++               },
++               None => ActiveModal::Page { id, spec },
++            }
++         },
++         modal => modal,
++      };
+       self.closing = None;
+       self.active = Some(modal);
+    }
+ 
+-   /// Closes page `id` on screen. Under a dialog or editor the page is
+-   /// dropped, so the dialog stays and its close does not bring the page back.
++   /// Closes page `id` on screen. Under a dialog, editor or sheet the page is
++   /// dropped, so the cover stays and its close does not bring the page back.
+    fn close_page(&mut self, id: u64, now: Instant) -> bool {
+       match self.active.as_mut() {
+          Some(ActiveModal::Page { id: cur, .. }) if *cur == id => self.close(now),
++         Some(ActiveModal::Sheet { under, .. })
++            if under.as_ref().is_some_and(|(cur, _)| *cur == id) =>
++         {
++            *under = None;
++            self.root = None;
++            true
++         },
+          Some(
+             ActiveModal::Choice { under, .. }
+             | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+@@ -868,12 +908,18 @@ impl ModalState {
+       let Some(taken) = self.active.take() else {
+          return false;
+       };
+-      if let Some(restored) = uncover(&taken).or_else(|| {
+-         self
+-            .sheets
+-            .last()
+-            .map(|sheet| ActiveModal::Sheet(Arc::clone(sheet)))
+-      }) {
++      let page_under = under(&taken);
++      let root_page = page_under.as_ref().map(|(_, spec)| spec.back.is_none());
++      let restored = match self.sheets.last() {
++         Some(sheet) => {
++            Some(ActiveModal::Sheet {
++               sheet: Arc::clone(sheet),
++               under: page_under,
++            })
++         },
++         None => page_under.map(|(id, spec)| ActiveModal::Page { id, spec }),
++      };
++      if let Some(restored) = restored {
+          self.active = Some(restored);
+          self.closing = None;
+       } else {
+@@ -881,28 +927,33 @@ impl ModalState {
+          self.closing = Some(taken);
+          self.transition = Some(Transition::close_from(pos, vel, now));
+       }
+-      match &self.active {
+-         Some(ActiveModal::Page { spec, .. }) if spec.back.is_none() => {
++      match root_page {
++         Some(true) => {
+             if let Some((root, _)) = self.root.take() {
+                self.instance_id = root;
+             }
+          },
+-         Some(ActiveModal::Page { .. }) => {},
+-         _ => self.root = None,
++         Some(false) => {},
++         None => self.root = None,
+       }
+       true
+    }
+ 
+    fn open_sheet(&mut self, sheet: Arc<Sheet>, now: Instant) {
+       self.sheets.push(Arc::clone(&sheet));
+-      if matches!(self.active, None | Some(ActiveModal::Sheet(_))) {
+-         self.open(ActiveModal::Sheet(sheet), now);
++      if matches!(
++         self.active,
++         Some(ActiveModal::Choice { .. } | ActiveModal::InstallUrl(_) | ActiveModal::CodeEditor(_))
++      ) {
++         return;
+       }
++      let under = self.page();
++      self.open(ActiveModal::Sheet { sheet, under }, now);
+    }
+ 
+    fn close_sheet(&mut self, id: u32, now: Instant) {
+       self.sheets.retain(|sheet| sheet.id != id);
+-      if matches!(&self.active, Some(ActiveModal::Sheet(sheet)) if sheet.id == id) {
++      if matches!(&self.active, Some(ActiveModal::Sheet { sheet, .. }) if sheet.id == id) {
+          self.close(now);
+       }
+    }
+@@ -910,7 +961,7 @@ impl ModalState {
+    /// Closes the active modal and unmounts it if it is a sheet. A sheet that
+    /// is not dismissible stays.
+    fn dismiss(&mut self, now: Instant) -> Dismissed {
+-      let Some(ActiveModal::Sheet(sheet)) = &self.active else {
++      let Some(ActiveModal::Sheet { sheet, .. }) = &self.active else {
+          return if self.close(now) {
+             Dismissed::Modal
+          } else {
+@@ -1006,7 +1057,12 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
+             under:        None,
+          })
+       },
+-      ActiveModal::Sheet(sheet) => Snapshot::Sheet(Arc::clone(sheet)),
++      ActiveModal::Sheet { sheet, under } => {
++         Snapshot::Sheet(
++            Arc::clone(sheet),
++            under.as_ref().map(|(_, spec)| spec.clone()),
++         )
++      },
+    }
+ }
+ 
+@@ -1142,14 +1198,24 @@ struct PageFieldState {
+    /// The value written into the field's pending slot, kept until the field
+    /// displays it so the first read can tell the write from a user edit.
+    written: Option<String>,
+-   /// The empty text box the kept root page draws in this field's place.
+-   kept:    Option<RawEntity>,
+ }
+ 
+ /// Page text boxes by section id, kept while Discord runs.
+ static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+ 
++/// The text box an inert page draws in a field's place, which never takes
++/// focus.
++struct KeptField {
++   entity: RawEntity,
++   /// The text last written into it.
++   shown:  String,
++}
++
++/// Inert page text boxes by section id, kept while Discord runs.
++static KEPT_FIELDS: LazyLock<Mutex<HashMap<String, KeptField>>> =
++   LazyLock::new(|| Mutex::new(HashMap::new()));
++
+ type PageJob = Box<dyn FnOnce() + Send>;
+ 
+ /// Runs page text box edits and presses on one thread in the order the frames
+@@ -1213,7 +1279,6 @@ fn ensure_page_field(
+          seen: String::new(),
+          refill: true,
+          written: None,
+-         kept: None,
+       });
+    }
+    Some(entity)
+@@ -2128,15 +2193,7 @@ pub fn open_choice(
+       return choice;
+    }
+    resolve_pending_choice();
+-   let under = match active_modal().active.as_ref() {
+-      Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
+-      Some(
+-         ActiveModal::Choice { under, .. }
+-         | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+-         | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+-      ) => under.clone(),
+-      _ => None,
+-   };
++   let under = active_modal().page();
+ 
+    let mut sections = Vec::with_capacity(2);
+    if let Some(body) = body {
+@@ -2218,32 +2275,19 @@ fn resolve_pending_choice() {
+    }
+ }
+ 
+-/// The page a closing modal leaves on screen.
+-fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
+-   match closing {
+-      ActiveModal::Choice {
+-         under: Some((id, spec)),
+-         ..
+-      }
+-      | ActiveModal::InstallUrl(InstallUrlModal {
+-         under: Some((id, spec)),
+-         ..
+-      })
+-      | ActiveModal::CodeEditor(CodeEditorModal {
+-         under: Some((id, spec)),
+-         ..
+-      }) => {
+-         Some(ActiveModal::Page {
+-            id:   *id,
+-            spec: spec.clone(),
+-         })
+-      },
+-      _ => None,
++/// The page under `cover`, which comes back when it closes.
++fn under(cover: &ActiveModal) -> Option<(u64, PageModalSpec)> {
++   match cover {
++      ActiveModal::Page { .. } => None,
++      ActiveModal::Choice { under, .. }
++      | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
++      | ActiveModal::CodeEditor(CodeEditorModal { under, .. })
++      | ActiveModal::Sheet { under, .. } => under.clone(),
+    }
+ }
+ 
+-/// Swaps the sections of page `id`, on screen or under a dialog or editor.
+-/// False when that page is gone.
++/// Swaps the sections of page `id`, on screen or under a dialog, editor or
++/// sheet. False when that page is gone.
+ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
+    swap_page(id, spec, false)
+ }
+@@ -2271,8 +2315,9 @@ pub fn close_page(id: u64) {
+    }
+ }
+ 
+-/// Shows `sheet`, newly mounted, over the sheet on screen. With a page, a
+-/// dialog or an editor on screen, it waits until none of them is open.
++/// Shows `sheet`, newly mounted, over the sheet or page on screen. With a
++/// dialog or an editor on screen, the sheet waits until that dialog or editor
++/// closes.
+ pub fn open_sheet(sheet: Arc<Sheet>) {
+    active_modal().open_sheet(sheet, Instant::now());
+    force_redraw();
+@@ -2294,7 +2339,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+       return false;
+    };
+    *slot = Arc::clone(&sheet);
+-   if let Some(ActiveModal::Sheet(shown)) = guard.active.as_mut()
++   if let Some(ActiveModal::Sheet { sheet: shown, .. }) = guard.active.as_mut()
+       && shown.id == sheet.id
+    {
+       *shown = sheet;
+@@ -2304,8 +2349,8 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+    true
+ }
+ 
+-/// Unmounts the sheet with this id, showing the sheet under it if it was on
+-/// screen.
++/// Unmounts the sheet with this id, showing the sheet or page under it if it
++/// was on screen.
+ pub fn close_sheet(id: u32) {
+    active_modal().close_sheet(id, Instant::now());
+    force_redraw();
+@@ -2314,7 +2359,7 @@ pub fn close_sheet(id: u32) {
+ /// Opens a native GPUI multiline code editor modal for `plugin`.
+ pub fn open_code_editor(plugin: String, initial_source: String) {
+    resolve_pending_choice();
+-   let under = page_shown();
++   let under = active_modal().page();
+    set_active(ActiveModal::CodeEditor(CodeEditorModal {
+       plugin,
+       pending_init: Some(initial_source),
+@@ -2339,7 +2384,7 @@ pub fn open_install_url() {
+ /// Opens the one-line field on a plugin's secret setting.
+ pub fn open_setting_editor(field: SettingField) {
+    resolve_pending_choice();
+-   let under = page_shown();
++   let under = active_modal().page();
+    set_active(ActiveModal::InstallUrl(InstallUrlModal {
+       pending_init: Some(String::new()),
+       target: FieldTarget::Setting(field),
+@@ -2348,14 +2393,6 @@ pub fn open_setting_editor(field: SettingField) {
+    }));
+ }
+ 
+-/// The page on screen, which a field opened over it returns to.
+-fn page_shown() -> Option<(u64, PageModalSpec)> {
+-   match active_modal().active.as_ref() {
+-      Some(ActiveModal::Page { id, spec }) => Some((*id, spec.clone())),
+-      _ => None,
+-   }
+-}
+-
+ /// Opens the one-line field for `prompt`, which gets the text when it is
+ /// submitted.
+ pub fn open_prompt(prompt: Prompt) {
+@@ -3242,7 +3279,8 @@ fn make_modal_button(
+    )
+ }
+ 
+-/// The action id of a control on the kept root page, which no action has.
++/// The action id of a control on an inert page, which no action has: the root
++/// kept off screen, or the page under a sheet.
+ const KEPT_ACTION: u64 = u64::MAX;
+ 
+ fn page_action(kept: bool, action: ModalAction) -> u64 {
+@@ -3570,7 +3608,7 @@ fn build_page_body(
+    let mut body = gpui::v_stack(14.0)?;
+    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
+    if let Some((label, on_press)) = &spec.back
+-      && let Some(back) = back_row(label, on_press, page)
++      && let Some(back) = back_row(label, on_press, page, kept)
+    {
+       body = gpui::push_div(body, back);
+    }
+@@ -3637,7 +3675,7 @@ fn build_page_body(
+             }
+             let id = format!("sunbird-code-{sec_idx}");
+             if let Some(code_box) = build_code_box(msym, &id, text, *monospace, *highlight) {
+-               if crate::selectable::ready() {
++               if crate::selectable::ready() && !kept {
+                   let mut any = crate::selectable::code_box(code_box, &id, page, sec_idx as u64);
+                   gpui::push_any(&mut block, &mut any);
+                } else {
+@@ -3704,6 +3742,7 @@ fn build_page_body(
+                msym,
+                page: *page,
+                on_event,
++               kept,
+                window,
+                app,
+             };
+@@ -3721,6 +3760,8 @@ struct Tree<'a> {
+    msym:     &'a ModalSymbols,
+    page:     u64,
+    on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
++   /// Drawn on an inert page, without actions or a live text box.
++   kept:     bool,
+    window:   *mut c_void,
+    app:      *mut c_void,
+ }
+@@ -3804,9 +3845,12 @@ impl Tree<'_> {
+          PageKind::Toggle { label, on } => {
+             let on_event = Arc::clone(self.on_event);
+             let key = node.key;
+-            let action = register_modal_action(ModalAction::Switch(Arc::new(move |on| {
+-               on_event(PageEvent::Toggled(key, on));
+-            })));
++            let action = page_action(
++               self.kept,
++               ModalAction::Switch(Arc::new(move |on| {
++                  on_event(PageEvent::Toggled(key, on));
++               })),
++            );
+             gpui::build_raw_switch(
+                &self.id(node),
+                label,
+@@ -3853,11 +3897,14 @@ impl Tree<'_> {
+       };
+       let key = node.key;
+       let on_event = Arc::clone(self.on_event);
+-      let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
+-         if !disabled {
+-            on_event(PageEvent::Pressed(key));
+-         }
+-      })));
++      let action = page_action(
++         self.kept,
++         ModalAction::PageButton(Arc::new(move || {
++            if !disabled {
++               on_event(PageEvent::Pressed(key));
++            }
++         })),
++      );
+       let wrap = gpui::raw_div()?;
+       Some(
+          match make_modal_button(&self.id(node), label, variant, BtnSize::Small, action) {
+@@ -3887,9 +3934,13 @@ impl Tree<'_> {
+          multiline,
+          on_change: &on_change,
+       };
+-      // SAFETY: called while the overlay renders on the GPUI main thread,
+-      // with that frame's live `window` and `app`.
+-      let mut element = unsafe { page_field(self.window, self.app, &field) }?;
++      let mut element = if self.kept {
++         kept_field(self.window, self.app, &field)
++      } else {
++         // SAFETY: called while the overlay renders on the GPUI main thread,
++         // with that frame's live `window` and `app`.
++         unsafe { page_field(self.window, self.app, &field) }
++      }?;
+       let mut wrap = gpui::raw_div()?;
+       gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+       gpui::push_any(&mut wrap, &mut element).then_some(wrap)
+@@ -4138,7 +4189,12 @@ const ROW_LABEL_WEIGHT: f32 = 500.0;
+ 
+ /// The row above the sections of page `page` that runs `on_press`, labeled
+ /// `label`.
+-fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>, page: u64) -> Option<RawDiv> {
++fn back_row(
++   label: &str,
++   on_press: &Arc<dyn Fn() + Send + Sync>,
++   page: u64,
++   kept: bool,
++) -> Option<RawDiv> {
+    let mut row = gpui::h_row(4.0, false)?;
+    if let Some(mut svg) = gpui::svg_any(
+       "icons/ChevronSmallLeft.svg",
+@@ -4148,6 +4204,9 @@ fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>, page: u64) -> O
+       gpui::push_any(&mut row, &mut svg);
+    }
+    row = gpui::push_div(row, plain_text_div(label, None, 14.0)?);
++   if kept {
++      return Some(row);
++   }
+    pressable_row(
+       &mut row,
+       RowId {
+@@ -4261,34 +4320,44 @@ fn field_block(
+    Some(block)
+ }
+ 
+-/// An empty text box of the field's shape, on an entity of its own, so the
+-/// field the user focused is not drawn while a subpage shows and takes no keys.
+-/// Without the `TextArea` row bounds it can be shorter than a live one with
+-/// text.
++/// A text box of the field's shape on an entity of its own, holding the text
++/// the field shows, or its `initial` before the field shows it. An inert page
++/// draws it, so the field the user focused is not drawn and takes no keys.
+ fn kept_field(
+    window: *mut c_void,
+    app: *mut c_void,
+    field: &PageFieldSpec<'_>,
+ ) -> Option<RawAnyElement> {
+    let tf = FIELD_SYM.get()?;
+-   let kept = PAGE_FIELDS
++   let text = PAGE_FIELDS
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+-      .get(field.id)?
+-      .kept;
+-   let entity = if let Some(entity) = kept {
+-      entity
+-   } else {
++      .get(field.id)
++      .filter(|state| !state.refill)
++      .map_or(field.initial, |state| {
++         state.written.as_deref().unwrap_or(&state.seen)
++      })
++      .to_owned();
++   let mut kept_fields = KEPT_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
++   if !kept_fields.contains_key(field.id) {
+       // SAFETY: called while the overlay renders on the GPUI main thread, with
+       // that frame's live `window` and `app`.
+-      let entity = unsafe { new_field_entity(app, window, field.multiline, "") }?;
+-      PAGE_FIELDS
+-         .lock()
+-         .unwrap_or_else(PoisonError::into_inner)
+-         .get_mut(field.id)?
+-         .kept = Some(entity);
+-      entity
+-   };
++      let entity = unsafe { new_field_entity(app, window, field.multiline, field.placeholder) }?;
++      kept_fields.insert(field.id.to_owned(), KeptField {
++         entity,
++         shown: String::new(),
++      });
++   }
++   let kept = kept_fields
++      .get_mut(field.id)
++      .expect("the kept field is in the map");
++   // SAFETY: `app` is live and `kept.entity` is its field.
++   if kept.shown != text && unsafe { write_field_pending(tf, field_ptr(app, &kept.entity), &text) }
++   {
++      kept.shown = text;
++   }
++   let entity = kept.entity;
++   drop(kept_fields);
+    // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,
+    // and `multiline` matches the field's section shape.
+    Some(unsafe { page_text_input(tf, entity, field.multiline) })
+@@ -4451,21 +4520,28 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       .clear();
+ 
+    let parts: ModalParts = match modal_snapshot {
+-      Snapshot::Sheet(sheet) => {
++      Snapshot::Sheet(sheet, under) => {
+          let mut card = crate::sheet::card(&sheet, interactive)?;
+          let alpha = progress.clamp(0.0, 1.0);
+-         let mut scrim = scrim(sheet.scrim(SCRIM), alpha)?;
+-         gpui::style_div(&mut scrim, crate::sheet::scrim_padding);
++         let mut sheet_scrim = scrim(sheet.scrim(SCRIM), alpha)?;
++         gpui::style_div(&mut sheet_scrim, crate::sheet::scrim_padding);
+          if alpha < 1.0 {
+             gpui::style_div(&mut card, |s| {
+                s.float(s.at.opacity, alpha * sheet.opacity());
+             });
+          }
+          if interactive {
+-            on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
++            on_mouse_down(&mut sheet_scrim, &SCRIM_PRESS_VTBL);
+             on_mouse_down(&mut card, &CARD_PRESS_VTBL);
+          }
+-         return Some(gpui::push_div(scrim, card));
++         let overlay = gpui::push_div(sheet_scrim, card);
++         let Some(spec) = under else {
++            return Some(overlay);
++         };
++         let slot = card_slot(instance_id, spec.back.is_none());
++         let page = inert_page(msym, &spec, instance_id, slot, window, app)?;
++         let backdrop = with_hidden_root(scrim(SCRIM, 1.0)?, root, msym, window, app);
++         return Some(gpui::push_div(gpui::push_div(backdrop, page), overlay));
+       },
+       Snapshot::Page(spec) => page_parts(msym, &spec, instance_id, false, window, app),
+       Snapshot::CodeEditor(ed) => {
+@@ -4689,12 +4765,44 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
+       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
+    }
+-   if let Some((root_id, spec)) = root
+-      && let Some(hidden) = hidden_page(msym, &spec, root_id, window, app)
+-   {
+-      scrim = gpui::push_div(scrim, hidden);
++   Some(gpui::push_div(
++      with_hidden_root(scrim, root, msym, window, app),
++      card,
++   ))
++}
++
++/// `scrim` holding the kept `root` page out of sight, when there is one.
++fn with_hidden_root(
++   scrim: RawDiv,
++   root: Option<(u64, PageModalSpec)>,
++   msym: &ModalSymbols,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> RawDiv {
++   match root.and_then(|(id, spec)| hidden_page(msym, &spec, id, window, app)) {
++      Some(hidden) => gpui::push_div(scrim, hidden),
++      None => scrim,
+    }
+-   Some(gpui::push_div(scrim, card))
++}
++
++/// Page `spec` drawn as a card in `slot` with no action, focus or live text
++/// box, for the root kept off screen and for the page under a sheet.
++fn inert_page(
++   msym: &ModalSymbols,
++   spec: &PageModalSpec,
++   instance_id: u64,
++   slot: u64,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> Option<RawDiv> {
++   modal_card(
++      msym,
++      page_parts(msym, spec, instance_id, true, window, app),
++      1.0,
++      instance_id,
++      slot,
++      &KEPT_CLOSE_VTBL,
++   )
+ }
+ 
+ type ModalParts = (String, Option<String>, u8, Option<RawDiv>, Vec<RawButton>);
+@@ -4797,8 +4905,7 @@ const fn card_slot(instance_id: u64, root_page: bool) -> u64 {
+ }
+ 
+ /// Laid out one window to the right, where nothing draws, so GPUI keeps the
+-/// page's scroll until Back shows it again. No action runs from it, and its
+-/// text boxes are empty ones of their own.
++/// page's scroll until Back shows it again. It is inert, see [`inert_page`].
+ fn hidden_page(
+    msym: &ModalSymbols,
+    spec: &PageModalSpec,
+@@ -4806,13 +4913,13 @@ fn hidden_page(
+    window: *mut c_void,
+    app: *mut c_void,
+ ) -> Option<RawDiv> {
+-   let card = modal_card(
++   let card = inert_page(
+       msym,
+-      page_parts(msym, spec, instance_id, true, window, app),
+-      1.0,
++      spec,
+       instance_id,
+       card_slot(instance_id, true),
+-      &KEPT_CLOSE_VTBL,
++      window,
++      app,
+    )?;
+    let mut holder = gpui::raw_div()?;
+    gpui::style_div(&mut holder, |s| {
+@@ -5067,14 +5174,9 @@ mod tests {
+       ]
+    }
+ 
+-   fn covers() -> [super::ActiveModal; 4] {
+-      let [choice, editor, install] = covering(None);
+-      [page_modal(), choice, editor, install]
+-   }
+-
+    fn shown(state: &super::ModalState) -> Option<u32> {
+       match &state.active {
+-         Some(super::ActiveModal::Sheet(sheet)) => Some(sheet.id),
++         Some(super::ActiveModal::Sheet { sheet, .. }) => Some(sheet.id),
+          _ => None,
+       }
+    }
+@@ -5141,6 +5243,37 @@ mod tests {
+       assert!(state.root.is_none());
+    }
+ 
++   #[test]
++   fn a_return_to_the_root_under_a_dialog_takes_the_root_instance_under_a_waiting_sheet() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      let root = state.instance_id;
++      assert!(state.swap_page(1, subpage(), true));
++      let [choice, ..] = covering(Some((1, subpage())));
++      state.open(choice, now);
++      assert!(state.swap_page(1, page(), true));
++      state.open_sheet(sheet(7, None, "{}"), now);
++      assert!(state.close(now));
++      assert_eq!(shown(&state), Some(7));
++      assert_eq!(state.instance_id, root);
++      assert!(state.root.is_none());
++   }
++
++   #[test]
++   fn a_page_opened_over_a_mounted_sheet_shows_under_it() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(1, None, "{}"), now);
++      state.open(page_modal(), now);
++      assert_eq!(shown(&state), Some(1));
++      let [choice, ..] = covering(state.page());
++      state.open(choice, now);
++      assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
++      assert_eq!(shown(&state), Some(1));
++      assert!(state.page().is_some());
++   }
++
+    #[test]
+    fn a_turn_under_a_dialog_keeps_the_dialog_instance_and_no_root() {
+       let now = std::time::Instant::now();
+@@ -5246,9 +5379,9 @@ mod tests {
+    }
+ 
+    #[test]
+-   fn a_sheet_waits_behind_a_page_dialog_or_editor() {
++   fn a_sheet_waits_behind_a_dialog_or_editor() {
+       let now = std::time::Instant::now();
+-      for cover in covers() {
++      for cover in covering(None) {
+          let mut state = super::ModalState::empty();
+          state.open(cover, now);
+          state.open_sheet(sheet(7, None, "{}"), now);
+@@ -5260,7 +5393,7 @@ mod tests {
+    }
+ 
+    #[test]
+-   fn a_dialog_gives_back_its_page_before_a_waiting_sheet() {
++   fn a_dialog_gives_back_its_page_with_the_waiting_sheet_over_it() {
+       let now = std::time::Instant::now();
+       let mut state = super::ModalState::empty();
+       state.open(
+@@ -5273,12 +5406,113 @@ mod tests {
+       );
+       state.open_sheet(sheet(7, None, "{}"), now);
+       assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
++      assert_eq!(shown(&state), Some(7));
++      assert!(matches!(state.dismiss(now), super::Dismissed::Sheet(_)));
++      assert!(matches!(
++         state.active,
++         Some(super::ActiveModal::Page { id: 1, .. })
++      ));
++   }
++
++   #[test]
++   fn a_sheet_shows_over_the_page_and_gives_it_back_when_it_closes() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      state.open_sheet(sheet(1, None, "{}"), now);
++      assert_eq!(shown(&state), Some(1));
++      assert!(matches!(state.dismiss(now), super::Dismissed::Sheet(_)));
+       assert!(matches!(
+          state.active,
+-         Some(super::ActiveModal::Page { .. })
++         Some(super::ActiveModal::Page { id: 1, .. })
++      ));
++      assert!(state.closing.is_none());
++   }
++
++   #[test]
++   fn a_page_under_a_sheet_takes_new_sections() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      state.open_sheet(sheet(1, None, "{}"), now);
++      assert!(state.swap_page(1, subpage(), false));
++      state.close_sheet(1, now);
++      assert!(matches!(
++         &state.active,
++         Some(super::ActiveModal::Page { id: 1, spec }) if spec.back.is_some()
+       ));
++   }
++
++   #[test]
++   fn a_sheet_shows_over_the_page_again_after_one_closed() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      state.open_sheet(sheet(1, None, "{}"), now);
++      state.close_sheet(1, now);
++      state.open_sheet(sheet(2, None, "{}"), now);
++      assert_eq!(shown(&state), Some(2));
++      assert_eq!(state.page().map(|(id, _)| id), Some(1));
++   }
++
++   #[test]
++   fn closing_the_top_of_two_sheets_over_a_subpage_keeps_the_root() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      let root = state.instance_id;
++      assert!(state.swap_page(1, subpage(), true));
++      state.open_sheet(sheet(1, None, "{}"), now);
++      state.open_sheet(sheet(2, None, "{}"), now);
++      state.close_sheet(2, now);
++      assert_eq!(shown(&state), Some(1));
++      assert!(state.root.is_some());
++      state.close_sheet(1, now);
++      assert!(state.swap_page(1, page(), true));
++      assert_eq!(state.instance_id, root);
++   }
++
++   #[test]
++   fn a_dialog_from_a_sheet_gives_back_the_sheet_and_then_the_page() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      state.open_sheet(sheet(1, None, "{}"), now);
++      let [choice, ..] = covering(state.page());
++      state.open(choice, now);
+       assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
+-      assert_eq!(shown(&state), Some(7));
++      assert_eq!(shown(&state), Some(1));
++      assert!(matches!(state.dismiss(now), super::Dismissed::Sheet(_)));
++      assert!(matches!(
++         state.active,
++         Some(super::ActiveModal::Page { id: 1, .. })
++      ));
++   }
++
++   #[test]
++   fn a_turn_back_to_the_root_under_a_sheet_takes_the_root_instance() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      let root = state.instance_id;
++      assert!(state.swap_page(1, subpage(), true));
++      assert_ne!(state.instance_id, root);
++      state.open_sheet(sheet(1, None, "{}"), now);
++      assert!(state.swap_page(1, page(), true));
++      assert_eq!(state.instance_id, root);
++      assert!(state.root.is_none());
++   }
++
++   #[test]
++   fn a_page_closed_under_a_sheet_does_not_come_back() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      state.open_sheet(sheet(1, None, "{}"), now);
++      assert!(state.close_page(1, now));
++      assert_eq!(shown(&state), Some(1));
++      state.close_sheet(1, now);
++      assert!(state.active.is_none());
+    }
+ 
+    #[test]
+@@ -5294,10 +5528,11 @@ mod tests {
+    }
+ 
+    #[test]
+-   fn the_newest_waiting_sheet_shows_when_the_page_closes() {
++   fn the_newest_waiting_sheet_shows_when_the_dialog_closes() {
+       let now = std::time::Instant::now();
+       let mut state = super::ModalState::empty();
+-      state.open(page_modal(), now);
++      let [.., install] = covering(None);
++      state.open(install, now);
+       state.open_sheet(sheet(1, None, "{}"), now);
+       state.open_sheet(sheet(2, None, "{}"), now);
+       assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
+@@ -5322,12 +5557,13 @@ mod tests {
+    fn a_sheet_closed_while_it_waits_never_shows() {
+       let now = std::time::Instant::now();
+       let mut state = super::ModalState::empty();
+-      state.open(page_modal(), now);
++      let [.., install] = covering(None);
++      state.open(install, now);
+       state.open_sheet(sheet(3, None, "{}"), now);
+       state.close_sheet(3, now);
+       assert!(matches!(
+          state.active,
+-         Some(super::ActiveModal::Page { .. })
++         Some(super::ActiveModal::InstallUrl(_))
+       ));
+       assert!(state.closing.is_none());
+       assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index c7f153b..31e3d01 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1935,16 +1935,17 @@ declare namespace Phoenix {
+     /// scrim or Escape closes it and runs its `onDismiss`, unless `dismissible` is `false`. It is
+     /// 480px wide, at most 90% of the window on each axis, and that tall when `expanded`. Its
+     /// `radiusTopLeft` and `radiusTopRight` round the bottom corners too. The newest sheet shows,
+-    /// and closing it shows the one under it. A sheet mounted while a page, a dialog or an editor
+-    /// is open shows when none of them is open. A `"modal"` draws as a sheet does, but its width
+-    /// comes from its own `width` and `maxWidth`, and with `scrim` set to `false` its scrim is
+-    /// clear. A modal's `backdropBlur` is ignored. A sheet or a modal always shrinks to fit 90% of
+-    /// the window's width, so the `shrink` of its root is ignored. The scrim centers it, so the
+-    /// `absolute` of its root is ignored too. A `"banner"` draws as a strip across the window,
+-    /// under Discord's title bar, or along the bottom edge when `edge` is `"bottom"`. A press on a
+-    /// banner stays on it, and a press outside it reaches Discord. With `passthrough` set to
+-    /// `true`, a press that no `onPress` in the banner takes reaches Discord. A banner shows until
+-    /// its remover runs, under a sheet or a modal and over the banners mounted before it. Its
++    /// and closing it shows the one under it. It also shows over an open page, which stays on
++    /// screen without input until the last sheet closes. A sheet mounted while a dialog or an
++    /// editor is open waits until that dialog or editor closes. A `"modal"` draws as a sheet does,
++    /// but its width comes from its own `width` and `maxWidth`, and with `scrim` set to `false` its
++    /// scrim is clear. A modal's `backdropBlur` is ignored. A sheet or a modal always shrinks to
++    /// fit 90% of the window's width, so the `shrink` of its root is ignored. The scrim centers it,
++    /// so the `absolute` of its root is ignored too. A `"banner"` draws as a strip across the
++    /// window, under Discord's title bar, or along the bottom edge when `edge` is `"bottom"`. A
++    /// press on a banner stays on it, and a press outside it reaches Discord. With `passthrough`
++    /// set to `true`, a press that no `onPress` in the banner takes reaches Discord. A banner shows
++    /// until its remover runs, under a sheet or a modal and over the banners mounted before it. Its
+     /// `announce` and `announcePolite` are ignored. In a sheet, a modal or a banner, `view`,
+     /// `stack`, `scroll`, `list`, `hscroll`, `flow`, `text`, `image`, `spinner` and `ring` draw,
+     /// and another kind throws a `TypeError`. Desktop does not draw `input`, `slider`,

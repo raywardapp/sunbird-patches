@@ -1,0 +1,624 @@
+From 5a69e0936658631fcd8dc72069a4cb8c141efe92 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:13:36 +0000
+Subject: [PATCH 75/82] runtime: list the Discord screens in the desktop crash
+ report
+
+Desktop's Discord keeps no record of its screens, so the crash report had no Discord screens. On Linux x86-64, a detour on Discord's analytics gate writes a line when the kind of screen changes to a server or a chat. It uses the files and line format of Android's Discord. At start, the runtime moves the last run's file to the previous run's name. The report reads both files with the same code on Android and desktop.
+
+A launch now takes a lock in the logs folder before it writes there. A second launch on the same profile finds the lock held. It does not move or clear the first run's logs, screens or running mark.
+---
+ crates/runtime-desktop/src/crash.rs   |  70 +++++++++-
+ crates/runtime-desktop/src/lib.rs     |  18 ++-
+ crates/runtime-desktop/src/screens.rs | 190 ++++++++++++++++++++++++++
+ crates/runtime-mobile/src/crash.rs    |   4 +-
+ crates/runtime/src/crash.rs           |   5 +
+ crates/sigs/src/locate.rs             |  13 ++
+ crates/sigs/src/locate/rail.rs        |  12 +-
+ crates/sigs/src/locate/screens.rs     | 143 +++++++++++++++++++
+ crates/sigscan/src/main.rs            |   4 +
+ 9 files changed, 441 insertions(+), 18 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/screens.rs
+ create mode 100644 crates/sigs/src/locate/screens.rs
+
+diff --git a/crates/runtime-desktop/src/crash.rs b/crates/runtime-desktop/src/crash.rs
+index f80b680..36665c1 100644
+--- a/crates/runtime-desktop/src/crash.rs
++++ b/crates/runtime-desktop/src/crash.rs
+@@ -2,6 +2,17 @@
+ //! saved in phoenix's home and its folder opens. `phoenix_runtime::crash`
+ //! builds the report.
+ 
++use std::{
++   fs::{
++      self,
++      File,
++      OpenOptions,
++      TryLockError,
++   },
++   path::Path,
++   sync::OnceLock,
++};
++
+ use phoenix_runtime::{
+    console,
+    crash::{
+@@ -18,6 +29,8 @@ use crate::{
+    },
+ };
+ 
++const RUN_LOCK: &str = "run.lock";
++
+ /// Saves a crash report and opens its folder, off the calling thread.
+ pub fn save_in_background() {
+    std::thread::spawn(|| {
+@@ -50,8 +63,8 @@ fn save() -> Result<(), String> {
+       log:                  &crash::read_log(&logs.join(console::LOG_FILE)),
+       previous_log:         &crash::read_log(&logs.join(console::PREVIOUS_LOG_FILE)),
+       bundled:              &bundled,
+-      previous_breadcrumbs: "",
+-      breadcrumbs:          "",
++      previous_breadcrumbs: &screens(&logs.join(crash::PREVIOUS_BREADCRUMBS)),
++      breadcrumbs:          &screens(&logs.join(crash::BREADCRUMBS)),
+       discord_log:          &crash::read_log(&state.files_dir().join("logs/libdiscord.log")),
+    });
+    // Desktop logs name files in the user's home, and its path holds the
+@@ -68,6 +81,44 @@ fn save() -> Result<(), String> {
+    Ok(())
+ }
+ 
++/// Takes the lock in `logs` for the life of the process. It returns false only
++/// when another launch holds the lock, so the caller then leaves that launch's
++/// logs, screens and running mark alone.
++pub fn take_run_lock(logs: &Path) -> bool {
++   static LOCK: OnceLock<File> = OnceLock::new();
++   let _ = fs::create_dir_all(logs);
++   let locked = OpenOptions::new()
++      .write(true)
++      .create(true)
++      .truncate(false)
++      .open(logs.join(RUN_LOCK))
++      .map_err(TryLockError::Error)
++      .and_then(|file| file.try_lock().map(|()| file));
++   match locked {
++      Ok(file) => {
++         let _ = LOCK.set(file);
++         true
++      },
++      Err(TryLockError::WouldBlock) => {
++         log::info!("crash: another launch holds {RUN_LOCK}, so this one keeps no logs");
++         false
++      },
++      Err(TryLockError::Error(err)) => {
++         log::warn!("crash: could not take {RUN_LOCK}: {err}");
++         true
++      },
++   }
++}
++
++/// The Discord screens in the file at `path`, which only Linux x86-64 records.
++fn screens(path: &Path) -> String {
++   if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
++      crash::read_log(path)
++   } else {
++      String::new()
++   }
++}
++
+ /// A file in phoenix's home that is there while Discord runs and goes when it
+ /// quits, so a start that finds it knows the last run closed unexpectedly.
+ #[cfg(target_os = "linux")]
+@@ -189,3 +240,18 @@ pub mod running {
+       }
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn only_a_held_run_lock_returns_false() {
++      let dir = std::env::temp_dir().join(format!("sunbird-run-lock-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&dir);
++      assert!(take_run_lock(&dir));
++      assert!(!take_run_lock(&dir));
++      assert!(take_run_lock(&dir.join(RUN_LOCK)));
++      fs::remove_dir_all(&dir).unwrap();
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index e6829fb..9764f24 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -52,6 +52,8 @@ mod recovery;
+ #[cfg(windows)]
+ mod restart;
+ mod rows;
++#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++mod screens;
+ mod selectable;
+ mod server_list;
+ mod server_tooltip;
+@@ -371,6 +373,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("call_buttons", || call_buttons::install(&image, &ix));
+    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
+    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
++   #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++   feature("screens", || screens::install(&image, &ix));
+    feature("gpui_font", || gpui_font::install(&image, &ix));
+    feature("mana_theme", || mana_theme::install(&image, &ix));
+    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+@@ -1048,9 +1052,17 @@ impl Platform for Desktop {
+    }
+ 
+    fn before_plugins(&self, home: &Path) {
+-      phoenix_runtime::crash::keep_log(home);
+-      #[cfg(target_os = "linux")]
+-      crash::running::mark(home);
++      let logs = home.join(phoenix_runtime::crash::LOGS);
++      if crash::take_run_lock(&logs) {
++         phoenix_runtime::crash::keep_log(home);
++         #[cfg(target_os = "linux")]
++         crash::running::mark(home);
++         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++         screens::start(&logs);
++      } else {
++         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++         screens::stop();
++      }
+       // The desktop loader installs no panic hook, unlike Android's.
+       std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+    }
+diff --git a/crates/runtime-desktop/src/screens.rs b/crates/runtime-desktop/src/screens.rs
+new file mode 100644
+index 0000000..c676f9c
+--- /dev/null
++++ b/crates/runtime-desktop/src/screens.rs
+@@ -0,0 +1,190 @@
++//! The Discord screens of each run, for the crash report, in the files and
++//! lines Android's Discord keeps: `<epoch ms> feature: <name>` each time the
++//! kind of screen changes, rotated to the previous run's file at start.
++//!
++//! Desktop's Discord keeps no such file, so a detour on its analytics gate
++//! names the screen from the event: `guild_viewed` is a server and
++//! `channel_opened` a chat. Lines wait in memory until [`start`] opens the
++//! file, or until [`stop`] drops them in a launch that does not hold the run
++//! lock.
++
++use std::{
++   ffi::c_void,
++   fs::{
++      self,
++      File,
++      OpenOptions,
++   },
++   io::Write as _,
++   os::unix::fs::OpenOptionsExt as _,
++   path::Path,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
++   },
++   time::{
++      SystemTime,
++      UNIX_EPOCH,
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::crash;
++use phoenix_sigs::locate::screens;
++
++type GateFn =
++   unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize, u64, u32) -> bool;
++
++static ORIG: OnceLock<GateFn> = OnceLock::new();
++static LOG: Mutex<Log> = Mutex::new(Log {
++   out:  Out::Pending(Vec::new()),
++   last: "",
++});
++
++struct Log {
++   out:  Out,
++   last: &'static str,
++}
++
++enum Out {
++   Pending(Vec<String>),
++   File(File),
++   Off,
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let gate = match crate::located::get("screens::event_gate", || screens::event_gate(ix)) {
++      Ok(gate) => gate,
++      Err(err) => {
++         log::warn!("screens: {err}, the crash report lists none");
++         return;
++      },
++   };
++   // SAFETY: runs before Discord's threads, and `gate` has `GateFn`'s ABI.
++   if let Some(orig) =
++      unsafe { crate::hook::<GateFn>(image, gate, gate_detour as *const () as usize, "screens") }
++   {
++      let _ = ORIG.set(orig);
++   }
++}
++
++/// Moves the last run's screens aside in `logs` and writes this run's there.
++pub fn start(logs: &Path) {
++   let _ = fs::rename(
++      logs.join(crash::BREADCRUMBS),
++      logs.join(crash::PREVIOUS_BREADCRUMBS),
++   );
++   let file = OpenOptions::new()
++      .write(true)
++      .create(true)
++      .truncate(true)
++      .mode(0o600)
++      .open(logs.join(crash::BREADCRUMBS));
++   let mut log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
++   let mut file = match file {
++      Ok(file) => file,
++      Err(err) => {
++         log::warn!("screens: could not create {}: {err}", crash::BREADCRUMBS);
++         log.out = Out::Off;
++         return;
++      },
++   };
++   if let Out::Pending(lines) = &log.out {
++      for line in lines {
++         let _ = file.write_all(line.as_bytes());
++      }
++   }
++   log.out = Out::File(file);
++}
++
++/// Drops the waiting lines and records no more.
++pub fn stop() {
++   LOG.lock().unwrap_or_else(PoisonError::into_inner).out = Out::Off;
++}
++
++fn record(feature: &'static str) {
++   let mut log = LOG.lock().unwrap_or_else(PoisonError::into_inner);
++   if log.last == feature || matches!(log.out, Out::Off) {
++      return;
++   }
++   log.last = feature;
++   let ms = SystemTime::now()
++      .duration_since(UNIX_EPOCH)
++      .map_or(0, |since| since.as_millis());
++   let line = format!("{ms} feature: {feature}\n");
++   match &mut log.out {
++      Out::Pending(lines) => lines.push(line),
++      Out::File(file) => {
++         let _ = file.write_all(line.as_bytes());
++      },
++      Out::Off => {},
++   }
++}
++
++unsafe extern "C" fn gate_detour(
++   throttle: *mut c_void,
++   name: *const u8,
++   name_len: usize,
++   key: *const u8,
++   key_len: usize,
++   window_ms: u64,
++   flags: u32,
++) -> bool {
++   // SAFETY: Discord passes its event name as a string slice.
++   let event = unsafe { std::slice::from_raw_parts(name, name_len) };
++   if event == screens::GUILD_VIEWED.as_bytes() {
++      record("guilds");
++   } else if event == screens::CHANNEL_OPENED.as_bytes() {
++      record("chat");
++   }
++   let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
++   // SAFETY: forwards the gate's arguments.
++   unsafe { orig(throttle, name, name_len, key, key_len, window_ms, flags) }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   fn now_ms() -> u128 {
++      SystemTime::now()
++         .duration_since(UNIX_EPOCH)
++         .unwrap()
++         .as_millis()
++   }
++
++   #[test]
++   fn a_run_writes_a_line_when_the_kind_of_screen_changes_and_keeps_the_last_runs() {
++      let dir = std::env::temp_dir().join(format!("sunbird-screens-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&dir);
++      fs::create_dir_all(&dir).unwrap();
++      fs::write(dir.join(crash::BREADCRUMBS), "1 feature: chat\n").unwrap();
++      let before = now_ms();
++      record("guilds");
++      record("chat");
++      start(&dir);
++      record("chat");
++      record("guilds");
++      let after = now_ms();
++      let lines = fs::read_to_string(dir.join(crash::BREADCRUMBS)).unwrap();
++      let features = lines
++         .lines()
++         .map(|line| {
++            let (ms, feature) = line.split_once(' ').unwrap();
++            assert!((before..=after).contains(&ms.parse::<u128>().unwrap()));
++            feature
++         })
++         .collect::<Vec<_>>();
++      assert_eq!(features, [
++         "feature: guilds",
++         "feature: chat",
++         "feature: guilds"
++      ]);
++      assert_eq!(
++         fs::read_to_string(dir.join(crash::PREVIOUS_BREADCRUMBS)).unwrap(),
++         "1 feature: chat\n"
++      );
++      fs::remove_dir_all(&dir).unwrap();
++   }
++}
+diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
+index 7bcd0d9..fa5d489 100644
+--- a/crates/runtime-mobile/src/crash.rs
++++ b/crates/runtime-mobile/src/crash.rs
+@@ -125,8 +125,8 @@ fn share() -> Result<(), String> {
+       log:                  &crash::read_log(&logs.join(console::LOG_FILE)),
+       previous_log:         &crash::read_log(&logs.join(console::PREVIOUS_LOG_FILE)),
+       bundled:              &bundled,
+-      previous_breadcrumbs: &crash::read_log(&crash_dir.join("breadcrumbs-previous.txt")),
+-      breadcrumbs:          &crash::read_log(&crash_dir.join("breadcrumbs.txt")),
++      previous_breadcrumbs: &crash::read_log(&crash_dir.join(crash::PREVIOUS_BREADCRUMBS)),
++      breadcrumbs:          &crash::read_log(&crash_dir.join(crash::BREADCRUMBS)),
+       discord_log:          &crash::read_log(&files.join("logs/libdiscord.log")),
+    });
+    let path = crash::save(&files, &text)?;
+diff --git a/crates/runtime/src/crash.rs b/crates/runtime/src/crash.rs
+index 1a0cfa8..8be562c 100644
+--- a/crates/runtime/src/crash.rs
++++ b/crates/runtime/src/crash.rs
+@@ -28,6 +28,11 @@ pub const UNEXPECTED_TITLE: &str = "Rayward Phoenix closed unexpectedly";
+ pub const UNEXPECTED_ICON: &str = "res://ic_mana_angle_brackets";
+ pub const UNEXPECTED_MS: u64 = 10_000;
+ 
++/// The file that holds the Discord screens of this run.
++pub const BREADCRUMBS: &str = "breadcrumbs.txt";
++/// The file that holds the Discord screens of the last run.
++pub const PREVIOUS_BREADCRUMBS: &str = "breadcrumbs-previous.txt";
++
+ /// The runtime's log directory in phoenix's home.
+ pub const LOGS: &str = "logs";
+ 
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 25b5c40..f46b986 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -49,6 +49,7 @@ pub mod rail;
+ pub mod reactions;
+ #[cfg(desktop_locators)]
+ pub mod ready;
++#[cfg(desktop_locators)] pub mod screens;
+ #[cfg(desktop_locators)]
+ pub mod rows;
+ #[cfg(desktop_locators)]
+@@ -1940,6 +1941,18 @@ fn ready_parse<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+    ready::ready_parse(ix, registry.entry(id).handler)
+ }
+ 
++/// Where the `jmp [slot]` thunk at `target` leads, or `target` itself.
++#[cfg(desktop_locators)]
++pub(crate) fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
++   let Ok(func) = ix.func(target) else {
++      return target;
++   };
++   match func.head(1).first().map(|step| step.op) {
++      Some(Op::Jump(tail)) if !(func.start..func.end).contains(&tail) => tail,
++      _ => target,
++   }
++}
++
+ /// `func` with the whole instructions an x86-64 entry hook displaces there.
+ /// arm64 hooks always displace four.
+ #[cfg(desktop_locators)]
+diff --git a/crates/sigs/src/locate/rail.rs b/crates/sigs/src/locate/rail.rs
+index ba85610..75802f9 100644
+--- a/crates/sigs/src/locate/rail.rs
++++ b/crates/sigs/src/locate/rail.rs
+@@ -14,6 +14,7 @@ use crate::{
+       Value,
+       flow,
+    },
++   locate::through_thunk,
+    one,
+ };
+ 
+@@ -324,17 +325,6 @@ fn clears(ix: &Index<'_>, steps: &[Step], state: Reg) -> bool {
+    })
+ }
+ 
+-/// Where the `jmp [slot]` thunk at `target` leads, or `target` itself.
+-fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
+-   let Ok(func) = ix.func(target) else {
+-      return target;
+-   };
+-   match func.head(1).first().map(|step| step.op) {
+-      Some(Op::Jump(tail)) if !(func.start..func.end).contains(&tail) => tail,
+-      _ => target,
+-   }
+-}
+-
+ /// `steps` up to the first call or write to `reg`.
+ fn until_written(steps: &[Step], reg: Reg) -> &[Step] {
+    let end = steps
+diff --git a/crates/sigs/src/locate/screens.rs b/crates/sigs/src/locate/screens.rs
+new file mode 100644
+index 0000000..20ad682
+--- /dev/null
++++ b/crates/sigs/src/locate/screens.rs
+@@ -0,0 +1,143 @@
++//! The analytics gate that each Discord screen change passes through, on
++//! Linux x86-64.
++
++use crate::{
++   Found,
++   index::{
++      Index,
++      Isa,
++      Op,
++      Reg,
++      Step,
++      flow::{
++         self,
++         Val,
++      },
++   },
++   locate::through_thunk,
++   one,
++};
++
++const RDX: Reg = 2;
++const RSI: Reg = 6;
++const R9: Reg = 9;
++
++/// The event a server opens with.
++pub const GUILD_VIEWED: &str = "guild_viewed";
++/// The event a DM or a server channel opens with.
++pub const CHANNEL_OPENED: &str = "channel_opened";
++
++/// `fn(&mut Throttle, name: *const u8, name_len, key: *const u8, key_len,
++/// window_ms: u64, flags: u32) -> bool`, which answers whether an analytics
++/// event is sent, at most once per key in the window.
++///
++/// It is the one function that both `channel_opened` and `guild_viewed` go
++/// to with their name in RSI, its length in RDX and a window in R9, through a
++/// thunk. The other function they go to with their name takes no window.
++pub fn event_gate(ix: &Index<'_>) -> Found<usize> {
++   let opened = gate_of(ix, CHANNEL_OPENED)?;
++   let viewed = gate_of(ix, GUILD_VIEWED)?;
++   if opened != viewed {
++      return Err(format!(
++         "channel_opened goes to {opened:#x} and guild_viewed to {viewed:#x}"
++      ));
++   }
++   Ok(opened)
++}
++
++fn gate_of(ix: &Index<'_>, event: &str) -> Found<usize> {
++   let name = event.as_bytes();
++   let mut gates = ix
++      .literal(name)
++      .into_iter()
++      .flat_map(|func| {
++         gate_calls(ix.isa, &func.steps(), name.len(), |at| {
++            ix.image.read(at, name.len()) == Some(name)
++         })
++      })
++      .map(|callee| through_thunk(ix, callee))
++      .collect::<Vec<_>>();
++   gates.sort_unstable();
++   gates.dedup();
++   one(&format!("the gate {event} goes to"), &gates)
++}
++
++/// The callees of the calls in `steps` that get the event's name in RSI, its
++/// length `len` in RDX and a window in R9.
++fn gate_calls(isa: Isa, steps: &[Step], len: usize, is_name: impl Fn(usize) -> bool) -> Vec<usize> {
++   let mut callees = Vec::new();
++   flow::walk(isa, steps, |_, step, regs| {
++      let Op::Call(callee) = step.op else {
++         return;
++      };
++      let named = matches!(regs[usize::from(RSI)], Val::Addr(at) if is_name(at));
++      let sized = regs[usize::from(RDX)] == Val::Imm(len as u64);
++      let windowed = matches!(regs[usize::from(R9)], Val::Imm(_));
++      if named && sized && windowed {
++         callees.push(callee);
++      }
++   });
++   callees
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::index::Native;
++
++   const NAME: usize = 0x1000;
++
++   const fn step(op: Op, writes: u32) -> Step {
++      Step {
++         at: 0,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   const fn imm(reg: Reg, value: u64) -> Step {
++      step(Op::Imm { reg, value }, 1 << reg)
++   }
++
++   fn calls(steps: &[Step]) -> Vec<usize> {
++      gate_calls(Isa::X86_64 { win64: false }, steps, 12, |at| at == NAME)
++   }
++
++   #[test]
++   fn a_call_with_the_name_length_and_window_is_the_gate() {
++      let steps = [
++         step(
++            Op::Addr {
++               reg:    RSI,
++               target: NAME,
++            },
++            1 << RSI,
++         ),
++         imm(RDX, 12),
++         imm(R9, 1000),
++         step(Op::Call(0x50), 0),
++      ];
++      assert_eq!(calls(&steps), [0x50]);
++   }
++
++   #[test]
++   fn a_window_set_after_the_call_does_not_count() {
++      let steps = [
++         step(
++            Op::Addr {
++               reg:    RSI,
++               target: NAME,
++            },
++            1 << RSI,
++         ),
++         imm(RDX, 12),
++         step(Op::Call(0x50), 0),
++         imm(R9, 1000),
++         step(Op::Call(0x60), 0),
++      ];
++      assert_eq!(calls(&steps), [] as [usize; 0]);
++   }
++}
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index d3d6719..6168725 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -699,6 +699,10 @@ fn check(
+                ))
+             }),
+          );
++         report(
++            "discord screens",
++            locate::screens::event_gate(ix).and_then(|gate| locate::hookable(ix, gate)),
++         );
+       }
+       report(
+          "primary display",

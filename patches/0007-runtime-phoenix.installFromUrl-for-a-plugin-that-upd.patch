@@ -1,7 +1,7 @@
-From 9bd17957be4075c99000179a49cc9cdee2ee85ce Mon Sep 17 00:00:00 2001
+From 6b84db67c26fa347476e21477c35c02e581c36ee Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:15:14 +0000
-Subject: [PATCH 07/50] runtime: phoenix.installFromUrl for a plugin that
+Subject: [PATCH 07/82] runtime: phoenix.installFromUrl for a plugin that
  updates itself
 
 A plugin can download a new version of its own code from an https URL. The runtime saves it and reloads the plugin. The runtime refuses a URL whose file names another plugin. It also refuses a download whose sha256 is not the value that the plugin gives.
@@ -10,44 +10,18 @@ The plugin needs the http permission, and the call throws for a URL that the plu
 
 The promise rejects for a failure before the runtime loads the new code. After that, the runtime unloads the calling copy, so the promise never settles. This is also true when the new code does not compile or throws and the old copy loads again.
 ---
- Cargo.lock                          |  1 +
- crates/runtime/Cargo.toml           |  1 +
  crates/runtime/phoenix.d.ts         |  9 ++++
  crates/runtime/src/js/background.rs |  6 ++-
  crates/runtime/src/js/mod.rs        | 29 +++++++++++-
  crates/runtime/src/lib.rs           | 72 +++++++++++++++++++++++++++++
- crates/runtime/src/update.rs        |  2 +-
- 7 files changed, 116 insertions(+), 4 deletions(-)
+ crates/runtime/src/update.rs        |  4 +-
+ 5 files changed, 115 insertions(+), 5 deletions(-)
 
-diff --git a/Cargo.lock b/Cargo.lock
-index 4d71eeb..1f0585b 100644
---- a/Cargo.lock
-+++ b/Cargo.lock
-@@ -817,6 +817,7 @@ dependencies = [
-  "rusqlite",
-  "serde",
-  "serde_json",
-+ "sha2 0.11.2",
- ]
- 
- [[package]]
-diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
-index e703a21..42f0cca 100644
---- a/crates/runtime/Cargo.toml
-+++ b/crates/runtime/Cargo.toml
-@@ -16,6 +16,7 @@ rquickjs     = { workspace = true }
- rusqlite     = { optional = true, workspace = true }
- serde        = { workspace = true }
- serde_json   = { workspace = true }
-+sha2         = { default-features = false, version = "0.11" }
- 
- [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
- # rquickjs-sys ships pregenerated bindings for desktop triples only.
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 4c74c98..2d9263f 100644
+index de76fe6..2de9a5d 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1056,6 +1056,15 @@ declare namespace Phoenix {
+@@ -1065,6 +1065,15 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;
@@ -88,10 +62,10 @@ index bd6bf6b..0fb66ef 100644
  
  /// Runs `work` on its own thread and returns a promise it settles. The
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 51e15fd..c348eb4 100644
+index 2a80e65..1ef7306 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -512,7 +512,7 @@ impl Engine {
+@@ -511,7 +511,7 @@ impl Engine {
              let permissions = Arc::new(permissions);
              self.with(|ctx| {
                 let run = || -> rquickjs::Result<()> {
@@ -100,7 +74,7 @@ index 51e15fd..c348eb4 100644
                    compile(&ctx, source)?.call((phoenix,))
                 };
                 run()
-@@ -729,7 +729,7 @@ impl Engine {
+@@ -750,7 +750,7 @@ impl Engine {
        let result = self.console.with(|ctx| {
           let run = || -> rquickjs::Result<String> {
              if !ctx.globals().contains_key("phoenix")? {
@@ -109,7 +83,7 @@ index 51e15fd..c348eb4 100644
                 if let Some(platform) = crate::platform() {
                    platform.console(&ctx, &phoenix)?;
                 }
-@@ -903,6 +903,7 @@ fn camel_case(name: &str) -> String {
+@@ -924,6 +924,7 @@ fn camel_case(name: &str) -> String {
  fn api<'js>(
     ctx: &Ctx<'js>,
     plugin: &str,
@@ -117,7 +91,7 @@ index 51e15fd..c348eb4 100644
     permissions: &Arc<Permissions>,
  ) -> rquickjs::Result<Object<'js>> {
     ctx.userdata::<Registry<'js>>()
-@@ -946,6 +947,30 @@ fn api<'js>(
+@@ -967,6 +968,30 @@ fn api<'js>(
     api.set("discord", discord_object(ctx, plugin, permissions)?)?;
     let granted = Arc::clone(permissions);
     let owner = plugin.to_owned();
@@ -149,10 +123,10 @@ index 51e15fd..c348eb4 100644
        "fetch",
        Function::new(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 6a51ddc..2df08a3 100644
+index 1ba5f66..b853182 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -112,6 +112,12 @@ pub enum Error {
+@@ -152,6 +152,12 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -165,8 +139,8 @@ index 6a51ddc..2df08a3 100644
  }
  
  pub struct State {
-@@ -439,6 +445,72 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
-    add(name, source)
+@@ -713,6 +719,72 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+    add(name, bytes, &download)
  }
  
 +/// [`install`] for a plugin updating itself.
@@ -183,7 +157,7 @@ index 6a51ddc..2df08a3 100644
 +               "{name} was removed or replaced before its update finished"
 +            ));
 +         }
-+         update::install_update(name, code)
++         update::install_update(name, update::Fetched::Js(code))
 +      },
 +      _ => {
 +         Err(
@@ -239,15 +213,24 @@ index 6a51ddc..2df08a3 100644
  pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, Error> {
     let name = installer::name_of(file, &[file], None).map_err(|err| {
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index e1dda7a..845e8ba 100644
+index 038e577..aa66388 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
-@@ -384,7 +384,7 @@ fn update_plugin(name: &str, expected_crc: Option<u32>) -> Result<(), String> {
-    install_update(name, download_plugin(name, expected_crc)?)
+@@ -439,7 +439,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
  }
  
--fn install_update(name: &str, source: String) -> Result<(), String> {
-+pub(crate) fn install_update(name: &str, source: String) -> Result<(), String> {
-    if let Some(min) = crate::Header::from(source.as_str()).min_sunbird
+ /// A plugin as the site ships it.
+-enum Fetched {
++pub(crate) enum Fetched {
+    Js(String),
+    Wasm(Vec<u8>),
+ }
+@@ -453,7 +453,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
+    download_plugin(name, crc).map(Fetched::Js)
+ }
+ 
+-fn install_update(name: &str, fetched: Fetched) -> Result<(), String> {
++pub(crate) fn install_update(name: &str, fetched: Fetched) -> Result<(), String> {
+    if let Fetched::Js(source) = &fetched
+       && let Some(min) = crate::Header::from(source.as_str()).min_sunbird
        && outdated(&min)
-    {

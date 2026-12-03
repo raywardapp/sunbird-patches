@@ -1,0 +1,1148 @@
+From df1dc9f1a96e508aaa16b4ec7099ffcfc4bea8e0 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:53:25 +0000
+Subject: [PATCH 71/82] runtime: add desktop banners, modals, lists and rings
+
+Desktop now draws more of the view kinds that the phone draws. A plugin can mount a banner or a modal at the root, as it can mount a sheet. A banner is a strip at the top of the window, under the title bar, or at the bottom edge. It shows under a sheet or a modal. A press outside a banner reaches Discord. With passthrough set to true, a press that no onPress in the banner takes also reaches Discord. A modal draws as a sheet does, but it takes its width from its props, and its scrim can be clear.
+
+In a mounted tree, a list draws as a scroll, an hscroll scrolls across, and a ring draws as the still ring of a spinner. A ring does not show its progress, because desktop draws it with a border that has one colour.
+
+In a view setting, a scroll, list or stack now keeps its own height and minimum height. In a sheet or a modal, these kinds shrink to fit the card and do not use their minimum height. One with no height takes the height that the card gives it. A sheet, modal or banner inside a view setting shows nothing, because these kinds draw only at the root.
+---
+ crates/runtime-desktop/src/banner.rs   |  82 +++++
+ crates/runtime-desktop/src/js/mount.rs |  88 +++--
+ crates/runtime-desktop/src/lib.rs      |   1 +
+ crates/runtime-desktop/src/modal.rs    |  24 +-
+ crates/runtime-desktop/src/sheet.rs    | 467 +++++++++++++++++++++----
+ crates/runtime/phoenix.d.ts            |  67 ++--
+ 6 files changed, 605 insertions(+), 124 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/banner.rs
+
+diff --git a/crates/runtime-desktop/src/banner.rs b/crates/runtime-desktop/src/banner.rs
+new file mode 100644
+index 0000000..a8d80f3
+--- /dev/null
++++ b/crates/runtime-desktop/src/banner.rs
+@@ -0,0 +1,82 @@
++//! This module keeps the mounted banners and draws them as strips along the
++//! window's top or bottom edge, on the overlays, where presses outside them
++//! reach Discord.
++
++use std::sync::{
++   Arc,
++   Mutex,
++   PoisonError,
++};
++
++use crate::{
++   gpui::{
++      self,
++      RawDiv,
++   },
++   sheet::Sheet,
++};
++
++const POSITION_ABSOLUTE: u8 = 1;
++
++/// Mounted banners, oldest first, so a newer one draws over an older one.
++static BANNERS: Mutex<Vec<Arc<Sheet>>> = Mutex::new(Vec::new());
++
++pub fn open(banner: Arc<Sheet>) {
++   BANNERS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .push(banner);
++   crate::modal::force_redraw();
++}
++
++pub fn get(id: u32) -> Option<Arc<Sheet>> {
++   BANNERS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .find(|banner| banner.id == id)
++      .cloned()
++}
++
++/// Puts `banner` in place of the mounted banner with its id. It returns false
++/// when that banner is gone.
++pub fn update(banner: Arc<Sheet>) -> bool {
++   let mut banners = BANNERS.lock().unwrap_or_else(PoisonError::into_inner);
++   let Some(slot) = banners.iter_mut().find(|shown| shown.id == banner.id) else {
++      return false;
++   };
++   *slot = banner;
++   drop(banners);
++   crate::modal::force_redraw();
++   true
++}
++
++pub fn close(id: u32) {
++   BANNERS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .retain(|banner| banner.id != id);
++   crate::modal::force_redraw();
++}
++
++/// The layer that holds every mounted banner, or `None` when there is none.
++pub fn build() -> Option<RawDiv> {
++   let banners = BANNERS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .clone();
++   if banners.is_empty() {
++      return None;
++   }
++   let mut layer = gpui::raw_div()?;
++   gpui::style_div(&mut layer, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui::gpui_px(0.0));
++   });
++   for (slot, banner) in banners.iter().enumerate() {
++      if let Some(strip) = crate::sheet::banner(banner, slot) {
++         layer = gpui::push_div(layer, strip);
++      }
++   }
++   Some(layer)
++}
+diff --git a/crates/runtime-desktop/src/js/mount.rs b/crates/runtime-desktop/src/js/mount.rs
+index ebec57e..434ad5d 100644
+--- a/crates/runtime-desktop/src/js/mount.rs
++++ b/crates/runtime-desktop/src/js/mount.rs
+@@ -1,5 +1,6 @@
+-//! `phoenix.ui.mount("root", tree)` on desktop: a `sheet` tree drawn by
+-//! [`crate::sheet`] as a modal. Other trees have no place to mount.
++//! `phoenix.ui.mount("root", tree)` on desktop: a `sheet` or `modal` tree drawn
++//! by [`crate::sheet`] as a modal, or a `banner` drawn by [`crate::banner`].
++//! Other trees have no place to mount.
+ 
+ use std::{
+    collections::HashMap,
+@@ -29,6 +30,7 @@ use rquickjs::{
+ };
+ 
+ use crate::{
++   banner,
+    js::Desktop,
+    modal,
+    sheet::{
+@@ -41,12 +43,13 @@ use crate::{
+    },
+ };
+ 
+-/// A mounted sheet's callbacks by index. Indices are never reused, so a press
+-/// on a node that was replaced finds nothing.
++/// A mounted sheet's, modal's or banner's callbacks by index. Indices are never
++/// reused, so a press on a node that was replaced finds nothing.
+ pub struct Mounted<'js> {
+    plugin:    String,
+    callbacks: HashMap<u32, Function<'js>>,
+    next:      u32,
++   banner:    bool,
+ }
+ 
+ impl<'js> Mounted<'js> {
+@@ -61,7 +64,7 @@ impl<'js> Mounted<'js> {
+    }
+ }
+ 
+-/// A press or a dismissal on a mounted sheet.
++/// A press on a mounted tree, or the dismissal of a mounted sheet or modal.
+ pub enum Input {
+    Press { mount: u32, index: u32 },
+    Dismiss { mount: u32, dismiss: Option<u32> },
+@@ -106,17 +109,25 @@ pub fn mount<'js>(
+       || parent
+          .as_string()
+          .is_some_and(|name| name.to_string().ok().as_deref() == Some("root"));
+-   if !root || tree.get::<_, Option<String>>("kind")?.as_deref() != Some("sheet") {
++   if !root
++      || !tree
++         .get::<_, Option<String>>("kind")?
++         .as_deref()
++         .and_then(Kind::of)
++         .is_some_and(Kind::root_only)
++   {
+       return unmounted(ctx);
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut handlers = Vec::new();
+    let node = sheet_node(ctx, plugin, tree, &mut handlers)?;
+    let sheet = Sheet::new(id, node).map_err(|err| Exception::throw_type(ctx, &err))?;
++   let banner = sheet.is_banner();
+    let mut mounted = Mounted {
+-      plugin:    plugin.to_owned(),
++      plugin: plugin.to_owned(),
+       callbacks: HashMap::new(),
+-      next:      0,
++      next: 0,
++      banner,
+    };
+    mounted.add(handlers);
+    ctx.userdata::<Desktop<'js>>()
+@@ -124,10 +135,14 @@ pub fn mount<'js>(
+       .mounts
+       .borrow_mut()
+       .insert(id, mounted);
+-   modal::open_sheet(Arc::new(sheet));
++   if banner {
++      banner::open(Arc::new(sheet));
++   } else {
++      modal::open_sheet(Arc::new(sheet));
++   }
+ 
+    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+-      modal::close_sheet(id);
++      close(id, banner);
+       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+          registry.mounts.borrow_mut().remove(&id);
+       }
+@@ -172,7 +187,12 @@ fn replace<'js>(
+    for kid in &mut kids {
+       kid.offset(mounted.next);
+    }
+-   let Some(mut sheet) = modal::sheet(id).map(Arc::unwrap_or_clone) else {
++   let shown = if mounted.banner {
++      banner::get(id)
++   } else {
++      modal::sheet(id)
++   };
++   let Some(mut sheet) = shown.map(Arc::unwrap_or_clone) else {
+       return Ok(());
+    };
+    let freed = match sheet.replace(key, kids) {
+@@ -183,7 +203,13 @@ fn replace<'js>(
+       },
+       Err(err) => return Err(Exception::throw_type(ctx, &err)),
+    };
+-   if !modal::update_sheet(Arc::new(sheet)) {
++   let sheet = Arc::new(sheet);
++   let updated = if mounted.banner {
++      banner::update(sheet)
++   } else {
++      modal::update_sheet(sheet)
++   };
++   if !updated {
+       return Ok(());
+    }
+    for index in freed {
+@@ -193,6 +219,15 @@ fn replace<'js>(
+    Ok(())
+ }
+ 
++/// Unmounts the sheet, modal or banner mounted as `id`.
++fn close(id: u32, banner: bool) {
++   if banner {
++      banner::close(id);
++   } else {
++      modal::close_sheet(id);
++   }
++}
++
+ /// The remover of a tree desktop does not draw.
+ fn unmounted<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Function<'js>> {
+    let remove = Function::new(ctx.clone(), || {})?;
+@@ -232,12 +267,13 @@ fn sheet_node<'js>(
+    handlers: &mut Vec<Function<'js>>,
+ ) -> rquickjs::Result<Node> {
+    Ok(parse(ctx, plugin, object, handlers, 0, Tree::Sheet)?
+-      .expect("a sheet throws for everything desktop cannot read"))
++      .expect("a mounted tree throws for everything desktop cannot read"))
+ }
+ 
+ /// Parses `object`, giving each `onPress` and `onDismiss` the index of its
+ /// handler in `handlers`. A kind or prop value desktop cannot read throws in a
+-/// sheet, and gives `None` in a view setting unless no platform knows the kind.
++/// mounted tree, and gives `None` in a view setting unless no platform knows
++/// the kind.
+ /// An image off Discord's CDN draws only for a plugin with `http`.
+ fn parse<'js>(
+    ctx: &Ctx<'js>,
+@@ -256,12 +292,12 @@ fn parse<'js>(
+    let name = object
+       .get::<_, Option<String>>("kind")?
+       .unwrap_or_else(|| "view".to_owned());
+-   let kind = Kind::of(&name);
++   let kind = Kind::of(&name).filter(|kind| tree == Tree::Sheet || !kind.root_only());
+    if kind.is_none() {
+       if tree == Tree::Sheet {
+          return Err(Exception::throw_type(
+             ctx,
+-            &format!("desktop cannot draw a {name:?} in a sheet"),
++            &format!("desktop cannot draw a {name:?} in a mounted tree"),
+          ));
+       }
+       if let ViewKind::Other(name) = ViewKind::from(name) {
+@@ -366,8 +402,8 @@ fn run(mount: u32, index: u32) {
+    });
+ }
+ 
+-/// Drops the callbacks of the sheet mounted as `mount`, which was closed
+-/// from the scrim or Escape, after running its `onDismiss` at `dismiss`.
++/// Drops the callbacks of the sheet or modal mounted as `mount`, which was
++/// closed from the scrim or Escape, after running its `onDismiss` at `dismiss`.
+ fn dismissed(mount: u32, dismiss: Option<u32>) {
+    let Some(engine) = phoenix_runtime::engine() else {
+       return;
+@@ -391,7 +427,7 @@ pub fn unload(registry: &Desktop<'_>, plugin: &str) {
+    registry.mounts.borrow_mut().retain(|&id, mounted| {
+       let held = mounted.plugin == plugin;
+       if held {
+-         modal::close_sheet(id);
++         close(id, mounted.banner);
+       }
+       !held
+    });
+@@ -412,6 +448,10 @@ mod tests {
+       let runtime = Runtime::new().unwrap();
+       Context::full(&runtime).unwrap().with(|ctx| {
+          let tree = |source: &str| ctx.eval::<Object<'_>, _>(format!("({source})")).unwrap();
++         let popover = tree("{ children: [{ kind: 'text' }, { kind: 'popover' }] }");
++         let view =
++            super::setting_view(&ctx, "p", &popover).expect("a popover view setting defines");
++         assert!(view.0.downcast_ref::<Node>().is_none());
+          let banner = tree("{ children: [{ kind: 'text' }, { kind: 'banner' }] }");
+          let view = super::setting_view(&ctx, "p", &banner).expect("a banner view setting defines");
+          assert!(view.0.downcast_ref::<Node>().is_none());
+@@ -423,20 +463,22 @@ mod tests {
+             super::setting_view(&ctx, "p", &between).expect("a between view setting defines");
+          assert!(view.0.downcast_ref::<Node>().is_none());
+          let props = tree(
+-            "{ children: [{ kind: 'banner', props: { align: 'baseline', background: -1 } }] }",
++            "{ children: [{ kind: 'popover', props: { align: 'baseline', background: -1 } }] }",
+          );
+          let view =
+-            super::setting_view(&ctx, "p", &props).expect("a banner with mobile props defines");
++            super::setting_view(&ctx, "p", &props).expect("a popover with mobile props defines");
+          assert!(view.0.downcast_ref::<Node>().is_none());
+          let bigint = tree("{ children: [{ props: { padding: 1n } }] }");
+          let view = super::setting_view(&ctx, "p", &bigint).expect("a bigint view setting defines");
+          assert!(view.0.downcast_ref::<Node>().is_none());
+          assert!(!ctx.has_exception());
+          assert!(super::setting_view(&ctx, "p", &tree("{ kind: 'nope' }")).is_err());
+-         let nested = tree("{ kind: 'banner', children: [{ kind: 'nope' }] }");
++         let nested = tree("{ kind: 'popover', children: [{ kind: 'nope' }] }");
+          assert!(super::setting_view(&ctx, "p", &nested).is_err());
+          let mut handlers = Vec::new();
+-         assert!(super::sheet_node(&ctx, "p", &tree("{ kind: 'banner' }"), &mut handlers).is_err());
++         assert!(
++            super::sheet_node(&ctx, "p", &tree("{ kind: 'popover' }"), &mut handlers).is_err()
++         );
+          assert!(super::sheet_node(&ctx, "p", &between, &mut handlers).is_err());
+       });
+    }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 0d6efc9..f9b0273 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -7,6 +7,7 @@
+ mod accessories;
+ mod avatar_viewer;
+ mod badges;
++mod banner;
+ mod cache;
+ mod call_buttons;
+ mod call_idle;
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 20b3d48..78c9d2c 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -2966,10 +2966,19 @@ unsafe extern "C" fn overlay_render_detour(
+    // SAFETY: always render Discord's own overlay stack first.
+    let out = unsafe { orig(sret, workspace, arg3, window, cx) };
+    WINDOW_SEEN.store(true, Ordering::Release);
++   // Banners and notices go on the workspace's overlays even while Settings is
++   // open and draws its own copy over itself: this one lies right under it, and
++   // is already there the moment Settings closes instead of after
++   // `SETTINGS_RECENT_MS`. Banners go under a sheet or modal, which blocks what
++   // lies under it.
++   if !sret.is_null() {
++      let _ = std::panic::catch_unwind(|| {
++         if let Some(banners) = crate::banner::build() {
++            push_overlay(sret, banners);
++         }
++      });
++   }
+    push_modal(sret, window, cx);
+-   // Banners go here even while Settings is open and draws its own copy over
+-   // itself: this one lies right under it, and is already there the moment
+-   // Settings closes instead of after `SETTINGS_RECENT_MS`.
+    if !sret.is_null() {
+       let _ = std::panic::catch_unwind(|| {
+          if let Some(notices) = crate::notices::build() {
+@@ -3076,9 +3085,11 @@ unsafe extern "C" fn settings_layer_detour(
+       if scrim.is_some() {
+          register_dismiss("sunbird-modal-over-settings", window, app);
+       }
+-      // Settings draws over the workspace's overlays, so banners go on it too.
++      // Settings draws over the workspace's overlays, so banners and notices go
++      // on it too.
++      let banners = crate::banner::build();
+       let notices = crate::notices::build();
+-      if scrim.is_none() && notices.is_none() {
++      if scrim.is_none() && banners.is_none() && notices.is_none() {
+          return;
+       }
+       if scrim.is_some() {
+@@ -3100,7 +3111,7 @@ unsafe extern "C" fn settings_layer_detour(
+          unsafe { ptr::write(sret, settings) };
+          return;
+       }
+-      for layer in [scrim, notices].into_iter().flatten() {
++      for layer in [banners, scrim, notices].into_iter().flatten() {
+          over = gpui::push_div(over, layer);
+       }
+       gpui::write_any(over, sret);
+@@ -4280,6 +4291,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+          let mut card = crate::sheet::card(&sheet, interactive)?;
+          let alpha = progress.clamp(0.0, 1.0);
+          let mut scrim = scrim(sheet.scrim(SCRIM), alpha)?;
++         gpui::style_div(&mut scrim, crate::sheet::scrim_padding);
+          if alpha < 1.0 {
+             gpui::style_div(&mut card, |s| {
+                s.float(s.at.opacity, alpha * sheet.opacity());
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 359670b..672b916 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -1,6 +1,6 @@
+-//! The `sheet` that `phoenix.ui.mount("root", tree)` draws: its tree, and the
+-//! card [`crate::modal`] shows it as, centered over a scrim like Discord's own
+-//! modals.
++//! The `sheet`, `modal` or `banner` that `phoenix.ui.mount("root", tree)`
++//! draws: its tree, the card [`crate::modal`] shows a sheet or modal as,
++//! centered over a scrim like Discord's own modals, and a banner's strip.
+ 
+ use std::{
+    collections::{
+@@ -36,6 +36,8 @@ use crate::gpui::{
+ 
+ /// The card's width, in px: about a phone's, which sheets are laid out for.
+ const WIDTH: f32 = 480.0;
++/// Discord's title bar, in px, which a top banner sits under.
++const TITLE_BAR: f32 = 33.0;
+ /// The share of the window the card may cover on each axis.
+ const MAX_SHARE: f32 = 0.9;
+ 
+@@ -59,32 +61,72 @@ const FLEX_WRAP: u8 = 1;
+ const CURSOR_POINTING_HAND: u8 = 5;
+ const SPINNER_RING: f32 = 2.0;
+ 
++/// The direction a scrolling kind scrolls in.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Axis {
++   Across,
++   Down,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Kind {
+    Sheet,
++   Modal,
++   Banner,
+    View,
+    Stack,
+    Scroll,
++   List,
++   HScroll,
+    Flow,
+    Text,
+    Image,
+    Spinner,
++   Ring,
+ }
+ 
+ impl Kind {
+    pub fn of(name: &str) -> Option<Self> {
+       Some(match name {
+          "sheet" => Self::Sheet,
++         "modal" => Self::Modal,
++         "banner" => Self::Banner,
+          "view" => Self::View,
+          "stack" => Self::Stack,
+          "scroll" => Self::Scroll,
++         "list" => Self::List,
++         "hscroll" => Self::HScroll,
+          "flow" => Self::Flow,
+          "text" => Self::Text,
+          "image" => Self::Image,
+          "spinner" => Self::Spinner,
++         "ring" => Self::Ring,
+          _ => return None,
+       })
+    }
++
++   /// The direction it scrolls in, or `None` when it does not scroll.
++   const fn scroll_axis(self) -> Option<Axis> {
++      match self {
++         Self::Scroll | Self::List => Some(Axis::Down),
++         Self::HScroll => Some(Axis::Across),
++         Self::Sheet
++         | Self::Modal
++         | Self::Banner
++         | Self::View
++         | Self::Stack
++         | Self::Flow
++         | Self::Text
++         | Self::Image
++         | Self::Spinner
++         | Self::Ring => None,
++      }
++   }
++
++   /// Whether it draws only as the root of a mount.
++   pub const fn root_only(self) -> bool {
++      matches!(self, Self::Sheet | Self::Modal | Self::Banner)
++   }
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+@@ -111,6 +153,14 @@ enum Justify {
+    End,
+ }
+ 
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
++#[serde(rename_all = "lowercase")]
++enum Edge {
++   #[default]
++   Top,
++   Bottom,
++}
++
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+ #[serde(rename_all = "lowercase")]
+ enum TextAlign {
+@@ -175,8 +225,21 @@ enum Shrink {
+    Factor(f32),
+ }
+ 
+-/// The props a sheet draws, with colors in 32-bit ARGB.
++impl Shrink {
++   fn factor(self) -> f32 {
++      match self {
++         Self::On(on) => f32::from(u8::from(on)),
++         Self::Factor(factor) => factor,
++      }
++   }
++}
++
++/// The props a mounted tree draws, with colors in 32-bit ARGB.
+ #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
++#[expect(
++   clippy::struct_excessive_bools,
++   reason = "each is a flag prop that plugins pass"
++)]
+ #[serde(rename_all = "camelCase")]
+ pub struct Props {
+    direction:        Option<Direction>,
+@@ -216,8 +279,13 @@ pub struct Props {
+    dismissible:      Option<bool>,
+    #[serde(default)]
+    expanded:         bool,
++   scrim:            Option<bool>,
+    scrim_color:      Option<u32>,
+    scrim_opacity:    Option<f32>,
++   #[serde(default)]
++   edge:             Edge,
++   #[serde(default)]
++   passthrough:      bool,
+ }
+ 
+ impl Props {
+@@ -233,15 +301,15 @@ pub struct Node {
+    pub kids:    Vec<Self>,
+    /// The index of its `onPress` among the mount's callbacks.
+    pub press:   Option<u32>,
+-   /// The index of its `onDismiss` among the mount's callbacks. Only a
+-   /// sheet's root runs it.
++   /// The index of its `onDismiss` among the mount's callbacks. Only the
++   /// root of a sheet or a modal runs it.
+    pub dismiss: Option<u32>,
+    pub key:     Option<String>,
+    /// Unique to this node, from [`next_node`].
+    pub id:      u64,
+ }
+ 
+-/// How many levels a mounted tree may nest, counting the sheet, so a tree
++/// How many levels a mounted tree may nest, counting its root, so a tree
+ /// holding itself throws instead of overflowing the stack.
+ pub const MAX_DEPTH: usize = 64;
+ 
+@@ -292,10 +360,10 @@ impl Node {
+    }
+ 
+    /// Why this subtree cannot be drawn: a key already in `taken` or used
+-   /// twice, or a sheet in it. Adds its keys to `taken`.
++   /// twice, or a sheet, modal or banner in it. Adds its keys to `taken`.
+    fn invalid(&self, taken: &mut HashSet<String>) -> Option<String> {
+-      if self.kind == Kind::Sheet {
+-         return Some("a sheet cannot hold a sheet".to_owned());
++      if self.kind.root_only() {
++         return Some("a sheet, modal or banner draws only at the root".to_owned());
+       }
+       if let Some(key) = &self.key
+          && !taken.insert(key.clone())
+@@ -306,7 +374,7 @@ impl Node {
+    }
+ }
+ 
+-/// A mounted sheet's tree.
++/// The tree of a mounted sheet, modal or banner.
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Sheet {
+    pub id: u32,
+@@ -314,7 +382,8 @@ pub struct Sheet {
+ }
+ 
+ impl Sheet {
+-   /// Fails when two nodes share a key or a sheet holds a sheet.
++   /// Fails when two nodes share a key, or a sheet, modal or banner is below
++   /// the root.
+    pub fn new(id: u32, root: Node) -> Result<Self, String> {
+       let mut taken = HashSet::new();
+       taken.extend(root.key.clone());
+@@ -335,15 +404,22 @@ impl Sheet {
+    }
+ 
+    /// The scrim's color, `default` unless `scrimColor` sets it, with
+-   /// `scrimOpacity` applied.
++   /// `scrimOpacity` applied. A modal with `scrim` off has a clear one.
+    pub fn scrim(&self, default: [f32; 4]) -> [f32; 4] {
+       let props = &self.root.props;
+       let mut color = props.scrim_color.map_or(default, argb_to_hsla);
+       color[3] *= props.scrim_opacity.unwrap_or(1.0);
++      if self.root.kind == Kind::Modal && props.scrim == Some(false) {
++         color[3] = 0.0;
++      }
+       color
+    }
+ 
+-   /// The sheet's own `opacity`.
++   pub fn is_banner(&self) -> bool {
++      self.root.kind == Kind::Banner
++   }
++
++   /// The root's own `opacity`.
+    pub fn opacity(&self) -> f32 {
+       self.root.props.opacity.unwrap_or(1.0)
+    }
+@@ -432,31 +508,17 @@ unsafe fn press(
+ /// `interactive`.
+ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
+    let props = &sheet.root.props;
+-   let mut card = container(props.direction == Some(Direction::Row))?;
+-   gpui::style_div(&mut card, |s| {
+-      layout(s, props, true);
+-      s.length(s.at.size[0], gpui_px(WIDTH));
+-      s.length(s.at.max_size[0], fraction(MAX_SHARE));
+-      s.length(s.at.max_size[1], fraction(MAX_SHARE));
+-      if props.expanded {
+-         s.length(s.at.size[1], fraction(MAX_SHARE));
+-      }
+-      // A modal has no screen edge, so its bottom corners match the top ones.
+-      if let Some(radius) = props.radius_top_right {
+-         s.length(s.at.corner_radii[2], gpui_px(radius));
+-      }
+-      if let Some(radius) = props.radius_top_left {
+-         s.length(s.at.corner_radii[3], gpui_px(radius));
+-      }
+-      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+-      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+-   });
++   let row = props.direction == Some(Direction::Row);
++   let mut card = container(row)?;
++   gpui::style_div(&mut card, |s| card_style(s, sheet.root.kind, props));
+    for (index, kid) in sheet.root.kids.iter().enumerate() {
+       let kid = node(
+          kid,
+          sheet.id,
+          &format!("sunbird-sheet-{index}"),
+          interactive,
++         true,
++         row,
+       )?;
+       card = gpui::push_div(card, kid);
+    }
+@@ -464,26 +526,94 @@ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
+    Some(card)
+ }
+ 
+-fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv> {
++/// The style of the card a `kind` root draws as. The scrim centers it, and its
++/// own `absolute` does not apply.
++fn card_style(s: &Style, kind: Kind, props: &Props) {
++   layout(s, props, true);
++   if kind == Kind::Sheet {
++      s.length(s.at.size[0], gpui_px(WIDTH));
++      s.length(s.at.max_size[0], fraction(1.0));
++   }
++   // The scrim's padding holds the window limit, so the card shrinks into it.
++   s.float(s.at.flex_shrink, 1.0);
++   s.length(s.at.min_size[0], gpui_px(0.0));
++   s.length(s.at.max_size[1], fraction(MAX_SHARE));
++   if props.expanded {
++      s.length(s.at.size[1], fraction(MAX_SHARE));
++   }
++   // A modal has no screen edge, so its bottom corners match the top ones.
++   if let Some(radius) = props.radius_top_right {
++      s.length(s.at.corner_radii[2], gpui_px(radius));
++   }
++   if let Some(radius) = props.radius_top_left {
++      s.length(s.at.corner_radii[3], gpui_px(radius));
++   }
++   s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++   s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++}
++
++/// Pads a sheet's scrim so the card covers at most `MAX_SHARE` of the window's
++/// width.
++pub fn scrim_padding(s: &Style) {
++   s.length(s.at.padding[1], fraction((1.0 - MAX_SHARE) / 2.0));
++   s.length(s.at.padding[3], fraction((1.0 - MAX_SHARE) / 2.0));
++}
++
++/// The style of a banner's strip. Its edge places it, and its own `absolute`
++/// does not apply.
++fn banner_style(s: &Style, props: &Props) {
++   layout(s, props, true);
++   s.set(s.at.position, POSITION_ABSOLUTE);
++   s.length(s.at.inset[1], gpui_px(0.0));
++   s.length(s.at.inset[3], gpui_px(0.0));
++   match props.edge {
++      Edge::Top => s.length(s.at.inset[0], gpui_px(TITLE_BAR)),
++      Edge::Bottom => s.length(s.at.inset[2], gpui_px(0.0)),
++   }
++}
++
++/// The strip a mounted banner draws as across the window's top or bottom
++/// edge, under Discord's title bar as a phone's sits under the status bar.
++pub fn banner(sheet: &Sheet, slot: usize) -> Option<RawDiv> {
++   let props = &sheet.root.props;
++   let row = props.direction == Some(Direction::Row);
++   let mut strip = container(row)?;
++   gpui::style_div(&mut strip, |s| banner_style(s, props));
++   for (index, kid) in sheet.root.kids.iter().enumerate() {
++      let kid = node(
++         kid,
++         sheet.id,
++         &format!("sunbird-banner-{slot}-{index}"),
++         true,
++         false,
++         row,
++      )?;
++      strip = gpui::push_div(strip, kid);
++   }
++   if !props.passthrough {
++      crate::modal::swallow_presses(&mut strip);
++   }
++   pressable(&mut strip, sheet.root.press, sheet.id, true);
++   Some(strip)
++}
++
++/// `node` drawn as a div. In a card `capped` at the window, a scroll, list or
++/// stack has no minimum height. When its parent lays out its kids in a column,
++/// it also shrinks to fit the card and takes its `height` as its flex basis.
++/// One with no `height` takes the height the card gives it.
++fn node(
++   node: &Node,
++   mount: u32,
++   id: &str,
++   interactive: bool,
++   capped: bool,
++   in_row: bool,
++) -> Option<RawDiv> {
+    let props = &node.props;
+-   let mut div = container(node.kind == Kind::Flow || props.direction == Some(Direction::Row))?;
+-   let body = matches!(node.kind, Kind::Scroll | Kind::Stack);
+-   gpui::style_div(&mut div, |s| {
+-      layout(s, props, !body);
+-      match node.kind {
+-         Kind::Flow => s.set(s.at.flex_wrap, FLEX_WRAP),
+-         Kind::Text => text(s, props),
+-         Kind::Spinner => spinner(s, props),
+-         Kind::Scroll | Kind::Stack => fill(s),
+-         Kind::Sheet | Kind::View | Kind::Image => {},
+-      }
+-      if node.kind == Kind::Scroll {
+-         s.set(s.at.overflow_y, OVERFLOW_SCROLL);
+-         if let Some(restrict) = s.at.restrict_scroll {
+-            s.set(restrict, 1);
+-         }
+-      }
+-   });
++   let across =
++      matches!(node.kind, Kind::Flow | Kind::HScroll) || props.direction == Some(Direction::Row);
++   let mut div = container(across)?;
++   gpui::style_div(&mut div, |s| style(s, node.kind, props, capped, in_row));
+    match node.kind {
+       Kind::Text => {
+          let mut text = gpui::str_to_any(props.text.as_deref().unwrap_or_default())?;
+@@ -505,12 +635,22 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
+       },
+       _ => {
+          for (index, kid) in node.kids.iter().enumerate() {
+-            let kid = self::node(kid, mount, &format!("{id}-{index}"), interactive)?;
+-            div = gpui::push_div(div, kid);
++            let mut item = self::node(
++               kid,
++               mount,
++               &format!("{id}-{index}"),
++               interactive,
++               capped,
++               across,
++            )?;
++            if node.kind == Kind::HScroll {
++               gpui::style_div(&mut item, |s| keep_width(s, &kid.props));
++            }
++            div = gpui::push_div(div, item);
+          }
+       },
+    }
+-   if node.kind == Kind::Scroll {
++   if node.kind.scroll_axis().is_some() {
+       crate::modal::set_div_id(&mut div, &scroll_id(id, node.id));
+    }
+    pressable(&mut div, node.press, mount, interactive);
+@@ -520,7 +660,61 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
+ /// `node`'s tree with element ids under `id`, without presses, as a view
+ /// setting draws it.
+ pub fn view(node: &Node, id: &str) -> Option<RawDiv> {
+-   self::node(node, 0, id, false)
++   self::node(node, 0, id, false, false, false)
++}
++
++/// An `hscroll` item does not shrink unless it sets `shrink`.
++fn keep_width(s: &Style, props: &Props) {
++   s.float(s.at.flex_shrink, props.shrink.map_or(0.0, Shrink::factor));
++}
++
++/// The style of a `kind` node, see [`node`].
++fn style(s: &Style, kind: Kind, props: &Props, capped: bool, in_row: bool) {
++   let body = capped && matches!(kind, Kind::Scroll | Kind::List | Kind::Stack);
++   layout(s, props, !body);
++   place(s, props);
++   match kind {
++      Kind::Flow => s.set(s.at.flex_wrap, FLEX_WRAP),
++      Kind::Text => text(s, props),
++      Kind::Spinner | Kind::Ring => spinner(s, props),
++      Kind::Sheet
++      | Kind::Modal
++      | Kind::Banner
++      | Kind::View
++      | Kind::Stack
++      | Kind::Scroll
++      | Kind::List
++      | Kind::HScroll
++      | Kind::Image => {},
++   }
++   if body {
++      if !in_row {
++         s.float(s.at.flex_shrink, 1.0);
++      }
++      s.length(s.at.min_size[1], gpui_px(0.0));
++      match props.height {
++         Some(height) => {
++            s.length(s.at.size[1], height.gpui());
++            if !in_row {
++               s.length(s.at.flex_basis, height.gpui());
++            }
++         },
++         None => s.float(s.at.flex_grow, 1.0),
++      }
++   }
++   let Some(axis) = kind.scroll_axis() else {
++      return;
++   };
++   s.set(
++      match axis {
++         Axis::Across => s.at.overflow_x,
++         Axis::Down => s.at.overflow_y,
++      },
++      OVERFLOW_SCROLL,
++   );
++   if let Some(restrict) = s.at.restrict_scroll {
++      s.set(restrict, 1);
++   }
+ }
+ 
+ /// A row when `row`, a column otherwise.
+@@ -633,10 +827,7 @@ fn layout(s: &Style, props: &Props, sized: bool) {
+       s.length(s.at.min_size[0], gpui_px(0.0));
+    }
+    if let Some(shrink) = props.shrink {
+-      let factor = match shrink {
+-         Shrink::On(on) => f32::from(u8::from(on)),
+-         Shrink::Factor(factor) => factor,
+-      };
++      let factor = shrink.factor();
+       s.float(s.at.flex_shrink, factor);
+       if factor > 0.0 {
+          s.length(s.at.min_size[0], gpui_px(0.0));
+@@ -649,6 +840,10 @@ fn layout(s: &Style, props: &Props, sized: bool) {
+       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+       s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
+    }
++}
++
++/// Pins the top left corner of a node with `absolute` to its parent's.
++fn place(s: &Style, props: &Props) {
+    if props.absolute {
+       s.set(s.at.position, POSITION_ABSOLUTE);
+       s.length(s.at.inset[0], gpui_px(0.0));
+@@ -696,14 +891,6 @@ fn spinner(s: &Style, props: &Props) {
+    }
+ }
+ 
+-/// Takes the height the card gives it, as a sheet's body takes the screen's
+-/// on a phone, where its own heights are capped at the screen.
+-fn fill(s: &Style) {
+-   s.float(s.at.flex_grow, 1.0);
+-   s.float(s.at.flex_shrink, 1.0);
+-   s.length(s.at.min_size[1], gpui_px(0.0));
+-}
+-
+ #[cfg(test)]
+ mod tests {
+    use phoenix_sigs::locate::gpui_layout::StyleOffsets;
+@@ -766,7 +953,7 @@ mod tests {
+ 
+    // A byte that `apply` does not write stays `0xFF`, so an unset word reads
+    // as `u64::MAX`.
+-   fn styled(json: &str, apply: fn(&Style, &Props)) -> Vec<u8> {
++   fn styled(json: &str, apply: impl FnOnce(&Style, &Props)) -> Vec<u8> {
+       let mut raw = vec![0xFF_u8; AT.bytes];
+       // SAFETY: `Style` only writes, unaligned and inside `AT.bytes`, so `raw`
+       // can stand in for a `StyleRefinement`, and it outlives the style.
+@@ -992,4 +1179,146 @@ mod tests {
+          (u32::MAX - 1, u32::MAX)
+       );
+    }
++
++   fn word(raw: &[u8], at: usize) -> u64 {
++      u64::from_ne_bytes(raw[at..at + 8].try_into().unwrap())
++   }
++
++   /// The word `Style::float` writes for `Some(value)`.
++   fn float(value: f32) -> u64 {
++      (u64::from(value.to_bits()) << 32) | 1
++   }
++
++   #[test]
++   fn a_card_body_keeps_its_height_and_drops_its_min_height() {
++      let json = r#"{"height":120,"minHeight":40,"shrink":false}"#;
++      for kind in [Kind::Scroll, Kind::List, Kind::Stack] {
++         let own = styled(json, |s, p| style(s, kind, p, false, false));
++         assert_eq!(word(&own, AT.size[1]), gpui_px(120.0), "{kind:?}");
++         assert_eq!(word(&own, AT.min_size[1]), gpui_px(40.0), "{kind:?}");
++         let card = styled(json, |s, p| style(s, kind, p, true, false));
++         assert_eq!(word(&card, AT.size[1]), gpui_px(120.0), "{kind:?}");
++         assert_eq!(word(&card, AT.min_size[1]), gpui_px(0.0), "{kind:?}");
++         assert_eq!(word(&card, AT.flex_grow), u64::MAX, "{kind:?}");
++         assert_eq!(word(&card, AT.flex_shrink), float(1.0), "{kind:?}");
++         let in_row = styled(json, |s, p| style(s, kind, p, true, true));
++         assert_eq!(word(&in_row, AT.size[1]), gpui_px(120.0), "{kind:?}");
++         assert_eq!(word(&in_row, AT.flex_basis), u64::MAX, "{kind:?}");
++         assert_eq!(word(&in_row, AT.flex_shrink), float(0.0), "{kind:?}");
++         let flexed = styled(r#"{"height":120,"flex":1}"#, |s, p| {
++            style(s, kind, p, true, false);
++         });
++         assert_eq!(word(&flexed, AT.flex_grow), float(1.0), "{kind:?}");
++         assert_eq!(word(&flexed, AT.flex_basis), gpui_px(120.0), "{kind:?}");
++         let open = styled(r#"{"minHeight":40}"#, |s, p| style(s, kind, p, true, false));
++         assert_eq!(word(&open, AT.size[1]), u64::MAX, "{kind:?}");
++         assert_eq!(word(&open, AT.flex_grow), float(1.0), "{kind:?}");
++      }
++   }
++
++   #[test]
++   fn an_hscroll_keeps_its_items_at_their_width() {
++      let item = |json: &str| {
++         styled(json, |s, p| {
++            style(s, Kind::View, p, false, false);
++            keep_width(s, p);
++         })
++      };
++      let tile = item(r#"{"width":200}"#);
++      assert_eq!(word(&tile, AT.size[0]), gpui_px(200.0));
++      assert_eq!(word(&tile, AT.flex_shrink), float(0.0));
++      let shrinking = item(r#"{"width":200,"shrink":true}"#);
++      assert_eq!(word(&shrinking, AT.flex_shrink), float(1.0));
++   }
++
++   #[test]
++   fn an_hscroll_scrolls_across_and_a_list_down() {
++      let across = styled("{}", |s, p| style(s, Kind::HScroll, p, false, false));
++      assert_eq!([across[AT.overflow_x], across[AT.overflow_y]], [
++         OVERFLOW_SCROLL,
++         0xFF
++      ]);
++      let down = styled("{}", |s, p| style(s, Kind::List, p, false, false));
++      assert_eq!([down[AT.overflow_x], down[AT.overflow_y]], [
++         0xFF,
++         OVERFLOW_SCROLL
++      ]);
++   }
++
++   #[test]
++   fn a_ring_draws_as_a_spinner() {
++      let json = r#"{"width":24,"color":4294901760,"progress":0.5}"#;
++      assert_eq!(
++         styled(json, |s, p| style(s, Kind::Ring, p, false, false)),
++         styled(json, |s, p| style(s, Kind::Spinner, p, false, false))
++      );
++   }
++
++   #[test]
++   fn a_modal_or_banner_draws_only_at_the_root() {
++      for kind in [Kind::Modal, Kind::Banner] {
++         let nested = vec![node(kind, None, None, vec![])];
++         assert!(Sheet::new(1, node(Kind::Sheet, None, None, nested)).is_err());
++         assert!(Sheet::new(1, node(kind, None, None, vec![])).is_ok());
++      }
++   }
++
++   #[test]
++   fn a_modal_without_a_scrim_draws_a_clear_one() {
++      let scrim = |kind| {
++         let mut root = node(kind, None, None, vec![]);
++         root.props = Props::parse(r#"{"scrim":false,"scrimOpacity":0.5}"#).unwrap();
++         Sheet::new(1, root).unwrap().scrim([0.0, 0.0, 0.0, 0.6])[3]
++      };
++      assert_eq!(scrim(Kind::Modal), 0.0);
++      assert_eq!(scrim(Kind::Sheet), 0.3);
++   }
++
++   #[test]
++   fn only_a_modal_takes_its_own_width() {
++      let json = r#"{"width":300}"#;
++      let sheet = styled(json, |s, p| card_style(s, Kind::Sheet, p));
++      assert_eq!(word(&sheet, AT.size[0]), gpui_px(WIDTH));
++      let modal = styled(json, |s, p| card_style(s, Kind::Modal, p));
++      assert_eq!(word(&modal, AT.size[0]), gpui_px(300.0));
++      assert_eq!(word(&modal, AT.max_size[0]), u64::MAX);
++   }
++
++   #[test]
++   fn a_modal_keeps_its_max_width_inside_the_window() {
++      let set = styled(r#"{"width":300,"maxWidth":360}"#, |s, p| {
++         card_style(s, Kind::Modal, p);
++      });
++      assert_eq!(word(&set, AT.size[0]), gpui_px(300.0));
++      assert_eq!(word(&set, AT.max_size[0]), gpui_px(360.0));
++      let fitted = styled(r#"{"maxWidth":360}"#, |s, p| card_style(s, Kind::Modal, p));
++      assert_eq!(word(&fitted, AT.size[0]), u64::MAX);
++      assert_eq!(word(&fitted, AT.max_size[0]), gpui_px(360.0));
++      let padded = styled("{}", |s, _| scrim_padding(s));
++      for side in [1, 3] {
++         assert_eq!(
++            word(&padded, AT.padding[side]),
++            fraction((1.0 - MAX_SHARE) / 2.0)
++         );
++      }
++   }
++
++   #[test]
++   fn a_root_always_shrinks() {
++      let placed = styled(r#"{"absolute":true}"#, |s, p| card_style(s, Kind::Modal, p));
++      assert_eq!(placed[AT.position], 0xFF);
++      let card = styled(r#"{"shrink":false}"#, |s, p| card_style(s, Kind::Modal, p));
++      assert_eq!(word(&card, AT.flex_shrink), float(1.0));
++      assert_eq!(word(&card, AT.min_size[0]), gpui_px(0.0));
++   }
++
++   #[test]
++   fn a_banner_sits_on_its_edge_only() {
++      let bottom = styled(r#"{"edge":"bottom","absolute":true}"#, banner_style);
++      assert_eq!(word(&bottom, AT.inset[2]), gpui_px(0.0));
++      assert_eq!(word(&bottom, AT.inset[0]), u64::MAX);
++      let top = styled(r#"{"absolute":true}"#, banner_style);
++      assert_eq!(word(&top, AT.inset[0]), gpui_px(TITLE_BAR));
++      assert_eq!(word(&top, AT.inset[2]), u64::MAX);
++   }
+ }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index c2bd9a7..c7f153b 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1440,7 +1440,8 @@ declare namespace Phoenix {
+ 
+   /// A view setting's tree: a `MountNode` without callbacks. `settings.define` throws for a
+   /// node with a callback or a kind Phoenix does not know. On desktop, a tree with a kind that
+-  /// only mobile draws, or a prop value that desktop cannot read, shows nothing.
++  /// only mobile draws, a `sheet`, `modal` or `banner`, or a prop value that desktop cannot read,
++  /// shows nothing. A `scroll`, `list` or `stack` in it keeps its own `height` and `minHeight`.
+   interface SettingViewNode {
+     kind?: string;
+     props?: Record<string, unknown>;
+@@ -1929,31 +1930,45 @@ declare namespace Phoenix {
+     /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
+     /// function that unmounts and deletes all created nodes.
+     ///
+-    /// On desktop only a `"sheet"` mounted at `"root"` draws, as a modal centered over a scrim
+-    /// that `scrimColor` and `scrimOpacity` color. A press on the scrim or Escape closes it and
+-    /// runs its `onDismiss`, unless `dismissible` is `false`. It is 480px wide, at most 90% of
+-    /// the window on each axis, and that tall when `expanded`. Its `radiusTopLeft` and
+-    /// `radiusTopRight` round the bottom corners too. The newest sheet shows, and closing it shows
+-    /// the one under it. A sheet mounted while a page, a dialog or an editor is open shows when
+-    /// none of them is open. In a sheet, `view`, `stack`, `scroll`, `flow`, `text`, `image` and
+-    /// `spinner` draw; another kind throws a `TypeError`. A `scroll` or `stack` takes the height
+-    /// the sheet gives it, so its own `height` and `minHeight` are not used. A `spinner` is a still
+-    /// ring. These props draw: `direction`, `align`, `justify`, `gap`, `gapX`, `gapY`, `padding`,
+-    /// `margin`, `radius`, `radiusTopLeft`, `radiusTopRight`, `background`, `borderWidth`,
+-    /// `borderColor`, `width`, `height`, `minHeight`, `maxWidth`, `flex`, `shrink`, `opacity`,
+-    /// `clip`, `absolute`, and on a `text`, `text`, `fontSize`, `fontWeight`, `lineHeight`,
+-    /// `color`, `textAlign`, `maxLines` and `ellipsize`, on an `image`, `uri`, and on a `spinner`,
+-    /// `color`. Other props, such as `activeBackground` and `tint`, are ignored. A `text` with
+-    /// `maxLines`, a positive integer, draws at most that number of lines. With `ellipsize` set to
+-    /// `"end"`, a clamped text that does not fit ends its last line with an ellipsis. On desktop,
+-    /// only x86-64 Linux draws the ellipsis, and only on a Discord build where the runtime can
+-    /// confirm GPUI's text overflow. Otherwise, the text is clipped without an ellipsis. Desktop
+-    /// also clips a text with another `ellipsize` value, such as `"start"` or `"middle"`. A value
+-    /// desktop cannot read in a prop it draws, such as a `width` string other than `"fill"`, throws
+-    /// a `TypeError` for the whole tree, in `mount` and in `replace`. So does a tree more than 64
+-    /// levels deep, counting the sheet. A `replace` that throws leaves the sheet as it was. An
+-    /// image off Discord's CDN draws only for a plugin with `http`. Any other tree draws nothing,
+-    /// and its remover does nothing.
++    /// On desktop, a `"sheet"`, `"modal"` or `"banner"` mounted at `"root"` draws. A sheet draws as
++    /// a modal centered over a scrim that `scrimColor` and `scrimOpacity` color. A press on the
++    /// scrim or Escape closes it and runs its `onDismiss`, unless `dismissible` is `false`. It is
++    /// 480px wide, at most 90% of the window on each axis, and that tall when `expanded`. Its
++    /// `radiusTopLeft` and `radiusTopRight` round the bottom corners too. The newest sheet shows,
++    /// and closing it shows the one under it. A sheet mounted while a page, a dialog or an editor
++    /// is open shows when none of them is open. A `"modal"` draws as a sheet does, but its width
++    /// comes from its own `width` and `maxWidth`, and with `scrim` set to `false` its scrim is
++    /// clear. A modal's `backdropBlur` is ignored. A sheet or a modal always shrinks to fit 90% of
++    /// the window's width, so the `shrink` of its root is ignored. The scrim centers it, so the
++    /// `absolute` of its root is ignored too. A `"banner"` draws as a strip across the window,
++    /// under Discord's title bar, or along the bottom edge when `edge` is `"bottom"`. A press on a
++    /// banner stays on it, and a press outside it reaches Discord. With `passthrough` set to
++    /// `true`, a press that no `onPress` in the banner takes reaches Discord. A banner shows until
++    /// its remover runs, under a sheet or a modal and over the banners mounted before it. Its
++    /// `announce` and `announcePolite` are ignored. In a sheet, a modal or a banner, `view`,
++    /// `stack`, `scroll`, `list`, `hscroll`, `flow`, `text`, `image`, `spinner` and `ring` draw,
++    /// and another kind throws a `TypeError`. Desktop does not draw `input`, `slider`,
++    /// `datePicker`, `popover`, `systemOverlay`, `player`, `video`, `lottie`, `rive`,
++    /// `vector_anim`, `webframe`, `navigator`, `swipeFill`, `zoom`, `canvas` or `markup`. A `list`
++    /// draws as a `scroll`, and an `hscroll` scrolls across. In a sheet or a modal, a `scroll`,
++    /// `list` or `stack` shrinks to fit the card, and its `minHeight` is not used. One with no
++    /// `height` takes the height the card gives it. A `spinner` or a `ring` is a still full ring,
++    /// so a ring's `progress` is not drawn. These props draw: `direction`, `align`, `justify`,
++    /// `gap`, `gapX`, `gapY`, `padding`, `margin`, `radius`, `radiusTopLeft`, `radiusTopRight`,
++    /// `background`, `borderWidth`, `borderColor`, `width`, `height`, `minHeight`, `maxWidth`,
++    /// `flex`, `shrink`, `opacity`, `clip`, `absolute`, and on a `text`, `text`, `fontSize`,
++    /// `fontWeight`, `lineHeight`, `color`, `textAlign`, `maxLines` and `ellipsize`, on an `image`,
++    /// `uri`, and on a `spinner` or a `ring`, `color`. Other props, such as `activeBackground` and
++    /// `tint`, are ignored. A `text` with `maxLines`, a positive integer, draws at most that number
++    /// of lines. With `ellipsize` set to `"end"`, a clamped text that does not fit ends its last
++    /// line with an ellipsis. On desktop, only x86-64 Linux draws the ellipsis, and only on a
++    /// Discord build where the runtime can confirm GPUI's text overflow. Otherwise, the text is
++    /// clipped without an ellipsis. Desktop also clips a text with another `ellipsize` value, such
++    /// as `"start"` or `"middle"`. A value desktop cannot read in a prop it draws, such as a
++    /// `width` string other than `"fill"`, throws a `TypeError` for the whole tree, in `mount` and
++    /// in `replace`. So does a tree more than 64 levels deep, counting its root. A `replace` that
++    /// throws leaves the mounted tree as it was. An image off Discord's CDN draws only for a plugin
++    /// with `http`. Any other tree draws nothing, and its remover does nothing.
+     mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
+     /// Shows a native Discord in-app notification banner at the top of the screen. A press closes
+     /// it. Desktop shows the three newest at once, newest first, and the others after one is

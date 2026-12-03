@@ -1,0 +1,615 @@
+From 2488d1d7c8312d06ad1b3943ee425a5869fdbca8 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 18:33:27 +0000
+Subject: [PATCH 70/82] runtime: save a crash report from desktop settings
+
+The Sunbird page on desktop now has a Share Crash Report row. Its button saves the crash report in the Sunbird folder and opens that folder, because desktop has no share sheet.
+
+The desktop app now keeps its runtime log in a file and writes each panic to that log. The report shows the operating system, the Discord version, the plugins, the runtime logs and Discord's log. In the report, ~ replaces the path of the user's home folder.
+
+Both apps now share the code that keeps the log, builds the top of the report, reads the logs and saves the file. Each app gives its own phrases for the report, so the phone report text does not change. On Unix, only the user can read the new log and report files.
+---
+ crates/runtime-desktop/src/crash.rs           |  69 +++++++++
+ crates/runtime-desktop/src/discord_version.rs |   3 -
+ crates/runtime-desktop/src/gpui.rs            |  18 ++-
+ crates/runtime-desktop/src/lib.rs             |   7 +
+ crates/runtime-desktop/src/os.rs              |   3 +-
+ crates/runtime-mobile/src/crash.rs            | 101 ++-----------
+ crates/runtime-mobile/src/lib.rs              |   2 +-
+ crates/runtime/src/atomic_file.rs             |   2 +-
+ crates/runtime/src/console.rs                 |   9 +-
+ crates/runtime/src/crash.rs                   | 142 +++++++++++++++++-
+ 10 files changed, 249 insertions(+), 107 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/crash.rs
+
+diff --git a/crates/runtime-desktop/src/crash.rs b/crates/runtime-desktop/src/crash.rs
+new file mode 100644
+index 0000000..deac44c
+--- /dev/null
++++ b/crates/runtime-desktop/src/crash.rs
+@@ -0,0 +1,69 @@
++//! The crash report on desktop. Desktop has no share sheet, so the report is
++//! saved in phoenix's home and its folder opens. `phoenix_runtime::crash`
++//! builds the report.
++
++use phoenix_runtime::{
++   console,
++   crash::{
++      self,
++      Inputs,
++   },
++};
++
++use crate::{
++   discord_version,
++   os::{
++      DesktopOs,
++      Os,
++   },
++};
++
++/// Saves a crash report and opens its folder, off the calling thread.
++pub fn save_in_background() {
++   std::thread::spawn(|| {
++      if let Err(err) = save() {
++         log::warn!("crash report: {err}");
++         phoenix_ui_desktop::toast("Could not make the crash report");
++      }
++   });
++}
++
++fn save() -> Result<(), String> {
++   let state = phoenix_runtime::state().ok_or("the runtime has not started")?;
++   let home = &state.home;
++   let logs = home.join(crash::LOGS);
++   let bundled = phoenix_runtime::bundled_plugins()
++      .into_keys()
++      .collect::<Vec<_>>();
++   let system = vec![
++      ("System", Os::system()),
++      (
++         "Discord",
++         discord_version::installed().unwrap_or_else(|| "unknown".to_owned()),
++      ),
++   ];
++   let mut text = crash::report(&Inputs {
++      contents:             "the operating system",
++      about:                &crash::about(system, &bundled),
++      exits:                None,
++      no_exits:             "The desktop app keeps no record of exits.",
++      log:                  &crash::read_log(&logs.join(console::LOG_FILE)),
++      previous_log:         &crash::read_log(&logs.join(console::PREVIOUS_LOG_FILE)),
++      bundled:              &bundled,
++      previous_breadcrumbs: "",
++      breadcrumbs:          "",
++      discord_log:          &crash::read_log(&state.files_dir().join("logs/libdiscord.log")),
++   });
++   // Desktop logs name files in the user's home, and its path holds the
++   // account name.
++   if let Some(user_home) = std::env::home_dir() {
++      let user_home = user_home.to_string_lossy();
++      let user_home = user_home.trim_end_matches(['/', '\\']);
++      if !user_home.is_empty() {
++         text = text.replace(user_home, "~");
++      }
++   }
++   crash::save(home, &text)?;
++   crate::gpui_theme::open_dir(home);
++   Ok(())
++}
+diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
+index 9300dff..61e319d 100644
+--- a/crates/runtime-desktop/src/discord_version.rs
++++ b/crates/runtime-desktop/src/discord_version.rs
+@@ -3,7 +3,6 @@
+ /// The `AppImage`'s version, from the desktop entry its runtime mounts at
+ /// `APPDIR`.
+ #[cfg(target_os = "linux")]
+-#[expect(dead_code, reason = "the desktop crash report reads it")]
+ pub fn installed() -> Option<String> {
+    let dir = std::env::var_os("APPDIR")?;
+    std::fs::read_dir(dir)
+@@ -24,7 +23,6 @@ pub fn installed() -> Option<String> {
+ 
+ /// The exe's file version, from its version resource.
+ #[cfg(windows)]
+-#[expect(dead_code, reason = "the desktop crash report reads it")]
+ pub fn installed() -> Option<String> {
+    use std::{
+       ffi::c_void,
+@@ -96,7 +94,6 @@ pub fn installed() -> Option<String> {
+ 
+ /// macOS lists no supported build yet.
+ #[cfg(target_os = "macos")]
+-#[expect(dead_code, reason = "the desktop crash report reads it")]
+ pub const fn installed() -> Option<String> {
+    None
+ }
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index d437423..c6bbf31 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -421,6 +421,7 @@ enum Action {
+    ToggleStaff,
+    SetStartupSetting(Setter),
+    ReloadAll,
++   SaveCrashReport,
+    OpenDevTools,
+    JoinServer,
+    CheckUpdates,
+@@ -542,6 +543,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+          },
+          Action::OpenPlugin(name) => open_plugin_page(&name, window, app),
+          Action::ReloadAll => phoenix_runtime::reload_all(),
++         Action::SaveCrashReport => crate::crash::save_in_background(),
+          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
+          Action::JoinServer => {
+             if let Err(err) = phoenix_ui_desktop::open_url(SERVER_INVITE) {
+@@ -3405,7 +3407,7 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
+    root
+ }
+ 
+-/// Discord's staff switches and the two runtime controls.
++/// Discord's staff switches, the two runtime controls and Share Crash Report.
+ fn developer_card(b: &Builder) -> RawDiv {
+    let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
+    dev_card = b.push_div(
+@@ -3447,7 +3449,7 @@ fn developer_card(b: &Builder) -> RawDiv {
+          Action::ReloadAll,
+       ),
+    );
+-   dev_card
++   b.push_div(b.push_div(dev_card, b.divider()), crash_report_row(b))
+ }
+ 
+ /// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
+@@ -3531,6 +3533,18 @@ fn updates_card(b: &Builder) -> RawDiv {
+    upd_card
+ }
+ 
++fn crash_report_row(b: &Builder) -> RawDiv {
++   b.action_row(
++      "sunbird-crash-report",
++      "Share Crash Report",
++      "Save a report of the app's versions and recent logs, and open its folder.",
++      "Save Report",
++      BtnVariant::Secondary,
++      BtnSize::Medium,
++      Action::SaveCrashReport,
++   )
++}
++
+ const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+ 
+ fn server_row(b: &Builder) -> RawDiv {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 0214609..0d6efc9 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -17,6 +17,7 @@ mod composer;
+ mod config;
+ mod context_menu;
+ mod counts;
++mod crash;
+ mod discord;
+ mod discord_version;
+ mod edge_scroll;
+@@ -1050,6 +1051,12 @@ impl Platform for Desktop {
+       modal::force_redraw();
+    }
+ 
++   fn before_plugins(&self, home: &Path) {
++      phoenix_runtime::crash::keep_log(home);
++      // The desktop loader installs no panic hook, unlike Android's.
++      std::panic::set_hook(Box::new(|info| log::error!("{info}")));
++   }
++
+    fn toast(&self, message: &str) {
+       phoenix_ui_desktop::toast(message);
+    }
+diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
+index 9a27df1..3c1b3bf 100644
+--- a/crates/runtime-desktop/src/os.rs
++++ b/crates/runtime-desktop/src/os.rs
+@@ -30,8 +30,7 @@ pub trait DesktopOs {
+    /// start of them. Unmapped memory gives `None` instead of a fault.
+    fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>>;
+ 
+-   /// The OS and its version, for `/debug`.
+-   #[expect(dead_code, reason = "the desktop crash report reads it")]
++   /// The OS and its version, for the crash report.
+    fn system() -> String;
+ 
+    /// Whether the primary mouse button is down right now, where the OS says.
+diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
+index b48b2d4..a3b346a 100644
+--- a/crates/runtime-mobile/src/crash.rs
++++ b/crates/runtime-mobile/src/crash.rs
+@@ -5,17 +5,8 @@
+ use std::{
+    ffi::CString,
+    fs,
+-   io::{
+-      Read,
+-      Seek,
+-      SeekFrom,
+-   },
+    path::Path,
+    ptr,
+-   sync::{
+-      Mutex,
+-      PoisonError,
+-   },
+ };
+ 
+ use jni_sys::{
+@@ -25,7 +16,6 @@ use jni_sys::{
+    jvalue,
+ };
+ use phoenix_runtime::{
+-   PluginState,
+    console,
+    crash::{
+       self,
+@@ -70,22 +60,8 @@ const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
+ const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+ /// The main process's exits a report lists.
+ const EXITS: usize = 5;
+-/// The bytes read from the end of each log, enough for the lines a report
+-/// keeps.
+-const LOG_READ_LIMIT: u64 = 256 << 10;
+-const REPORT: &str = "rayward-crash-report.txt";
+ /// The last unexpected exit a banner offered a report for, in phoenix's home.
+ const OFFERED: &str = "crash-offered";
+-const LOGS: &str = "logs";
+-
+-/// Held while a report is written and renamed into place, since both the
+-/// banner and the Debug row can start one.
+-static WRITING: Mutex<()> = Mutex::new(());
+-
+-/// Keeps the runtime's log in a file in `home`.
+-pub fn keep_log(home: &Path) {
+-   console::persist(&home.join(LOGS));
+-}
+ 
+ /// Offers a report when the app's last exit was unexpected and no banner
+ /// offered a report for it yet.
+@@ -136,84 +112,27 @@ fn share() -> Result<(), String> {
+    let state = phoenix_runtime::state().ok_or("the runtime has not started")?;
+    let files = files_dir().ok_or("no files directory")?;
+    let exits = exits(true)?;
+-   let read = |path: &Path| {
+-      match read_tail(path) {
+-         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+-         Err(err) => format!("(not read: {err})"),
+-      }
+-   };
+-   let logs = state.home.join(LOGS);
++   let logs = state.home.join(crash::LOGS);
+    let crash_dir = files.join("crash");
+-   let mut about = vec![
+-      ("Build", env!("RAYWARD_BUILD").to_owned()),
+-      (
+-         "Runtime version",
+-         phoenix_runtime::update::VERSION.to_owned(),
+-      ),
+-      ("Runtime architecture", std::env::consts::ARCH.to_owned()),
+-   ];
+-   about.extend(crate::about::lines());
+    let bundled = phoenix_runtime::bundled_plugins()
+       .into_keys()
+       .collect::<Vec<_>>();
+-   for plugin in phoenix_runtime::plugins() {
+-      // A plugin the app did not come with can fail with any text.
+-      let state = match &plugin.state {
+-         PluginState::Failed(_) if !bundled.contains(&plugin.name) => "Failed".to_owned(),
+-         state => format!("{state:?}"),
+-      };
+-      about.push((
+-         "Plugin",
+-         format!(
+-            "{} {} ({state})",
+-            plugin.name,
+-            plugin
+-               .header
+-               .version
+-               .as_deref()
+-               .unwrap_or("without a version"),
+-         ),
+-      ));
+-   }
+    let text = crash::report(&Inputs {
+-      about:                &about,
++      contents:             "the phone model and Android version, how the app closed recently",
++      about:                &crash::about(crate::about::lines(), &bundled),
+       exits:                exits.as_deref(),
+-      log:                  &read(&logs.join(console::LOG_FILE)),
+-      previous_log:         &read(&logs.join(console::PREVIOUS_LOG_FILE)),
++      no_exits:             "Android before 11 keeps no record of exits.",
++      log:                  &crash::read_log(&logs.join(console::LOG_FILE)),
++      previous_log:         &crash::read_log(&logs.join(console::PREVIOUS_LOG_FILE)),
+       bundled:              &bundled,
+-      previous_breadcrumbs: &read(&crash_dir.join("breadcrumbs-previous.txt")),
+-      breadcrumbs:          &read(&crash_dir.join("breadcrumbs.txt")),
+-      discord_log:          &read(&files.join("logs/libdiscord.log")),
++      previous_breadcrumbs: &crash::read_log(&crash_dir.join("breadcrumbs-previous.txt")),
++      breadcrumbs:          &crash::read_log(&crash_dir.join("breadcrumbs.txt")),
++      discord_log:          &crash::read_log(&files.join("logs/libdiscord.log")),
+    });
+-   let path = files.join(REPORT);
+-   let part = files.join(format!("{REPORT}.part"));
+-   {
+-      let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+-      fs::write(&part, text)
+-         .and_then(|()| fs::rename(&part, &path))
+-         .map_err(|err| format!("could not write the report: {err}"))?;
+-   }
++   let path = crash::save(&files, &text)?;
+    open_share_sheet(&path)
+ }
+ 
+-/// The whole lines in the last `LOG_READ_LIMIT` bytes of the file at `path`.
+-fn read_tail(path: &Path) -> std::io::Result<Vec<u8>> {
+-   let mut file = fs::File::open(path)?;
+-   let len = file.metadata()?.len();
+-   let start = len.saturating_sub(LOG_READ_LIMIT);
+-   file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
+-   let mut bytes = Vec::new();
+-   file.read_to_end(&mut bytes)?;
+-   if start > 0 {
+-      let end = bytes
+-         .iter()
+-         .position(|&byte| byte == b'\n')
+-         .map_or(bytes.len(), |end| end + 1);
+-      bytes.drain(..end);
+-   }
+-   Ok(bytes)
+-}
+-
+ /// The main process's recent exits, newest first, from Android 11's
+ /// `ActivityManager.getHistoricalProcessExitReasons`, or `None` before
+ /// Android 11.
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index e82ca5b..68cf331 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -222,7 +222,7 @@ impl Platform for Mobile {
+ 
+    #[cfg(target_os = "android")]
+    fn before_plugins(&self, home: &Path) {
+-      crash::keep_log(home);
++      phoenix_runtime::crash::keep_log(home);
+    }
+ 
+    #[cfg(target_os = "ios")]
+diff --git a/crates/runtime/src/atomic_file.rs b/crates/runtime/src/atomic_file.rs
+index 95f18f9..a9c8154 100644
+--- a/crates/runtime/src/atomic_file.rs
++++ b/crates/runtime/src/atomic_file.rs
+@@ -1,4 +1,4 @@
+-//! Same-directory replacement for runtime JSON files.
++//! Same-directory replacement for runtime files.
+ 
+ use std::{
+    fs::{
+diff --git a/crates/runtime/src/console.rs b/crates/runtime/src/console.rs
+index 5fc650a..dd1f96a 100644
+--- a/crates/runtime/src/console.rs
++++ b/crates/runtime/src/console.rs
+@@ -72,7 +72,14 @@ static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
+ pub fn persist(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::rename(dir.join(LOG_FILE), dir.join(PREVIOUS_LOG_FILE));
+-   let Ok(mut file) = File::create(dir.join(LOG_FILE)) else {
++   let mut options = fs::OpenOptions::new();
++   options.write(true).create(true).truncate(true);
++   #[cfg(unix)]
++   {
++      use std::os::unix::fs::OpenOptionsExt as _;
++      options.mode(0o600);
++   }
++   let Ok(mut file) = options.open(dir.join(LOG_FILE)) else {
+       return;
+    };
+    let mut slot = FILE.lock().unwrap_or_else(PoisonError::into_inner);
+diff --git a/crates/runtime/src/crash.rs b/crates/runtime/src/crash.rs
+index 901efd1..2713961 100644
+--- a/crates/runtime/src/crash.rs
++++ b/crates/runtime/src/crash.rs
+@@ -4,8 +4,27 @@
+ use std::{
+    borrow::Cow,
+    fmt::Write as _,
++   fs,
++   io::{
++      Read,
++      Seek,
++      SeekFrom,
++   },
++   path::{
++      Path,
++      PathBuf,
++   },
+ };
+ 
++use crate::{
++   PluginState,
++   console,
++};
++
++const REPORT: &str = "rayward-crash-report.txt";
++/// The runtime's log directory in phoenix's home.
++pub const LOGS: &str = "logs";
++
+ /// A thread dump Android keeps for an ANR, cut to this many bytes.
+ const TRACE_LIMIT: usize = 256 << 10;
+ /// A native crash's tombstone, read up to this many bytes. A tombstone cut
+@@ -13,6 +32,9 @@ const TRACE_LIMIT: usize = 256 << 10;
+ const TOMBSTONE_LIMIT: usize = 4 << 20;
+ /// The lines kept from each log.
+ const LOG_LINES: usize = 400;
++/// The bytes read from the end of each log, enough for the lines a report
++/// keeps.
++const LOG_READ_LIMIT: u64 = 256 << 10;
+ 
+ const REASON_LOW_MEMORY: i32 = 3;
+ const REASON_CRASH: i32 = 4;
+@@ -80,10 +102,15 @@ impl Exit {
+ 
+ /// What a report is made of.
+ pub struct Inputs<'a> {
++   /// What the platform adds to the versions and logs, as the phrase the
++   /// report's first paragraph names it with.
++   pub contents:             &'a str,
+    /// Label and value pairs for the top of the report.
+    pub about:                &'a [(&'a str, String)],
+-   /// `None` before Android 11, which keeps no record of exits.
++   /// `None` where the system keeps no record of exits.
+    pub exits:                Option<&'a [Exit]>,
++   /// The line that stands in for the exits when there is no record of them.
++   pub no_exits:             &'a str,
+    pub log:                  &'a str,
+    pub previous_log:         &'a str,
+    /// The plugins the app came with. Runtime log lines from other plugins
+@@ -97,11 +124,11 @@ pub struct Inputs<'a> {
+ /// The report as plain text.
+ #[must_use]
+ pub fn report(inputs: &Inputs<'_>) -> String {
+-   let mut out = String::from(
++   let mut out = format!(
+       "Rayward for Discord crash report\n\nThis file has the app, runtime, plugin and Discord \
+-       versions, the phone model and Android version, how the app closed recently, and recent app \
+-       logs. Ids, email addresses and long tokens are replaced with placeholders. Log lines from \
+-       plugins that the app did not come with are left out.\n",
++       versions, {}, and recent app logs. Ids, email addresses and long tokens are replaced with \
++       placeholders. Log lines from plugins that the app did not come with are left out.\n",
++      inputs.contents
+    );
+    section(&mut out, "About");
+    for (label, value) in inputs.about {
+@@ -110,7 +137,10 @@ pub fn report(inputs: &Inputs<'_>) -> String {
+    section(&mut out, "Recent exits, newest first");
+    let exits = inputs.exits.unwrap_or_default();
+    match inputs.exits {
+-      None => out.push_str("Android before 11 keeps no record of exits.\n"),
++      None => {
++         out.push_str(inputs.no_exits);
++         out.push('\n');
++      },
+       Some([]) => out.push_str("Android recorded none.\n"),
+       Some(_) => {},
+    }
+@@ -176,6 +206,81 @@ pub fn report(inputs: &Inputs<'_>) -> String {
+    out
+ }
+ 
++/// Keeps the runtime's log in a file in `home`.
++pub fn keep_log(home: &Path) {
++   console::persist(&home.join(LOGS));
++}
++
++/// The top of a report: the build and runtime, the `system` lines, then each
++/// plugin with its state.
++#[must_use]
++pub fn about(
++   system: Vec<(&'static str, String)>,
++   bundled: &[String],
++) -> Vec<(&'static str, String)> {
++   let mut about = vec![
++      ("Build", env!("RAYWARD_BUILD").to_owned()),
++      ("Runtime version", crate::update::VERSION.to_owned()),
++      ("Runtime architecture", std::env::consts::ARCH.to_owned()),
++   ];
++   about.extend(system);
++   for plugin in crate::plugins() {
++      // A plugin the app did not come with can fail with any text.
++      let state = match &plugin.state {
++         PluginState::Failed(_) if !bundled.contains(&plugin.name) => "Failed".to_owned(),
++         state => format!("{state:?}"),
++      };
++      about.push((
++         "Plugin",
++         format!(
++            "{} {} ({state})",
++            plugin.name,
++            plugin
++               .header
++               .version
++               .as_deref()
++               .unwrap_or("without a version"),
++         ),
++      ));
++   }
++   about
++}
++
++/// The whole lines at the end of the log at `path`, or why it was not read.
++#[must_use]
++pub fn read_log(path: &Path) -> String {
++   match read_tail(path) {
++      Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
++      Err(err) => format!("(not read: {err})"),
++   }
++}
++
++/// The whole lines in the last `LOG_READ_LIMIT` bytes of the file at `path`.
++fn read_tail(path: &Path) -> std::io::Result<Vec<u8>> {
++   let mut file = fs::File::open(path)?;
++   let len = file.metadata()?.len();
++   let start = len.saturating_sub(LOG_READ_LIMIT);
++   file.seek(SeekFrom::Start(start.saturating_sub(1)))?;
++   let mut bytes = Vec::new();
++   file.read_to_end(&mut bytes)?;
++   if start > 0 {
++      let end = bytes
++         .iter()
++         .position(|&byte| byte == b'\n')
++         .map_or(bytes.len(), |end| end + 1);
++      bytes.drain(..end);
++   }
++   Ok(bytes)
++}
++
++/// Writes `text` as the report in `dir` and returns its path.
++pub fn save(dir: &Path, text: &str) -> Result<PathBuf, String> {
++   let path = dir.join(REPORT);
++   crate::atomic_file::replace(&path, text.as_bytes())
++      .map_err(|err| format!("could not write the report: {err}"))?;
++   Ok(path)
++}
++
+ /// Milliseconds since the Unix epoch as a UTC date and time.
+ fn utc(ms: i64) -> String {
+    let seconds = ms.div_euclid(1000);
+@@ -633,6 +738,31 @@ mod tests {
+       assert!(!text.contains("secret"));
+    }
+ 
++   #[test]
++   fn the_platform_names_what_the_report_has_and_why_exits_are_missing() {
++      let text = report(&Inputs {
++         contents:             "the operating system",
++         about:                &[],
++         exits:                None,
++         no_exits:             "The desktop app keeps no record of exits.",
++         log:                  "",
++         previous_log:         "",
++         bundled:              &[],
++         previous_breadcrumbs: "",
++         breadcrumbs:          "",
++         discord_log:          "",
++      });
++      assert!(text.starts_with(
++         "Rayward for Discord crash report\n\nThis file has the app, runtime, plugin and Discord \
++          versions, the operating system, and recent app logs. Ids, email addresses and long \
++          tokens are replaced with placeholders. Log lines from plugins that the app did not come \
++          with are left out.\n"
++      ));
++      assert!(text.contains(
++         "== Recent exits, newest first ==\nThe desktop app keeps no record of exits.\n"
++      ));
++   }
++
+    #[test]
+    fn utc_reads_epoch_milliseconds() {
+       assert_eq!(super::utc(0), "1970-01-01 00:00:00 UTC");

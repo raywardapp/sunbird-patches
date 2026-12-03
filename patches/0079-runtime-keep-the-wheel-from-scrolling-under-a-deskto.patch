@@ -1,0 +1,666 @@
+From bfb46941c4e038a21e45e25b921f5cd88615891f Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 22:49:55 +0000
+Subject: [PATCH 79/82] runtime: keep the wheel from scrolling under a desktop scrim
+
+On desktop, a mouse wheel or trackpad gesture over the scrim of a sheet or
+of the plugin page scrolled what was under it, such as the plugin page
+under a sheet or a Discord list. The scrim now takes the wheel, also while
+it fades out, so what is under it keeps its position. A scroll box in the
+sheet or page still scrolls. The scrim uses the same check as GPUI's scroll
+boxes, so it keeps the wheel after the user types. This applies to x86-64
+builds only, as for the mouse-up listeners.
+
+sigscan finds where a GPUI element keeps its scroll-wheel listeners and
+that check, and reports them with the other desktop locators. The search
+for the list that a listener is pushed into, and the vote on its push,
+move out of the mouse-up locator so that both locators use them.
+---
+ crates/runtime-desktop/src/lib.rs   |   1 +
+ crates/runtime-desktop/src/modal.rs |  95 +++++++++-
+ crates/sigs/src/locate.rs           |   1 +
+ crates/sigs/src/locate/mouse_up.rs  | 117 ++++++++-----
+ crates/sigs/src/locate/wheel.rs     | 259 ++++++++++++++++++++++++++++
+ crates/sigscan/src/main.rs          |  20 ++-
+ 6 files changed, 448 insertions(+), 45 deletions(-)
+ create mode 100644 crates/sigs/src/locate/wheel.rs
+
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 9764f24..f3b628c 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -327,6 +327,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("modal_dismiss", || modal::install_dismiss(&ix));
+    if X86_CODE {
+       feature("mouse_up", || modal::install_mouse_up(&ix));
++      feature("scroll_wheel", || modal::install_scroll_wheel(&ix));
+       selectable::install(&ix);
+       edge_scroll::install(&ix);
+    }
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 05e2a62..37c9d91 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -545,6 +545,13 @@ struct MouseUpSymbols {
+    button:    usize,
+ }
+ 
++/// Where a `Div`'s scroll-wheel listeners go, for [`swallow_wheel`].
++struct WheelSymbols {
++   push:          ListenerPushFn,
++   listeners:     usize,
++   should_scroll: IsHoveredFn,
++}
++
+ /// `build(out, name, len, kind, closure)` of a dismiss stack entry's config.
+ type DismissBuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u8, *const u8);
+ /// `register(config, window, cx)`, which takes the config.
+@@ -633,6 +640,7 @@ static MODAL_SYM: OnceLock<ModalSymbols> = OnceLock::new();
+ static FIELD_SYM: OnceLock<TextFieldSymbols> = OnceLock::new();
+ static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
+ static MOUSE_UP_SYM: OnceLock<MouseUpSymbols> = OnceLock::new();
++static WHEEL_SYM: OnceLock<WheelSymbols> = OnceLock::new();
+ static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
+ static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
+ static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
+@@ -1462,6 +1470,17 @@ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+    extra:         ptr::null(),
+ };
+ 
++// The same for a `Box<dyn Fn(&ScrollWheelEvent, ..)>` listener.
++static SWALLOW_SCROLL_VTBL: RcFnVtbl = RcFnVtbl {
++   drop_in_place: noop_drop as *const c_void,
++   size:          0,
++   align:         1,
++   call_once:     swallow_scroll as *const c_void,
++   call_mut:      swallow_scroll as *const c_void,
++   call:          swallow_scroll as *const c_void,
++   extra:         ptr::null(),
++};
++
+ pub const PHASE_BUBBLE: u8 = 0;
+ pub const PHASE_CAPTURE: u8 = 1;
+ 
+@@ -1642,8 +1661,46 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
+    on_mouse_down(div, &SWALLOW_PRESS_VTBL)
+ }
+ 
+-/// Ends the press a mouse-down listener got, so nothing under its element
+-/// sees it (`cx.stop_propagation()`).
++/// Ends a wheel turn over the element after its own listeners ran, so what
++/// lies under it never scrolls. It asks the same check GPUI's scroll boxes
++/// ask, which still holds after the user types.
++unsafe fn swallow_scroll(
++   _data: *const u8,
++   _event: *const c_void,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase == PHASE_BUBBLE
++         && let Some(sym) = WHEEL_SYM.get()
++         // SAFETY: GPUI passes the live `&Hitbox` and `&Window`.
++         && unsafe { (sym.should_scroll)(hitbox, window) }
++      {
++         // SAFETY: GPUI passes the live `&mut App`.
++         unsafe { stop_propagation(app) };
++      }
++   });
++}
++
++/// Keeps a wheel turn over `div` from scrolling what is drawn under it.
++/// Children bubble first, so a box in it still scrolls.
++fn swallow_wheel(div: &mut RawDiv) {
++   let Some(sym) = WHEEL_SYM.get() else {
++      return;
++   };
++   // SAFETY: the vtbl is zero-sized with alignment 1, as for [`on_mouse_down`],
++   // and `push` is Discord's own for the wheel listeners.
++   unsafe {
++      push_listener(div, sym.listeners, sym.push, &SWALLOW_SCROLL_VTBL, || {
++         Some(ptr::dangling_mut::<u8>())
++      });
++   }
++}
++
++/// Ends the event a listener got, so nothing under its element sees it
++/// (`cx.stop_propagation()`).
+ ///
+ /// # Safety
+ ///
+@@ -1978,6 +2035,38 @@ pub fn install_mouse_up(ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
++/// Locates a `Div`'s scroll-wheel listeners for [`swallow_wheel`], after
++/// [`install_mouse_up`] found the mouse-up ones.
++pub fn install_scroll_wheel(ix: &crate::located::LazyIndex<'_>) {
++   let (Some(sym), Some(up)) = (DISMISS_SYM.get(), MOUSE_UP_SYM.get()) else {
++      return;
++   };
++   let found = crate::located::get("wheel::scroll_wheel", || {
++      phoenix_sigs::locate::wheel::scroll_wheel(
++         ix,
++         sym.is_hovered as usize,
++         &[sym.mouse_down_listeners, up.listeners],
++         sym.interactivity_size,
++      )
++   });
++   match found {
++      Ok(found) => {
++         log::info!("desktop scroll wheel: resolved {found:x?}");
++         // SAFETY: resolved and shape-checked against Discord by `sigs`.
++         let _ = WHEEL_SYM.set(unsafe {
++            WheelSymbols {
++               push:          std::mem::transmute::<usize, ListenerPushFn>(found.push),
++               listeners:     found.listeners,
++               should_scroll: std::mem::transmute::<usize, IsHoveredFn>(found.should_scroll),
++            }
++         });
++      },
++      Err(err) => {
++         log::warn!("desktop scroll wheel: {err}, a wheel over a scrim scrolls what lies under it");
++      },
++   }
++}
++
+ /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
+ /// click event argument.
+ unsafe extern "C" fn modal_close_callback(
+@@ -4530,6 +4619,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+                s.float(s.at.opacity, alpha * sheet.opacity());
+             });
+          }
++         swallow_wheel(&mut sheet_scrim);
+          if interactive {
+             on_mouse_down(&mut sheet_scrim, &SCRIM_PRESS_VTBL);
+             on_mouse_down(&mut card, &CARD_PRESS_VTBL);
+@@ -4761,6 +4851,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       &MODAL_CLOSE_VTBL,
+    )?;
+    let mut scrim = scrim(SCRIM, progress.clamp(0.0, 1.0))?;
++   swallow_wheel(&mut scrim);
+    if interactive {
+       on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
+       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index f46b986..d316f59 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -76,6 +76,7 @@ pub mod user_panel;
+ pub mod video;
+ #[cfg(desktop_locators)]
+ pub mod views;
++#[cfg(desktop_locators)] pub mod wheel;
+ 
+ #[cfg(desktop_locators)]
+ pub mod gpui;
+diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
+index 82fd340..37feb27 100644
+--- a/crates/sigs/src/locate/mouse_up.rs
++++ b/crates/sigs/src/locate/mouse_up.rs
+@@ -64,11 +64,9 @@ pub fn mouse_up(
+    interactivity_size: usize,
+ ) -> Found<MouseUp> {
+    x86(ix)?;
+-   let (Some(this), Some(event), Some(vtable)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(2))
+-   else {
++   let (Some(this), Some(event)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+       return Err("no argument registers".to_owned());
+    };
+-   let width = ix.image.pointer_width;
+    let mut found = Vec::new();
+    for wrapper in ix.func(is_hovered)?.callers().iter() {
+       let steps = wrapper.steps();
+@@ -93,29 +91,9 @@ pub fn mouse_up(
+       let (Some(button), true) = (button, held) else {
+          continue;
+       };
+-      for slot in ix.image.pointers_to(wrapper.start) {
+-         let table = slot - CALL_SLOT * width;
+-         for pusher in ix.loaders(table..table + 1).iter() {
+-            let steps = pusher.steps();
+-            let selves = holders(ix.isa, &steps, this);
+-            let inside = pusher.start..pusher.end;
+-            flow::walk(ix.isa, &steps, |at, step, regs| {
+-               let push = match step.op {
+-                  Op::Call(push) => push,
+-                  Op::Jump(push) if !inside.contains(&push) => push,
+-                  _ => return,
+-               };
+-               if regs[usize::from(vtable)] != Val::Addr(table) {
+-                  return;
+-               }
+-               let field = vec_field(&steps, &selves, at, this)
+-                  .filter(|offset| LISTENERS.contains(offset))
+-                  .and_then(|offset| usize::try_from(offset).ok())
+-                  .filter(|&field| field != mouse_down && field + VEC_SIZE <= interactivity_size);
+-               if let Some(field) = field {
+-                  found.push((field, push, button));
+-               }
+-            });
++      for (field, push) in pushes(ix, wrapper.start, interactivity_size)? {
++         if field != mouse_down {
++            found.push((field, push, button));
+          }
+       }
+    }
+@@ -128,28 +106,72 @@ pub fn mouse_up(
+    let [(listeners, button)] = fields[..] else {
+       return Err(format!("mouse-up wrappers disagree: {fields:x?}"));
+    };
+-   // ELF builds keep identical copies of a `push` across codegen units, and
+-   // Windows a few more. Take the target that most mouse-up pushes call, and
+-   // reject a tie.
++   let push = most_called(found.iter().map(|&(_, push, _)| push), "mouse-up pushes")?;
++   Ok(MouseUp {
++      listeners,
++      push,
++      button,
++   })
++}
++
++/// The function that most of `targets` name. ELF builds keep identical
++/// copies of a function across codegen units, and Windows a few more, so the
++/// most common one wins and a tie is rejected.
++pub(super) fn most_called(targets: impl IntoIterator<Item = usize>, what: &str) -> Found<usize> {
+    let mut counts = HashMap::<usize, usize>::new();
+-   for &(_, push, _) in &found {
+-      *counts.entry(push).or_default() += 1;
++   for target in targets {
++      *counts.entry(target).or_default() += 1;
+    }
+    let mut ranked = counts
+       .into_iter()
+-      .map(|(push, count)| (count, push))
++      .map(|(target, count)| (count, target))
+       .collect::<Vec<_>>();
+    ranked.sort_unstable_by(|a, b| b.cmp(a));
+-   let push = match ranked[..] {
+-      [(_, push)] => push,
+-      [(top, push), (next, _), ..] if top > next => push,
+-      _ => return Err(format!("mouse-up pushes tie: {ranked:x?}")),
++   match ranked[..] {
++      [(_, target)] => Ok(target),
++      [(top, target), (next, _), ..] if top > next => Ok(target),
++      _ => Err(format!("{what} tie: {ranked:x?}")),
++   }
++}
++
++/// Where the listener `wrapper` is pushed: the `Interactivity` `Vec` it goes
++/// into, which fits in `interactivity_size` bytes, and the `push` called.
++pub(super) fn pushes(
++   ix: &Index<'_>,
++   wrapper: usize,
++   interactivity_size: usize,
++) -> Found<Vec<(usize, usize)>> {
++   let (Some(this), Some(vtable)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
++      return Err("no argument registers".to_owned());
+    };
+-   Ok(MouseUp {
+-      listeners,
+-      push,
+-      button,
+-   })
++   let width = ix.image.pointer_width;
++   let mut found = Vec::new();
++   for slot in ix.image.pointers_to(wrapper) {
++      let table = slot - CALL_SLOT * width;
++      for pusher in ix.loaders(table..table + 1).iter() {
++         let steps = pusher.steps();
++         let selves = holders(ix.isa, &steps, this);
++         let inside = pusher.start..pusher.end;
++         flow::walk(ix.isa, &steps, |at, step, regs| {
++            let push = match step.op {
++               Op::Call(push) => push,
++               Op::Jump(push) if !inside.contains(&push) => push,
++               _ => return,
++            };
++            if regs[usize::from(vtable)] != Val::Addr(table) {
++               return;
++            }
++            let field = vec_field(&steps, &selves, at, this)
++               .filter(|offset| LISTENERS.contains(offset))
++               .and_then(|offset| usize::try_from(offset).ok())
++               .filter(|&field| field + VEC_SIZE <= interactivity_size);
++            if let Some(field) = field {
++               found.push((field, push));
++            }
++         });
++      }
++   }
++   Ok(found)
+ }
+ 
+ /// The `Interactivity` offset of the `Vec` in `vec` at the push at step `at`,
+@@ -182,6 +204,7 @@ fn vec_field(steps: &[Step], selves: &[u32], at: usize, mut vec: Reg) -> Option<
+ mod tests {
+    use super::{
+       holders,
++      most_called,
+       vec_field,
+    };
+    use crate::index::{
+@@ -269,4 +292,16 @@ mod tests {
+       let steps = [offset(RDI, RDI), call(), call()];
+       assert_eq!(field(&steps, 2), None);
+    }
++
++   #[test]
++   fn the_most_called_target_wins() {
++      assert_eq!(most_called([5], "pushes"), Ok(5));
++      assert_eq!(most_called([5, 6, 6], "pushes"), Ok(6));
++   }
++
++   #[test]
++   fn a_tie_has_no_target() {
++      assert!(most_called([5, 6], "pushes").is_err());
++      assert!(most_called([], "pushes").is_err());
++   }
+ }
+diff --git a/crates/sigs/src/locate/wheel.rs b/crates/sigs/src/locate/wheel.rs
+new file mode 100644
+index 0000000..19a1391
+--- /dev/null
++++ b/crates/sigs/src/locate/wheel.rs
+@@ -0,0 +1,259 @@
++//! An `Interactivity`'s scroll-wheel listeners, so a sheet's scrim keeps the
++//! wheel from what lies under it.
++//!
++//! GPUI's `on_scroll_wheel` boxes a closure whose wrapper asks the hitbox
++//! whether it should handle the scroll. That check is a short sibling of
++//! `Hitbox::is_hovered` that reads the same hit-test list from the window but
++//! skips the window flag that `is_hovered` compares first, and the listeners
++//! its wrappers push are the scroll-wheel ones. x86-64 only, like
++//! [`super::mouse_up`].
++
++use std::collections::BTreeSet;
++
++use super::{
++   mouse_up::{
++      most_called,
++      pushes,
++   },
++   scroll::x86,
++   selectable::holders,
++};
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Isa,
++      Op,
++      Step,
++   },
++};
++
++/// How many functions on each side of `is_hovered` its siblings sit.
++const SIBLINGS: usize = 16;
++/// The scroll check is this short.
++const SHORT: usize = 0x80;
++/// The scroll check reads at least the hit-test list's pointer and length.
++const LIST_READS: usize = 2;
++
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct ScrollWheel {
++   /// `Interactivity` offset of the listener `Vec<Box<dyn Fn(..)>>`, whose
++   /// listeners take the arguments of a mouse-down listener.
++   pub listeners:     usize,
++   /// The listener `Vec`'s `push(vec, data, vtable)`.
++   pub push:          usize,
++   /// `fn(&Hitbox, &Window) -> bool`, whether a hitbox takes the wheel.
++   pub should_scroll: usize,
++}
++
++/// Finds the scroll-wheel listeners that a short sibling of `is_hovered`
++/// guards.
++///
++/// The sibling takes `&Hitbox`, reads the hit-test list's pointer and
++/// length, and only window fields that `is_hovered` reads, and compares none,
++/// as the scroll check does. The lists at `taken` are left out, and the `Vec`
++/// must fit in an `Interactivity` of `interactivity_size` bytes.
++pub fn scroll_wheel(
++   ix: &Index<'_>,
++   is_hovered: usize,
++   taken: &[usize],
++   interactivity_size: usize,
++) -> Found<ScrollWheel> {
++   x86(ix)?;
++   let hovered = ix.func(is_hovered)?;
++   let (hit_test, ..) = reads(ix.isa, &hovered.steps())?;
++   let mut near = std::iter::successors(Some(hovered), Func::next)
++      .skip(1)
++      .take(SIBLINGS)
++      .collect::<Vec<Func<'_>>>();
++   let mut before = hovered;
++   for _ in 0..SIBLINGS {
++      let Some(previous) = before.start.checked_sub(1).and_then(|at| ix.function(at)) else {
++         break;
++      };
++      near.push(previous);
++      before = previous;
++   }
++   let mut found = Vec::new();
++   for check in near.into_iter().filter(|func| func.size() <= SHORT) {
++      if !scroll_check(ix.isa, &check.steps(), &hit_test)? {
++         continue;
++      }
++      for wrapper in check.callers().iter() {
++         found.extend(
++            pushes(ix, wrapper.start, interactivity_size)?
++               .into_iter()
++               .map(|(field, push)| (check.start, field, push)),
++         );
++      }
++   }
++   one_list(&found, taken)
++}
++
++/// The window fields `steps` read, whether they compare one, and whether
++/// they read through the hitbox, as `fn(&Hitbox, &Window)` does and
++/// `HitboxId::should_handle_scroll(self, &Window)` does not.
++fn reads(isa: Isa, steps: &[Step]) -> Found<(BTreeSet<isize>, bool, bool)> {
++   let (Some(hitbox), Some(window)) = (isa.arg(0), isa.arg(1)) else {
++      return Err("no argument registers".into());
++   };
++   let mut read = BTreeSet::new();
++   let mut compares = false;
++   let mut through_hitbox = false;
++   let held = holders(isa, steps, hitbox)
++      .into_iter()
++      .zip(holders(isa, steps, window));
++   for (step, (hitboxes, windows)) in steps.iter().zip(held) {
++      match step.op {
++         Op::Load { base, offset, .. } if windows & 1 << base != 0 => {
++            read.insert(offset);
++         },
++         Op::Load { base, .. } if hitboxes & 1 << base != 0 => through_hitbox = true,
++         Op::CmpMem { base, .. } if windows & 1 << base != 0 => compares = true,
++         _ => {},
++      }
++   }
++   Ok((read, compares, through_hitbox))
++}
++
++/// Whether `steps` are the scroll check: they read through the hitbox, read
++/// at least `LIST_READS` window fields and only ones in `hit_test`, and
++/// compare none.
++fn scroll_check(isa: Isa, steps: &[Step], hit_test: &BTreeSet<isize>) -> Found<bool> {
++   let (read, compares, through_hitbox) = reads(isa, steps)?;
++   Ok(through_hitbox && !compares && read.len() >= LIST_READS && read.is_subset(hit_test))
++}
++
++/// The one listener `Vec` outside `taken` that the pushes in `found` go
++/// into, with the check and the `push` that most of them use. Each entry is
++/// `(check, field, push)`.
++fn one_list(found: &[(usize, usize, usize)], taken: &[usize]) -> Found<ScrollWheel> {
++   let kept = found
++      .iter()
++      .copied()
++      .filter(|&(_, field, _)| !taken.contains(&field))
++      .collect::<Vec<_>>();
++   let mut fields = kept
++      .iter()
++      .map(|&(_, field, _)| field)
++      .collect::<Vec<usize>>();
++   fields.sort_unstable();
++   fields.dedup();
++   let [listeners] = fields[..] else {
++      return Err(format!("scroll-wheel wrappers disagree: {fields:x?}"));
++   };
++   Ok(ScrollWheel {
++      listeners,
++      push: most_called(kept.iter().map(|&(_, _, push)| push), "scroll-wheel pushes")?,
++      should_scroll: most_called(kept.iter().map(|&(check, ..)| check), "scroll checks")?,
++   })
++}
++
++#[cfg(test)]
++mod tests {
++   use std::collections::BTreeSet;
++
++   use super::{
++      one_list,
++      scroll_check,
++   };
++   use crate::index::{
++      Isa,
++      Native,
++      Op,
++      Reg,
++      Step,
++   };
++
++   const ISA: Isa = Isa::X86_64 { win64: false };
++   const RAX: Reg = 0;
++   const RSI: Reg = 6;
++   const RDI: Reg = 7;
++
++   const fn step(op: Op, writes: u32) -> Step {
++      Step {
++         at: 0,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   fn load(base: Reg, offset: isize) -> Step {
++      step(
++         Op::Load {
++            reg: RAX,
++            base,
++            offset,
++            size: 8,
++         },
++         1 << RAX,
++      )
++   }
++
++   fn check(steps: &[Step]) -> bool {
++      scroll_check(ISA, steps, &BTreeSet::from([0x10, 0x18, 0x40])).unwrap()
++   }
++
++   #[test]
++   fn a_check_that_reads_the_hitbox_and_the_list_is_the_scroll_check() {
++      assert!(check(&[load(RDI, 0), load(RSI, 0x10), load(RSI, 0x18)]));
++   }
++
++   #[test]
++   fn a_check_that_takes_the_hitbox_id_by_value_is_rejected() {
++      assert!(!check(&[load(RSI, 0x10), load(RSI, 0x18)]));
++   }
++
++   #[test]
++   fn a_check_that_compares_a_window_field_is_rejected() {
++      let compare = step(
++         Op::CmpMem {
++            base:   RSI,
++            offset: 0x40,
++            size:   1,
++            value:  0,
++         },
++         0,
++      );
++      assert!(!check(&[
++         load(RDI, 0),
++         compare,
++         load(RSI, 0x10),
++         load(RSI, 0x18)
++      ]));
++   }
++
++   #[test]
++   fn a_check_that_reads_one_list_field_is_rejected() {
++      assert!(!check(&[load(RDI, 0), load(RSI, 0x10)]));
++   }
++
++   #[test]
++   fn a_check_that_reads_another_window_field_is_rejected() {
++      assert!(!check(&[load(RDI, 0), load(RSI, 0x10), load(RSI, 0x28)]));
++   }
++
++   #[test]
++   fn a_list_already_located_is_not_the_wheel_list() {
++      assert!(one_list(&[(9, 0x1B0, 1)], &[0x198, 0x1B0]).is_err());
++   }
++
++   #[test]
++   fn two_lists_left_are_ambiguous() {
++      assert!(one_list(&[(9, 0x228, 1), (9, 0x270, 1)], &[0x198]).is_err());
++   }
++
++   #[test]
++   fn the_one_list_left_takes_its_most_common_check_and_push() {
++      let found = [(8, 0x1B0, 1), (9, 0x228, 2), (9, 0x228, 2), (7, 0x228, 3)];
++      let wheel = one_list(&found, &[0x1B0]).unwrap();
++      assert_eq!(
++         (wheel.listeners, wheel.push, wheel.should_scroll),
++         (0x228, 2, 9)
++      );
++   }
++}
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index 6168725..bc83346 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -426,16 +426,32 @@ fn check(
+                .map_err(Clone::clone)
+                .map(|(m, _)| modal_line(m)),
+          );
++         let mouse_up = modal.as_ref().map_err(Clone::clone).and_then(|(m, div)| {
++            locate::mouse_up::mouse_up(
++               ix,
++               m.dismiss.hitbox_is_hovered,
++               m.dismiss.mouse_down_listeners,
++               div.interactivity_size,
++            )
++         });
+          report(
+             "mouse up",
++            mouse_up
++               .as_ref()
++               .map_err(Clone::clone)
++               .map(|found| format!("{found:x?}")),
++         );
++         report(
++            "scroll wheel",
+             modal
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|(m, div)| {
+-                  locate::mouse_up::mouse_up(
++                  let up = mouse_up.as_ref().map_err(Clone::clone)?;
++                  locate::wheel::scroll_wheel(
+                      ix,
+                      m.dismiss.hitbox_is_hovered,
+-                     m.dismiss.mouse_down_listeners,
++                     &[m.dismiss.mouse_down_listeners, up.listeners],
+                      div.interactivity_size,
+                   )
+                })

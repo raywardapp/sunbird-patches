@@ -1,0 +1,306 @@
+From 5e328d61c784cec306f52cd0e33f539ed9d5a9f7 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 20:48:19 +0000
+Subject: [PATCH 64/82] runtime: clamp desktop sheet text to its maxLines
+
+On Desktop Phoenix, a sheet `text` with `maxLines` now draws at most that number of lines, as on mobile. A longer text is cut at the last line and does not draw past its box. As GPUI's `line_clamp` does, the runtime sets the overflow of the text to hidden on both axes. `maxLines` must be a positive integer.
+
+The style locator now also finds the line clamp field of GPUI's text style. If it does not find the field, sheets draw without the clamp and `sigscan check` fails.
+---
+ crates/runtime-desktop/src/gpui.rs    |   8 ++
+ crates/runtime-desktop/src/sheet.rs   | 122 +++++++++++++++++---------
+ crates/runtime/phoenix.d.ts           |  16 ++--
+ crates/sigs/src/locate/gpui_layout.rs |   5 ++
+ crates/sigscan/src/main.rs            |  21 ++++-
+ 5 files changed, 117 insertions(+), 55 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 5ce159b..c9b08ba 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -817,6 +817,14 @@ impl Style {
+       }
+    }
+ 
++   /// `Some(usize)`: a `u64` tag, then the value.
++   pub fn count(&self, field: usize, value: usize) {
++      if field + 16 <= self.at.bytes {
++         self.put(field, 1u64);
++         self.put(field + 8, value);
++      }
++   }
++
+    /// `Some(f32)`: a `u32` tag, then the value.
+    pub fn float(&self, field: usize, value: f32) {
+       if field + 8 <= self.at.bytes {
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 7f601b8..ce676f7 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -8,6 +8,7 @@ use std::{
+       HashSet,
+    },
+    ffi::c_void,
++   num::NonZeroUsize,
+    ptr,
+    sync::{
+       LazyLock,
+@@ -201,6 +202,7 @@ pub struct Props {
+    line_height:      Option<f32>,
+    color:            Option<u32>,
+    text_align:       Option<TextAlign>,
++   max_lines:        Option<NonZeroUsize>,
+    pub uri:          Option<String>,
+    dismissible:      Option<bool>,
+    #[serde(default)]
+@@ -651,6 +653,11 @@ fn text(s: &Style, props: &Props) {
+          TextAlign::End => TEXT_ALIGN_RIGHT,
+       });
+    }
++   if let (Some(field), Some(lines)) = (s.at.line_clamp, props.max_lines) {
++      s.count(field, lines.get());
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++   }
+ }
+ 
+ fn spinner(s: &Style, props: &Props) {
+@@ -688,56 +695,62 @@ mod tests {
+       }
+    }
+ 
++   static AT: StyleOffsets = StyleOffsets {
++      bytes:           0x1090,
++      font_size:       0x50,
++      line_height:     0xA0,
++      font_family:     0xF0,
++      font_weight:     Some(0x140),
++      text_color:      0x190,
++      white_space:     0x1E0,
++      text_align:      0x230,
++      line_clamp:      Some(0x1040),
++      flex_grow:       0x280,
++      flex_shrink:     0x2D0,
++      flex_basis:      0x320,
++      opacity:         0x370,
++      background:      0x3C0,
++      border_color:    0x410,
++      overflow_x:      0x460,
++      overflow_y:      0x4B0,
++      restrict_scroll: Some(0x500),
++      position:        0x550,
++      flex_wrap:       0x5A0,
++      display:         0x5F0,
++      align_items:     0x640,
++      align_self:      0x690,
++      justify_content: 0x6E0,
++      mouse_cursor:    0x730,
++      border_widths:   [0x780, 0x7D0, 0x820, 0x870],
++      corner_radii:    [0x8C0, 0x910, 0x960, 0x9B0],
++      padding:         [0xA00, 0xA50, 0xAA0, 0xAF0],
++      margin:          [0xB40, 0xB90, 0xBE0, 0xC30],
++      inset:           [0xC80, 0xCD0, 0xD20, 0xD70],
++      gap:             [0xDC0, 0xE10],
++      size:            [0xE60, 0xEB0],
++      min_size:        [0xF00, 0xF50],
++      max_size:        [0xFA0, 0xFF0],
++   };
++
+    fn sheet(kids: Vec<Node>) -> Sheet {
+       Sheet::new(1, node(Kind::Sheet, Some("sheet"), None, kids), None).unwrap()
+    }
+ 
++   // A byte that `apply` does not write stays `0xFF`, so an unset word reads
++   // as `u64::MAX`.
++   fn styled(json: &str, apply: fn(&Style, &Props)) -> Vec<u8> {
++      let mut raw = vec![0xFF_u8; AT.bytes];
++      // SAFETY: `Style` only writes, unaligned and inside `AT.bytes`, so `raw`
++      // can stand in for a `StyleRefinement`, and it outlives the style.
++      let style = unsafe { Style::from_raw(raw.as_mut_ptr(), &AT) };
++      apply(&style, &Props::parse(json).unwrap());
++      raw
++   }
++
+    #[test]
+    fn a_positive_shrink_clears_the_min_width() {
+-      // A byte that `layout` does not write stays `0xFF`, so an unset min width
+-      // reads as `u64::MAX`.
+-      static AT: StyleOffsets = StyleOffsets {
+-         bytes:           0x1040,
+-         font_size:       0x50,
+-         line_height:     0xA0,
+-         font_family:     0xF0,
+-         font_weight:     Some(0x140),
+-         text_color:      0x190,
+-         white_space:     0x1E0,
+-         text_align:      0x230,
+-         flex_grow:       0x280,
+-         flex_shrink:     0x2D0,
+-         flex_basis:      0x320,
+-         opacity:         0x370,
+-         background:      0x3C0,
+-         border_color:    0x410,
+-         overflow_x:      0x460,
+-         overflow_y:      0x4B0,
+-         restrict_scroll: Some(0x500),
+-         position:        0x550,
+-         flex_wrap:       0x5A0,
+-         display:         0x5F0,
+-         align_items:     0x640,
+-         align_self:      0x690,
+-         justify_content: 0x6E0,
+-         mouse_cursor:    0x730,
+-         border_widths:   [0x780, 0x7D0, 0x820, 0x870],
+-         corner_radii:    [0x8C0, 0x910, 0x960, 0x9B0],
+-         padding:         [0xA00, 0xA50, 0xAA0, 0xAF0],
+-         margin:          [0xB40, 0xB90, 0xBE0, 0xC30],
+-         inset:           [0xC80, 0xCD0, 0xD20, 0xD70],
+-         gap:             [0xDC0, 0xE10],
+-         size:            [0xE60, 0xEB0],
+-         min_size:        [0xF00, 0xF50],
+-         max_size:        [0xFA0, 0xFF0],
+-      };
+       let min_width = |json: &str| {
+-         let mut raw = vec![0xFF_u8; AT.bytes];
+-         // SAFETY: `Style` only writes, unaligned and inside `AT.bytes`, so
+-         // `raw` can stand in for a `StyleRefinement`, and it outlives the
+-         // style.
+-         let style = unsafe { Style::from_raw(raw.as_mut_ptr(), &AT) };
+-         layout(&style, &Props::parse(json).unwrap(), true);
++         let raw = styled(json, |style, props| layout(style, props, true));
+          u64::from_ne_bytes(raw[AT.min_size[0]..AT.min_size[0] + 8].try_into().unwrap())
+       };
+       assert_eq!(min_width(r#"{"shrink":true}"#), gpui_px(0.0));
+@@ -747,6 +760,29 @@ mod tests {
+       assert_eq!(min_width(r#"{"padding":8}"#), u64::MAX);
+    }
+ 
++   #[test]
++   fn max_lines_clamps_the_text() {
++      let clamp = |json: &str| {
++         let raw = styled(json, text);
++         let word = |at: usize| u64::from_ne_bytes(raw[at..at + 8].try_into().unwrap());
++         let at = AT.line_clamp.unwrap();
++         (word(at), word(at + 8), [
++            raw[AT.overflow_x],
++            raw[AT.overflow_y],
++         ])
++      };
++      assert_eq!(
++         clamp(r#"{"maxLines":2}"#),
++         (1, 2, [OVERFLOW_HIDDEN, OVERFLOW_HIDDEN])
++      );
++      assert_eq!(
++         clamp(r#"{"fontSize":12}"#),
++         (u64::MAX, u64::MAX, [0xFF, 0xFF])
++      );
++      assert!(Props::parse(r#"{"maxLines":0}"#).is_err());
++      assert!(Props::parse(r#"{"maxLines":1.5}"#).is_err());
++   }
++
+    #[test]
+    fn props_take_the_shapes_plugins_pass() {
+       let props = Props::parse(
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 8394eb3..6139f7d 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1941,14 +1941,14 @@ declare namespace Phoenix {
+     /// ring. These props draw: `direction`, `align`, `justify`, `gap`, `gapX`, `gapY`, `padding`,
+     /// `margin`, `radius`, `radiusTopLeft`, `radiusTopRight`, `background`, `borderWidth`,
+     /// `borderColor`, `width`, `height`, `minHeight`, `maxWidth`, `flex`, `shrink`, `opacity`,
+-    /// `clip`, `absolute`, and on a `text`, `text`, `fontSize`, `fontWeight`, `lineHeight`, `color`
+-    /// and `textAlign`, on an `image`, `uri`, and on a `spinner`, `color`. Other props, such as
+-    /// `activeBackground`, `maxLines` and `tint`, are ignored. A value desktop cannot read in a
+-    /// prop it draws, such as a `width` string other than `"fill"`, throws a `TypeError` for
+-    /// the whole tree, in `mount` and in `replace`. So does a tree more than 64 levels deep,
+-    /// counting the sheet. A `replace` that throws leaves the sheet as it was. An image off
+-    /// Discord's CDN draws only for a plugin with `http`. Any other tree draws nothing, and its
+-    /// remover does nothing.
++    /// `clip`, `absolute`, and on a `text`, `text`, `fontSize`, `fontWeight`, `lineHeight`,
++    /// `color`, `textAlign` and `maxLines`, on an `image`, `uri`, and on a `spinner`, `color`.
++    /// Other props, such as `activeBackground` and `tint`, are ignored. A `text` with `maxLines`, a
++    /// positive integer, draws at most that number of lines. A value desktop cannot read in a prop
++    /// it draws, such as a `width` string other than `"fill"`, throws a `TypeError` for the whole
++    /// tree, in `mount` and in `replace`. So does a tree more than 64 levels deep, counting the
++    /// sheet. A `replace` that throws leaves the sheet as it was. An image off Discord's CDN draws
++    /// only for a plugin with `http`. Any other tree draws nothing, and its remover does nothing.
+     mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
+     /// Shows a native Discord in-app notification banner at the top of the screen, or in the
+     /// bottom right corner on desktop, under the plugin's name. Desktop shows the three newest at
+diff --git a/crates/sigs/src/locate/gpui_layout.rs b/crates/sigs/src/locate/gpui_layout.rs
+index 88a12b9..1593e8d 100644
+--- a/crates/sigs/src/locate/gpui_layout.rs
++++ b/crates/sigs/src/locate/gpui_layout.rs
+@@ -51,6 +51,9 @@ pub struct StyleOffsets {
+    pub text_color:      usize,
+    pub white_space:     usize,
+    pub text_align:      usize,
++   /// GPUI's `Option<usize>`, the most lines a text draws. Without it, text
++   /// draws unclamped and `sigscan check` fails.
++   pub line_clamp:      Option<usize>,
+    pub flex_grow:       usize,
+    pub flex_shrink:     usize,
+    pub flex_basis:      usize,
+@@ -607,6 +610,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
+       text_color: get("text.color")?,
+       white_space: get("text.white_space")?,
+       text_align: get("text.text_align")?,
++      line_clamp: fields.get("text.line_clamp").copied(),
+       flex_grow: get("flex_grow")?,
+       flex_shrink: get("flex_shrink")?,
+       flex_basis: get("flex_basis")?,
+@@ -648,6 +652,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
+       (style.text_color, 20),
+       (style.white_space, 1),
+       (style.text_align, 1),
++      (style.line_clamp.unwrap_or_default(), 16),
+       (style.flex_grow, 8),
+       (style.flex_shrink, 8),
+       (style.flex_basis, 8),
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index a04231c..d9ecb20 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -173,6 +173,13 @@ const fn isa_of(image: &Image<'_>, machine: Machine) -> Isa {
+    }
+ }
+ 
++fn require_line_clamp(style: &locate::gpui_layout::StyleOffsets) -> Found<()> {
++   if style.line_clamp.is_none() {
++      return Err("StyleRefinement Debug has no text.line_clamp".to_owned());
++   }
++   Ok(())
++}
++
+ /// What the function holding `addr` is reachable from: the panic locations,
+ /// literals and callsites it loads, and its callers and callees.
+ fn explain(ix: &Index<'_>, addr: usize, base: usize) {
+@@ -360,8 +367,11 @@ fn check(
+             "style offsets",
+             layouts
+                .as_ref()
+-               .map(|l| format!("{:x?}", l.style))
+-               .map_err(|_| "needs the layouts".to_owned()),
++               .map_err(|_| "needs the layouts".to_owned())
++               .and_then(|l| {
++                  require_line_clamp(&l.style)?;
++                  Ok(format!("{:x?}", l.style))
++               }),
+          );
+          if abi == x86::Abi::Win64 {
+             report(
+@@ -540,8 +550,11 @@ fn check(
+             "gpui layouts",
+             gpui_layout
+                .as_ref()
+-               .map(|layout| format!("{layout:x?}"))
+-               .map_err(Clone::clone),
++               .map_err(Clone::clone)
++               .and_then(|layout| {
++                  require_line_clamp(&layout.style)?;
++                  Ok(format!("{layout:x?}"))
++               }),
+          );
+          report(
+             "scale fade",

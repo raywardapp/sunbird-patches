@@ -1,34 +1,30 @@
-From 764abec3fbdfdbd16d46c49275d9989f730579d0 Mon Sep 17 00:00:00 2001
+From f4521a2a57fb270785ae8963e8dad3a4fbe17bac Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 01:04:11 +0000
-Subject: [PATCH 48/50] runtime: user accessories draw after the name in
+Subject: [PATCH 48/82] runtime: user accessories draw after the name in
  desktop member and DM lists
 
 On Desktop Phoenix for Linux x86_64, addUserAccessory draws a pill after the name in member list rows and DM rows. The pill shows the icon image, the text and the background. Group DM rows get no pill.
 
 The member and DM name hooks add the pills after the member decorations. The pill and its style move to gpui.rs, where the author pills use them too.
 
-The icon uses the GPUI image element that Phoenix's own pill uses. The locator finds its constructor, style box and element conversion in that pill, and sigscan check reports them. The locator also follows the image from the constructor to the element conversion, and checks that the conversion uses the GPUI element arena.
-
-The locator checks the image source tags in the source conversion before the constructor. It compares the offset of the image source with the size of the Interactivity in Div. It also compares the offset of the style box with the offset of the style box in Svg. If the locator finds no image element that passes these checks, the pill has no icon.
+The icon is a GPUI image element, drawn through the image builders that Sunbird finds for its own images. If they are not found, the pill has no icon.
 
 When Phoenix draws a user that has no cached answer, a worker thread asks each accessory about that user and keeps the answers. After update(userId), it asks again the next time Phoenix draws that user, and the old pill stays until the new answer arrives. update() does the same for every user. The runtime drops an answer that arrives after a newer request, an update or a removal.
 
 A render that throws or rejects removes its pill. The context has no open channel, so channelId is null. A press on a pill does nothing. A pill with no text and no icon that can be drawn is not shown. A build with neither the member name hook nor the DM name hook has no addUserAccessory.
 ---
  crates/runtime-desktop/src/cache.rs      |   9 +
- crates/runtime-desktop/src/gpui.rs       | 175 +++++++++++++
+ crates/runtime-desktop/src/gpui.rs       |  90 +++++++
  crates/runtime-desktop/src/headers.rs    |  31 +--
  crates/runtime-desktop/src/js/mod.rs     |  22 +-
- crates/runtime-desktop/src/js/ui.rs      | 196 ++++++++++++--
+ crates/runtime-desktop/src/js/ui.rs      | 196 +++++++++++++--
  crates/runtime-desktop/src/lib.rs        |   2 +
- crates/runtime-desktop/src/members.rs    |  23 +-
- crates/runtime-desktop/src/pill_cache.rs | 291 +++++++++++++++++++++
+ crates/runtime-desktop/src/members.rs    |  19 +-
+ crates/runtime-desktop/src/pill_cache.rs | 291 +++++++++++++++++++++++
  crates/runtime-desktop/src/users.rs      |  52 ++++
  crates/runtime/phoenix.d.ts              |  14 +-
- crates/sigs/src/desktop.rs               | 313 +++++++++++++++++++++++
- crates/sigscan/src/main.rs               |  18 +-
- 12 files changed, 1087 insertions(+), 59 deletions(-)
+ 10 files changed, 668 insertions(+), 58 deletions(-)
  create mode 100644 crates/runtime-desktop/src/pill_cache.rs
  create mode 100644 crates/runtime-desktop/src/users.rs
 
@@ -53,97 +49,13 @@ index 1acfc5d..d23d8c5 100644
        self.entries.contains_key(&key)
     }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index d1e3ec1..ba91cd5 100644
+index 65e7e5d..ae7624a 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1701,6 +1701,181 @@ fn svg_icon(
+@@ -1898,6 +1898,96 @@ fn svg_icon(
     }
  }
  
-+/// GPUI's `Img` builders and layout, resolved by [`locate_img`].
-+struct ImgSymbols {
-+   new:       ImgNewFn,
-+   into_any:  ImgIntoAnyFn,
-+   style_box: usize,
-+}
-+
-+/// `ImageSource::Resource(Resource::Uri(uri))`, which `img` moves in.
-+#[repr(C)]
-+struct UriSource {
-+   /// [`layout::RESOURCE_URI`].
-+   tag: u64,
-+   uri: SharedString,
-+}
-+
-+type RawImg = Scratch<{ layout::IMG_CAP }>;
-+/// `img(source, caller)`, `caller` being the `#[track_caller]` `Location`.
-+type ImgNewFn = unsafe extern "C" fn(*mut RawImg, *mut UriSource, *const c_void) -> *mut RawImg;
-+type ImgIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawImg) -> *mut RawAnyElement;
-+
-+static IMG: OnceLock<ImgSymbols> = OnceLock::new();
-+
-+/// Resolves the `Img` builders, after [`locate`].
-+pub fn locate_img(image: &Image<'static>) {
-+   let Some(layout) = layout() else {
-+      return;
-+   };
-+   let found = match crate::located::get("desktop::svg_builders", || desktop::svg_builders(image))
-+      .and_then(|svg| {
-+         crate::located::get("desktop::img_builders", || {
-+            desktop::img_builders(image, layout, &svg)
-+         })
-+      }) {
-+      Ok(found) => found,
-+      Err(err) => {
-+         log::warn!("desktop gpui: {err}, user accessory pills draw no icon");
-+         return;
-+      },
-+   };
-+   // SAFETY: decoded from Mana's pill, which calls them with these Rust-ABI
-+   // signatures.
-+   let symbols = unsafe {
-+      ImgSymbols {
-+         new:       std::mem::transmute::<usize, ImgNewFn>(found.new),
-+         into_any:  std::mem::transmute::<usize, ImgIntoAnyFn>(found.into_any),
-+         style_box: found.style_box,
-+      }
-+   };
-+   let _ = IMG.set(symbols);
-+   log::info!("desktop gpui: resolved Img builders {found:x?}");
-+}
-+
-+/// An `img(url)` of `px` pixels, as an `AnyElement`.
-+fn img_icon(b: &Builder, img: &ImgSymbols, url: &str, px: f32) -> RawAnyElement {
-+   let mut source = UriSource {
-+      tag: layout::RESOURCE_URI,
-+      uri: SharedString::from_str(url),
-+   };
-+   let mut icon = RawImg::zeroed();
-+   // SAFETY: `img` builds into a buffer that fits an `Img` and moves the
-+   // source in.
-+   unsafe { (img.new)(&raw mut icon, &raw mut source, b.sym.caller_loc) };
-+   // SAFETY: the `Img`'s boxed `StyleRefinement`, at the decoded offset.
-+   let style = unsafe {
-+      icon
-+         .as_mut_ptr()
-+         .add(img.style_box)
-+         .cast::<*mut u8>()
-+         .read_unaligned()
-+   };
-+   if !style.is_null() {
-+      // SAFETY: as above.
-+      let s = unsafe { Style::from_raw(style, &b.sym.layout.style) };
-+      s.lengths(&s.at.size, gpui_px(px));
-+      s.float(s.at.flex_shrink, 0.0);
-+   }
-+   let mut any = MaybeUninit::<RawAnyElement>::uninit();
-+   // SAFETY: moves the `Img` into a 32-byte `AnyElement`.
-+   unsafe {
-+      (img.into_any)(any.as_mut_ptr(), &raw mut icon);
-+      any.assume_init()
-+   }
-+}
-+
 +/// One author, reply or user accessory as drawn. A reply accessory draws only
 +/// its icon.
 +#[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,8 +119,7 @@ index d1e3ec1..ba91cd5 100644
 +         pill_style(s, pill);
 +         s.float(s.at.flex_shrink, 0.0);
 +      });
-+      if let Some((img, url)) = icon_of(pill) {
-+         let mut icon = img_icon(&b, img, url, PILL_ICON);
++      if let Some(mut icon) = icon_of(pill).and_then(|url| image_any(url, PILL_ICON, PILL_ICON)) {
 +         b.push_any(&mut wrap, &mut icon);
 +      }
 +      if !pill.text.is_empty()
@@ -231,18 +142,18 @@ index d1e3ec1..ba91cd5 100644
 +}
 +
 +/// The pill's icon, when it has one and the image builders are resolved.
-+fn icon_of(pill: &Pill) -> Option<(&'static ImgSymbols, &str)> {
-+   IMG.get().zip(pill.icon.as_deref())
++fn icon_of(pill: &Pill) -> Option<&str> {
++   IMG.get().and(pill.icon.as_deref())
 +}
 +
  /// `pieces` side by side in a row: each piece's icons when it has any and
  /// they can be drawn, else its text.
  fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 83631cf..102b58e 100644
+index a324bcb..186fbec 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
-@@ -53,10 +53,12 @@ use crate::{
+@@ -54,10 +54,12 @@ use crate::{
     cache::BoundedCache,
     gpui::{
        self,
@@ -256,10 +167,10 @@ index 83631cf..102b58e 100644
     },
     members::{
        HEADERS,
-@@ -97,10 +99,6 @@ const LEAF_WORDS: usize = 32;
+@@ -98,10 +100,6 @@ const LEAF_WORDS: usize = 32;
  const ICON_SIZE: f32 = 24.0;
  /// One detour per header builder.
- const SITES: usize = desktop::MAX_HEADER_BUILDERS;
+ const SITES: usize = header::MAX_HEADER_BUILDERS;
 -/// The pill's image size, in px.
 -const PILL_ICON: f32 = 14.0;
 -/// The pill's height, in px, so a pill with text and one without line up.
@@ -267,7 +178,7 @@ index 83631cf..102b58e 100644
  /// GPUI's `Display::Flex`.
  const DISPLAY_FLEX: u8 = 1;
  /// GPUI's `AlignItems::Center`.
-@@ -494,17 +492,6 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
+@@ -493,17 +491,6 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
        .collect()
  }
  
@@ -285,7 +196,7 @@ index 83631cf..102b58e 100644
  /// Where a header accessory draws.
  #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
  pub enum Spot {
-@@ -756,17 +743,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -755,17 +742,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           s.set(s.at.display, DISPLAY_FLEX);
           s.set(s.at.align_items, ALIGN_CENTER);
           s.lengths(&s.at.gap, gpui_px(4.0));
@@ -305,10 +216,10 @@ index 83631cf..102b58e 100644
        if let Some(icon) = &pill.icon {
           wrap = push_icon(nodes, wrap, icon);
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index 3ca4227..02971f7 100644
+index c0c0550..e5064b3 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
-@@ -66,6 +66,8 @@ pub struct Desktop<'js> {
+@@ -55,6 +55,8 @@ pub struct Desktop<'js> {
     pub members:          RefCell<Vec<DesktopMember<'js>>>,
     /// `phoenix.ui.addMessageHeaderDecoration` callbacks.
     pub headers:          RefCell<Vec<DesktopMember<'js>>>,
@@ -317,7 +228,7 @@ index 3ca4227..02971f7 100644
     /// `phoenix.ui.addServerTooltip` callbacks.
     pub server_tooltips:  RefCell<Vec<DesktopMember<'js>>>,
     /// `phoenix.ui.addChannelDecoration` callbacks.
-@@ -143,11 +145,11 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
+@@ -118,11 +120,11 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
     }
  }
  
@@ -331,10 +242,10 @@ index 3ca4227..02971f7 100644
 +/// handlers, hidden counts, call idle holds, avatar viewer unlocks, sidebar
 +/// collapses, forward stays, header, composer and server list buttons and
 +/// shortcuts `name` registered and redraws Discord without them.
- #[expect(clippy::too_many_lines, reason = "one cleanup per kind of registration")]
  pub fn unload(ctx: &Ctx<'_>, name: &str) {
     let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
-@@ -166,6 +168,16 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+       return;
+@@ -140,6 +142,16 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
  
     unload_server_tooltips(&registry, name);
  
@@ -352,10 +263,10 @@ index 3ca4227..02971f7 100644
        let mut decorations = registry.decorations(place).borrow_mut();
        let before = decorations.len();
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index d12e401..7f81682 100644
+index 3cd1783..e34984a 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -75,10 +75,10 @@ use crate::{
+@@ -68,10 +68,10 @@ use crate::{
     double_click,
     emoji,
     forward,
@@ -366,8 +277,8 @@ index d12e401..7f81682 100644
 -      Pill,
        Spot,
     },
-    icons,
-@@ -111,6 +111,7 @@ use crate::{
+    holds::{
+@@ -108,6 +108,7 @@ use crate::{
     },
     sticker,
     toolbar,
@@ -375,7 +286,7 @@ index d12e401..7f81682 100644
  };
  
  #[derive(Clone)]
-@@ -385,9 +386,9 @@ pub fn render_accessories(
+@@ -383,9 +384,9 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -388,7 +299,7 @@ index d12e401..7f81682 100644
     if let Some(text) = value.as_string() {
        let text = text.to_string().ok()?;
        return (!text.is_empty()).then_some(Pill {
-@@ -412,7 +413,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
+@@ -410,7 +411,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
           let allowed = image_allowed(ctx, plugin, uri);
           if !allowed {
              log::error!(
@@ -397,7 +308,7 @@ index d12e401..7f81682 100644
                 url_host(uri).as_deref().unwrap_or("icon")
              );
           }
-@@ -458,7 +459,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -456,7 +457,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
              };
              let plugin = acc.plugin.clone();
              let resolved = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -412,7 +323,7 @@ index d12e401..7f81682 100644
              });
              let plugin = acc.plugin.clone();
              let rejected = Function::new(ctx.clone(), move |err: Value<'js>| {
-@@ -472,7 +479,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -470,7 +477,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
              }
           },
           Ok(val) => {
@@ -427,7 +338,7 @@ index d12e401..7f81682 100644
           },
           Err(err) => {
              log::error!("[{}] addMessageAccessory render: {err}", acc.plugin);
-@@ -488,6 +501,90 @@ pub fn render_spot(engine: &Engine, key: Key, ask: u64) {
+@@ -486,6 +499,90 @@ pub fn render_spot(engine: &Engine, key: Key, ask: u64) {
     engine.with(|ctx| evaluate_spot_in_ctx(&ctx, key, ask));
  }
  
@@ -518,7 +429,7 @@ index d12e401..7f81682 100644
  /// The plugin API name registering `place`'s decorations.
  const fn api_name(place: Place) -> &'static str {
     match place {
-@@ -715,6 +812,58 @@ fn add_decoration<'js>(
+@@ -714,6 +811,58 @@ fn add_decoration<'js>(
     Ok(remove)
  }
  
@@ -577,7 +488,7 @@ index d12e401..7f81682 100644
  #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-@@ -822,16 +971,19 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
+@@ -821,16 +970,19 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
     let msg_json = rows
        .ok()
        .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
@@ -607,7 +518,7 @@ index d12e401..7f81682 100644
  }
  
  /// The channel and author of message `message_id`, and whether the current
-@@ -2570,6 +2722,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -2492,6 +2644,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        })?,
     )?;
  
@@ -625,19 +536,19 @@ index d12e401..7f81682 100644
     ui.set(
        "addProfileTab",
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index c2c0191..837cc40 100644
+index d5af7bb..a06018f 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -39,6 +39,7 @@ mod modal;
+@@ -42,6 +42,7 @@ mod modal;
  mod notices;
  mod onboarding;
  mod os;
 +mod pill_cache;
+ mod reactions;
  mod ready;
  mod recovery;
- #[cfg(windows)]
-@@ -55,6 +56,7 @@ mod staff;
- mod sticker;
+@@ -60,6 +61,7 @@ mod sticker;
+ mod stream;
  mod toolbar;
  mod user_panel;
 +mod users;
@@ -645,10 +556,10 @@ index c2c0191..837cc40 100644
  
  use std::{
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
-index 4dced07..5bc111a 100644
+index 11826f0..0c3a3bf 100644
 --- a/crates/runtime-desktop/src/members.rs
 +++ b/crates/runtime-desktop/src/members.rs
-@@ -33,6 +33,7 @@ use crate::{
+@@ -45,6 +45,7 @@ use crate::{
        batch,
     },
     gpui,
@@ -656,30 +567,19 @@ index 4dced07..5bc111a 100644
  };
  
  /// `Div::child` by value, as the name row adds the name: `(sret, div, &name)`.
-@@ -221,6 +222,10 @@ pub fn install(image: &Image<'static>) {
-       arm64::install(image);
-       return;
-    }
-+   // `img_builders` decodes System V code only.
-+   if phoenix_hook::x86::Abi::of(image) == phoenix_hook::x86::Abi::SysV {
-+      gpui::locate_img(image);
-+   }
-    match crate::located::get("desktop::member_row", || desktop::member_row(image)) {
-       Ok(row) => install_name(image, &row.name),
-       Err(err) => log::warn!("desktop members: {err}, skipping"),
-@@ -257,7 +262,10 @@ fn install_dm(image: &Image<'static>, row: &desktop::DmRow) {
-    let frame = row.frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
+@@ -396,7 +397,10 @@ fn install_dm(image: &Image<'static>, site: usize, frame: Frame, some: usize, us
+    let island = frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
     // SAFETY: as in `install_name`.
-    match unsafe { image.hook_call(row.site, &frame, dm_child_detour as *const () as usize) } {
--      Ok(_) => log::info!("desktop members: hooked the DM name @ {:#x}", row.site),
+    match unsafe { image.hook_call(site, &island, dm_child_detour as *const () as usize) } {
+-      Ok(_) => log::info!("desktop members: hooked the DM name @ {site:#x}"),
 +      Ok(_) => {
 +         users::set_hooked(image);
-+         log::info!("desktop members: hooked the DM name @ {:#x}", row.site);
++         log::info!("desktop members: hooked the DM name @ {site:#x}");
 +      },
        Err(err) => log::warn!("desktop members: DM name hook failed: {err}"),
     }
  }
-@@ -273,7 +281,7 @@ unsafe extern "C" fn dm_child_detour(
+@@ -412,7 +416,7 @@ unsafe extern "C" fn dm_child_detour(
     };
     // SAFETY: forwards `Div::child`'s own arguments.
     let row = unsafe { orig(out, div, child) };
@@ -688,7 +588,7 @@ index 4dced07..5bc111a 100644
        return row;
     }
     // SAFETY: `frame` is what the DM row's decoded slots are addressed from,
-@@ -291,6 +299,7 @@ unsafe extern "C" fn dm_child_detour(
+@@ -430,6 +434,7 @@ unsafe extern "C" fn dm_child_detour(
        slot(&DM_USER)
     };
     decorate(row, user_id, DM_LEAD);
@@ -696,10 +596,10 @@ index 4dced07..5bc111a 100644
     row
  }
  
-@@ -318,7 +327,10 @@ fn install_name(image: &Image<'static>, name: &desktop::MemberName) {
+@@ -463,7 +468,10 @@ fn install_name(
        // only sets the fourth argument register, which the three-argument
        // `Div::child` does not read.
-       match unsafe { image.hook_call(site, &frame, name_child_detour as *const () as usize) } {
+       match unsafe { image.hook_call(site, &island, name_child_detour as *const () as usize) } {
 -         Ok(_) => log::info!("desktop members: hooked the member name @ {site:#x}"),
 +         Ok(_) => {
 +            users::set_hooked(image);
@@ -708,7 +608,7 @@ index 4dced07..5bc111a 100644
           Err(err) => log::warn!("desktop members: member name hook failed: {err}"),
        }
     }
-@@ -335,7 +347,7 @@ unsafe extern "C" fn name_child_detour(
+@@ -480,7 +488,7 @@ unsafe extern "C" fn name_child_detour(
     };
     // SAFETY: forwards `Div::child`'s own arguments.
     let row = unsafe { orig(out, div, child) };
@@ -717,7 +617,7 @@ index 4dced07..5bc111a 100644
        return row;
     }
     // SAFETY: `frame` is the closure's environment, or what its decoded slot
-@@ -359,13 +371,14 @@ unsafe extern "C" fn name_child_detour(
+@@ -504,13 +512,14 @@ unsafe extern "C" fn name_child_detour(
        id.read_unaligned()
     };
     decorate(row, user_id, 0.0);
@@ -1089,10 +989,10 @@ index 0000000..37c3b6a
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index efabd00..0e79b07 100644
+index d71b2b2..96b280c 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1530,8 +1530,8 @@ declare namespace Phoenix {
+@@ -1539,8 +1539,8 @@ declare namespace Phoenix {
    /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
    /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
    /// name accessory, a user accessory or a member decoration, `update(userId)` only that user's.
@@ -1103,7 +1003,7 @@ index efabd00..0e79b07 100644
    interface Remover {
      (): void;
      update?(id?: string): void;
-@@ -1758,7 +1758,7 @@ declare namespace Phoenix {
+@@ -1767,7 +1767,7 @@ declare namespace Phoenix {
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
        onPress?(ctx: ProfileContext): void;
      }): Remover;
@@ -1112,7 +1012,7 @@ index efabd00..0e79b07 100644
      /// server's, a DM's, a group DM's and member search), friends in the New Message and New Group
      /// pickers, where it trails the name and username, `@` suggestions in the message box, DMs in
      /// the DM list and rows in Message Requests, once Discord's cache has the DM. Its result is
-@@ -1767,7 +1767,13 @@ declare namespace Phoenix {
+@@ -1776,7 +1776,13 @@ declare namespace Phoenix {
      /// draws only its icon, its text becomes the accessibility label unless `label` is set, and one
      /// without an icon is not drawn. `ctx.userId` is the row's user, or for a DM or a message
      /// request the user it is with, and is absent for a group DM. `ctx.channelId` is the channel
@@ -1127,365 +1027,3 @@ index efabd00..0e79b07 100644
      addUserAccessory?(options: {
        priority?: number;
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
-diff --git a/crates/sigs/src/desktop.rs b/crates/sigs/src/desktop.rs
-index 986e3f0..93630a6 100644
---- a/crates/sigs/src/desktop.rs
-+++ b/crates/sigs/src/desktop.rs
-@@ -295,6 +295,12 @@ pub mod layout {
-    /// Bytes reserved for a `gpui::Svg`: its `Interactivity`, paths and
-    /// transformation.
-    pub const SVG_CAP: usize = 0x800;
-+   /// Bytes reserved for a `gpui::Img`: its `Interactivity`, source and style.
-+   pub const IMG_CAP: usize = 0x800;
-+   /// `Resource::Uri`'s tag in `gpui::ImageSource`. Mana's source conversion
-+   /// stores `0` for a URL on the 0.1.0.2334 build, and
-+   /// [`super::img_builders`] checks that it still does.
-+   pub const RESOURCE_URI: u64 = 0;
-    /// `gpui::AnyElement`, a boxed element and its vtable.
-    pub const ANY_ELEMENT: usize = 0x20;
-    /// `gpui::Entity<T>`: id, `Weak` and `TypeId`.
-@@ -2743,6 +2749,313 @@ pub fn svg_builders(image: &Image<'_>) -> Found<SvgBuilders> {
-    })
- }
- 
-+/// Mana's pill, which draws its icon from a URL with GPUI's `img`.
-+const MANA_PILL: &[u8] = b"mana-html-pill-hover{}";
-+
-+/// GPUI's `Img` element builders.
-+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-+pub struct ImgBuilders {
-+   /// `img(source)`: `(sret, &ImageSource, &caller_location) -> Img`, moving
-+   /// the source in. The location is `#[track_caller]`'s, as for `svg`.
-+   pub new:       usize,
-+   /// `Img::into_any_element`: `(sret, &Img) -> AnyElement`, moving the `Img`.
-+   pub into_any:  usize,
-+   /// `Img`'s size, which `into_any` moves.
-+   pub size:      usize,
-+   /// Where `Img` keeps its `ImageSource`, right after its `Interactivity`.
-+   pub source:    usize,
-+   /// Where `Img` keeps its boxed `StyleRefinement`.
-+   pub style_box: usize,
-+}
-+
-+/// The `Img` chain in the functions drawing [`MANA_PILL`].
-+///
-+/// `img` is the call that stores the 32-byte source at one offset with
-+/// `movups [img+source], xmm0; movups [img+source+10h], xmm1`. The style
-+/// setters after it read the style box, and `into_any` is the first long
-+/// function after it, which moves the `Img` with a copy of its size. The call
-+/// just before `img` writes the source that `img` reads, from Mana's string.
-+/// The source must follow an `Interactivity` of the size `Div` has in
-+/// `layout`, which shows that the decoded `img` is GPUI's. `Svg` also starts
-+/// with its `Interactivity`, so the style box must be at `svg`'s offset.
-+pub fn img_builders(
-+   image: &Image<'_>,
-+   layout: &GpuiLayout,
-+   svg: &SvgBuilders,
-+) -> Found<ImgBuilders> {
-+   let mut funcs = image
-+      .find_bytes(MANA_PILL)
-+      .iter()
-+      .flat_map(|&anchor| lea_refs(image, anchor))
-+      .filter_map(|lea| Some(image.function_bounds(lea)?.0))
-+      .collect::<Vec<_>>();
-+   funcs.sort_unstable();
-+   funcs.dedup();
-+   if funcs.is_empty() {
-+      return Err("no code draws the Mana pill".to_owned());
-+   }
-+   let mut found = Vec::new();
-+   let mut misses = Vec::new();
-+   for func in funcs {
-+      match pill_img(image, func) {
-+         Ok(img) if !found.contains(&img) => found.push(img),
-+         Ok(_) => {},
-+         Err(err) => misses.push(err),
-+      }
-+   }
-+   let img = match found[..] {
-+      [img] => img,
-+      [] => return Err(misses.join(", ")),
-+      _ => return Err(format!("{} Img builders in the Mana pills", found.len())),
-+   };
-+   if img.source != layout.div.interactivity_size {
-+      return Err(format!(
-+         "the Img source at {:#x} does not follow GPUI's Interactivity",
-+         img.source
-+      ));
-+   }
-+   if img.style_box != svg.style_box {
-+      return Err(format!(
-+         "the Img style box at {:#x} is not the Svg's at {:#x}",
-+         img.style_box, svg.style_box
-+      ));
-+   }
-+   // `Svg::into_any_element` puts the `Svg` in GPUI's element arena through a
-+   // helper, and `Img::into_any_element` must do the same with the `Img`.
-+   let arena = arena_call(image, svg.into_any)
-+      .or_else(|| {
-+         let (start, end) = image.function_bounds(svg.into_any)?;
-+         callees(image, start, end)
-+            .into_iter()
-+            .find_map(|callee| arena_call(image, callee))
-+      })
-+      .ok_or("the element arena call not found")?;
-+   if arena_call(image, img.into_any) != Some(arena) {
-+      return Err("Img::into_any does not put an element in GPUI's arena".to_owned());
-+   }
-+   Ok(img)
-+}
-+
-+/// What `func` calls to allocate an element in GPUI's element arena: the call
-+/// that gets the closure's vtable as `lea <second argument>,[vtable]` just
-+/// before it.
-+fn arena_call(image: &Image<'_>, func: usize) -> Option<usize> {
-+   let lea = format!("lea {},[", reg_name(Abi::of(image).arg(1)));
-+   let lines = phoenix_hook::x86::disasm(
-+      function_code(image, func, "element").ok()?,
-+      func,
-+      usize::MAX,
-+   );
-+   lines.iter().enumerate().find_map(|(at, line)| {
-+      let target = callee(image, line)?;
-+      lines[at.saturating_sub(3)..at]
-+         .iter()
-+         .any(|before| before.text.starts_with(&lea) && before.target.is_some())
-+         .then_some(target)
-+   })
-+}
-+
-+/// Checks that Mana's source conversion `func` stores tag `0`,
-+/// `Resource::Uri`, for a URL. `func` calls a test for a string without
-+/// `://` and branches on the result. Each branch stores a tag in the same
-+/// stack slot, with the `SharedString` 8 bytes after it, and `func` passes
-+/// that slot on.
-+fn check_uri_source(image: &Image<'_>, func: usize) -> Found<()> {
-+   let abi = Abi::of(image);
-+   let lines = image
-+      .read(func, 0xA0)
-+      .map_or_default(|code| phoenix_hook::x86::disasm(code, func, 48));
-+   let lea = format!("lea {},[", reg_name(abi.arg(0)));
-+   let no_scheme = |func: usize| {
-+      let head = image
-+         .read(func, 0x20)
-+         .map_or_default(|code| phoenix_hook::x86::disasm(code, func, 8));
-+      head.iter().any(|line| line.text == "xor al,1")
-+         && head.iter().any(|line| {
-+            line.text.starts_with(&lea)
-+               && line.target.and_then(|at| image.read(at, 3)) == Some(b"://".as_slice())
-+         })
-+   };
-+   let (je_at, branch) = lines
-+      .windows(3)
-+      .find(|w| {
-+         callee(image, &w[0]).is_some_and(no_scheme)
-+            && w[1].text == "test al,al"
-+            && w[2].text.starts_with("je ")
-+      })
-+      .and_then(|w| Some((w[2].addr, w[2].target?)))
-+      .ok_or("the URL check in the ImageSource conversion not found")?;
-+   let tag_stores = lines
-+      .iter()
-+      .filter_map(|line| {
-+         let (disp, value) = line
-+            .text
-+            .strip_prefix("mov qword ptr [rsp+")?
-+            .split_once("],")?;
-+         Some((line.addr, hex_disp(disp)?, value.parse::<u64>().ok()?))
-+      })
-+      .collect::<Vec<_>>();
-+   let [(plain_at, plain_slot, plain), (uri_at, uri_slot, uri)] = tag_stores[..] else {
-+      return Err(format!(
-+         "{} tag stores in the ImageSource conversion, not 2",
-+         tag_stores.len()
-+      ));
-+   };
-+   if !(je_at < plain_at && plain_at < branch && branch <= uri_at) {
-+      return Err(
-+         "the ImageSource conversion's tag stores do not follow its URL branch".to_owned(),
-+      );
-+   }
-+   if uri != layout::RESOURCE_URI || plain == layout::RESOURCE_URI {
-+      return Err(format!(
-+         "the ImageSource conversion stores {uri} for a URL and {plain} otherwise"
-+      ));
-+   }
-+   if plain_slot != uri_slot {
-+      return Err("the ImageSource conversion stores its tags in two slots".to_owned());
-+   }
-+   let disp = |line: &phoenix_hook::x86::Line, prefix: &str| {
-+      hex_disp(line.text.strip_prefix(prefix)?.split_once(']')?.0)
-+   };
-+   let strings = lines
-+      .iter()
-+      .filter(|line| {
-+         line.text.ends_with(",xmm0") && disp(line, "movups [rsp+") == Some(uri_slot + 8)
-+      })
-+      .map(|line| line.addr < branch)
-+      .collect::<Vec<_>>();
-+   if strings != [true, false] {
-+      return Err("the ImageSource conversion does not store a string after each tag".to_owned());
-+   }
-+   let passed = format!("lea {},[rsp+", reg_name(abi.arg(1)));
-+   let passes_on = lines
-+      .iter()
-+      .enumerate()
-+      .filter(|(_, line)| line.addr > uri_at && disp(line, &passed) == Some(uri_slot))
-+      .any(|(at, _)| {
-+         lines[at + 1..]
-+            .iter()
-+            .any(|line| callee(image, line).is_some())
-+      });
-+   if !passes_on {
-+      return Err("the ImageSource conversion does not pass its source on".to_owned());
-+   }
-+   Ok(())
-+}
-+
-+/// [`ImgBuilders`] from one Mana pill function, `func`.
-+#[expect(clippy::too_many_lines, reason = "one pass over the pill's calls")]
-+fn pill_img(image: &Image<'_>, func: usize) -> Found<ImgBuilders> {
-+   let abi = Abi::of(image);
-+   let lines =
-+      phoenix_hook::x86::disasm(function_code(image, func, "Mana pill")?, func, usize::MAX);
-+   let (call_lines, calls): (Vec<usize>, Vec<usize>) = lines
-+      .iter()
-+      .enumerate()
-+      .filter_map(|(at, line)| Some((at, callee(image, line)?)))
-+      .unzip();
-+   let arg_lea = |call: usize, arg| {
-+      let lea = format!("lea {},[", reg_name(arg));
-+      lines[call.saturating_sub(4)..call]
-+         .iter()
-+         .rev()
-+         .find_map(|line| line.text.strip_prefix(&lea))
-+   };
-+   let head = |func: usize, count: usize| {
-+      image
-+         .read(func, 0x60)
-+         .map_or_default(|code| phoenix_hook::x86::disasm(code, func, count))
-+   };
-+   let stores_source = |func: usize| {
-+      let lines = head(func, 16);
-+      let stores = |xmm: &str| {
-+         lines
-+            .iter()
-+            .filter_map(|line| {
-+               let rest = line
-+                  .text
-+                  .strip_prefix("movups [")?
-+                  .strip_suffix(&format!("],{xmm}"))?;
-+               hex_disp(rest.split_once('+')?.1)
-+            })
-+            .collect::<Vec<_>>()
-+      };
-+      let high = stores("xmm1");
-+      stores("xmm0")
-+         .into_iter()
-+         .find(|&low| (0x100..0x800).contains(&low) && high.contains(&(low + 0x10)))
-+   };
-+   let news = calls
-+      .iter()
-+      .enumerate()
-+      .filter_map(|(at, &callee)| Some((at, callee, stores_source(callee)?)))
-+      .collect::<Vec<_>>();
-+   let &(at, new, source) = news
-+      .first()
-+      .filter(|&&(_, first, _)| news.iter().all(|&(_, other, _)| other == first))
-+      .ok_or_else(|| format!("{} img() calls in the Mana pill", news.len()))?;
-+   let to_source = at
-+      .checked_sub(1)
-+      .filter(|&before| {
-+         arg_lea(call_lines[at], abi.arg(1))
-+            .is_some_and(|source| arg_lea(call_lines[before], abi.arg(0)) == Some(source))
-+      })
-+      .map(|before| calls[before])
-+      .ok_or("the ImageSource conversion before img() not found")?;
-+   check_uri_source(image, to_source)?;
-+   let after = &calls[at + 1..];
-+   let box_load = format!("mov rax,[{}+", reg_name(abi.arg(1)));
-+   let style_box = after
-+      .iter()
-+      .take(4)
-+      .find_map(|&callee| {
-+         head(callee, 6)
-+            .iter()
-+            .find_map(|line| hex_disp(line.text.strip_prefix(&box_load)?.strip_suffix(']')?))
-+      })
-+      .filter(|&offset| (0x100..source).contains(&offset))
-+      .ok_or("Img style box not found")?;
-+   let into_any = *after
-+      .iter()
-+      .take(8)
-+      .find(|&&callee| {
-+         image
-+            .function_bounds(callee)
-+            .is_some_and(|(start, end)| start == callee && end - start >= 0x100)
-+      })
-+      .ok_or("Img::into_any call not found")?;
-+   // The setters move the `Img` from slot to slot, from `img`'s to
-+   // `into_any`'s.
-+   let mut slot = arg_lea(call_lines[at], abi.arg(0)).ok_or("img() result slot not found")?;
-+   let mut takes_img = false;
-+   for (&line, &callee) in call_lines[at + 1..].iter().zip(&calls[at + 1..]) {
-+      if arg_lea(line, abi.arg(1)) != Some(slot) {
-+         continue;
-+      }
-+      if callee == into_any {
-+         takes_img = true;
-+         break;
-+      }
-+      slot = arg_lea(line, abi.arg(0)).ok_or("an Img setter's result slot not found")?;
-+   }
-+   if !takes_img {
-+      return Err("Img::into_any does not take the Img that img() built".to_owned());
-+   }
-+   let size_load = format!("mov {},", reg_name(abi.arg(2).full_register32()));
-+   let size = head(into_any, 16)
-+      .iter()
-+      .find_map(|line| hex_disp(line.text.strip_prefix(&size_load)?))
-+      .filter(|&size| (source + 0x20..0x1000).contains(&size))
-+      .ok_or("Img size not found")?;
-+   Ok(ImgBuilders {
-+      new,
-+      into_any,
-+      size: fits("Img", size, layout::IMG_CAP)?,
-+      source,
-+      style_box,
-+   })
-+}
-+
- /// Discord's asset loader, `(sret, path ptr, path len) -> Option<Vec<u8>>`.
- ///
- /// It ends at the bundle holding [`BUNDLED_SVG`]. The bundle sorts records
-diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 84d70e6..293ed90 100644
---- a/crates/sigscan/src/main.rs
-+++ b/crates/sigscan/src/main.rs
-@@ -410,9 +410,25 @@ fn check(
-                )
-             }),
-          );
-+         let svg = desktop::svg_builders(image);
-          report(
-             "svg builders",
--            desktop::svg_builders(image).map(|svg| format!("{svg:x?}")),
-+            svg.as_ref()
-+               .map(|svg| format!("{svg:x?}"))
-+               .map_err(Clone::clone),
-+         );
-+         report(
-+            "img builders",
-+            layouts
-+               .as_ref()
-+               .map_err(|_| "needs the gpui layouts".to_owned())
-+               .and_then(|layout| {
-+                  let svg = svg
-+                     .as_ref()
-+                     .map_err(|_| "needs the svg builders".to_owned())?;
-+                  desktop::img_builders(image, layout, svg)
-+               })
-+               .map(|img| format!("{img:x?}")),
-          );
-          report("asset loader", desktop::asset_load(image).map(at));
-          report(

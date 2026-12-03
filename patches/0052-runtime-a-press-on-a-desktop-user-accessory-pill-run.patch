@@ -1,0 +1,689 @@
+From b9e462324f68ece396b6756683013fecc2cf2e5c Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:42:23 +0000
+Subject: [PATCH 52/82] runtime: a press on a desktop user accessory pill runs
+ its onPress
+
+A left press on a user accessory pill in a desktop list now runs the accessory's onPress, as a tap does on a phone. The pill takes the press in the capture phase and stops it there, so Discord does not also open the user's popout or select the row. The press goes to a worker thread, which calls the plugin.
+
+While a popout or menu is open, the press only closes it, as a press anywhere else outside it does.
+
+`modal::listen_mouse_down` is now unsafe, because its vtbl must describe a listener with a zero-sized `self`. The new `modal::listen_mouse_down_with` adds a listener with a payload. It moves the payload into an allocation from Discord's allocator only when it can add the listener, and GPUI frees that allocation with the listener.
+---
+ crates/runtime-desktop/src/composer.rs     |   5 +-
+ crates/runtime-desktop/src/double_click.rs |  20 +++-
+ crates/runtime-desktop/src/gpui.rs         |  22 +++-
+ crates/runtime-desktop/src/headers.rs      |   2 +
+ crates/runtime-desktop/src/js/ui.rs        |  78 +++++++++++---
+ crates/runtime-desktop/src/modal.rs        | 115 ++++++++++++++++-----
+ crates/runtime-desktop/src/notices.rs      |   3 +-
+ crates/runtime-desktop/src/pill_cache.rs   |   1 +
+ crates/runtime-desktop/src/server_list.rs  |   5 +-
+ crates/runtime-desktop/src/user_panel.rs   |   5 +-
+ crates/runtime-desktop/src/users.rs        | 102 ++++++++++++++++--
+ crates/runtime/phoenix.d.ts                |   8 +-
+ 12 files changed, 304 insertions(+), 62 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
+index f2a54f5..f957a35 100644
+--- a/crates/runtime-desktop/src/composer.rs
++++ b/crates/runtime-desktop/src/composer.rs
+@@ -409,8 +409,9 @@ pub mod buttons {
+          push_any(&mut label, &mut text);
+          cell = push_div(cell, label);
+       }
+-      // The id is never 0, so the data pointer is never null.
+-      modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
++      // SAFETY: `MOUSE_VTBL` is zero-sized, and the id is never 0, so the data
++      // pointer is never null.
++      unsafe { modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL) };
+       Some(cell)
+    }
+ 
+diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
+index dcd33c0..c529954 100644
+--- a/crates/runtime-desktop/src/double_click.rs
++++ b/crates/runtime-desktop/src/double_click.rs
+@@ -39,6 +39,17 @@ const LEFT: u8 = 2;
+ const RIGHT: u8 = 3;
+ const PRESS_WINDOW: Duration = Duration::from_secs(2);
+ 
++/// Whether the live `MouseDownEvent` at `event` is a press of the left
++/// button.
++///
++/// # Safety
++///
++/// `event` is the event GPUI passed a mouse-down listener.
++pub const unsafe fn left_button(event: *const u8) -> bool {
++   // SAFETY: a `MouseDownEvent` holds its button at `BUTTON`.
++   unsafe { event.add(BUTTON).read() == LEFT }
++}
++
+ static ACTIVE: AtomicBool = AtomicBool::new(false);
+ static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
+ /// The message whose menu a double click pressed, and when: Discord builds a
+@@ -121,7 +132,8 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
+       unsafe { ptr::write(sret, row) };
+       return;
+    }
+-   modal::listen_mouse_down(&mut div, message as *mut u8, &ROW_PRESS_VTBL);
++   // SAFETY: `ROW_PRESS_VTBL` is zero-sized, and a message id is never 0.
++   unsafe { modal::listen_mouse_down(&mut div, message as *mut u8, &ROW_PRESS_VTBL) };
+    gpui::write_any(div, sret);
+ }
+ 
+@@ -300,13 +312,13 @@ unsafe fn row_press(
+          return;
+       }
+       // SAFETY: GPUI passes the live `MouseDownEvent`.
+-      let (count, button) = unsafe {
++      let (count, left) = unsafe {
+          (
+             event.add(CLICK_COUNT).cast::<u64>().read_unaligned(),
+-            event.add(BUTTON).read(),
++            left_button(event),
+          )
+       };
+-      if count != 2 || button != LEFT {
++      if count != 2 || !left {
+          return;
+       }
+       let message = data as u64;
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 378480f..f3e6627 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1072,7 +1072,8 @@ impl Builder {
+    fn clickable(&self, mut div: RawDiv, action: Action) -> RawDiv {
+       let id = register_action(action);
+       self.style_div(&mut div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+-      crate::modal::listen_mouse_down(&mut div, (id + 1) as *mut u8, &PRESS_VTBL);
++      // SAFETY: `PRESS_VTBL` is zero-sized, and `id + 1` is never 0.
++      unsafe { crate::modal::listen_mouse_down(&mut div, (id + 1) as *mut u8, &PRESS_VTBL) };
+       div
+    }
+ 
+@@ -1909,6 +1910,8 @@ pub struct Pill {
+    pub icon:       Option<String>,
+    /// Drawn after `text` in a lighter weight, in a pill only.
+    pub detail:     Option<String>,
++   /// The accessory whose `onPress` a press on the pill runs.
++   pub press:      Option<u64>,
+ }
+ 
+ impl Pill {
+@@ -1960,8 +1963,14 @@ pub fn pill_style(s: &Style, pill: &Pill) {
+ /// value, `lead` pixels after the child before them, like [`append_pieces`].
+ /// Each pill shows its icon, then its text, then its detail, in its color on
+ /// its background. A pill with no text, no detail it can show and no icon that
+-/// can be drawn is left out.
+-pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
++/// can be drawn is left out. `listen` gets the box of each pill that has a
++/// press, with its accessory, and returns whether it added the listener.
++pub fn append_pills(
++   div: *mut c_void,
++   pills: &[Pill],
++   lead: f32,
++   listen: impl Fn(&mut RawDiv, u64) -> bool,
++) {
+    let Some(sym) = SYMBOLS.get() else {
+       return;
+    };
+@@ -2019,6 +2028,13 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
+          b.push_any(&mut detail_div, &mut text);
+          wrap = b.push_div(wrap, detail_div);
+       }
++      if let Some(accessory) = pill.press
++         && listen(&mut wrap, accessory)
++      {
++         b.style_div(&mut wrap, |s| {
++            s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
++         });
++      }
+       row = b.push_div(row, wrap);
+    }
+    let mut any = MaybeUninit::<RawAnyElement>::uninit();
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 510638a..ff32933 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -618,6 +618,7 @@ pub fn set_pill(key: Key, ask: u64, id: u64, priority: i32, pill: Option<Pill>)
+                color:      None,
+                background: None,
+                detail:     None,
++               press:      None,
+             })
+          })
+       },
+@@ -1216,6 +1217,7 @@ mod tests {
+          background: None,
+          icon:       None,
+          detail:     None,
++         press:      None,
+       }
+    }
+ 
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 5717809..675f37b 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -140,6 +140,8 @@ pub struct DesktopMember<'js> {
+    pub render:   Function<'js>,
+    /// A channel decoration drawn at the end of the row.
+    pub end:      bool,
++   /// A user accessory's `onPress`.
++   pub on_press: Option<Function<'js>>,
+ }
+ 
+ #[derive(Clone)]
+@@ -395,6 +397,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
+          background: None,
+          icon: None,
+          detail: None,
++         press: None,
+       });
+    }
+    let obj = value.as_object()?;
+@@ -425,6 +428,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
+          background: argb("background"),
+          icon,
+          detail: obj.get::<_, Option<String>>("detail").ok().flatten(),
++         press: None,
+       }
+    })
+ }
+@@ -551,30 +555,75 @@ fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option
+    };
+    let snapshot = registry.users.borrow().clone();
+    drop(registry);
+-   let arg = Object::new(ctx.clone()).and_then(|arg| {
+-      arg.set("userId", user_id.to_string())?;
+-      arg.set("channelId", Value::new_null(ctx.clone()))?;
+-      match me {
+-         Some(me) => arg.set("currentUserId", me)?,
+-         None => arg.set("currentUserId", Value::new_null(ctx.clone()))?,
+-      }
+-      arg.set("reply", Function::new(ctx.clone(), String::new)?)?;
+-      Ok(arg)
+-   });
+-   let Ok(arg) = arg else {
++   let Ok(arg) = user_context(ctx, user_id, me) else {
+       return;
+    };
++   let pressable = snapshot
++      .iter()
++      .filter(|entry| entry.on_press.is_some())
++      .map(|entry| entry.id)
++      .collect::<Vec<_>>();
+    ask_pills(
+       ctx,
+       "addUserAccessory",
+       snapshot,
+       &arg,
+       move |id, priority, pill| {
++         let pill = pill.map(|pill| {
++            Pill {
++               press: pressable.contains(&id).then_some(id),
++               ..pill
++            }
++         });
+          users::USERS.set_pill(user_id, ask, id, priority, pill);
+       },
+    );
+ }
+ 
++/// What a user accessory's `render` and `onPress` get for `user_id`.
++fn user_context<'js>(
++   ctx: &Ctx<'js>,
++   user_id: u64,
++   me: Option<String>,
++) -> rquickjs::Result<Object<'js>> {
++   let arg = Object::new(ctx.clone())?;
++   arg.set("userId", user_id.to_string())?;
++   arg.set("channelId", Value::new_null(ctx.clone()))?;
++   match me {
++      Some(me) => arg.set("currentUserId", me)?,
++      None => arg.set("currentUserId", Value::new_null(ctx.clone()))?,
++   }
++   arg.set("reply", Function::new(ctx.clone(), String::new)?)?;
++   Ok(arg)
++}
++
++/// Runs user accessory `accessory`'s `onPress` for a press on its pill of
++/// `user_id`.
++pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
++   let viewer = current_user_id();
++   engine.with(|ctx| {
++      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
++         return;
++      };
++      let found = registry
++         .users
++         .borrow()
++         .iter()
++         .find(|entry| entry.id == accessory)
++         .and_then(|entry| Some((entry.plugin.clone(), entry.on_press.clone()?)));
++      drop(registry);
++      let Some((plugin, on_press)) = found else {
++         return;
++      };
++      let called = user_context(&ctx, user_id, viewer)
++         .and_then(|arg| on_press.call::<_, Value<'_>>((arg,)))
++         .catch(&ctx);
++      if let Err(err) = called {
++         log::error!("[{plugin}] addUserAccessory onPress: {err}");
++      }
++   });
++}
++
+ /// Evaluates every user accessory for `user_id` while it still waits for
+ /// them.
+ pub fn render_users(engine: &Engine, user_id: u64) {
+@@ -712,6 +761,7 @@ fn add_server_tooltip<'js>(
+          priority,
+          render,
+          end: false,
++         on_press: None,
+       });
+       list.len()
+    };
+@@ -782,6 +832,7 @@ fn add_decoration<'js>(
+          priority,
+          render,
+          end,
++         on_press: None,
+       });
+       list.len()
+    };
+@@ -813,8 +864,7 @@ fn add_decoration<'js>(
+    Ok(remove)
+ }
+ 
+-/// `addUserAccessory`: pills after names in the member list and DM list. A
+-/// press on a pill does nothing, so `onPress` is not kept.
++/// `addUserAccessory`: pills after names in the member list and DM list.
+ fn add_user_accessory<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
+@@ -823,6 +873,7 @@ fn add_user_accessory<'js>(
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+ 
+    let render = options.get::<_, Function<'js>>("render")?;
++   let on_press = options.get::<_, Option<Function<'js>>>("onPress")?;
+    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let clear = || {
+@@ -840,6 +891,7 @@ fn add_user_accessory<'js>(
+          priority,
+          render,
+          end: false,
++         on_press,
+       });
+       users::USERS.set_count(list.len());
+    }
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 08c5d00..bb0245a 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1351,9 +1351,9 @@ unsafe fn scrim_press(
+          return;
+       }
+       // Like Discord's backdrop, swallow the press so the chat underneath never
+-      // sees it (`cx.stop_propagation()`).
+-      // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`.
+-      unsafe { app.add(sym.propagate_event).write(0) };
++      // sees it.
++      // SAFETY: GPUI passes the live `&mut App`.
++      unsafe { stop_propagation(app) };
+       if !PRESS_IN_CARD.swap(false, Ordering::Relaxed) {
+          close_active();
+       }
+@@ -1415,18 +1415,9 @@ unsafe fn swallow_press(
+    app: *mut u8,
+ ) {
+    let _ = std::panic::catch_unwind(|| {
+-      if phase != PHASE_BUBBLE || app.is_null() {
+-         return;
+-      }
+-      let Some(sym) = DISMISS_SYM.get() else {
+-         return;
+-      };
+-      // SAFETY: GPUI passes the live `&Hitbox`, `&Window` and `&mut App`, and
+-      // `propagate_event` is a `bool` in `App`, located by `sigs`.
+-      unsafe {
+-         if (sym.is_hovered)(hitbox, window) {
+-            app.add(sym.propagate_event).write(0);
+-         }
++      if phase == PHASE_BUBBLE && hovered(hitbox, window) {
++         // SAFETY: GPUI passes the live `&mut App`.
++         unsafe { stop_propagation(app) };
+       }
+    });
+ }
+@@ -1438,10 +1429,26 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
+    on_mouse_down(div, &SWALLOW_PRESS_VTBL)
+ }
+ 
+-/// Pushes a zero-sized listener into `div`'s `Interactivity` mouse-down list,
+-/// which also makes GPUI give `div` a hitbox.
++/// Ends the press a mouse-down listener got, so nothing under its element
++/// sees it (`cx.stop_propagation()`).
++///
++/// # Safety
++///
++/// `app` is the live `&mut App` that GPUI passed the listener.
++pub unsafe fn stop_propagation(app: *mut u8) {
++   if let Some(sym) = DISMISS_SYM.get() {
++      // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`.
++      unsafe { app.add(sym.propagate_event).write(0) };
++   }
++}
++
++/// Pushes a listener with a zero-sized `vtbl` into `div`'s `Interactivity`
++/// mouse-down list, which also makes GPUI give `div` a hitbox.
+ fn on_mouse_down(div: &mut RawDiv, vtbl: &'static RcFnVtbl) -> bool {
+-   listen_mouse_down(div, ptr::dangling_mut::<u8>(), vtbl)
++   // SAFETY: every caller passes a zero-sized vtbl with alignment 1, so GPUI
++   // never reads or frees `data`, and a dangling `u8` pointer is aligned for
++   // it.
++   unsafe { listen_mouse_down(div, ptr::dangling_mut::<u8>(), vtbl) }
+ }
+ 
+ /// Whether the pointer is over `hitbox`, for a mouse-down listener.
+@@ -1466,13 +1473,68 @@ pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
+    (!boxed.is_null()).then_some(boxed)
+ }
+ 
+-/// [`on_mouse_down`] with `data` as the listener's `self`. A zero-sized
+-/// `vtbl` keeps GPUI from reading or freeing `data`, so it may be any
+-/// non-null value.
+-pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
++/// [`on_mouse_down`] with `data` as the listener's `self` pointer, which can
++/// carry a value in place of an address. Returns whether it added the
++/// listener.
++///
++/// # Safety
++///
++/// `vtbl` describes a mouse-down listener with a zero-sized `self`: its call
++/// slots are Rust ABI functions that take the arguments of `scrim_press`, and
++/// its drop slot is null or drops nothing. GPUI never reads or frees `data`,
++/// so any non-null pointer aligned to `vtbl.align` is valid.
++pub unsafe fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
++   // SAFETY: the caller's contract.
++   unsafe { push_mouse_down(div, vtbl, || Some(data)) }
++}
++
++/// [`listen_mouse_down`] with `payload` as the listener's `self`. Returns
++/// whether it added the listener. It moves `payload` into a new
++/// [`gpui::host_alloc`] allocation only when it can add the listener, and
++/// GPUI frees that allocation with the listener.
++///
++/// # Safety
++///
++/// `vtbl` describes a mouse-down listener whose `self` is a `T`: its size
++/// and alignment are those of `T`, its call slots are Rust ABI functions that
++/// take the arguments of `scrim_press`, and its drop slot is null.
++pub unsafe fn listen_mouse_down_with<T: Copy + 'static>(
++   div: &mut RawDiv,
++   payload: T,
++   vtbl: &'static RcFnVtbl,
++) -> bool {
++   const { assert!(size_of::<T>() != 0) };
++   let data = || {
++      let data = gpui::host_alloc(size_of::<T>(), align_of::<T>())?;
++      // SAFETY: a new allocation of the size and alignment of a `T`.
++      unsafe {
++         data.cast::<T>().write(payload);
++      }
++      Some(data)
++   };
++   // SAFETY: `data` gives an initialized `T` that `vtbl` describes.
++   unsafe { push_mouse_down(div, vtbl, data) }
++}
++
++/// Adds the listener that `vtbl` describes to `div`, with the `self` that
++/// `data` makes. It calls `data` only once it can add the listener, so a
++/// refused listener leaves nothing to free.
++///
++/// # Safety
++///
++/// `vtbl` and the pointer that `data` returns meet the contract of
++/// [`listen_mouse_down`] or [`listen_mouse_down_with`].
++unsafe fn push_mouse_down(
++   div: &mut RawDiv,
++   vtbl: &'static RcFnVtbl,
++   data: impl FnOnce() -> Option<*mut u8>,
++) -> bool {
+    let (Some(sym), Some(interactivity)) = (DISMISS_SYM.get(), interactivity(div)) else {
+       return false;
+    };
++   let Some(data) = data() else {
++      return false;
++   };
+    // SAFETY: `interactivity` is the div's live `Interactivity`, and `push` is
+    // Discord's own `Vec<Box<dyn ..>>::push` for its mouse-down listeners.
+    unsafe {
+@@ -3190,9 +3252,12 @@ fn build_page_body(
+                let press = at.map_or(toggle, |at| &options[at].2);
+                let action = register_modal_action(ModalAction::PageButton(Arc::clone(press)));
+                gpui::pointing(&mut div);
+-               if !listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL)
+-                  && !SELECT_UNPRESSABLE.swap(true, Ordering::Relaxed)
+-               {
++               // SAFETY: `MODAL_PRESS_VTBL` is zero-sized, and `action + 1` is
++               // never 0.
++               let listened = unsafe {
++                  listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL)
++               };
++               if !listened && !SELECT_UNPRESSABLE.swap(true, Ordering::Relaxed) {
+                   log::warn!("desktop modal: no mouse-down listener, selects can't be pressed");
+                }
+                div
+diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
+index b068ce6..ab9ef09 100644
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -248,7 +248,8 @@ fn push_close(header: RawDiv, id: u64) -> Option<RawDiv> {
+       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+    });
+-   crate::modal::listen_mouse_down(&mut cross, id as *mut u8, &CLOSE_VTBL)
++   // SAFETY: `CLOSE_VTBL` is zero-sized, and the id is never 0.
++   unsafe { crate::modal::listen_mouse_down(&mut cross, id as *mut u8, &CLOSE_VTBL) }
+       .then(|| gpui::push_div(header, cross))
+ }
+ 
+diff --git a/crates/runtime-desktop/src/pill_cache.rs b/crates/runtime-desktop/src/pill_cache.rs
+index eda8825..0b4af06 100644
+--- a/crates/runtime-desktop/src/pill_cache.rs
++++ b/crates/runtime-desktop/src/pill_cache.rs
+@@ -221,6 +221,7 @@ mod tests {
+          background: None,
+          icon:       None,
+          detail:     None,
++         press:      None,
+       }
+    }
+ 
+diff --git a/crates/runtime-desktop/src/server_list.rs b/crates/runtime-desktop/src/server_list.rs
+index d46799b..cb37d90 100644
+--- a/crates/runtime-desktop/src/server_list.rs
++++ b/crates/runtime-desktop/src/server_list.rs
+@@ -296,8 +296,9 @@ fn pill(button: &Button) -> Option<RawDiv> {
+       return None;
+    }
+    pill = push_div(pill, label);
+-   // The id is never 0, so the data pointer is never null.
+-   modal::listen_mouse_down(&mut pill, button.id as *mut u8, &PRESS_VTBL);
++   // SAFETY: `PRESS_VTBL` is zero-sized, and the id is never 0, so the data
++   // pointer is never null.
++   unsafe { modal::listen_mouse_down(&mut pill, button.id as *mut u8, &PRESS_VTBL) };
+    Some(pill)
+ }
+ 
+diff --git a/crates/runtime-desktop/src/user_panel.rs b/crates/runtime-desktop/src/user_panel.rs
+index e7da76c..24faa11 100644
+--- a/crates/runtime-desktop/src/user_panel.rs
++++ b/crates/runtime-desktop/src/user_panel.rs
+@@ -435,8 +435,9 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
+       push_any(&mut label, &mut text);
+       cell = push_div(cell, label);
+    }
+-   // The id is never 0, so the data pointer is never null.
+-   modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
++   // SAFETY: `MOUSE_VTBL` is zero-sized, and the id is never 0, so the data
++   // pointer is never null.
++   unsafe { modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL) };
+    Some(cell)
+ }
+ 
+diff --git a/crates/runtime-desktop/src/users.rs b/crates/runtime-desktop/src/users.rs
+index 37c3b6a..53e320a 100644
+--- a/crates/runtime-desktop/src/users.rs
++++ b/crates/runtime-desktop/src/users.rs
+@@ -1,12 +1,19 @@
+ //! User accessories (`phoenix.ui.addUserAccessory`) on Desktop Phoenix: pills
+ //! after the name in member list and DM list rows, added by the name hooks in
+-//! [`crate::members`].
++//! [`crate::members`]. A left press on a pill runs its accessory's `onPress`
++//! and goes no further, so the row under it opens no popout and selects no DM.
+ 
+ use std::{
+    ffi::c_void,
+-   sync::atomic::{
+-      AtomicBool,
+-      Ordering,
++   panic,
++   ptr,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++      mpsc,
+    },
+ };
+ 
+@@ -16,8 +23,15 @@ use phoenix_hook::{
+ };
+ 
+ use crate::{
+-   gpui,
++   double_click,
++   gpui::{
++      self,
++      RawDiv,
++      RcFnVtbl,
++   },
++   js,
+    members::MIN_SNOWFLAKE,
++   modal,
+    pill_cache::PillCache,
+ };
+ 
+@@ -44,9 +58,83 @@ pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
+    if !USERS.active() || user_id < MIN_SNOWFLAKE {
+       return;
+    }
+-   if let Ok(pills) = std::panic::catch_unwind(|| USERS.pills_for(user_id))
++   if let Ok(pills) = panic::catch_unwind(|| USERS.pills_for(user_id))
+       && !pills.is_empty()
+    {
+-      let _ = std::panic::catch_unwind(|| gpui::append_pills(row, &pills, lead));
++      let _ = panic::catch_unwind(|| {
++         gpui::append_pills(row, &pills, lead, |pill, accessory| {
++            listen(pill, user_id, accessory)
++         });
++      });
+    }
+ }
++
++/// Makes a left press on `pill` run `accessory`'s `onPress` for `user_id` and
++/// keeps that press from reaching the row. Returns whether it added the
++/// listener.
++fn listen(pill: &mut RawDiv, user_id: u64, accessory: u64) -> bool {
++   // SAFETY: `PRESS_VTBL` is a mouse-down listener's vtbl for a `(u64, u64)`
++   // `self`.
++   unsafe { modal::listen_mouse_down_with(pill, (user_id, accessory), &PRESS_VTBL) }
++}
++
++/// A press on a pill, whose `(user_id, accessory)` payload GPUI frees with the
++/// listener.
++static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
++   drop_in_place: ptr::null(),
++   size:          size_of::<(u64, u64)>(),
++   align:         align_of::<(u64, u64)>(),
++   call_once:     pill_press as *const c_void,
++   call_mut:      pill_press as *const c_void,
++   call:          pill_press as *const c_void,
++   extra:         ptr::null(),
++};
++
++/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
++unsafe fn pill_press(
++   data: *const (u64, u64),
++   event: *mut u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = panic::catch_unwind(|| {
++      // The press is taken on its way down, since Discord's row ends it before
++      // it bubbles back up, and an open popout or menu occludes the pill, so
++      // `hovered` is false and the press goes on to close it.
++      if phase != modal::PHASE_CAPTURE
++         || !modal::hovered(hitbox, window)
++         // SAFETY: GPUI passes the live `MouseDownEvent`.
++         || !unsafe { double_click::left_button(event) }
++      {
++         return;
++      }
++      // SAFETY: GPUI passes listeners the live `&mut App`, and `data` is the
++      // pair `listen` gave the listener.
++      let pair = unsafe {
++         modal::stop_propagation(app);
++         *data
++      };
++      press(pair);
++   });
++}
++
++/// Hands a pill's press to the worker thread that calls the plugin.
++fn press(pair: (u64, u64)) {
++   static WORKER: OnceLock<mpsc::Sender<(u64, u64)>> = OnceLock::new();
++   let worker = WORKER.get_or_init(|| {
++      let (tx, rx) = mpsc::channel::<(u64, u64)>();
++      let _ = std::thread::Builder::new()
++         .name("sunbird-user-press".to_owned())
++         .spawn(move || {
++            while let Ok((user_id, accessory)) = rx.recv() {
++               if let Some(engine) = phoenix_runtime::engine() {
++                  js::ui::press_user(&engine, user_id, accessory);
++               }
++            }
++         });
++      tx
++   });
++   let _ = worker.send(pair);
++}
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index f8af960..8b4467a 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1782,9 +1782,11 @@ declare namespace Phoenix {
+     /// so `update(userId)` redraws both lists, and the old pill stays until the new answer arrives.
+     /// `ctx.channelId` is null. An accessory with a background or an icon draws its text, `detail`,
+     /// icon and background as a pill sized like the phone pill, and one with neither draws its text
+-    /// alone. The pill ignores `label` and `onPress` and leaves the icon untinted. A build where
+-    /// the icon's builder is not found draws the pill without the icon. A build with neither the
+-    /// member name hook nor the DM name hook has no `addUserAccessory`.
++    /// alone. The pill ignores `label` and leaves the icon untinted. A left press on the pill of an
++    /// accessory with `onPress` runs it and does not reach the row, so the row opens no popout and
++    /// selects no DM. While a popout or menu is open, a press on the pill only closes it. A build
++    /// where the icon's builder is not found draws the pill without the icon. A build with neither
++    /// the member name hook nor the DM name hook has no `addUserAccessory`.
+     addUserAccessory?(options: {
+       priority?: number;
+       render(ctx: ProfileContext): Rendered | Promise<Rendered>;

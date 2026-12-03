@@ -1,0 +1,175 @@
+From 8393649d6fdb134bfc796457bdfc1ee8bbe68d64 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 01:10:18 +0000
+Subject: [PATCH 82/82] runtime: draw a mention's icon inside its highlight
+
+On a phone, the icon that a mention accessory draws after a user
+mention showed after the mention's highlight, on the message
+background. The gap and the icon are now copies of the mention span
+with other text, so they have every field of the mention span, such as
+its background and its link. Phoenix joins the backgrounds of adjacent
+spans that have the same background, so the mention and its icon show
+in one highlight, as on Desktop Phoenix for Linux x86_64. A press on
+the icon is a press on the mention.
+---
+ crates/runtime-mobile/src/patches/mentions.rs | 81 +++++++++++++------
+ crates/runtime/phoenix.d.ts                   | 20 ++---
+ 2 files changed, 68 insertions(+), 33 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/mentions.rs b/crates/runtime-mobile/src/patches/mentions.rs
+index 1f57c64..098f919 100644
+--- a/crates/runtime-mobile/src/patches/mentions.rs
++++ b/crates/runtime-mobile/src/patches/mentions.rs
+@@ -232,9 +232,23 @@ pub(super) fn hidden(span: &Value) -> bool {
+    color.is_some() && color == span.field(BG.key())
+ }
+ 
++/// A copy of mention `span` that shows `text`. Phoenix joins the highlights
++/// of adjacent spans that have the same background, so the copy draws inside
++/// the mention's highlight, and a press on it is a press on the mention.
++fn inside(span: &Value, text: String) -> Value {
++   let mut copy = span.clone();
++   if let Value::Obj(fields) = &mut copy
++      && let Some((_, value)) = fields.iter_mut().find(|(key, _)| *key == Prop::TEXT.key())
++   {
++      *value = Value::Str(text);
++   }
++   copy
++}
++
+ /// `props` with each mention `marks` names drawn as its mark asks: under
+-/// another name, and with an image span after it. A hidden spoiler is left as
+-/// it is. `seen` counts each name's mentions that its copy shows before.
++/// another name, and with an image at the end of its highlight. A hidden
++/// spoiler is left as it is. `seen` counts each name's mentions that its copy
++/// shows before.
+ fn marked(props: &Props, marks: &Marks, mut seen: HashMap<String, usize>) -> Props {
+    let mut props = props.clone();
+    for (prop, value) in &mut props {
+@@ -263,33 +277,25 @@ fn marked(props: &Props, marks: &Marks, mut seen: HashMap<String, usize>) -> Pro
+          {
+             *text = format!("{}@{name}{}", ISOLATES[0], ISOLATES[1]);
+          }
+-         out.push(span);
+-         let Rendered {
+-            icon: Some(icon),
+-            text,
+-            label,
+-            ..
+-         } = mark
+-         else {
++         let Some(icon) = &mark.icon else {
++            out.push(span);
+             continue;
+          };
+-         out.push(Value::Obj(vec![(
+-            Prop::TEXT.key(),
+-            Value::Str(" ".to_owned()),
+-         )]));
+-         out.push(Value::Obj(vec![
+-            (
+-               Prop::TEXT.key(),
+-               Value::Str(label.clone().unwrap_or_else(|| text.clone())),
+-            ),
+-            (
++         let gap = inside(&span, " ".to_owned());
++         let mut image = inside(
++            &span,
++            mark.label.clone().unwrap_or_else(|| mark.text.clone()),
++         );
++         if let Value::Obj(fields) = &mut image {
++            fields.push((
+                IMAGE.key(),
+                Value::Obj(vec![
+                   (Prop::URI.key(), Value::Str(icon.clone())),
+                   (SIZE.key(), Value::F64(16.0)),
+                ]),
+-            ),
+-         ]));
++            ));
++         }
++         out.extend([span, gap, image]);
+       }
+       *spans = out;
+    }
+@@ -348,12 +354,17 @@ mod tests {
+    }
+ 
+    fn user(name: &str, bg: i64) -> Value {
+-      linked(&format!("\u{2068}@{name}\u{2069}"), Some(bg))
++      let mut user = linked(&format!("\u{2068}@{name}\u{2069}"), Some(bg));
++      if let Value::Obj(fields) = &mut user {
++         fields.push((Prop::named("bgRadius").key(), Value::F64(3.0)));
++      }
++      user
+    }
+ 
+    fn marks() -> Marks {
+       HashMap::from([(("Poster".to_owned(), 0), Rendered {
+          text: "Unsafe".to_owned(),
++         label: Some("Unsafe account".to_owned()),
+          color: Some(RED),
+          icon: Some("https://example.test/unsafe.png".to_owned()),
+          ..Rendered::default()
+@@ -411,6 +422,30 @@ mod tests {
+       );
+    }
+ 
++   #[test]
++   fn a_mention_icon_draws_inside_the_mention_s_highlight() {
++      let spans = drawn(vec![user("Poster", HIGHLIGHT)]);
++      assert_eq!(texts(&spans), [
++         "\u{2068}@Poster\u{2069}",
++         " ",
++         "Unsafe account"
++      ]);
++      assert!(spans[1].field(IMAGE.key()).is_none());
++      assert!(spans[2].field(IMAGE.key()).is_some());
++      let style = |span: &Value| {
++         let Value::Obj(fields) = span else {
++            panic!("a span is an object");
++         };
++         fields
++            .iter()
++            .filter(|(key, _)| *key != Prop::TEXT.key() && *key != IMAGE.key())
++            .cloned()
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(style(&spans[1]), style(&spans[0]));
++      assert_eq!(style(&spans[2]), style(&spans[0]));
++   }
++
+    fn color(span: &Value) -> Option<&Value> {
+       span.field(Prop::COLOR.key())
+    }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index afe1f55..4089cec 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1705,16 +1705,16 @@ declare namespace Phoenix {
+     /// after the name in the message's reply preview, its text becoming the accessibility label
+     /// unless `label` is set. With `placement: "mention"` it runs once for each user mention in the
+     /// message's text, given as `ctx.mention`, `ctx.mentionIndex` and `ctx.mentionCount`, and
+-    /// draws only its icon inline after that mention, and its `name` in place of the one the
+-    /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
+-    /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
+-    /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory with a
+-    /// background or an icon draws its text, `detail`, icon and background as a pill sized like
+-    /// the phone pill, and one with neither draws its text alone. The pill ignores `label` and
+-    /// `onPress`, and leaves the icon untinted. A reply accessory draws only its icon, untinted,
+-    /// after the name in the reply preview. It ignores `text`, `label` and `onPress`, so one
+-    /// without an icon draws nothing. A mention accessory draws its icon, untinted, at the end of
+-    /// the mention's highlight, and keeps the name Phoenix shows. Phoenix draws at most one icon
++    /// draws only its icon at the end of that mention's highlight, and its `name` in place of the
++    /// one the mention shows, except for one in a spoiler that is still hidden. On a phone, a press
++    /// on the icon is a press on the mention, which `onEvent("linkPress")` sees. A mention
++    /// accessory's `onPress` is never called. On Desktop Phoenix for Linux x86_64, an author
++    /// accessory with a background or an icon draws its text, `detail`, icon and background as a
++    /// pill sized like the phone pill, and one with neither draws its text alone. The pill ignores
++    /// `label` and `onPress`, and leaves the icon untinted. A reply accessory draws only its icon,
++    /// untinted, after the name in the reply preview. It ignores `text`, `label` and `onPress`, so
++    /// one without an icon draws nothing. A mention accessory draws its icon, untinted, at the end
++    /// of the mention's highlight, and keeps the name Phoenix shows. Phoenix draws at most one icon
+     /// per mention, from the highest-priority accessory that returns one. A build that cannot draw
+     /// the pill, the reply icon or the mention icon draws the accessory's text under the content,
+     /// and calls a mention accessory once per message without `mention`.

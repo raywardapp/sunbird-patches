@@ -1,0 +1,130 @@
+From e13ade150d5c8d17f89b652ba7f24d6b61c1c694 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 13:38:18 +0000
+Subject: [PATCH 76/82] loader: keep Sunbird when Discord restarts on Linux
+
+Discord restarts with a script that waits for it to exit and then starts
+its AppImage again. The loader takes itself out of LD_PRELOAD, so the
+programs that Discord starts do not load it. Discord then started again
+without Sunbird. The loader now gives that script the launcher in place of
+the AppImage. The launcher then preloads Sunbird, as it does at every start.
+---
+ crates/loader/src/lib.rs | 95 +++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 93 insertions(+), 2 deletions(-)
+
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index 58cd712..32d9cee 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -382,11 +382,36 @@ mod unix {
+ mod linux {
+    use std::{
+       env,
+-      ffi::OsStr,
+-      os::unix::ffi::OsStrExt,
++      ffi::{
++         CStr,
++         CString,
++         OsStr,
++         c_char,
++         c_int,
++      },
++      os::unix::ffi::{
++         OsStrExt,
++         OsStringExt,
++      },
+       path::Path,
++      sync::OnceLock,
++   };
++
++   use libc::{
++      pid_t,
++      posix_spawn_file_actions_t,
++      posix_spawnattr_t,
+    };
+ 
++   type SpawnFn = unsafe extern "C" fn(
++      *mut pid_t,
++      *const c_char,
++      *const posix_spawn_file_actions_t,
++      *const posix_spawnattr_t,
++      *const *mut c_char,
++      *const *mut c_char,
++   ) -> c_int;
++
+    /// The Linux client's executable. `AppRun` is a shell script, so the
+    /// preload reaches it and every process it starts.
+    const CLIENT: &str = "discord-phoenix";
+@@ -425,6 +450,72 @@ mod linux {
+          }
+       }
+    }
++
++   /// Discord restarts by spawning `env bash -c <script> <pid> $APPIMAGE`,
++   /// where the script waits for it to exit and then runs `$APPIMAGE` with
++   /// the environment [`claim`] took this library out of. This gives the
++   /// script the launcher in `$SUNBIRD_RESTART_EXE` in place of the `AppImage`.
++   /// The launcher preloads Sunbird into the new run, and every other child
++   /// stays without it.
++   ///
++   /// # Safety
++   ///
++   /// The caller obeys the contract of libc's `posix_spawnp`.
++   #[unsafe(no_mangle)]
++   pub unsafe extern "C" fn posix_spawnp(
++      pid: *mut pid_t,
++      file: *const c_char,
++      actions: *const posix_spawn_file_actions_t,
++      attr: *const posix_spawnattr_t,
++      argv: *const *mut c_char,
++      envp: *const *mut c_char,
++   ) -> c_int {
++      static NEXT: OnceLock<SpawnFn> = OnceLock::new();
++      let next = *NEXT.get_or_init(|| {
++         // SAFETY: libc's `posix_spawnp` has this signature.
++         unsafe {
++            std::mem::transmute::<*mut libc::c_void, Option<SpawnFn>>(libc::dlsym(
++               libc::RTLD_NEXT,
++               c"posix_spawnp".as_ptr(),
++            ))
++         }
++         .expect("libc exports posix_spawnp")
++      });
++      // SAFETY: `argv` is a NULL-terminated array of C strings that stay valid
++      // for this call.
++      let (entries, restart) = unsafe {
++         let mut count = 0;
++         while !(*argv.add(count)).is_null() {
++            count += 1;
++         }
++         let entries = std::slice::from_raw_parts(argv, count);
++         let restart = count > 2
++            && CStr::from_ptr(entries[1]) == c"bash"
++            && env::var_os("APPIMAGE")
++               .is_some_and(|app| CStr::from_ptr(entries[count - 1]).to_bytes() == app.as_bytes());
++         (entries, restart)
++      };
++      if !restart {
++         // SAFETY: forwards the caller's arguments.
++         return unsafe { next(pid, file, actions, attr, argv, envp) };
++      }
++      let Some(launcher) = env::var_os("SUNBIRD_RESTART_EXE") else {
++         log::warn!(
++            "restart: SUNBIRD_RESTART_EXE is not set, Discord restarts without Sunbird until the \
++             installer runs again"
++         );
++         // SAFETY: forwards the caller's arguments.
++         return unsafe { next(pid, file, actions, attr, argv, envp) };
++      };
++      let launcher =
++         CString::new(launcher.into_vec()).expect("an environment variable holds no NUL");
++      let mut arguments = entries.to_vec();
++      *arguments.last_mut().expect("a restart has arguments") = launcher.as_ptr().cast_mut();
++      arguments.push(std::ptr::null_mut());
++      // SAFETY: forwards the caller's arguments with the launcher as the last
++      // argument, which outlives the call.
++      unsafe { next(pid, file, actions, attr, arguments.as_ptr(), envp) }
++   }
+ }
+ 
+ #[cfg(target_os = "macos")]

@@ -1,0 +1,102 @@
+From 4e999f63ba94dcc2b66a33906ab56cc89be94cb9 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:12:04 +0000
+Subject: [PATCH 61/82] runtime: a positive shrink clears the desktop min width
+
+A sheet node with a positive `shrink` now clears GPUI's automatic minimum width, as `flex` does. A long label in a row can then get narrower than its text, so a button after it stays in the sheet.
+---
+ crates/runtime-desktop/src/sheet.rs | 65 ++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 6ba8821..7f601b8 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -608,10 +608,14 @@ fn layout(s: &Style, props: &Props, sized: bool) {
+       s.length(s.at.min_size[0], gpui_px(0.0));
+    }
+    if let Some(shrink) = props.shrink {
+-      s.float(s.at.flex_shrink, match shrink {
++      let factor = match shrink {
+          Shrink::On(on) => f32::from(u8::from(on)),
+          Shrink::Factor(factor) => factor,
+-      });
++      };
++      s.float(s.at.flex_shrink, factor);
++      if factor > 0.0 {
++         s.length(s.at.min_size[0], gpui_px(0.0));
++      }
+    }
+    if let Some(opacity) = props.opacity {
+       s.float(s.at.opacity, opacity);
+@@ -669,6 +673,8 @@ fn fill(s: &Style) {
+ 
+ #[cfg(test)]
+ mod tests {
++   use phoenix_sigs::locate::gpui_layout::StyleOffsets;
++
+    use super::*;
+ 
+    fn node(kind: Kind, key: Option<&str>, press: Option<u32>, kids: Vec<Node>) -> Node {
+@@ -686,6 +692,61 @@ mod tests {
+       Sheet::new(1, node(Kind::Sheet, Some("sheet"), None, kids), None).unwrap()
+    }
+ 
++   #[test]
++   fn a_positive_shrink_clears_the_min_width() {
++      // A byte that `layout` does not write stays `0xFF`, so an unset min width
++      // reads as `u64::MAX`.
++      static AT: StyleOffsets = StyleOffsets {
++         bytes:           0x1040,
++         font_size:       0x50,
++         line_height:     0xA0,
++         font_family:     0xF0,
++         font_weight:     Some(0x140),
++         text_color:      0x190,
++         white_space:     0x1E0,
++         text_align:      0x230,
++         flex_grow:       0x280,
++         flex_shrink:     0x2D0,
++         flex_basis:      0x320,
++         opacity:         0x370,
++         background:      0x3C0,
++         border_color:    0x410,
++         overflow_x:      0x460,
++         overflow_y:      0x4B0,
++         restrict_scroll: Some(0x500),
++         position:        0x550,
++         flex_wrap:       0x5A0,
++         display:         0x5F0,
++         align_items:     0x640,
++         align_self:      0x690,
++         justify_content: 0x6E0,
++         mouse_cursor:    0x730,
++         border_widths:   [0x780, 0x7D0, 0x820, 0x870],
++         corner_radii:    [0x8C0, 0x910, 0x960, 0x9B0],
++         padding:         [0xA00, 0xA50, 0xAA0, 0xAF0],
++         margin:          [0xB40, 0xB90, 0xBE0, 0xC30],
++         inset:           [0xC80, 0xCD0, 0xD20, 0xD70],
++         gap:             [0xDC0, 0xE10],
++         size:            [0xE60, 0xEB0],
++         min_size:        [0xF00, 0xF50],
++         max_size:        [0xFA0, 0xFF0],
++      };
++      let min_width = |json: &str| {
++         let mut raw = vec![0xFF_u8; AT.bytes];
++         // SAFETY: `Style` only writes, unaligned and inside `AT.bytes`, so
++         // `raw` can stand in for a `StyleRefinement`, and it outlives the
++         // style.
++         let style = unsafe { Style::from_raw(raw.as_mut_ptr(), &AT) };
++         layout(&style, &Props::parse(json).unwrap(), true);
++         u64::from_ne_bytes(raw[AT.min_size[0]..AT.min_size[0] + 8].try_into().unwrap())
++      };
++      assert_eq!(min_width(r#"{"shrink":true}"#), gpui_px(0.0));
++      assert_eq!(min_width(r#"{"shrink":2}"#), gpui_px(0.0));
++      assert_eq!(min_width(r#"{"shrink":0}"#), u64::MAX);
++      assert_eq!(min_width(r#"{"shrink":false}"#), u64::MAX);
++      assert_eq!(min_width(r#"{"padding":8}"#), u64::MAX);
++   }
++
+    #[test]
+    fn props_take_the_shapes_plugins_pass() {
+       let props = Props::parse(

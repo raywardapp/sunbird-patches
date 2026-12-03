@@ -1,0 +1,217 @@
+From 9a65564a21a4f585769de2fa9365d1ac18bc01f6 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:12:04 +0000
+Subject: [PATCH 60/82] runtime: expire desktop user pills after five minutes
+
+On Desktop Phoenix, user accessory pills and profile name accessory pills now last five minutes. When Phoenix draws a user after that time, the worker asks the accessories again. The old pills stay until the new answers arrive. The time starts at the last answer, so a pill does not expire before the plugin cache entry that gave the answer. Five minutes is the lookup cache time of the Rayward plugin.
+---
+ crates/runtime-desktop/src/pill_cache.rs | 119 ++++++++++++++++++-----
+ crates/runtime/phoenix.d.ts              |   4 +
+ 2 files changed, 100 insertions(+), 23 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/pill_cache.rs b/crates/runtime-desktop/src/pill_cache.rs
+index 0b4af06..04496cf 100644
+--- a/crates/runtime-desktop/src/pill_cache.rs
++++ b/crates/runtime-desktop/src/pill_cache.rs
+@@ -1,16 +1,22 @@
+ //! What accessories drew as pills, per key. A worker asks the plugins when
+-//! Phoenix draws a key the cache has no answer for.
++//! Phoenix draws a key whose answer is missing, stale or expired.
+ 
+-use std::sync::{
+-   LazyLock,
+-   OnceLock,
+-   RwLock,
+-   atomic::{
+-      AtomicU64,
+-      AtomicUsize,
+-      Ordering,
++use std::{
++   sync::{
++      LazyLock,
++      OnceLock,
++      RwLock,
++      atomic::{
++         AtomicU64,
++         AtomicUsize,
++         Ordering,
++      },
++      mpsc,
++   },
++   time::{
++      Duration,
++      Instant,
+    },
+-   mpsc,
+ };
+ 
+ use phoenix_runtime::js::Engine;
+@@ -21,17 +27,31 @@ use crate::{
+    gpui::Pill,
+ };
+ 
++/// How long answers last, counted from the latest answer to the ask.
++const TTL: Duration = Duration::from_mins(5);
++
+ /// What the accessories drew for one key.
+ #[derive(Default)]
+ struct Drawn {
+    /// The latest ask, the only one whose answers are kept, or `0` while the
+    /// key waits for the worker.
+-   asked: u64,
++   asked:    u64,
+    /// By accessory id and priority.
+-   pills: Vec<(u64, i32, Pill)>,
++   pills:    Vec<(u64, i32, Pill)>,
+    /// Asked to run again when Phoenix next draws the key, so a key off screen
+    /// is never looked up.
+-   stale: bool,
++   stale:    bool,
++   /// When the latest ask last got an answer.
++   answered: Option<Instant>,
++}
++
++impl Drawn {
++   fn due(&self, now: Instant) -> bool {
++      self.stale
++         || self
++            .answered
++            .is_some_and(|at| now.duration_since(at) >= TTL)
++   }
+ }
+ 
+ /// Holds up to `MAX` keys, and drops the oldest key first.
+@@ -107,13 +127,17 @@ impl<const MAX: usize> PillCache<MAX> {
+       }
+    }
+ 
+-   /// Queues a stale `key` that Phoenix draws. A key that already waits keeps
+-   /// its one job.
+-   fn refresh(&'static self, key: u64) {
++   /// Queues a stale or expired `key` that Phoenix draws. A key that already
++   /// waits keeps its one job.
++   fn refresh(&'static self, key: u64, now: Instant) {
+       let queue = self.drawn.write().is_ok_and(|mut map| {
+          map.get_mut(key).is_some_and(|drawn| {
+-            std::mem::replace(&mut drawn.stale, false)
+-               && std::mem::replace(&mut drawn.asked, 0) != 0
++            if !drawn.due(now) {
++               return false;
++            }
++            drawn.stale = false;
++            drawn.answered = None;
++            std::mem::replace(&mut drawn.asked, 0) != 0
+          })
+       });
+       if queue {
+@@ -146,6 +170,7 @@ impl<const MAX: usize> PillCache<MAX> {
+          else {
+             return false;
+          };
++         drawn.answered = Some(Instant::now());
+          let before = drawn.pills.clone();
+          drawn.pills.retain(|&(other, ..)| other != id);
+          if let Some(pill) = pill {
+@@ -177,20 +202,25 @@ impl<const MAX: usize> PillCache<MAX> {
+       })
+    }
+ 
+-   /// The pills drawn for `key`, queueing the plugins when unknown or stale.
++   /// The pills drawn for `key`, queueing the plugins when unknown, stale or
++   /// expired.
+    pub fn pills_for(&'static self, key: u64) -> Vec<Pill> {
++      self.pills_at(key, Instant::now())
++   }
++
++   fn pills_at(&'static self, key: u64, now: Instant) -> Vec<Pill> {
+       let drawn = |drawn: &Drawn| {
+          let pills = drawn.pills.iter().map(|(.., pill)| pill.clone()).collect();
+-         (pills, drawn.stale)
++         (pills, drawn.due(now))
+       };
+-      if let Some((pills, stale)) = self
++      if let Some((pills, due)) = self
+          .drawn
+          .read()
+          .ok()
+          .and_then(|map| map.get(key).map(drawn))
+       {
+-         if stale {
+-            self.refresh(key);
++         if due {
++            self.refresh(key, now);
+          }
+          return pills;
+       }
+@@ -286,6 +316,49 @@ mod tests {
+          "the ask satisfied the requeue"
+       );
+ 
++      let expired = 3;
++      assert_eq!(CACHE.pills_for(expired), []);
++      let Some(ask) = CACHE.claim(expired) else {
++         panic!("a queued key gets an ask");
++      };
++      CACHE.set_pill(expired, ask, 1, 0, Some(pill("a")));
++      let first = Instant::now().checked_sub(TTL / 2).unwrap();
++      CACHE
++         .drawn
++         .write()
++         .unwrap()
++         .get_mut(expired)
++         .expect("an answered key is kept")
++         .answered = Some(first);
++      CACHE.set_pill(expired, ask, 2, 0, Some(pill("b")));
++      let second = CACHE
++         .drawn
++         .read()
++         .unwrap()
++         .get(expired)
++         .and_then(|drawn| drawn.answered)
++         .expect("the second answer is kept");
++      assert_eq!(CACHE.pills_at(expired, first + TTL).len(), 2);
++      assert!(
++         CACHE.claim(expired).is_none(),
++         "the time starts at the latest answer"
++      );
++      assert_eq!(
++         CACHE.pills_at(expired, second + TTL).len(),
++         2,
++         "an expired key keeps its pills"
++      );
++      let Some(again) = CACHE.claim(expired) else {
++         panic!("an expired key is asked again when drawn");
++      };
++      assert_eq!(CACHE.pills_at(expired, second + TTL).len(), 2);
++      assert!(
++         CACHE.claim(expired).is_none(),
++         "the new ask is not queued twice"
++      );
++      CACHE.set_pill(expired, again, 1, 0, None);
++      assert_eq!(drawn(expired), Some(vec!["b".to_owned()]));
++
+       CACHE.clear();
+       CACHE.set_pill(key, new, 1, 0, Some(pill("late")));
+       assert_eq!(drawn(key), None);
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 0d96f8b..8394eb3 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1769,6 +1769,8 @@ declare namespace Phoenix {
+     /// Phoenix for Linux x86_64, it shows after the name in the user popout and the DM side panel,
+     /// and is drawn and pressed like an `addUserAccessory` pill. Its result is kept per user, so
+     /// `update(userId)` redraws it in the popout and the side panel, and `ctx.channelId` is null.
++    /// When Phoenix draws the user five minutes or more after the last answer, it asks every
++    /// profile name accessory again.
+     /// A desktop build without the profile name hook has no `addProfileNameAccessory`.
+     addProfileNameAccessory?(options: {
+       priority?: number;
+@@ -1787,6 +1789,8 @@ declare namespace Phoenix {
+     /// open when the answer was asked. On Desktop Phoenix for Linux x86_64, it draws after the name
+     /// in the member list and in one-to-one DMs in the DM list. Its result is kept per user there,
+     /// so `update(userId)` redraws both lists, and the old pill stays until the new answer arrives.
++    /// When Phoenix draws the user five minutes or more after the last answer, it asks every user
++    /// accessory again.
+     /// `ctx.channelId` is null. An accessory with a background or an icon draws its text, `detail`,
+     /// icon and background as a pill sized like the phone pill, and one with neither draws its text
+     /// alone. The pill ignores `label` and leaves the icon untinted. A left press on the pill of an

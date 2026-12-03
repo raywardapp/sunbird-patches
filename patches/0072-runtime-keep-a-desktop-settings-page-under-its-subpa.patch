@@ -1,0 +1,772 @@
+From 369733c77dbe4afe3cb2549d4798f9618d5666e2 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 08:48:24 +0000
+Subject: [PATCH 72/82] runtime: keep a desktop settings page under its subpage
+
+When a plugin settings page on desktop opens a subpage, the page stays rendered out of sight. Back shows it again at the scroll position it had, as on Android.
+---
+ crates/runtime-desktop/src/modal.rs | 432 +++++++++++++++++++++++-----
+ 1 file changed, 361 insertions(+), 71 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 78c9d2c..65d540a 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -732,6 +732,9 @@ struct RenderFrame {
+    animating:   bool,
+    interactive: bool,
+    instance_id: u64,
++   /// The active modal is a page with no Back row.
++   root_page:   bool,
++   root:        Option<(u64, PageModalSpec)>,
+ }
+ 
+ /// What [`ModalState::dismiss`] closed.
+@@ -747,6 +750,9 @@ struct ModalState {
+    closing:     Option<ActiveModal>,
+    transition:  Option<Transition>,
+    instance_id: u64,
++   /// The root page while a subpage shows, with its instance, kept rendered
++   /// out of sight so Back shows it at the scroll it had.
++   root:        Option<(u64, PageModalSpec)>,
+    /// Mounted sheets, oldest first. The newest shows when no page, dialog or
+    /// editor is open.
+    sheets:      Vec<Arc<Sheet>>,
+@@ -759,6 +765,7 @@ impl ModalState {
+          closing:     None,
+          transition:  None,
+          instance_id: 0,
++         root:        None,
+          sheets:      Vec::new(),
+       }
+    }
+@@ -767,9 +774,12 @@ impl ModalState {
+       self.active.is_some() || self.closing.is_some()
+    }
+ 
+-   /// Swaps the sections of page `id`, on screen or under a dialog or editor,
+-   /// as a new instance when `turned`. False when that page is gone.
++   /// Swaps the sections of page `id`, on screen or under a dialog or editor.
++   /// A turn on screen starts a new instance, or takes the kept root's instance
++   /// again on the way back to it. A turn under a dialog or editor keeps the
++   /// dialog's instance and keeps no new root. False when that page is gone.
+    fn swap_page(&mut self, id: u64, spec: PageModalSpec, turned: bool) -> bool {
++      let covered = !matches!(self.active, Some(ActiveModal::Page { .. }));
+       let slot = match self.active.as_mut() {
+          Some(
+             ActiveModal::Page { id: cur, spec }
+@@ -788,9 +798,18 @@ impl ModalState {
+          ) if *cur == id => spec,
+          _ => return false,
+       };
+-      *slot = spec;
+-      if turned {
++      let back = spec.back.is_some();
++      let left = std::mem::replace(slot, spec);
++      if !turned || covered {
++         return true;
++      }
++      if back || self.root.is_none() {
++         if back && self.root.is_none() && left.back.is_none() {
++            self.root = Some((self.instance_id, left));
++         }
+          self.instance_id = self.instance_id.wrapping_add(1).max(1);
++      } else if let Some((root, _)) = self.root.take() {
++         self.instance_id = root;
+       }
+       true
+    }
+@@ -816,6 +835,9 @@ impl ModalState {
+             self.transition = Some(Transition::open(now));
+          }
+       }
++      if matches!(modal, ActiveModal::Page { .. }) {
++         self.root = None;
++      }
+       self.closing = None;
+       self.active = Some(modal);
+    }
+@@ -831,6 +853,7 @@ impl ModalState {
+             | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+          ) if under.as_ref().is_some_and(|(cur, _)| *cur == id) => {
+             *under = None;
++            self.root = None;
+             false
+          },
+          _ => false,
+@@ -854,6 +877,15 @@ impl ModalState {
+          self.closing = Some(taken);
+          self.transition = Some(Transition::close_from(pos, vel, now));
+       }
++      match &self.active {
++         Some(ActiveModal::Page { spec, .. }) if spec.back.is_none() => {
++            if let Some((root, _)) = self.root.take() {
++               self.instance_id = root;
++            }
++         },
++         Some(ActiveModal::Page { .. }) => {},
++         _ => self.root = None,
++      }
+       true
+    }
+ 
+@@ -904,11 +936,13 @@ impl ModalState {
+             None => (1.0, false),
+          };
+          return Some(RenderFrame {
++            root_page: is_root_page(active),
+             snapshot: snapshot_modal(active, true),
+             progress,
+             animating,
+             interactive: true,
+             instance_id: self.instance_id,
++            root: self.root.clone(),
+          });
+       }
+       let closing = self.closing.as_mut()?;
+@@ -922,15 +956,21 @@ impl ModalState {
+          return None;
+       }
+       Some(RenderFrame {
++         root_page: is_root_page(closing),
+          snapshot: snapshot_modal(closing, false),
+          progress,
+          animating: true,
+          interactive: false,
+          instance_id: self.instance_id,
++         root: None,
+       })
+    }
+ }
+ 
++const fn is_root_page(modal: &ActiveModal) -> bool {
++   matches!(modal, ActiveModal::Page { spec, .. } if spec.back.is_none())
++}
++
+ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
+    match modal {
+       ActiveModal::Page { spec, .. } | ActiveModal::Choice { spec, .. } => {
+@@ -1098,6 +1138,8 @@ struct PageFieldState {
+    /// The value written into the field's pending slot, kept until the field
+    /// displays it so the first read can tell the write from a user edit.
+    written: Option<String>,
++   /// The empty text box the kept root page draws in this field's place.
++   kept:    Option<RawEntity>,
+ }
+ 
+ /// Page text boxes by section id, kept while Discord runs.
+@@ -1167,6 +1209,7 @@ fn ensure_page_field(
+          seen: String::new(),
+          refill: true,
+          written: None,
++         kept: None,
+       });
+    }
+    Some(entity)
+@@ -1287,6 +1330,16 @@ static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl {
+    extra:         ptr::null(),
+ };
+ 
++static KEPT_CLOSE_VTBL: RcFnVtbl = RcFnVtbl {
++   drop_in_place: ptr::null(),
++   size:          size_of::<u64>(),
++   align:         align_of::<u64>(),
++   call_once:     kept_close_callback as *const c_void,
++   call_mut:      kept_close_callback as *const c_void,
++   call:          kept_close_callback as *const c_void,
++   extra:         ptr::null(),
++};
++
+ static MODAL_SWITCH_VTBL: RcFnVtbl = RcFnVtbl {
+    drop_in_place: ptr::null(),
+    size:          size_of::<u64>(),
+@@ -1865,6 +1918,13 @@ unsafe extern "C" fn modal_close_callback(
+    let _ = std::panic::catch_unwind(close_active);
+ }
+ 
++const unsafe extern "C" fn kept_close_callback(
++   _self_ptr: *const u64,
++   _window: *mut c_void,
++   _cx: *mut c_void,
++) {
++}
++
+ /// A modal `Switch`'s `on_change`, with the Rust ABI of the `Fn::call` slot
+ /// it fills, like `gpui::switch_callback`.
+ unsafe fn modal_switch_callback(
+@@ -3165,9 +3225,8 @@ fn make_modal_button(
+    label: &str,
+    variant: BtnVariant,
+    size: BtnSize,
+-   action: ModalAction,
++   action_id: u64,
+ ) -> Option<RawButton> {
+-   let action_id = register_modal_action(action);
+    gpui::build_raw_button(
+       id,
+       label,
+@@ -3178,18 +3237,15 @@ fn make_modal_button(
+    )
+ }
+ 
+-fn push_modal_button(
+-   parent: RawDiv,
+-   id: &str,
+-   label: &str,
+-   variant: BtnVariant,
+-   size: BtnSize,
+-   action: ModalAction,
+-) -> RawDiv {
+-   let Some(btn) = make_modal_button(id, label, variant, size, action) else {
+-      return parent;
+-   };
+-   gpui::push_raw_button(parent, btn)
++/// The action id of a control on the kept root page, which no action has.
++const KEPT_ACTION: u64 = u64::MAX;
++
++fn page_action(kept: bool, action: ModalAction) -> u64 {
++   if kept {
++      KEPT_ACTION
++   } else {
++      register_modal_action(action)
++   }
+ }
+ 
+ fn mono_span(text: &str, argb: u32) -> Option<RawDiv> {
+@@ -3501,6 +3557,7 @@ fn build_page_body(
+    msym: &ModalSymbols,
+    spec: &PageModalSpec,
+    page: u64,
++   kept: bool,
+    window: *mut c_void,
+    app: *mut c_void,
+ ) -> Option<RawDiv> {
+@@ -3525,8 +3582,7 @@ fn build_page_body(
+             let mut row = gpui::h_row(8.0, false)?;
+             gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
+             for (btn_idx, b) in buttons.iter().enumerate() {
+-               row = push_modal_button(
+-                  row,
++               let Some(button) = make_modal_button(
+                   &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
+                   &b.label,
+                   if b.danger {
+@@ -3537,8 +3593,11 @@ fn build_page_body(
+                      BtnVariant::Secondary
+                   },
+                   BtnSize::Small,
+-                  ModalAction::PageButton(Arc::clone(&b.on_press)),
+-               );
++                  page_action(kept, ModalAction::PageButton(Arc::clone(&b.on_press))),
++               ) else {
++                  continue;
++               };
++               row = gpui::push_raw_button(row, button);
+             }
+             block = gpui::push_div(block, row);
+             body = gpui::push_div(body, block);
+@@ -3589,7 +3648,7 @@ fn build_page_body(
+             checked,
+             on_toggle,
+          } => {
+-            let action = register_modal_action(ModalAction::Switch(Arc::clone(on_toggle)));
++            let action = page_action(kept, ModalAction::Switch(Arc::clone(on_toggle)));
+             if let Some(row) = gpui::build_raw_switch(
+                id,
+                label,
+@@ -3616,12 +3675,12 @@ fn build_page_body(
+                multiline: *multiline,
+                on_change,
+             };
+-            let block = field_block(window, app, description.as_deref(), &field)?;
++            let block = field_block(window, app, description.as_deref(), &field, kept)?;
+             body = gpui::push_div(body, card_section(Some(label), [block])?);
+          },
+          ModalSection::Group { title, rows } => {
+             let rows = rows.iter().enumerate().filter_map(|(row_idx, row)| {
+-               group_row(row, &format!("sunbird-group-{sec_idx}-{row_idx}"))
++               group_row(row, &format!("sunbird-group-{sec_idx}-{row_idx}"), kept)
+             });
+             body = gpui::push_div(body, card_section(title.as_deref(), rows)?);
+          },
+@@ -3783,13 +3842,18 @@ impl Tree<'_> {
+       };
+       let key = node.key;
+       let on_event = Arc::clone(self.on_event);
+-      let action = ModalAction::PageButton(Arc::new(move || {
++      let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
+          if !disabled {
+             on_event(PageEvent::Pressed(key));
+          }
+-      }));
++      })));
+       let wrap = gpui::raw_div()?;
+-      Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
++      Some(
++         match make_modal_button(&self.id(node), label, variant, BtnSize::Small, action) {
++            Some(button) => gpui::push_raw_button(wrap, button),
++            None => wrap,
++         },
++      )
+    }
+ 
+    fn input(
+@@ -3893,7 +3957,7 @@ const GROUP_RADIUS: f32 = 10.0;
+ const DIVIDER_INSET: f32 = 56.0;
+ 
+ /// One row of a [`ModalSection::Group`], drawn with element id `id`.
+-fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
++fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+    let mut div = match row {
+       ModalRow::Switch {
+          id: switch_id,
+@@ -3903,7 +3967,7 @@ fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
+          checked,
+          on_toggle,
+       } => {
+-         let action = register_modal_action(ModalAction::Switch(Arc::clone(on_toggle)));
++         let action = page_action(kept, ModalAction::Switch(Arc::clone(on_toggle)));
+          let picture = image.as_ref().and_then(|(uri, aspect_ratio)| {
+             gpui::image_styled(uri, |s| {
+                s.length(s.at.size[0], gpui_px(ROW_IMAGE_HEIGHT * aspect_ratio));
+@@ -3964,7 +4028,7 @@ fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
+          });
+          line = gpui::push_div(line, lead);
+          line = gpui::push_div(line, item_end(value.as_deref(), *checked, *opens)?);
+-         if let Some(on_press) = on_press {
++         if !kept && let Some(on_press) = on_press {
+             pressable_row(&mut line, on_press);
+          }
+          line
+@@ -4101,6 +4165,7 @@ fn field_block(
+    app: *mut c_void,
+    description: Option<&str>,
+    field: &PageFieldSpec<'_>,
++   kept: bool,
+ ) -> Option<RawDiv> {
+    let mut block = gpui::v_stack(6.0)?;
+    gpui::style_div(&mut block, |s| {
+@@ -4114,9 +4179,14 @@ fn field_block(
+    {
+       block = gpui::push_div(block, line);
+    }
+-   // SAFETY: called while the overlay renders on the GPUI main thread, with
+-   // that frame's live `window` and `app`.
+-   if let Some(mut element) = unsafe { page_field(window, app, field) } {
++   let element = if kept {
++      kept_field(window, app, field)
++   } else {
++      // SAFETY: called while the overlay renders on the GPUI main thread, with
++      // that frame's live `window` and `app`.
++      unsafe { page_field(window, app, field) }
++   };
++   if let Some(mut element) = element {
+       let mut wrap = gpui::raw_div()?;
+       gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+       if gpui::push_any(&mut wrap, &mut element) {
+@@ -4126,6 +4196,39 @@ fn field_block(
+    Some(block)
+ }
+ 
++/// An empty text box of the field's shape, on an entity of its own, so the
++/// field the user focused is not drawn while a subpage shows and takes no keys.
++/// Without the `TextArea` row bounds it can be shorter than a live one with
++/// text.
++fn kept_field(
++   window: *mut c_void,
++   app: *mut c_void,
++   field: &PageFieldSpec<'_>,
++) -> Option<RawAnyElement> {
++   let tf = FIELD_SYM.get()?;
++   let kept = PAGE_FIELDS
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .get(field.id)?
++      .kept;
++   let entity = if let Some(entity) = kept {
++      entity
++   } else {
++      // SAFETY: called while the overlay renders on the GPUI main thread, with
++      // that frame's live `window` and `app`.
++      let entity = unsafe { new_field_entity(app, window, field.multiline, "") }?;
++      PAGE_FIELDS
++         .lock()
++         .unwrap_or_else(PoisonError::into_inner)
++         .get_mut(field.id)?
++         .kept = Some(entity);
++      entity
++   };
++   // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,
++   // and `multiline` matches the field's section shape.
++   Some(unsafe { page_text_input(tf, entity, field.multiline) })
++}
++
+ /// Section `id`'s text box: made and filled with `initial` the first time,
+ /// filled again after [`refill_page_fields`], and its text handed to
+ /// `on_change` whenever it differs from the last frame's.
+@@ -4270,6 +4373,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       animating,
+       interactive,
+       instance_id,
++      root_page,
++      root,
+    } = active_modal().render_frame(Instant::now())?;
+    if animating {
+       schedule_next_frame(window, app);
+@@ -4280,13 +4385,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       .unwrap_or_else(PoisonError::into_inner)
+       .clear();
+ 
+-   let (title, subtitle, size_code, body_opt, footer_buttons): (
+-      String,
+-      Option<String>,
+-      u8,
+-      Option<RawDiv>,
+-      Vec<RawButton>,
+-   ) = match modal_snapshot {
++   let parts: ModalParts = match modal_snapshot {
+       Snapshot::Sheet(sheet) => {
+          let mut card = crate::sheet::card(&sheet, interactive)?;
+          let alpha = progress.clamp(0.0, 1.0);
+@@ -4303,20 +4402,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+          }
+          return Some(gpui::push_div(scrim, card));
+       },
+-      Snapshot::Page(spec) => {
+-         let body = build_page_body(msym, &spec, instance_id, window, app);
+-         let mut footer = Vec::new();
+-         if let Some(close_btn) = make_modal_button(
+-            "sunbird-modal-close",
+-            "Close",
+-            BtnVariant::Secondary,
+-            BtnSize::Medium,
+-            ModalAction::Close,
+-         ) {
+-            footer.push(close_btn);
+-         }
+-         (spec.title, None, 3, body, footer)
+-      },
++      Snapshot::Page(spec) => page_parts(msym, &spec, instance_id, false, window, app),
+       Snapshot::CodeEditor(ed) => {
+          let mut body = gpui::v_stack(10.0);
+          if let Some(ref mut b) = body {
+@@ -4396,7 +4482,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+             "Cancel",
+             BtnVariant::Secondary,
+             BtnSize::Medium,
+-            ModalAction::Close,
++            register_modal_action(ModalAction::Close),
+          ) {
+             footer.push(btn);
+          }
+@@ -4405,7 +4491,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+             "Copy Source",
+             BtnVariant::Secondary,
+             BtnSize::Medium,
+-            ModalAction::CopyCode,
++            register_modal_action(ModalAction::CopyCode),
+          ) {
+             footer.push(btn);
+          }
+@@ -4418,7 +4504,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+             },
+             BtnVariant::Secondary,
+             BtnSize::Medium,
+-            ModalAction::TogglePreview,
++            register_modal_action(ModalAction::TogglePreview),
+          ) {
+             footer.push(btn);
+          }
+@@ -4427,7 +4513,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+             "Save & Reload",
+             BtnVariant::Primary,
+             BtnSize::Medium,
+-            ModalAction::SaveCode(ed.plugin.clone()),
++            register_modal_action(ModalAction::SaveCode(ed.plugin.clone())),
+          ) {
+             footer.push(btn);
+          }
+@@ -4492,7 +4578,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+             "Cancel",
+             BtnVariant::Secondary,
+             BtnSize::Medium,
+-            ModalAction::Close,
++            register_modal_action(ModalAction::Close),
+          ) {
+             footer.push(btn);
+          }
+@@ -4506,7 +4592,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+                },
+                BtnVariant::Primary,
+                BtnSize::Medium,
+-               ModalAction::SubmitInstallUrl,
++               register_modal_action(ModalAction::SubmitInstallUrl),
+             )
+          {
+             footer.push(btn);
+@@ -4525,7 +4611,61 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       },
+    };
+ 
+-   let mut body_div = body_opt?;
++   let mut card = modal_card(
++      msym,
++      parts,
++      progress,
++      instance_id,
++      card_slot(instance_id, root_page),
++      &MODAL_CLOSE_VTBL,
++   )?;
++   let mut scrim = scrim(SCRIM, progress.clamp(0.0, 1.0))?;
++   if interactive {
++      on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
++      on_mouse_down(&mut card, &CARD_PRESS_VTBL);
++   }
++   if let Some((root_id, spec)) = root
++      && let Some(hidden) = hidden_page(msym, &spec, root_id, window, app)
++   {
++      scrim = gpui::push_div(scrim, hidden);
++   }
++   Some(gpui::push_div(scrim, card))
++}
++
++type ModalParts = (String, Option<String>, u8, Option<RawDiv>, Vec<RawButton>);
++
++fn page_parts(
++   msym: &ModalSymbols,
++   spec: &PageModalSpec,
++   instance_id: u64,
++   kept: bool,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> ModalParts {
++   let body = build_page_body(msym, spec, instance_id, kept, window, app);
++   let mut footer = Vec::new();
++   if let Some(close_btn) = make_modal_button(
++      "sunbird-modal-close",
++      "Close",
++      BtnVariant::Secondary,
++      BtnSize::Medium,
++      page_action(kept, ModalAction::Close),
++   ) {
++      footer.push(close_btn);
++   }
++   (spec.title.clone(), None, 3, body, footer)
++}
++
++fn modal_card(
++   msym: &ModalSymbols,
++   parts: ModalParts,
++   progress: f32,
++   instance_id: u64,
++   slot: u64,
++   on_close: &'static RcFnVtbl,
++) -> Option<RawDiv> {
++   let (title, subtitle, size_code, body, footer_buttons) = parts;
++   let mut body_div = body?;
+    let close_rc = gpui::alloc_rc_u64(0)?;
+ 
+    // Build `mana_html::hosted::modal::Modal`.
+@@ -4539,7 +4679,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       m.put(at.subtitle, SharedString::from_str(&sub));
+    }
+    m.put(at.on_close, close_rc);
+-   m.put(at.on_close + 8, &raw const MODAL_CLOSE_VTBL);
++   m.put(at.on_close + 8, ptr::from_ref(on_close));
+    // SAFETY: `modal_child_div`, `modal_footer_button` and `modal_into_any`
+    // take the `Modal` by value and return it through buffers that fit it.
+    let modal_any = unsafe {
+@@ -4559,7 +4699,6 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+    };
+ 
+    let alpha = progress.clamp(0.0, 1.0);
+-   let mut scrim = scrim(SCRIM, alpha)?;
+    let mut card = gpui::raw_div()?;
+    // Keep ScaleFade mounted at progress 1.0 once settled so layout does not shift.
+    let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
+@@ -4575,20 +4714,52 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+             }
+          });
+          // Without ScaleFade the card carries the instance, so a new one
+-         // drops the old one's scroll. Two ids keep the interned ids bounded.
+-         card = div_with_id(msym, card, &format!("sunbird-modal-{}", instance_id % 2));
++         // drops the old one's scroll. Four ids keep the interned ids bounded.
++         card = div_with_id(msym, card, &format!("sunbird-modal-{slot}"));
+          raw
+       },
+    };
+    if !gpui::push_any(&mut card, &mut wrapped) {
+       return None;
+    }
+-   if interactive {
+-      on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
+-      on_mouse_down(&mut card, &CARD_PRESS_VTBL);
+-   }
++   Some(card)
++}
+ 
+-   Some(gpui::push_div(scrim, card))
++/// The card id slot without `ScaleFade`. A page with no Back row takes slots 2
++/// and 3, so the kept root never shares a slot with the modal on screen.
++const fn card_slot(instance_id: u64, root_page: bool) -> u64 {
++   instance_id % 2 + if root_page { 2 } else { 0 }
++}
++
++/// Laid out one window to the right, where nothing draws, so GPUI keeps the
++/// page's scroll until Back shows it again. No action runs from it, and its
++/// text boxes are empty ones of their own.
++fn hidden_page(
++   msym: &ModalSymbols,
++   spec: &PageModalSpec,
++   instance_id: u64,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> Option<RawDiv> {
++   let card = modal_card(
++      msym,
++      page_parts(msym, spec, instance_id, true, window, app),
++      1.0,
++      instance_id,
++      card_slot(instance_id, true),
++      &KEPT_CLOSE_VTBL,
++   )?;
++   let mut holder = gpui::raw_div()?;
++   gpui::style_div(&mut holder, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.length(s.at.inset[0], gpui_px(0.0));
++      s.length(s.at.inset[3], W_FULL);
++      s.lengths(&s.at.size, W_FULL);
++      s.set(s.at.display, DISPLAY_FLEX);
++      s.set(s.at.align_items, ALIGN_CENTER);
++      s.set(s.at.justify_content, ALIGN_CENTER);
++   });
++   Some(gpui::push_div(holder, card))
+ }
+ 
+ const SCRIM: [f32; 4] = [0.0, 0.0, 0.0, 0.68];
+@@ -4794,6 +4965,125 @@ mod tests {
+       }
+    }
+ 
++   fn subpage() -> super::PageModalSpec {
++      super::PageModalSpec {
++         back: Some(("Settings".to_owned(), std::sync::Arc::new(|| {}))),
++         ..page()
++      }
++   }
++
++   #[test]
++   fn back_shows_the_root_page_instance_again() {
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), std::time::Instant::now());
++      let root = state.instance_id;
++      assert!(state.swap_page(1, subpage(), true));
++      assert_ne!(state.instance_id, root);
++      assert!(state.swap_page(1, subpage(), true));
++      assert_eq!(state.root.as_ref().map(|(id, _)| *id), Some(root));
++      assert!(state.swap_page(1, page(), true));
++      assert_eq!(state.instance_id, root);
++      assert!(state.root.is_none());
++   }
++
++   #[test]
++   fn a_closed_page_forgets_its_root() {
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), std::time::Instant::now());
++      assert!(state.swap_page(1, subpage(), true));
++      assert!(state.close(std::time::Instant::now()));
++      assert!(state.root.is_none());
++   }
++
++   #[test]
++   fn a_choice_over_a_subpage_keeps_its_card_slot_apart_from_the_root() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      assert!(state.swap_page(1, subpage(), true));
++      assert!(state.swap_page(1, subpage(), true));
++      let [choice, ..] = covering(Some((1, subpage())));
++      state.open(choice, now);
++      let frame = state.render_frame(now).expect("a choice is open");
++      assert!(!frame.root_page);
++      assert!(frame.root.is_some());
++   }
++
++   #[test]
++   fn a_return_to_the_root_under_a_dialog_shows_it_when_the_dialog_closes() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      let root = state.instance_id;
++      assert!(state.swap_page(1, subpage(), true));
++      let [choice, ..] = covering(Some((1, subpage())));
++      state.open(choice, now);
++      let dialog = state.instance_id;
++      assert!(state.swap_page(1, page(), true));
++      assert_eq!(state.instance_id, dialog);
++      assert!(state.root.is_some());
++      assert!(state.close(now));
++      assert_eq!(state.instance_id, root);
++      assert!(state.root.is_none());
++   }
++
++   #[test]
++   fn a_turn_under_a_dialog_keeps_the_dialog_instance_and_no_root() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      let [choice, ..] = covering(Some((1, page())));
++      state.open(choice, now);
++      let dialog = state.instance_id;
++      assert!(state.swap_page(1, subpage(), true));
++      assert_eq!(state.instance_id, dialog);
++      assert!(
++         state
++            .render_frame(now)
++            .expect("a choice is open")
++            .root
++            .is_none()
++      );
++      assert!(state.close(now));
++      assert!(
++         state
++            .render_frame(now)
++            .expect("the subpage shows")
++            .root
++            .is_none()
++      );
++      assert!(state.swap_page(1, page(), true));
++      assert_ne!(state.instance_id, dialog);
++   }
++
++   #[test]
++   fn a_closing_root_page_keeps_its_card_slot() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      let shown = now + std::time::Duration::from_millis(50);
++      let open = state.render_frame(shown).expect("a page is open");
++      assert!(state.close(shown));
++      let closing = state.render_frame(shown).expect("the page is closing");
++      assert_eq!(
++         super::card_slot(closing.instance_id, closing.root_page),
++         super::card_slot(open.instance_id, open.root_page)
++      );
++   }
++
++   #[test]
++   fn only_the_page_on_screen_registers_its_actions() {
++      assert_eq!(
++         super::page_action(true, super::ModalAction::Close),
++         super::KEPT_ACTION
++      );
++      let id = super::page_action(false, super::ModalAction::Close);
++      assert!(matches!(
++         super::lookup_modal_action(id),
++         Some(super::ModalAction::Close)
++      ));
++   }
++
+    #[test]
+    fn only_a_turned_page_starts_a_new_instance() {
+       let mut state = super::ModalState::empty();

@@ -1,7 +1,7 @@
-From 486e539a464bc5e756b6753d907f80afd2ff4459 Mon Sep 17 00:00:00 2001
+From 4a6d562021640a2f3a937f51f1eb53283b7701ce Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 02:19:17 +0000
-Subject: [PATCH 31/50] settings: a switch can draw an image in place of its
+Subject: [PATCH 31/82] settings: a switch can draw an image in place of its
  title
 
 A plugin could name a switch only in text, so a switch for a brand drew the brand's name and not its logo. A switch setting now takes an image, which is a URI and an aspect ratio. On mobile, the switch draws the image in place of its title, at the title's line height. The row's accessible label does not change.
@@ -14,10 +14,11 @@ settings.define throws a TypeError for an image on a setting that is not a switc
  crates/runtime/src/js/mod.rs                 |  1 +
  crates/runtime/src/js/settings.rs            | 44 ++++++++++++++++++++
  crates/runtime/src/lib.rs                    |  9 ++++
- 6 files changed, 105 insertions(+), 9 deletions(-)
+ crates/runtime/src/wasm/imports.rs           |  1 +
+ 7 files changed, 106 insertions(+), 9 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 4553159..9db005f 100644
+index f05f487..4b3dedb 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
 @@ -25,6 +25,7 @@ use crate::{
@@ -28,7 +29,7 @@ index 4553159..9db005f 100644
           value_row,
           view_row,
        },
-@@ -170,14 +171,11 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+@@ -174,14 +175,11 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
     match &setting.control {
        Control::Switch(on) => {
           let press = Press::Switch(name.to_owned(), setting.key.clone());
@@ -109,7 +110,7 @@ index 9743dbb..1fece02 100644
  /// worklet to spring between both states.
  fn animate(node: &mut Tree, worklet: &'static Worklet, off: &Props, on: bool) {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 2674406..a10bccf 100644
+index a7461d2..89be1c4 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -975,7 +975,15 @@ declare namespace Phoenix {
@@ -130,10 +131,10 @@ index 2674406..a10bccf 100644
          type: "text";
          default?: string;
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 587f5d7..35cebe8 100644
+index d423c4c..faec6f9 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -491,6 +491,7 @@ impl Engine {
+@@ -490,6 +490,7 @@ impl Engine {
                          multiline:   definition.multiline,
                          section:     definition.section.clone(),
                          page:        definition.page.clone(),
@@ -142,7 +143,7 @@ index 587f5d7..35cebe8 100644
                    })
                    .collect();
 diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
-index fc17251..600a11f 100644
+index f27f3e0..66bd8c4 100644
 --- a/crates/runtime/src/js/settings.rs
 +++ b/crates/runtime/src/js/settings.rs
 @@ -15,11 +15,13 @@ use crate::{
@@ -159,7 +160,7 @@ index fc17251..600a11f 100644
     },
     permissions::Permission,
     platform,
-@@ -98,6 +100,7 @@ pub struct Definition<'js> {
+@@ -110,6 +112,7 @@ pub struct Definition<'js> {
     pub multiline:   bool,
     pub section:     Option<String>,
     pub page:        Option<String>,
@@ -167,7 +168,7 @@ index fc17251..600a11f 100644
     on_change:       Option<Function<'js>>,
  }
  
-@@ -305,6 +308,46 @@ fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: String) -> rquickjs::Re
+@@ -348,6 +351,46 @@ fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: String) -> rquickjs::Re
     Ok(())
  }
  
@@ -214,7 +215,7 @@ index fc17251..600a11f 100644
  /// Refuses a page setting on a page, and a setting on a page that is not a
  /// page setting.
  fn check_pages(ctx: &Ctx<'_>, definitions: &[Definition<'_>]) -> rquickjs::Result<()> {
-@@ -359,6 +402,7 @@ fn define<'js>(
+@@ -402,6 +445,7 @@ fn define<'js>(
              .unwrap_or_default(),
           section: spec.get("section")?,
           page: spec.get("page")?,
@@ -223,10 +224,10 @@ index fc17251..600a11f 100644
           kind,
           key,
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 664b6bc..1858a6c 100644
+index fbbfb33..0083716 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -266,6 +266,15 @@ pub struct Setting {
+@@ -310,6 +310,15 @@ pub struct Setting {
     pub section:     Option<String>,
     /// The key of the page setting it draws on, instead of the plugin's page.
     pub page:        Option<String>,
@@ -242,3 +243,15 @@ index 664b6bc..1858a6c 100644
  }
  
  #[derive(Clone, Debug)]
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 0bb52ff..30e9074 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -443,6 +443,7 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
+       multiline: matches!(spec.kind, settings::Kind::Multiline(_)),
+       section: None,
+       page: None,
++      image: None,
+    }
+ }
+ 

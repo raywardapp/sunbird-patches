@@ -1,0 +1,210 @@
+From c7163ca44db2a86de707878c52a8577555f82a56 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 10:51:50 +0000
+Subject: [PATCH 56/82] sigs: find GPUI's X11 window refresh on Linux Desktop
+ Phoenix
+
+On X11, GPUI refreshes each window through X11WindowStatePtr::refresh. Before refresh calls the frame callback of the window, it moves the force_render_after_recovery flag of the window state into the force_render of the frame.
+
+The new locator finds refresh from its first instructions on Linux x86-64. refresh checks that the callbacks and the state are not borrowed. Then it loads one byte of the state and sets that byte to 0 in the next instruction. The locator fails if more than one function and byte pair matches. sigscan check also fails if an entry hook cannot go on refresh.
+
+sigscan check finds refresh on the pinned Linux x86-64 build.
+---
+ crates/sigs/src/locate.rs  | 148 ++++++++++++++++++++++++++++++++++++-
+ crates/sigscan/src/main.rs |  12 +++
+ 2 files changed, 159 insertions(+), 1 deletion(-)
+
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 72984da..9f92c9f 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1561,6 +1561,95 @@ fn borrows_and_matches(head: &[Step], this: Reg, slot: Reg) -> Option<isize> {
+    })
+ }
+ 
++/// GPUI's X11 window refresh, which [`x11_refresh`] locates. An idle window
++/// gets one only after an X event, such as `Expose`.
++#[cfg(desktop_locators)]
++#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
++pub struct X11Refresh {
++   /// The entry of `X11WindowStatePtr::refresh`.
++   pub refresh:      usize,
++   /// The byte offset of `force_render_after_recovery` in the `state` `Rc`
++   /// allocation. `refresh` moves this flag into the options' `force_render`.
++   pub force_render: usize,
++}
++
++/// Locates [`X11Refresh`] on Linux x86-64.
++///
++/// The compiled `refresh` takes the `state` and `callbacks` `Rc`s of `self`
++/// in its first two argument registers, then the options. It checks that both
++/// `RefCell`s are unborrowed. The borrow flag of each cell follows the two
++/// counts of its `Rc` allocation. Then `refresh` loads a byte of the state and
++/// clears that byte in the next step.
++#[cfg(desktop_locators)]
++pub fn x11_refresh(ix: &Index<'_>) -> Found<X11Refresh> {
++   const HEAD: usize = 24;
++   const BORROW: isize = 0x10;
++   let (Some(state), Some(callbacks)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
++      return Err("no first two argument registers".into());
++   };
++   let unborrowed = |head: &[Step], cell: Reg| {
++      let check = Op::CmpMem {
++         base:   cell,
++         offset: BORROW,
++         size:   8,
++         value:  0,
++      };
++      head.iter().any(|step| step.op == check)
++   };
++   let heads = ix.heads(HEAD, |head| {
++      unborrowed(head, callbacks) && unborrowed(head, state)
++   });
++   x11_pick(
++      heads.iter().map(|func| (func.start, func.head(HEAD))),
++      state,
++   )
++}
++
++/// The one [`X11Refresh`] among `heads`, each a function's entry and its
++/// first steps.
++#[cfg(desktop_locators)]
++fn x11_pick(heads: impl IntoIterator<Item = (usize, Vec<Step>)>, state: Reg) -> Found<X11Refresh> {
++   let found = heads
++      .into_iter()
++      .flat_map(|(refresh, head)| x11_candidates(refresh, &head, state))
++      .collect::<Vec<_>>();
++   crate::one("X11 refresh", &found)
++}
++
++/// An [`X11Refresh`] at `refresh` for each byte of the state that `head`
++/// loads and clears in the next step.
++#[cfg(desktop_locators)]
++fn x11_candidates(refresh: usize, head: &[Step], state: Reg) -> Vec<X11Refresh> {
++   head
++      .windows(2)
++      .filter_map(|pair| {
++         match (pair[0].op, pair[1].op) {
++            (
++               Op::Load {
++                  base,
++                  offset,
++                  size: 1,
++                  ..
++               },
++               Op::Store {
++                  value: crate::index::Value::Imm(0),
++                  base: stored,
++                  offset: at,
++                  size: 1,
++               },
++            ) if base == state && stored == state && at == offset => usize::try_from(offset).ok(),
++            _ => None,
++         }
++      })
++      .map(|force_render| {
++         X11Refresh {
++            refresh,
++            force_render,
++         }
++      })
++      .collect()
++}
++
+ /// GPUI's Wayland frame scheduling, which [`wayland_frame`] locates.
+ ///
+ /// Each `WaylandWindow` is `{state, callbacks, status, ping, requested}`:
+@@ -1924,7 +2013,18 @@ pub(crate) fn clear_winner(
+ mod tests {
+    use iced_x86::Register;
+ 
+-   use super::Frame;
++   use super::{
++      Frame,
++      Op,
++      Reg,
++      Step,
++      x11_candidates,
++      x11_pick,
++   };
++   use crate::index::{
++      Value,
++      op::Native,
++   };
+ 
+    #[test]
+    fn islands_hand_over_the_frame() {
+@@ -1952,4 +2052,50 @@ mod tests {
+       assert_eq!(text(Frame::Stack, Register::RDX), "lea rdx,[rsp+8]");
+       assert_eq!(text(Frame::Stack, Register::R9), "lea r9,[rsp+8]");
+    }
++
++   const RDI: Reg = 7;
++
++   fn clear(offset: isize) -> [Step; 2] {
++      let step = |op| {
++         Step {
++            at: 0,
++            len: 0,
++            op,
++            writeback: None,
++            writes: 0,
++            native: Native::X86(iced_x86::Mnemonic::Nop),
++         }
++      };
++      [
++         step(Op::Load {
++            reg: 0,
++            base: RDI,
++            offset,
++            size: 1,
++         }),
++         step(Op::Store {
++            value: Value::Imm(0),
++            base: RDI,
++            offset,
++            size: 1,
++         }),
++      ]
++   }
++
++   #[test]
++   fn two_cleared_flags_are_ambiguous() {
++      assert_eq!(
++         x11_pick([(0x1000, clear(0x20).to_vec())], RDI).map(|found| found.force_render),
++         Ok(0x20)
++      );
++      let two = [clear(0x20), clear(0x30)].concat();
++      assert_eq!(
++         x11_candidates(0x1000, &two, RDI)
++            .iter()
++            .map(|found| found.force_render)
++            .collect::<Vec<_>>(),
++         [0x20, 0x30]
++      );
++      assert!(x11_pick([(0x1000, two)], RDI).is_err());
++   }
+ }
+diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
+index 802e51a..a04231c 100644
+--- a/crates/sigscan/src/main.rs
++++ b/crates/sigscan/src/main.rs
+@@ -643,6 +643,18 @@ fn check(
+          "wayland frame",
+          locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
+       );
++      if machine == Machine::X86_64 {
++         report(
++            "x11 refresh",
++            locate::x11_refresh(ix).and_then(|found| {
++               Ok(format!(
++                  "refresh {}, force_render +{:#x}",
++                  locate::hookable(ix, found.refresh)?,
++                  found.force_render
++               ))
++            }),
++         );
++      }
+       report(
+          "primary display",
+          locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),

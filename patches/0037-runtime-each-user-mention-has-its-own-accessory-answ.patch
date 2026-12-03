@@ -1,7 +1,7 @@
-From 4e276a5b5cdc2241086a55f51f6f10323e4bde77 Mon Sep 17 00:00:00 2001
+From 464a0abd1a4606788183e71b88f6a7597a6b5406 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 09:22:08 +0000
-Subject: [PATCH 37/50] runtime: each user mention has its own accessory answer
+Subject: [PATCH 37/82] runtime: each user mention has its own accessory answer
  and can show another name
 
 The runtime asks a mention accessory once for each user mention in the message text. It gives ctx.mention, ctx.mentionIndex and ctx.mentionCount. ctx.mentionIndex is the number of earlier mentions that show the same name. ctx.mentionCount is the number of mentions that show that name. The runtime counts inside each copy of the message on screen, in the order its texts show. It does not give ctx.mentionCount while the copies that show a user mention show different numbers. A mention in a hidden spoiler counts, but the runtime does not ask about it.
@@ -17,12 +17,13 @@ An onEvent handler for linkPress on a user mention gets event.mention, event.men
  crates/runtime-mobile/src/patches/mod.rs      |  20 +-
  crates/runtime-mobile/src/patches/sink.rs     | 492 +++++++++++++++++-
  crates/runtime-mobile/src/patches/slots.rs    |  24 +-
+ crates/runtime-mobile/src/patches/wasm.rs     |   1 +
  crates/runtime-mobile/src/patches/worker.rs   |  28 +-
  crates/runtime/phoenix.d.ts                   |  35 +-
- 9 files changed, 932 insertions(+), 95 deletions(-)
+ 10 files changed, 933 insertions(+), 95 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index c24ff17..483aa69 100644
+index cfe20ab..465eac8 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -212,6 +212,12 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
@@ -75,10 +76,10 @@ index cda38fa..c525eb3 100644
              && let Ok(parsed) = ctx.json_parse(message.as_str())
           {
 diff --git a/crates/runtime-mobile/src/patches/events.rs b/crates/runtime-mobile/src/patches/events.rs
-index d7ddbc7..8ad9f59 100644
+index 0ddaf53..b438e03 100644
 --- a/crates/runtime-mobile/src/patches/events.rs
 +++ b/crates/runtime-mobile/src/patches/events.rs
-@@ -77,6 +77,8 @@ const PAGE_EVENTS: [Key; 3] = [
+@@ -78,6 +78,8 @@ const PAGE_EVENTS: [Key; 3] = [
  ];
  const LAYOUT: Key = Prop::named("layout").key();
  const LONG_PRESS: Key = Prop::named("longPress").key();
@@ -641,10 +642,10 @@ index 2e09dc2..1f57c64 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 5c86ed9..74f1874 100644
+index 94c4da8..f18cfec 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -151,10 +151,15 @@ pub enum Place {
+@@ -155,10 +155,15 @@ pub enum Place {
     User(Option<String>),
     /// A DM, for the user it is with, whom member decorations are about.
     Channel(String),
@@ -661,7 +662,7 @@ index 5c86ed9..74f1874 100644
     },
  }
  
-@@ -185,6 +190,8 @@ pub struct Rendered {
+@@ -189,6 +194,8 @@ pub struct Rendered {
     pub detail:     Option<String>,
     /// What a screen reader announces for a pill, for one drawn without text.
     pub label:      Option<String>,
@@ -670,7 +671,7 @@ index 5c86ed9..74f1874 100644
     /// A view tree drawn in place of the text, under a message's content.
     pub view:       Option<Box<mount::MountNode>>,
  }
-@@ -295,6 +302,10 @@ pub struct UiContext {
+@@ -304,6 +311,10 @@ pub struct UiContext {
     pub message:         Option<String>,
     /// The name a mention in the message shows.
     pub mention:         Option<String>,
@@ -681,7 +682,7 @@ index 5c86ed9..74f1874 100644
  }
  
  #[derive(Clone)]
-@@ -464,8 +475,11 @@ struct Patches {
+@@ -486,8 +497,11 @@ struct Patches {
     late:           Vec<Op>,
     /// Message text color plugins asked for, by message id.
     tints:          HashMap<String, i64>,
@@ -1344,10 +1345,10 @@ index 4d7934c..e23f0e9 100644
        );
     }
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index d5f6203..473d344 100644
+index 5c3d1dc..20ba30d 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -346,8 +346,9 @@ impl Patches {
+@@ -353,8 +353,9 @@ impl Patches {
     }
  
     /// Asks plugins about each mention in `message`'s text, and draws what
@@ -1359,7 +1360,7 @@ index d5f6203..473d344 100644
        let ids = self
           .contributions
           .iter()
-@@ -355,16 +356,20 @@ impl Patches {
+@@ -362,16 +363,20 @@ impl Patches {
           .map(|contribution| contribution.id)
           .collect::<Vec<_>>();
        let mut marks = HashMap::new();
@@ -1384,7 +1385,7 @@ index d5f6203..473d344 100644
                       .or_insert_with(|| rendered.clone());
                 },
                 Some(_) => {},
-@@ -376,12 +381,13 @@ impl Patches {
+@@ -383,12 +388,13 @@ impl Patches {
              }
           }
        }
@@ -1400,7 +1401,7 @@ index d5f6203..473d344 100644
        let ours =
           |place: &Place| matches!(place, Place::Mention { message: of, .. } if of == message);
        self.results.retain(|(_, place), _| !ours(place));
-@@ -392,7 +398,7 @@ impl Patches {
+@@ -399,7 +405,7 @@ impl Patches {
           .cloned()
           .collect::<Vec<_>>();
        self.stale.extend(running);
@@ -1409,19 +1410,31 @@ index d5f6203..473d344 100644
     }
  
     pub fn emit(
+diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
+index 6c27e8f..b2448a1 100644
+--- a/crates/runtime-mobile/src/patches/wasm.rs
++++ b/crates/runtime-mobile/src/patches/wasm.rs
+@@ -335,6 +335,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
+             detail:     None,
+             label:      None,
+             view:       None,
++            name:       None,
+          }
+       });
+    Some(Outcome::Text(rendered))
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 6d5a781..e87a9c7 100644
+index 2a5f21f..e25e379 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -56,6 +56,7 @@ use crate::{
-       banners::BannerSpec,
+@@ -59,6 +59,7 @@ use crate::{
+       double_tap,
        commands,
        emoji,
 +      mentions::MentionKey,
        menu::{
+          Answer,
           MenuItem,
-          SheetBody,
-@@ -181,6 +182,9 @@ pub enum Job {
+@@ -208,6 +209,9 @@ pub enum Job {
        payload:    Value,
        aid:        Option<String>,
        message_id: Option<String>,
@@ -1431,7 +1444,7 @@ index 6d5a781..e87a9c7 100644
        frame:      Option<Vec<u8>>,
     },
     /// A node matching one or more `phoenix.ui.onNode` watchers was created.
-@@ -323,6 +327,7 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -356,6 +360,7 @@ pub fn run(job: Job) -> Vec<Op> {
           payload,
           aid,
           message_id,
@@ -1439,7 +1452,7 @@ index 6d5a781..e87a9c7 100644
           frame,
        } => {
           view_event(
-@@ -331,6 +336,7 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -364,6 +369,7 @@ pub fn run(job: Job) -> Vec<Op> {
              &payload,
              aid.as_deref(),
              message_id.as_deref(),
@@ -1447,7 +1460,7 @@ index 6d5a781..e87a9c7 100644
              frame,
           )
        },
-@@ -385,8 +391,8 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -438,8 +444,8 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        }
        let mut state = patches();
        let gone = !resolved
@@ -1458,7 +1471,7 @@ index 6d5a781..e87a9c7 100644
        if gone {
           state.pending.remove(&key);
           state.stale.remove(&key);
-@@ -502,9 +508,18 @@ fn view_event(
+@@ -567,9 +573,18 @@ fn view_event(
     payload: &Value,
     aid: Option<&str>,
     message_id: Option<&str>,
@@ -1475,10 +1488,10 @@ index 6d5a781..e87a9c7 100644
 +      }
 +      context
 +   });
-    let consumed = phoenix_runtime::engine().is_some_and(|engine| {
-       view::view_event(
-          &engine,
-@@ -665,8 +680,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
+    let message = context.as_ref().and_then(|context| context.message.as_deref());
+    if message.is_some_and(|message| double_tap::tapped(node, event, payload, message)) {
+       return Vec::new();
+@@ -734,8 +749,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
        (context.channel_id, context.message) = message(id);
        context.message_id = Some(id.clone());
     }
@@ -1494,10 +1507,10 @@ index 6d5a781..e87a9c7 100644
     if let Place::User(id) = place {
        context.user_id.clone_from(id);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 6f259d8..b290024 100644
+index ebe0854..76bba06 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1381,8 +1381,16 @@ declare namespace Phoenix {
+@@ -1390,8 +1390,16 @@ declare namespace Phoenix {
      messageId: string;
      /// The message as Phoenix cached it, when it did.
      message?: Message;
@@ -1515,7 +1528,7 @@ index 6f259d8..b290024 100644
    }
  
    type NodeMatch = string | { exact: string } | { prefix: string };
-@@ -1433,8 +1441,18 @@ declare namespace Phoenix {
+@@ -1442,8 +1450,18 @@ declare namespace Phoenix {
      readonly event: string;
      readonly payload: unknown;
      readonly accessibilityId: string | null;
@@ -1535,7 +1548,7 @@ index 6f259d8..b290024 100644
      readonly channelId?: string | null;
      readonly currentUserId?: string | null;
      readonly message?: Message;
-@@ -1493,6 +1511,9 @@ declare namespace Phoenix {
+@@ -1502,6 +1520,9 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;
@@ -1545,7 +1558,7 @@ index 6f259d8..b290024 100644
          view?: MountNode;
        }
      | null
-@@ -1664,10 +1685,12 @@ declare namespace Phoenix {
+@@ -1673,10 +1694,12 @@ declare namespace Phoenix {
      /// after its author's name with `placement: "author"`. It runs once per message and place,
      /// and the result is kept until `update`. With `placement: "reply"` it draws only its icon
      /// after the name in the message's reply preview, its text becoming the accessibility label

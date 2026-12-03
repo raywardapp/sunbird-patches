@@ -1,0 +1,828 @@
+From a405a3fc5235445833aaedb74e01d9302ec7797b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 14:48:33 +0000
+Subject: [PATCH 77/82] runtime: lay out the desktop plugin page like the
+ phone's
+
+The desktop plugin page showed the description, an About block and a row of buttons. It now shows the phone's cards: the Enabled switch, the settings, the Edit code, Reload and Uninstall rows with Discord's icons, Permissions and Info. The Info card also has a Desktop row when desktop support is not full. The Remove button is now the Uninstall row, and Reload and Uninstall show in the same cases as on the phone. The page no longer shows the description. A row in a page card can now start with an icon, and an item row can use the danger color.
+
+A page row acts only when a press that started on it is released over it. A refresh of the page between the press and the release keeps the click.
+---
+ crates/runtime-desktop/src/gpui.rs  | 316 ++++++++++++++++++----------
+ crates/runtime-desktop/src/modal.rs | 230 +++++++++++++++-----
+ 2 files changed, 378 insertions(+), 168 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index c6bbf31..a1db7c2 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -29,6 +29,7 @@ use std::{
+ use phoenix_runtime::{
+    Chosen,
+    Control,
++   PluginState,
+    SettingGroup,
+    update::{
+       self,
+@@ -53,7 +54,6 @@ use phoenix_sigs::{
+ };
+ 
+ use crate::modal::{
+-   ModalButton,
+    ModalRow,
+    ModalSection,
+    PageModalSpec,
+@@ -2954,7 +2954,7 @@ fn refresh_plugin_page(name: &str) {
+ /// Draws the page `pick` chooses in the plugin modal when it shows `name`.
+ /// The lock stays held from the choice to the swap, so a refresh never undoes
+ /// a page turn. A page that is gone draws the plugin's page. A plugin that is
+-/// gone closes the modal. When Remove restores a bundled plugin, the modal
++/// gone closes the modal. When Uninstall restores a bundled plugin, the modal
+ /// stays open on that plugin's page.
+ fn draw_plugin_page(name: &str, pick: impl FnOnce(&OpenPlugin) -> Option<String>) {
+    let mut open = PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
+@@ -3018,22 +3018,9 @@ fn refresh_open_plugin_page() {
+    }
+ }
+ 
+-fn page_button(
+-   label: &str,
+-   primary: bool,
+-   on_press: impl Fn() + Send + Sync + 'static,
+-) -> ModalButton {
+-   ModalButton {
+-      label: label.to_owned(),
+-      danger: false,
+-      primary,
+-      on_press: Arc::new(on_press),
+-   }
+-}
+-
+-/// A plugin's modal: what it is and reaches, its actions, and its settings
+-/// while it is on, or the settings on its page setting `page`, with the key
+-/// of the page it draws.
++/// A plugin's modal laid out like the phone's: its switch, its settings while
++/// it is on, its actions, permissions and info, or the settings on its page
++/// setting `page`, with the key of the page it draws.
+ fn plugin_page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec)> {
+    let plugin = phoenix_runtime::plugins()
+       .into_iter()
+@@ -3041,79 +3028,22 @@ fn plugin_page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageMo
+    if let Some(spec) = page.and_then(|key| settings_page(&plugin, key)) {
+       return Some((page.map(str::to_owned), spec));
+    }
+-   let mut sections = Vec::new();
+-   if let Some(desc) = &plugin.header.description {
+-      sections.push(ModalSection::Text {
+-         title: None,
+-         text:  desc.clone(),
+-      });
+-   }
+-
+-   let mut about = Vec::new();
+-   match (&plugin.header.version, &plugin.header.author) {
+-      (Some(version), Some(author)) => about.push(format!("v{version} by {author}")),
+-      (Some(version), None) => about.push(format!("v{version}")),
+-      (None, Some(author)) => about.push(format!("By {author}")),
+-      (None, None) => {},
+-   }
+-   if plugin.permissions.is_empty() {
+-      about.push("No permissions".to_owned());
+-   } else {
+-      let labels = plugin
+-         .permissions
+-         .iter()
+-         .map(|permission| permission.label());
+-      about.push(format!("Reaches {}", labels.collect::<Vec<_>>().join(", ")));
+-   }
+-   match DesktopCompat::of(&plugin.name) {
+-      DesktopCompat::Full => {},
+-      DesktopCompat::Partial => about.push("Partial desktop support".to_owned()),
+-      DesktopCompat::MobileOnly => {
+-         about.push("Targets mobile UI; may not work on desktop".to_owned());
+-      },
+-      DesktopCompat::Unverified => about.push("Unverified on desktop".to_owned()),
+-   }
+-   if let Some(err) = plugin.state.error() {
+-      about.push(format!("Error: {err}"));
+-   }
+-   sections.push(ModalSection::Text {
+-      title: Some("About".to_owned()),
+-      text:  about.join("\n"),
+-   });
+-
+-   let mut actions = Vec::new();
+    let owned = plugin.name.clone();
+-   actions.push(page_button("Edit Code", false, move || {
+-      // Edit Code does not touch the GPUI window or app context.
+-      run(Action::EditPluginCode(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
+-   }));
+-
+-   if plugin.state.is_on() && plugin.installed {
+-      let owned = plugin.name.clone();
+-      actions.push(page_button("Reload", false, move || {
+-         phoenix_runtime::reload(&owned);
+-         refresh_plugin_page(&owned);
+-      }));
+-   }
+-
+-   if !plugin.state.is_on() && plugin.installed {
+-      let owned = plugin.name.clone();
+-      actions.push(ModalButton {
+-         label:    "Remove".to_owned(),
+-         danger:   true,
+-         primary:  false,
+-         on_press: Arc::new(move || {
+-            // Removing a plugin does not touch the GPUI window or app context.
+-            run(Action::UninstallPlugin(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
++   let mut sections = vec![ModalSection::Group {
++      title: None,
++      rows:  vec![ModalRow::Switch {
++         id:          format!("sunbird-enabled-{owned}"),
++         label:       "Enabled".to_owned(),
++         description: plugin.state.error().map(|err| format!("Failed: {err}")),
++         icon:        crate::context_menu::icon_svg(Some("res://ic_mana_puzzle_piece_plus")),
++         image:       None,
++         checked:     plugin.state.is_on(),
++         on_toggle:   Arc::new(move |on| {
++            phoenix_runtime::set_enabled(&owned, on);
+             refresh_plugin_page(&owned);
+          }),
+-      });
+-   }
+-
+-   sections.push(ModalSection::Buttons {
+-      title:   None,
+-      buttons: actions,
+-   });
++      }],
++   }];
+ 
+    let settings = || {
+       plugin
+@@ -3131,6 +3061,12 @@ fn plugin_page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageMo
+          });
+       }
+    }
++
++   sections.push(ModalSection::Group {
++      title: None,
++      rows:  action_rows(&plugin),
++   });
++   sections.extend(about_sections(&plugin));
+    Some((None, PageModalSpec {
+       title: plugin.name,
+       sections,
+@@ -3138,6 +3074,124 @@ fn plugin_page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageMo
+    }))
+ }
+ 
++/// The plugin page's Edit code, Reload and, for an installed plugin,
++/// Uninstall rows.
++fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
++   let owned = plugin.name.clone();
++   let mut actions = vec![ModalRow::Item {
++      label:       "Edit code".to_owned(),
++      description: None,
++      value:       None,
++      icon:        crate::context_menu::icon_svg(Some("res://ic_mana_angle_brackets")),
++      checked:     false,
++      opens:       true,
++      danger:      false,
++      on_press:    Some(Arc::new(move || {
++         // Edit code does not touch the GPUI window or app context.
++         run(
++            Action::EditPluginCode(owned.clone()),
++            std::ptr::null_mut(),
++            std::ptr::null_mut(),
++         );
++      })),
++   }];
++   let owned = plugin.name.clone();
++   actions.push(ModalRow::Item {
++      label:       "Reload".to_owned(),
++      description: None,
++      value:       None,
++      icon:        crate::context_menu::icon_svg(Some("res://ic_mana_puzzle_piece_retry")),
++      checked:     false,
++      opens:       false,
++      danger:      false,
++      on_press:    Some(Arc::new(move || {
++         phoenix_runtime::reload(&owned);
++         refresh_plugin_page(&owned);
++      })),
++   });
++   if plugin.installed {
++      let owned = plugin.name.clone();
++      actions.push(ModalRow::Item {
++         label:       "Uninstall".to_owned(),
++         description: None,
++         value:       None,
++         icon:        crate::context_menu::icon_svg(Some("res://ic_mana_puzzle_piece_minus")),
++         checked:     false,
++         opens:       false,
++         danger:      true,
++         on_press:    Some(Arc::new(move || {
++            // Uninstalling does not touch the GPUI window or app context.
++            run(
++               Action::UninstallPlugin(owned.clone()),
++               std::ptr::null_mut(),
++               std::ptr::null_mut(),
++            );
++            refresh_plugin_page(&owned);
++         })),
++      });
++   }
++   actions
++}
++
++/// The plugin page's Permissions and Info cards.
++fn about_sections(plugin: &phoenix_runtime::PluginInfo) -> [ModalSection; 2] {
++   let value = |label: &str, value: &str| {
++      ModalRow::Item {
++         label:       label.to_owned(),
++         description: None,
++         value:       Some(value.to_owned()),
++         icon:        None,
++         checked:     false,
++         opens:       false,
++         danger:      false,
++         on_press:    None,
++      }
++   };
++   let permissions = if plugin.permissions.is_empty() {
++      vec![value("Reaches", "its own settings and storage only")]
++   } else {
++      plugin
++         .permissions
++         .iter()
++         .map(|permission| value(permission.label(), permission.summary()))
++         .collect()
++   };
++
++   let mut info = vec![value("Name", &plugin.name)];
++   for (label, field) in [
++      ("Version", &plugin.header.version),
++      ("Author", &plugin.header.author),
++   ] {
++      if let Some(field) = field {
++         info.push(value(label, field));
++      }
++   }
++   info.push(value("Status", match &plugin.state {
++      PluginState::Failed(_) => "failed",
++      PluginState::On => "running",
++      PluginState::Off => "off",
++   }));
++   let desktop = match DesktopCompat::of(&plugin.name) {
++      DesktopCompat::Full => None,
++      DesktopCompat::Partial => Some("partial support"),
++      DesktopCompat::MobileOnly => Some("made for mobile, may not work"),
++      DesktopCompat::Unverified => Some("unverified"),
++   };
++   if let Some(desktop) = desktop {
++      info.push(value("Desktop", desktop));
++   }
++   [
++      ModalSection::Group {
++         title: Some("Permissions".to_owned()),
++         rows:  permissions,
++      },
++      ModalSection::Group {
++         title: Some("Info".to_owned()),
++         rows:  info,
++      },
++   ]
++}
++
+ /// The page that `plugin`'s page setting `key` opens, with a back row to the
+ /// plugin's page, while the plugin is on.
+ fn settings_page(plugin: &phoenix_runtime::PluginInfo, key: &str) -> Option<PageModalSpec> {
+@@ -3208,6 +3262,7 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+             id: format!("sunbird-set-{plugin}-{key}"),
+             label: setting.title.clone(),
+             description: setting.description.clone(),
++            icon: None,
+             image,
+             checked: *checked,
+             on_toggle: Arc::new(move |on| {
+@@ -3221,17 +3276,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+             .iter()
+             .map(|option| {
+                let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
+-               ModalRow::Item {
+-                  label:       option.label.clone(),
+-                  description: None,
+-                  value:       None,
+-                  checked:     option.value == *chosen,
+-                  opens:       false,
+-                  on_press:    Some(Arc::new(move || {
+-                     phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(value.clone()));
+-                     refresh_plugin_page(&plugin);
+-                  })),
+-               }
++               option_row(&option.label, option.value == *chosen, move || {
++                  phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(value.clone()));
++                  refresh_plugin_page(&plugin);
++               })
+             })
+             .collect()
+       },
+@@ -3240,17 +3288,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+             .iter()
+             .map(|option| {
+                let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
+-               ModalRow::Item {
+-                  label:       option.label.clone(),
+-                  description: None,
+-                  value:       None,
+-                  checked:     chosen.contains(&option.value),
+-                  opens:       false,
+-                  on_press:    Some(Arc::new(move || {
+-                     toggle_choice(&plugin, &key, &value);
+-                     refresh_plugin_page(&plugin);
+-                  })),
+-               }
++               option_row(&option.label, chosen.contains(&option.value), move || {
++                  toggle_choice(&plugin, &key, &value);
++                  refresh_plugin_page(&plugin);
++               })
+             })
+             .collect()
+       },
+@@ -3259,8 +3300,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+             label:       setting.title.clone(),
+             description: None,
+             value:       value.clone(),
++            icon:        None,
+             checked:     false,
+             opens:       *pressable && value.is_some(),
++            danger:      false,
+             on_press:    pressable.then(|| {
+                Arc::new(move || phoenix_runtime::press(&plugin, &key))
+                   as Arc<dyn Fn() + Send + Sync>
+@@ -3272,8 +3315,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+             label:       setting.title.clone(),
+             description: None,
+             value:       value.clone(),
++            icon:        None,
+             checked:     false,
+             opens:       true,
++            danger:      false,
+             on_press:    Some(Arc::new(move || show_plugin_page(&plugin, Some(&key)))),
+          }]
+       },
+@@ -3290,6 +3335,21 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+    }
+ }
+ 
++/// The row of a select or multiselect option, with a checkmark when it is
++/// chosen.
++fn option_row(label: &str, checked: bool, on_press: impl Fn() + Send + Sync + 'static) -> ModalRow {
++   ModalRow::Item {
++      label: label.to_owned(),
++      description: None,
++      value: None,
++      icon: None,
++      checked,
++      opens: false,
++      danger: false,
++      on_press: Some(Arc::new(on_press)),
++   }
++}
++
+ /// Ticks or unticks `value` of `plugin`'s multiselect `key`. A second tick can
+ /// land before the page rebuilds, so it reads what the setting holds then.
+ fn toggle_choice(plugin: &str, key: &str, value: &str) {
+@@ -3365,8 +3425,10 @@ fn own_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection
+                label:       setting.title.clone(),
+                description: setting.description.clone(),
+                value:       Some(shown.to_owned()),
++               icon:        None,
+                checked:     false,
+                opens:       true,
++               danger:      false,
+                on_press:    Some(Arc::new(move || {
+                   crate::modal::open_setting_editor(field.clone());
+                })),
+@@ -3591,6 +3653,9 @@ mod tests {
+ 
+    use phoenix_runtime::{
+       Control,
++      Header,
++      PluginInfo,
++      PluginState,
+       Setting,
+    };
+ 
+@@ -3718,4 +3783,35 @@ mod tests {
+          pressable: false,
+       }));
+    }
++
++   #[test]
++   fn uninstall_shows_only_for_an_installed_plugin() {
++      let labels = |state, installed| {
++         let plugin = PluginInfo {
++            name: "p".to_owned(),
++            state,
++            installed,
++            header: Header::default(),
++            settings: Vec::new(),
++            permissions: Vec::new(),
++         };
++         super::action_rows(&plugin)
++            .iter()
++            .map(|row| {
++               match row {
++                  ModalRow::Item { label, danger, .. } => (label.clone(), *danger),
++                  _ => panic!("action rows are items"),
++               }
++            })
++            .collect::<Vec<_>>()
++      };
++      let all = [
++         ("Edit code".to_owned(), false),
++         ("Reload".to_owned(), false),
++         ("Uninstall".to_owned(), true),
++      ];
++      assert_eq!(labels(PluginState::On, true), all);
++      assert_eq!(labels(PluginState::Off, true), all);
++      assert_eq!(labels(PluginState::On, false), all[..2]);
++   }
+ }
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 65d540a..a158d76 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -215,25 +215,29 @@ pub enum ModalSection {
+ /// One row of a [`ModalSection::Group`].
+ #[derive(Clone)]
+ pub enum ModalRow {
+-   /// A Mana `Switch` row, with `image` (its URL and width over height) in
+-   /// place of its label when set.
++   /// A Mana `Switch` row, after `icon` (a Discord icon path) when set, with
++   /// `image` (its URL and width over height) in place of its label when set.
+    Switch {
+       id:          String,
+       label:       String,
+       description: Option<String>,
++      icon:        Option<&'static str>,
+       image:       Option<(String, f32)>,
+       checked:     bool,
+       on_toggle:   Arc<dyn Fn(bool) + Send + Sync>,
+    },
+-   /// `label` over `description`, with `value` on its right, a checkmark
+-   /// when `checked` and a chevron when it `opens` a page. A press anywhere
+-   /// on it runs `on_press`.
++   /// `icon` (a Discord icon path) when set, then `label` over
++   /// `description`, with `value` on its right, a checkmark when `checked`
++   /// and a chevron when it `opens` a page. `danger` draws the icon and label
++   /// in the danger color. A click anywhere on it runs `on_press`.
+    Item {
+       label:       String,
+       description: Option<String>,
+       value:       Option<String>,
++      icon:        Option<&'static str>,
+       checked:     bool,
+       opens:       bool,
++      danger:      bool,
+       on_press:    Option<Arc<dyn Fn() + Send + Sync>>,
+    },
+    /// A tree drawn like a mounted sheet's, without presses.
+@@ -1293,6 +1297,7 @@ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField>
+ enum ModalAction {
+    Close,
+    PageButton(Arc<dyn Fn() + Send + Sync>),
++   PageRow(RowPress),
+    Switch(Arc<dyn Fn(bool) + Send + Sync>),
+    SaveCode(String),
+    CopyCode,
+@@ -1969,7 +1974,7 @@ unsafe extern "C" fn modal_button_callback(
+       match action {
+          ModalAction::Close => close_active(),
+          ModalAction::PageButton(cb) => page_work(move || cb()),
+-         ModalAction::Switch(_) => {},
++         ModalAction::Switch(_) | ModalAction::PageRow(_) => {},
+          ModalAction::CopyCode => {
+             if let Some(code) = read_code_field(app) {
+                match phoenix_ui_desktop::copy(&code) {
+@@ -3565,7 +3570,7 @@ fn build_page_body(
+    let mut body = gpui::v_stack(14.0)?;
+    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
+    if let Some((label, on_press)) = &spec.back
+-      && let Some(back) = back_row(label, on_press)
++      && let Some(back) = back_row(label, on_press, page)
+    {
+       body = gpui::push_div(body, back);
+    }
+@@ -3680,7 +3685,13 @@ fn build_page_body(
+          },
+          ModalSection::Group { title, rows } => {
+             let rows = rows.iter().enumerate().filter_map(|(row_idx, row)| {
+-               group_row(row, &format!("sunbird-group-{sec_idx}-{row_idx}"), kept)
++               group_row(
++                  row,
++                  &format!("sunbird-group-{sec_idx}-{row_idx}"),
++                  page,
++                  (sec_idx, row_idx),
++                  kept,
++               )
+             });
+             body = gpui::push_div(body, card_section(title.as_deref(), rows)?);
+          },
+@@ -3956,13 +3967,22 @@ const GROUP_RADIUS: f32 = 10.0;
+ /// measured on a phone.
+ const DIVIDER_INSET: f32 = 56.0;
+ 
+-/// One row of a [`ModalSection::Group`], drawn with element id `id`.
+-fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
++/// One row of a [`ModalSection::Group`] of page `page`, at row `row_idx` of
++/// section `section`, drawn with element id `id`.
++#[expect(clippy::too_many_lines, reason = "one arm per row kind")]
++fn group_row(
++   row: &ModalRow,
++   id: &str,
++   page: u64,
++   (section, row_idx): (usize, usize),
++   kept: bool,
++) -> Option<RawDiv> {
+    let mut div = match row {
+       ModalRow::Switch {
+          id: switch_id,
+          label,
+          description,
++         icon,
+          image,
+          checked,
+          on_toggle,
+@@ -3991,10 +4011,10 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+             &raw const MODAL_SWITCH_VTBL,
+             action,
+          )?;
+-         match picture {
+-            Some(mut picture) => {
++         match picture.or_else(|| icon.and_then(|path| row_icon(path, false))) {
++            Some(mut lead) => {
+                let mut line = gpui::h_row(12.0, true)?;
+-               gpui::push_any(&mut line, &mut picture);
++               gpui::push_any(&mut line, &mut lead);
+                gpui::push_div(line, switch)
+             },
+             None => switch,
+@@ -4004,12 +4024,14 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+          label,
+          description,
+          value,
++         icon,
+          checked,
+          opens,
++         danger,
+          on_press,
+       } => {
+          let mut line = gpui::h_row(12.0, true)?;
+-         let mut title = plain_text_div(label, None, ROW_LABEL_PX)?;
++         let mut title = plain_text_div(label, danger.then(col_error), ROW_LABEL_PX)?;
+          gpui::style_div(&mut title, |s| {
+             if let Some(field) = s.at.font_weight {
+                s.float(field, ROW_LABEL_WEIGHT);
+@@ -4022,6 +4044,11 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+             },
+             None => title,
+          };
++         if let Some(mut icon) = icon.and_then(|path| row_icon(path, *danger)) {
++            let mut start = gpui::h_row(12.0, false)?;
++            gpui::push_any(&mut start, &mut icon);
++            lead = gpui::push_div(start, lead);
++         }
+          gpui::style_div(&mut lead, |s| {
+             s.float(s.at.flex_shrink, 1.0);
+             s.length(s.at.min_size[0], gpui_px(0.0));
+@@ -4029,7 +4056,15 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+          line = gpui::push_div(line, lead);
+          line = gpui::push_div(line, item_end(value.as_deref(), *checked, *opens)?);
+          if !kept && let Some(on_press) = on_press {
+-            pressable_row(&mut line, on_press);
++            pressable_row(
++               &mut line,
++               RowId {
++                  page,
++                  at: Some((section, row_idx)),
++                  label: label.clone(),
++               },
++               on_press,
++            );
+          }
+          line
+       },
+@@ -4081,6 +4116,19 @@ fn item_end(value: Option<&str>, checked: bool, opens: bool) -> Option<RawDiv> {
+    Some(end)
+ }
+ 
++/// A row's leading Discord icon at `path`, in the danger color for a
++/// `danger` row.
++fn row_icon(path: &'static str, danger: bool) -> Option<RawAnyElement> {
++   let color = if danger {
++      col_error()
++   } else {
++      crate::mana_theme::color_to_argb(crate::mana_theme::sunbird_palette().text)
++   };
++   gpui::svg_any(path, gpui_px(ROW_ICON_PX), argb_to_hsla(color))
++}
++
++/// The size of a row's leading icon in px.
++const ROW_ICON_PX: f32 = 20.0;
+ /// The height of an image drawn in place of a switch's label, in px.
+ const ROW_IMAGE_HEIGHT: f32 = 18.0;
+ /// The size of a Mana switch's label in px, which every row's label matches.
+@@ -4088,8 +4136,9 @@ const ROW_LABEL_PX: f32 = 15.0;
+ /// The weight of a Mana switch's label, which every row's label matches.
+ const ROW_LABEL_WEIGHT: f32 = 500.0;
+ 
+-/// The row above a page's sections that runs `on_press`, labeled `label`.
+-fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>) -> Option<RawDiv> {
++/// The row above the sections of page `page` that runs `on_press`, labeled
++/// `label`.
++fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>, page: u64) -> Option<RawDiv> {
+    let mut row = gpui::h_row(4.0, false)?;
+    if let Some(mut svg) = gpui::svg_any(
+       "icons/ChevronSmallLeft.svg",
+@@ -4099,55 +4148,71 @@ fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>) -> Option<RawDi
+       gpui::push_any(&mut row, &mut svg);
+    }
+    row = gpui::push_div(row, plain_text_div(label, None, 14.0)?);
+-   pressable_row(&mut row, on_press);
++   pressable_row(
++      &mut row,
++      RowId {
++         page,
++         at: None,
++         label: label.to_owned(),
++      },
++      on_press,
++   );
+    Some(row)
+ }
+ 
+-/// Makes a left press anywhere on `row` run `on_press` on a worker thread.
+-fn pressable_row(row: &mut RawDiv, on_press: &Arc<dyn Fn() + Send + Sync>) {
+-   let action = register_modal_action(ModalAction::PageButton(Arc::clone(on_press)));
++/// Makes a left click anywhere on `row` run `on_press` on a worker thread.
++/// `id` names the row.
++fn pressable_row(row: &mut RawDiv, id: RowId, on_press: &Arc<dyn Fn() + Send + Sync>) {
++   let on_press = Arc::clone(on_press);
++   let action = register_modal_action(ModalAction::PageRow(RowPress { id, on_press }));
+    gpui::style_div(row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+-   // SAFETY: `ROW_PRESS_VTBL` is zero-sized, so GPUI never reads or frees the
+-   // data, which is the action id plus one and so never null.
+-   unsafe { listen_mouse_down(row, (action + 1) as *mut u8, &ROW_PRESS_VTBL) };
++   listen_click::<RowClick>(row, action);
+ }
+ 
+-/// A press on a row from [`pressable_row`], whose action id plus one rides
+-/// in its data pointer.
+-static ROW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+-   drop_in_place: noop_drop as *const c_void,
+-   size:          0,
+-   align:         1,
+-   call_once:     row_press as *const c_void,
+-   call_mut:      row_press as *const c_void,
+-   call:          row_press as *const c_void,
+-   extra:         ptr::null(),
+-};
++/// A click on a row from [`pressable_row`].
++struct RowClick;
+ 
+-/// Rust ABI like the `Fn::call` slot it fills, see [`scrim_press`].
+-unsafe fn row_press(
+-   data: *const u8,
+-   event: *const u8,
+-   phase: u8,
+-   hitbox: *const c_void,
+-   window: *const c_void,
+-   app: *mut u8,
+-) {
+-   let _ = std::panic::catch_unwind(|| {
+-      if phase != PHASE_BUBBLE
+-         // SAFETY: GPUI passes the live `MouseDownEvent`.
+-         || !unsafe { crate::double_click::left_button(event) }
+-         || !hovered(hitbox, window)
+-         || active_modal().active.is_none()
+-      {
+-         return;
++/// The [`Click::Key`] of a page row: the [`RowId`] that names it and the
++/// `on_press` of the frame that drew it. Keys are equal when their ids are, so
++/// a refresh between the press and the release keeps the click, and the
++/// release runs the `on_press` of the row on screen.
++#[derive(Clone)]
++struct RowPress {
++   id:       RowId,
++   on_press: Arc<dyn Fn() + Send + Sync>,
++}
++
++impl PartialEq for RowPress {
++   fn eq(&self, other: &Self) -> bool {
++      self.id == other.id
++   }
++}
++
++/// A row of page `page` labeled `label`, at `at` (its section and its row in
++/// that section), or above the sections for `None`. No two rows drawn in one
++/// frame have the same id.
++#[derive(Clone, PartialEq)]
++struct RowId {
++   page:  u64,
++   at:    Option<(usize, usize)>,
++   label: String,
++}
++
++impl Click for RowClick {
++   type Key = RowPress;
++
++   fn key(id: u64) -> Option<RowPress> {
++      match lookup_modal_action(id) {
++         Some(ModalAction::PageRow(press)) => Some(press),
++         _ => None,
+       }
+-      // SAFETY: GPUI passes listeners the live `&mut App`.
+-      unsafe { stop_propagation(app) };
+-      if let Some(ModalAction::PageButton(on_press)) = lookup_modal_action(data as u64 - 1) {
+-         std::thread::spawn(move || on_press());
++   }
++
++   fn click(press: RowPress, _window: *mut c_void, _app: *mut c_void) {
++      if active_modal().active.is_some() {
++         page_work(move || (press.on_press)());
+       }
+-   });
++   }
+ }
+ 
+ /// What [`page_field`] draws and reports to.
+@@ -4783,9 +4848,14 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::any::Any;
++   use std::{
++      any::Any,
++      sync::Arc,
++   };
+ 
+    use super::{
++      RowId,
++      RowPress,
+       press,
+       press_started,
+       release,
+@@ -4793,6 +4863,50 @@ mod tests {
+ 
+    type Pressed = Option<Box<dyn Any + Send>>;
+ 
++   fn row(page: u64, at: Option<(usize, usize)>, label: &str) -> RowPress {
++      RowPress {
++         id:       RowId {
++            page,
++            at,
++            label: label.to_owned(),
++         },
++         on_press: Arc::new(|| {}),
++      }
++   }
++
++   #[test]
++   fn a_row_clicks_when_a_refresh_redraws_it_between_press_and_release() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, row(1, Some((2, 1)), "Reload"));
++      assert!(release(&mut pressed, &row(1, Some((2, 1)), "Reload"), true));
++   }
++
++   #[test]
++   fn a_release_over_a_different_row_does_not_click() {
++      let mut pressed: Pressed = None;
++      for (down, up) in [
++         (
++            row(1, Some((2, 1)), "Reload"),
++            row(1, Some((2, 1)), "Uninstall"),
++         ),
++         (row(1, Some((0, 2)), "Off"), row(1, Some((1, 2)), "Off")),
++         (row(1, Some((0, 2)), "Off"), row(1, Some((0, 5)), "Off")),
++         (row(1, None, "Back"), row(2, None, "Back")),
++      ] {
++         press_started(&mut pressed);
++         press(&mut pressed, down);
++         assert!(!release(&mut pressed, &up, true));
++      }
++   }
++
++   #[test]
++   fn a_release_on_a_twin_row_keeps_the_press() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, row(1, Some((0, 2)), "Off"));
++      assert!(!release(&mut pressed, &row(1, Some((0, 5)), "Off"), false));
++      assert!(release(&mut pressed, &row(1, Some((0, 2)), "Off"), true));
++   }
++
+    #[test]
+    fn the_innermost_press_clicks() {
+       let mut pressed: Pressed = None;

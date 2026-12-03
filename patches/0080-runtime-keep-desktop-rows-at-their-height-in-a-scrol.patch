@@ -1,0 +1,216 @@
+From f402c647cfccad8775f9bd8f6aa4f21f1826245d Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 23:59:51 +0000
+Subject: [PATCH 80/82] runtime: keep desktop rows at their height in a scroll or
+ list
+
+In a desktop sheet or modal, a row with a fixed height in a `scroll` or
+`list` could shrink. Then the container did not scroll. An item of a
+`scroll` or `list` now keeps its height unless it sets `shrink`. Its
+fixed height is also its flex basis, so `flex` can only make it taller. An
+item of an `hscroll` keeps its width in the same way, unless it sets
+`flex`. A `scroll` or `list` laid out as a row lets its items shrink
+across, as before.
+
+The card cap stops at a `scroll` or `list`, so a `stack` in one keeps its
+`minHeight`. The cap still goes through an `hscroll`, because an `hscroll`
+scrolls only across.
+---
+ crates/runtime-desktop/src/sheet.rs | 93 +++++++++++++++++++++++++++--
+ crates/runtime/phoenix.d.ts         | 42 +++++++------
+ 2 files changed, 110 insertions(+), 25 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 672b916..199e824 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -123,6 +123,20 @@ impl Kind {
+       }
+    }
+ 
++   /// Whether a card's height cap reaches its kids. What a `scroll` or `list`
++   /// holds scrolls down instead of fitting the card.
++   fn caps_kids(self) -> bool {
++      self.scroll_axis() != Some(Axis::Down)
++   }
++
++   /// The axis its kids keep their size along: its scroll axis, if `across`
++   /// makes that its main axis.
++   fn keeps_kids(self, across: bool) -> Option<Axis> {
++      self
++         .scroll_axis()
++         .filter(|axis| (*axis == Axis::Across) == across)
++   }
++
+    /// Whether it draws only as the root of a mount.
+    pub const fn root_only(self) -> bool {
+       matches!(self, Self::Sheet | Self::Modal | Self::Banner)
+@@ -634,17 +648,19 @@ fn node(
+          }
+       },
+       _ => {
++         let kid_capped = capped && node.kind.caps_kids();
++         let keep = node.kind.keeps_kids(across);
+          for (index, kid) in node.kids.iter().enumerate() {
+             let mut item = self::node(
+                kid,
+                mount,
+                &format!("{id}-{index}"),
+                interactive,
+-               capped,
++               kid_capped,
+                across,
+             )?;
+-            if node.kind == Kind::HScroll {
+-               gpui::style_div(&mut item, |s| keep_width(s, &kid.props));
++            if let Some(axis) = keep {
++               gpui::style_div(&mut item, |s| keep_size(s, &kid.props, axis));
+             }
+             div = gpui::push_div(div, item);
+          }
+@@ -663,9 +679,16 @@ pub fn view(node: &Node, id: &str) -> Option<RawDiv> {
+    self::node(node, 0, id, false, false, false)
+ }
+ 
+-/// An `hscroll` item does not shrink unless it sets `shrink`.
+-fn keep_width(s: &Style, props: &Props) {
++/// An item of a scroll, list or hscroll does not shrink along its `axis`
++/// unless it sets `shrink`. Along [`Axis::Down`], its height is also its flex
++/// basis, so `flex` only makes it taller.
++fn keep_size(s: &Style, props: &Props, axis: Axis) {
+    s.float(s.at.flex_shrink, props.shrink.map_or(0.0, Shrink::factor));
++   if axis == Axis::Down
++      && let Some(height) = props.height
++   {
++      s.length(s.at.flex_basis, height.gpui());
++   }
+ }
+ 
+ /// The style of a `kind` node, see [`node`].
+@@ -1221,7 +1244,7 @@ mod tests {
+       let item = |json: &str| {
+          styled(json, |s, p| {
+             style(s, Kind::View, p, false, false);
+-            keep_width(s, p);
++            keep_size(s, p, Axis::Across);
+          })
+       };
+       let tile = item(r#"{"width":200}"#);
+@@ -1229,6 +1252,64 @@ mod tests {
+       assert_eq!(word(&tile, AT.flex_shrink), float(0.0));
+       let shrinking = item(r#"{"width":200,"shrink":true}"#);
+       assert_eq!(word(&shrinking, AT.flex_shrink), float(1.0));
++      let flexed = item(r#"{"width":200,"flex":1}"#);
++      assert_eq!(word(&flexed, AT.flex_basis), gpui_px(0.0));
++   }
++
++   /// `json` on a stack drawn as a kid of `parent`, which lays out its kids
++   /// `across`, in a capped card.
++   fn kid_of(parent: Kind, across: bool, json: &str) -> Vec<u8> {
++      styled(json, |s, p| {
++         style(s, Kind::Stack, p, parent.caps_kids(), across);
++         if let Some(axis) = parent.keeps_kids(across) {
++            keep_size(s, p, axis);
++         }
++      })
++   }
++
++   #[test]
++   fn a_scroller_in_a_card_keeps_its_rows_at_their_height() {
++      for parent in [Kind::Scroll, Kind::List] {
++         let row = kid_of(parent, false, r#"{"height":40,"minHeight":30}"#);
++         assert_eq!(word(&row, AT.size[1]), gpui_px(40.0), "{parent:?}");
++         assert_eq!(word(&row, AT.min_size[1]), gpui_px(30.0), "{parent:?}");
++         assert_eq!(word(&row, AT.flex_shrink), float(0.0), "{parent:?}");
++      }
++   }
++
++   #[test]
++   fn a_flexed_row_in_a_list_keeps_its_height_as_its_basis() {
++      let row = kid_of(Kind::List, false, r#"{"height":40,"flex":1}"#);
++      assert_eq!(word(&row, AT.flex_basis), gpui_px(40.0));
++      assert_eq!(word(&row, AT.flex_grow), float(1.0));
++   }
++
++   #[test]
++   fn only_a_scroller_down_stops_the_card_cap() {
++      for (kind, caps) in [
++         (Kind::Scroll, false),
++         (Kind::List, false),
++         (Kind::HScroll, true),
++         (Kind::Stack, true),
++      ] {
++         assert_eq!(kind.caps_kids(), caps, "{kind:?}");
++      }
++   }
++
++   #[test]
++   fn kids_keep_their_size_only_along_the_scroll_axis() {
++      for (kind, across, keeps) in [
++         (Kind::Scroll, false, Some(Axis::Down)),
++         (Kind::Scroll, true, None),
++         (Kind::List, false, Some(Axis::Down)),
++         (Kind::List, true, None),
++         (Kind::HScroll, true, Some(Axis::Across)),
++         (Kind::HScroll, false, None),
++         (Kind::Stack, false, None),
++         (Kind::Stack, true, None),
++      ] {
++         assert_eq!(kind.keeps_kids(across), keeps, "{kind:?} {across}");
++      }
+    }
+ 
+    #[test]
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 31e3d01..afe1f55 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1951,25 +1951,29 @@ declare namespace Phoenix {
+     /// and another kind throws a `TypeError`. Desktop does not draw `input`, `slider`,
+     /// `datePicker`, `popover`, `systemOverlay`, `player`, `video`, `lottie`, `rive`,
+     /// `vector_anim`, `webframe`, `navigator`, `swipeFill`, `zoom`, `canvas` or `markup`. A `list`
+-    /// draws as a `scroll`, and an `hscroll` scrolls across. In a sheet or a modal, a `scroll`,
+-    /// `list` or `stack` shrinks to fit the card, and its `minHeight` is not used. One with no
+-    /// `height` takes the height the card gives it. A `spinner` or a `ring` is a still full ring,
+-    /// so a ring's `progress` is not drawn. These props draw: `direction`, `align`, `justify`,
+-    /// `gap`, `gapX`, `gapY`, `padding`, `margin`, `radius`, `radiusTopLeft`, `radiusTopRight`,
+-    /// `background`, `borderWidth`, `borderColor`, `width`, `height`, `minHeight`, `maxWidth`,
+-    /// `flex`, `shrink`, `opacity`, `clip`, `absolute`, and on a `text`, `text`, `fontSize`,
+-    /// `fontWeight`, `lineHeight`, `color`, `textAlign`, `maxLines` and `ellipsize`, on an `image`,
+-    /// `uri`, and on a `spinner` or a `ring`, `color`. Other props, such as `activeBackground` and
+-    /// `tint`, are ignored. A `text` with `maxLines`, a positive integer, draws at most that number
+-    /// of lines. With `ellipsize` set to `"end"`, a clamped text that does not fit ends its last
+-    /// line with an ellipsis. On desktop, only x86-64 Linux draws the ellipsis, and only on a
+-    /// Discord build where the runtime can confirm GPUI's text overflow. Otherwise, the text is
+-    /// clipped without an ellipsis. Desktop also clips a text with another `ellipsize` value, such
+-    /// as `"start"` or `"middle"`. A value desktop cannot read in a prop it draws, such as a
+-    /// `width` string other than `"fill"`, throws a `TypeError` for the whole tree, in `mount` and
+-    /// in `replace`. So does a tree more than 64 levels deep, counting its root. A `replace` that
+-    /// throws leaves the mounted tree as it was. An image off Discord's CDN draws only for a plugin
+-    /// with `http`. Any other tree draws nothing, and its remover does nothing.
++    /// draws as a `scroll`, and an `hscroll` scrolls across. An item of a `scroll` or `list` does
++    /// not shrink below its `height` unless it sets `shrink`. In a `scroll` or `list` with
++    /// `direction` set to `"row"`, an item can shrink across. An item of an `hscroll` does not
++    /// shrink below its `width` unless it sets `shrink` or `flex`. In a sheet or a modal, a
++    /// `scroll`, `list` or `stack` that is not in a `scroll` or `list` shrinks to fit the card, and
++    /// its `minHeight` is not used. One with no `height` takes the height the card gives it. A
++    /// `spinner` or a `ring` is a still full ring, so a ring's `progress` is not drawn. These props
++    /// draw: `direction`, `align`, `justify`, `gap`, `gapX`, `gapY`, `padding`, `margin`, `radius`,
++    /// `radiusTopLeft`, `radiusTopRight`, `background`, `borderWidth`, `borderColor`, `width`,
++    /// `height`, `minHeight`, `maxWidth`, `flex`, `shrink`, `opacity`, `clip`, `absolute`, and on a
++    /// `text`, `text`, `fontSize`, `fontWeight`, `lineHeight`, `color`, `textAlign`, `maxLines` and
++    /// `ellipsize`, on an `image`, `uri`, and on a `spinner` or a `ring`, `color`. Other props,
++    /// such as `activeBackground` and `tint`, are ignored. A `text` with `maxLines`, a positive
++    /// integer, draws at most that number of lines. With `ellipsize` set to `"end"`, a clamped text
++    /// that does not fit ends its last line with an ellipsis. On desktop, only x86-64 Linux draws
++    /// the ellipsis, and only on a Discord build where the runtime can confirm GPUI's text
++    /// overflow. Otherwise, the text is clipped without an ellipsis. Desktop also clips a text with
++    /// another `ellipsize` value, such as `"start"` or `"middle"`. A value desktop cannot read in a
++    /// prop it draws, such as a `width` string other than `"fill"`, throws a `TypeError` for the
++    /// whole tree, in `mount` and in `replace`. So does a tree more than 64 levels deep, counting
++    /// its root. A `replace` that throws leaves the mounted tree as it was. An image off Discord's
++    /// CDN draws only for a plugin with `http`. Any other tree draws nothing, and its remover does
++    /// nothing.
+     mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
+     /// Shows a native Discord in-app notification banner at the top of the screen. A press closes
+     /// it. Desktop shows the three newest at once, newest first, and the others after one is

@@ -1,0 +1,298 @@
+From 7d39c912a2b9fe7032e62f0983fa4b7c2d35f990 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 09:39:05 +0000
+Subject: [PATCH 51/82] runtime: desktop pills take the phone pill sizes and
+ draw detail
+
+Desktop pills use the sizes of the phone pill. The text is 11 px at weight 600 on a 14 px line, and the icon is 12 px. The padding is 2 px above and below and 6 px on each side, or 4 px on each side when the pill has no text. A pill draws its `detail` after its text at weight 500, as the phone pill does. The icon in a reply preview is also 12 px.
+
+As on a phone, only an accessory with a background or an icon draws as a pill. An accessory with neither draws its text alone, with the text style it had before.
+
+When Discord returns no node for a pill's icon or text, the header keeps the pills before that pill and drops the rest. It does the same when attaching the detail to the pill fails. A detail whose own node fails is left out. The code did not check these nodes before.
+---
+ crates/runtime-desktop/src/gpui.rs       | 76 ++++++++++++++++++++----
+ crates/runtime-desktop/src/headers.rs    | 40 +++++++++++++
+ crates/runtime-desktop/src/js/ui.rs      |  2 +
+ crates/runtime-desktop/src/pill_cache.rs |  1 +
+ crates/runtime/phoenix.d.ts              | 28 +++++----
+ 5 files changed, 121 insertions(+), 26 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index ae7624a..378480f 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1907,32 +1907,60 @@ pub struct Pill {
+    pub background: Option<u32>,
+    /// An image URL the plugin may draw.
+    pub icon:       Option<String>,
++   /// Drawn after `text` in a lighter weight, in a pill only.
++   pub detail:     Option<String>,
+ }
+ 
+-/// The pill's image size, in px.
+-pub const PILL_ICON: f32 = 14.0;
+-/// The pill's height, in px, so a pill with text and one without line up.
+-const PILL_HEIGHT: f32 = 18.0;
++impl Pill {
++   /// Whether the accessory draws in a pill's box. As on phones, one with no
++   /// background and no icon draws as plain text.
++   #[must_use]
++   pub const fn has_box(&self) -> bool {
++      self.background.is_some() || self.icon.is_some()
++   }
++}
++
++/// The pill's image size, in px, as on phones.
++pub const PILL_ICON: f32 = 12.0;
++/// The weight of the pill's text.
++const PILL_WEIGHT: f32 = 600.0;
++/// The weight of the pill's detail.
++pub const PILL_DETAIL_WEIGHT: f32 = 500.0;
++/// The height, in px, of an accessory drawn as plain text.
++const TEXT_HEIGHT: f32 = 18.0;
+ 
+-/// Styles the box holding one pill's icon and text.
++/// Styles the box holding one accessory's icon, text and detail, as a phone
++/// pill or, with no background and no icon, as plain text.
+ pub fn pill_style(s: &Style, pill: &Pill) {
+-   s.length(s.at.size[1], gpui_px(PILL_HEIGHT));
+-   s.length(s.at.font_size, gpui_px(12.0));
+-   s.length(s.at.line_height, gpui_px(PILL_HEIGHT));
+    if let Some(color) = pill.color {
+       s.hsla(s.at.text_color, argb_to_hsla(color));
+    }
++   if !pill.has_box() {
++      s.length(s.at.size[1], gpui_px(TEXT_HEIGHT));
++      s.length(s.at.font_size, gpui_px(12.0));
++      s.length(s.at.line_height, gpui_px(TEXT_HEIGHT));
++      return;
++   }
++   let inset = if pill.text.is_empty() { 4.0 } else { 6.0 };
++   s.length(s.at.font_size, gpui_px(11.0));
++   s.length(s.at.line_height, gpui_px(14.0));
++   if let Some(field) = s.at.font_weight {
++      // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
++      s.float(field, PILL_WEIGHT);
++   }
+    if let Some(background) = pill.background {
+       s.solid_background(argb_to_hsla(background));
+-      s.lengths(&s.at.corner_radii, gpui_px(4.0));
+-      s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+    }
++   s.lengths(&s.at.corner_radii, gpui_px(4.0));
++   s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(2.0));
++   s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(inset));
+ }
+ 
+ /// Adds `pills` side by side as one more child of a `Div` Discord built by
+ /// value, `lead` pixels after the child before them, like [`append_pieces`].
+-/// Each pill shows its icon, then its text, in its color on its background. A
+-/// pill with no text and no icon that can be drawn is left out.
++/// Each pill shows its icon, then its text, then its detail, in its color on
++/// its background. A pill with no text, no detail it can show and no icon that
++/// can be drawn is left out.
+ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
+    let Some(sym) = SYMBOLS.get() else {
+       return;
+@@ -1942,7 +1970,15 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
+    };
+    let mut pills = pills
+       .iter()
+-      .filter(|pill| !pill.text.is_empty() || icon_of(pill).is_some())
++      .filter(|pill| {
++         !pill.text.is_empty()
++            || (pill.has_box()
++               && pill
++                  .detail
++                  .as_deref()
++                  .is_some_and(|detail| !detail.is_empty()))
++            || icon_of(pill).is_some()
++      })
+       .peekable();
+    if div.is_null() || pills.peek().is_none() {
+       return;
+@@ -1969,6 +2005,20 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
+       {
+          b.push_any(&mut wrap, &mut text);
+       }
++      if pill.has_box()
++         && let Some(detail) = &pill.detail
++         && let Some(mut text) = str_to_any(detail)
++      {
++         let mut detail_div = b.raw_div();
++         b.style_div(&mut detail_div, |s| {
++            if let Some(field) = s.at.font_weight {
++               // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
++               s.float(field, PILL_DETAIL_WEIGHT);
++            }
++         });
++         b.push_any(&mut detail_div, &mut text);
++         wrap = b.push_div(wrap, detail_div);
++      }
+       row = b.push_div(row, wrap);
+    }
+    let mut any = MaybeUninit::<RawAnyElement>::uninit();
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index 186fbec..510638a 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -54,6 +54,7 @@ use crate::{
+    cache::BoundedCache,
+    gpui::{
+       self,
++      PILL_DETAIL_WEIGHT,
+       PILL_ICON,
+       Pill,
+       SharedString,
+@@ -616,6 +617,7 @@ pub fn set_pill(key: Key, ask: u64, id: u64, priority: i32, pill: Option<Pill>)
+                text:       String::new(),
+                color:      None,
+                background: None,
++               detail:     None,
+             })
+          })
+       },
+@@ -746,6 +748,9 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+       });
+       if let Some(icon) = &pill.icon {
+          wrap = push_icon(nodes, wrap, icon);
++         if wrap.is_null() {
++            break;
++         }
+       }
+       if !pill.text.is_empty() {
+          let text = SmolStr::new(&pill.text);
+@@ -753,6 +758,21 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+          // nothing.
+          wrap = unsafe { (nodes.push_text)(wrap, &raw const text) };
+       }
++      if wrap.is_null() {
++         break;
++      }
++      if pill.has_box()
++         && let Some(detail) = &pill.detail
++      {
++         let child = detail_node(nodes, detail);
++         if !child.is_null() {
++            // SAFETY: `child_node` moves both handles and returns the pill's.
++            wrap = unsafe { (symbols.child_node)(wrap, child) };
++            if wrap.is_null() {
++               break;
++            }
++         }
++      }
+       // SAFETY: `child_node` moves both handles and returns the row's.
+       row = unsafe { (symbols.child_node)(row, wrap) };
+       if row.is_null() {
+@@ -763,6 +783,25 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+    unsafe { (symbols.child_node)(node, row) }
+ }
+ 
++/// A node holding `detail` in the detail's weight, or null when Discord makes
++/// none.
++fn detail_node(nodes: &Nodes, detail: &str) -> *mut c_void {
++   // SAFETY: Discord's constructor of an empty node.
++   let mut node = unsafe { (nodes.node_new)() };
++   if node.is_null() {
++      return node;
++   }
++   style(nodes, &mut node, |s| {
++      if let Some(field) = s.at.font_weight {
++         // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
++         s.float(field, PILL_DETAIL_WEIGHT);
++      }
++   });
++   let text = SmolStr::new(detail);
++   // SAFETY: `push_text` moves the 24 bytes of a `SmolStr` that owns nothing.
++   unsafe { (nodes.push_text)(node, &raw const text) }
++}
++
+ fn append_icons(
+    mut node: *mut c_void,
+    svg_new: SvgNewFn,
+@@ -1176,6 +1215,7 @@ mod tests {
+          color:      None,
+          background: None,
+          icon:       None,
++         detail:     None,
+       }
+    }
+ 
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index e34984a..5717809 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -394,6 +394,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
+          color: None,
+          background: None,
+          icon: None,
++         detail: None,
+       });
+    }
+    let obj = value.as_object()?;
+@@ -423,6 +424,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
+          color: argb("color"),
+          background: argb("background"),
+          icon,
++         detail: obj.get::<_, Option<String>>("detail").ok().flatten(),
+       }
+    })
+ }
+diff --git a/crates/runtime-desktop/src/pill_cache.rs b/crates/runtime-desktop/src/pill_cache.rs
+index 338eea6..eda8825 100644
+--- a/crates/runtime-desktop/src/pill_cache.rs
++++ b/crates/runtime-desktop/src/pill_cache.rs
+@@ -220,6 +220,7 @@ mod tests {
+          color:      None,
+          background: None,
+          icon:       None,
++         detail:     None,
+       }
+    }
+ 
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 96b280c..f8af960 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1707,12 +1707,13 @@ declare namespace Phoenix {
+     /// draws only its icon inline after that mention, and its `name` in place of the one the
+     /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
+     /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
+-    /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory draws its
+-    /// text, icon and background as a pill. The pill ignores `detail`, `label` and `onPress`, and
+-    /// leaves the icon untinted. A reply accessory draws only its icon, untinted, after the name in
+-    /// the reply preview. It ignores `text`, `label` and `onPress`, so one without an icon draws
+-    /// nothing. A build that cannot draw the pill or the reply icon draws the accessory's text
+-    /// under the content.
++    /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory with a
++    /// background or an icon draws its text, `detail`, icon and background as a pill sized like
++    /// the phone pill, and one with neither draws its text alone. The pill ignores `label` and
++    /// `onPress`, and leaves the icon untinted. A reply accessory draws only its icon, untinted,
++    /// after the name in the reply preview. It ignores `text`, `label` and `onPress`, so one
++    /// without an icon draws nothing. A build that cannot draw the pill or the reply icon draws the
++    /// accessory's text under the content.
+     addMessageAccessory(options: {
+       placement?: "content" | "header" | "author" | "reply" | "mention";
+       priority?: number;
+@@ -1776,13 +1777,14 @@ declare namespace Phoenix {
+     /// draws only its icon, its text becomes the accessibility label unless `label` is set, and one
+     /// without an icon is not drawn. `ctx.userId` is the row's user, or for a DM or a message
+     /// request the user it is with, and is absent for a group DM. `ctx.channelId` is the channel
+-    /// open when the answer was asked. On Desktop Phoenix for Linux x86_64, it draws as a pill
+-    /// after the name in the member list and in one-to-one DMs in the DM list. Its result is kept
+-    /// per user there, so `update(userId)` redraws both lists, and the old pill stays until the
+-    /// new answer arrives. `ctx.channelId` is null, and the pill ignores `detail`, `label` and
+-    /// `onPress` and leaves the icon untinted. A build where the icon's builder is not found
+-    /// draws the pill without the icon. A build with neither the member name hook nor the DM name
+-    /// hook has no `addUserAccessory`.
++    /// open when the answer was asked. On Desktop Phoenix for Linux x86_64, it draws after the name
++    /// in the member list and in one-to-one DMs in the DM list. Its result is kept per user there,
++    /// so `update(userId)` redraws both lists, and the old pill stays until the new answer arrives.
++    /// `ctx.channelId` is null. An accessory with a background or an icon draws its text, `detail`,
++    /// icon and background as a pill sized like the phone pill, and one with neither draws its text
++    /// alone. The pill ignores `label` and `onPress` and leaves the icon untinted. A build where
++    /// the icon's builder is not found draws the pill without the icon. A build with neither the
++    /// member name hook nor the DM name hook has no `addUserAccessory`.
+     addUserAccessory?(options: {
+       priority?: number;
+       render(ctx: ProfileContext): Rendered | Promise<Rendered>;

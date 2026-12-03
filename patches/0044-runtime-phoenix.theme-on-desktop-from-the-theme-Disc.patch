@@ -1,7 +1,7 @@
-From 6ecdf7851f86a5323eb52f82b8721104a75407a4 Mon Sep 17 00:00:00 2001
+From 23193ff0f91cbbcbd977bd64d5acfa4c20e762fe Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 20:06:27 +0000
-Subject: [PATCH 44/50] runtime: phoenix.theme on desktop, from the theme
+Subject: [PATCH 44/82] runtime: phoenix.theme on desktop, from the theme
  Discord shows
 
 Desktop plugins get the same phoenix.theme as mobile when the theme detour is installed. phoenix.theme.get returns light or dark for the theme Discord shows, with any Sunbird theme applied, so Ash, Dark and Onyx are all dark.
@@ -23,7 +23,7 @@ When a flush matches no color tokens and restores the base colors, it now sets t
  create mode 100644 crates/runtime-desktop/src/js/theme.rs
 
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index 038ea40..2741b2c 100644
+index 3713d81..a25c596 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
 @@ -4,6 +4,7 @@
@@ -34,16 +34,16 @@ index 038ea40..2741b2c 100644
  pub mod themes;
  pub mod ui;
  
-@@ -82,6 +83,8 @@ pub struct Desktop<'js> {
+@@ -71,6 +72,8 @@ pub struct Desktop<'js> {
     pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
     /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
     pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
 +   /// `phoenix.theme.onChange` handlers by id and plugin.
 +   pub theme_watchers:     RefCell<Vec<(u64, String, Function<'js>)>>,
-    /// `phoenix.ui.hide` holds by id and plugin.
-    pub hides:            RefCell<Vec<(u64, String)>>,
-    /// `phoenix.ui.collapseChannels` holds by id and plugin.
-@@ -205,6 +208,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
+    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.addComposerButton` presses by id and plugin.
+@@ -179,6 +182,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
     double_click::set_active(!taps.is_empty());
     drop(taps);
  
@@ -52,9 +52,9 @@ index 038ea40..2741b2c 100644
 +      .borrow_mut()
 +      .retain(|(_, plugin, _)| plugin != name);
 +
-    registry.hides.borrow_mut().retain(|(_, plugin)| {
-       let held = plugin == name;
-       if held {
+    registry
+       .header_buttons
+       .borrow_mut()
 diff --git a/crates/runtime-desktop/src/js/theme.rs b/crates/runtime-desktop/src/js/theme.rs
 new file mode 100644
 index 0000000..6fb7ce3
@@ -145,10 +145,10 @@ index 0000000..6fb7ce3
 +   });
 +}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index dfacf4f..2aed0db 100644
+index d4b410e..1e3faa6 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -2277,6 +2277,9 @@ pub fn desktop_patch_api<'js>(
+@@ -2196,6 +2196,9 @@ pub fn desktop_patch_api<'js>(
     )?;
     api.set("commands", commands::object(ctx, plugin)?)?;
     api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
@@ -159,10 +159,10 @@ index dfacf4f..2aed0db 100644
     api.set("spotify", spotify_object(ctx, plugin)?)?;
     api.set("ui", desktop_ui_object(ctx, plugin)?)
 diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
-index b52ec81..03c999c 100644
+index 5fa7470..9042e4c 100644
 --- a/crates/runtime-desktop/src/mana_theme.rs
 +++ b/crates/runtime-desktop/src/mana_theme.rs
-@@ -1163,7 +1163,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+@@ -1160,7 +1160,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
           refresh_palette_cache(hooks, &colors);
           state.flushed_radius_bits = radius_bits;
           state.active_colors = Some(colors);
@@ -171,7 +171,7 @@ index b52ec81..03c999c 100644
           return;
        }
        let base_raw = base.raw.clone();
-@@ -1193,7 +1193,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+@@ -1190,7 +1190,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
        refresh_palette_cache(hooks, &colors);
        state.flushed_radius_bits = radius_bits;
        state.active_colors = Some(colors);
@@ -180,7 +180,7 @@ index b52ec81..03c999c 100644
        state.patched_installed = hits > 0;
        drop(state);
        patched
-@@ -1368,7 +1368,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+@@ -1365,7 +1365,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
        };
        refresh_palette_cache(hooks, &colors);
        state.active_colors = Some(colors);
@@ -189,7 +189,7 @@ index b52ec81..03c999c 100644
        state.patched_installed = hits > 0;
        PENDING_APPLY.store(false, Ordering::Release);
        drop(state);
-@@ -1417,6 +1417,37 @@ fn read_semantic_colors(hooks: &Hooks, incoming: &[u8]) -> Option<AlignedBuf> {
+@@ -1414,6 +1414,37 @@ fn read_semantic_colors(hooks: &Hooks, incoming: &[u8]) -> Option<AlignedBuf> {
     Some(out)
  }
  
@@ -228,10 +228,10 @@ index b52ec81..03c999c 100644
  /// comparing `background-base-low` and `text-default` WCAG luminance.
  fn detect_mode(hooks: &Hooks, base_colors: &AlignedBuf) -> ThemeMode {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 62d7d35..752c09d 100644
+index f4bb894..209d31b 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1135,14 +1135,18 @@ declare namespace Phoenix {
+@@ -1144,14 +1144,18 @@ declare namespace Phoenix {
      /// and rejects with what failed. One runs at a time, and the key is never saved. Present with
      /// `hooks`.
      rebuild?(options: RebuildOptions): Promise<void>;

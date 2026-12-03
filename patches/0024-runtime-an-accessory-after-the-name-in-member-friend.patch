@@ -1,7 +1,7 @@
-From 629886d1fccebf16179d9dee70cac733996feaef Mon Sep 17 00:00:00 2001
+From 0eaf9b726f13c284b66797e60dc0814fbd420f9a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:54:18 +0000
-Subject: [PATCH 24/50] runtime: an accessory after the name in member, friend,
+Subject: [PATCH 24/82] runtime: an accessory after the name in member, friend,
  suggestion and DM rows
 
 phoenix.ui.addUserAccessory draws text or a pill after the name in member lists, friend pickers, @ suggestions and the DM list. A DM row gets its user from Discord's cache, and an @ suggestion draws only the icon because that row has no space for text. An update without an id also asks again about answers that are still running, so an old answer cannot replace a new one.
@@ -16,7 +16,7 @@ phoenix.ui.addUserAccessory draws text or a pill after the name in member lists,
  7 files changed, 197 insertions(+), 19 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 62d2f79..58d3488 100644
+index fbc1413..52ae459 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -345,7 +345,7 @@ pub fn remover<'js>(
@@ -36,7 +36,7 @@ index 62d2f79..58d3488 100644
        ("addProfileSection", Target::Profile),
        ("addProfileTab", Target::Tab),
        ("addMemberDecoration", Target::Member),
-@@ -652,7 +653,8 @@ fn add_contribution<'js>(
+@@ -657,7 +658,8 @@ fn add_contribution<'js>(
        | Target::Member
        | Target::Author
        | Target::AuthorName
@@ -87,10 +87,10 @@ index 732c9c4..3aeea38 100644
  #[derive(Clone, Copy, PartialEq, Eq)]
  pub enum MessagePart {
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index a989848..14e2593 100644
+index ab05086..74dd837 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -144,7 +144,7 @@ pub enum Place {
+@@ -148,7 +148,7 @@ pub enum Place {
        offset: i32,
     },
     User(Option<String>),
@@ -99,7 +99,7 @@ index a989848..14e2593 100644
     Channel(String),
  }
  
-@@ -422,6 +422,9 @@ struct Patches {
+@@ -444,6 +444,9 @@ struct Patches {
     handlers:       HashMap<i32, Handler>,
     results:        HashMap<(ContributionId, Place), Outcome>,
     pending:        HashSet<(ContributionId, Place)>,
@@ -109,7 +109,7 @@ index a989848..14e2593 100644
     next_id:        i32,
     /// The channel last seen open.
     channel:        Option<String>,
-@@ -563,15 +566,10 @@ pub fn remove(id: ContributionId) {
+@@ -602,15 +605,10 @@ pub fn remove(id: ContributionId) {
  }
  
  /// Draws `id` again, asking its plugin anew: everywhere, or only at `place`,
@@ -127,7 +127,7 @@ index a989848..14e2593 100644
     let Some(target) = state
        .contributions
        .iter()
-@@ -580,9 +578,31 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+@@ -619,9 +617,31 @@ pub fn update(id: ContributionId, place: Option<Place>) {
     else {
        return;
     };
@@ -159,7 +159,7 @@ index a989848..14e2593 100644
     drop(state);
     queue(Job::Refresh(target));
  }
-@@ -648,6 +668,7 @@ fn forget_results(state: &mut Patches) -> Vec<Target> {
+@@ -687,6 +707,7 @@ fn forget_results(state: &mut Patches) -> Vec<Target> {
     GENERATION.fetch_add(1, Ordering::Relaxed);
     state.results.clear();
     state.pending.clear();
@@ -168,7 +168,7 @@ index a989848..14e2593 100644
     for contribution in &state.contributions {
        if !targets.contains(&contribution.target) {
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index d5423a3..0c773ae 100644
+index cc88348..7aee2ca 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
 @@ -21,6 +21,7 @@ use crate::patches::{
@@ -179,7 +179,7 @@ index d5423a3..0c773ae 100644
     targets::Target,
     worker::{
        Job,
-@@ -145,9 +146,14 @@ impl Patches {
+@@ -152,9 +153,14 @@ impl Patches {
           .iter()
           .map(|contribution| contribution.id)
           .collect::<Vec<_>>();
@@ -195,7 +195,7 @@ index d5423a3..0c773ae 100644
              self.results.get(&(contribution.id, place.clone())).cloned()
           });
        let drafts = if self.grown.contains(&self.slots[index].parent) {
-@@ -311,15 +317,29 @@ impl Patches {
+@@ -333,15 +339,29 @@ impl Patches {
           return Vec::new();
        }
        let key = (contribution, place);
@@ -357,12 +357,12 @@ index befcd2c..9d1d661 100644
                       }
                       node
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index a8c3769..ed83707 100644
+index 371f2ba..7ff9c1c 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -375,7 +375,16 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
-    if decorates {
-       return decorate(contribution, place, generation);
+@@ -428,7 +428,16 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+    {
+       return Vec::new();
     }
 -   let context = press_context(&place);
 +   let (context, resolved) = place_context(&place);
@@ -375,10 +375,10 @@ index a8c3769..ed83707 100644
 +      }
 +      return Vec::new();
 +   }
-    let outcome = phoenix_runtime::engine()
-       .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
-    outcome.map_or_else(Vec::new, |outcome| {
-@@ -538,15 +547,48 @@ fn viewer_cache(files: &Path, viewer: Option<&str>) -> Option<PathBuf> {
+    let owned = match &place {
+       _ if target == Some(Target::Action) => {
+          wasm::visible(contribution, context.message.as_deref())
+@@ -607,15 +616,48 @@ fn viewer_cache(files: &Path, viewer: Option<&str>) -> Option<PathBuf> {
     })
  }
  
@@ -427,7 +427,7 @@ index a8c3769..ed83707 100644
     let viewer = phoenix_runtime::discord::viewer();
     let database = phoenix_runtime::state()
        .and_then(|state| viewer_cache(&state.files_dir(), viewer.as_deref()));
-@@ -610,6 +652,13 @@ pub fn press_context(place: &Place) -> UiContext {
+@@ -679,6 +721,13 @@ pub fn press_context(place: &Place) -> UiContext {
     if let Place::User(id) = place {
        context.user_id.clone_from(id);
     }
@@ -441,7 +441,7 @@ index a8c3769..ed83707 100644
     let meta = |key: &str| {
        let database = database.as_ref()?;
        store::meta(database, key)
-@@ -630,7 +679,7 @@ pub fn press_context(place: &Place) -> UiContext {
+@@ -699,7 +748,7 @@ pub fn press_context(place: &Place) -> UiContext {
     if context.channel_id.is_some() {
        patches().channel.clone_from(&context.channel_id);
     }
@@ -451,10 +451,10 @@ index a8c3769..ed83707 100644
  
  impl Patches {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 29588d4..8d09a2a 100644
+index a50b82e..12e1f0e 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1419,7 +1419,8 @@ declare namespace Phoenix {
+@@ -1428,7 +1428,8 @@ declare namespace Phoenix {
  
    /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
    /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
@@ -464,7 +464,7 @@ index 29588d4..8d09a2a 100644
    interface Remover {
      (): void;
      update?(id?: string): void;
-@@ -1634,6 +1635,20 @@ declare namespace Phoenix {
+@@ -1643,6 +1644,20 @@ declare namespace Phoenix {
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
        onPress?(ctx: ProfileContext): void;
      }): Remover;

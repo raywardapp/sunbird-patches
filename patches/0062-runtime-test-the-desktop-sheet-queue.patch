@@ -1,0 +1,314 @@
+From 3b72cce8dfbf8886ac6ba936b1ba92a5e0647b17 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 19:12:04 +0000
+Subject: [PATCH 62/82] runtime: test the desktop sheet queue
+
+The sheet queue code is now in methods of `ModalState`, so host tests can run it. The tests check that a sheet waits behind a page, a dialog or an editor, and shows when that closes. They check that closing the top sheet shows the one under it, and that closing a covered sheet changes nothing on screen. They check that a dismissal unmounts the top sheet and returns its own id and `onDismiss` index, and that a sheet that is not dismissible stays.
+---
+ crates/runtime-desktop/src/modal.rs | 254 +++++++++++++++++++++++++---
+ 1 file changed, 230 insertions(+), 24 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index e5257f4..6729bf7 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -705,6 +705,14 @@ struct RenderFrame {
+    instance_id: u64,
+ }
+ 
++/// What [`ModalState::dismiss`] closed.
++enum Dismissed {
++   Nothing,
++   Modal,
++   /// The sheet it unmounted.
++   Sheet(Arc<Sheet>),
++}
++
+ struct ModalState {
+    active:      Option<ActiveModal>,
+    closing:     Option<ActiveModal>,
+@@ -775,6 +783,38 @@ impl ModalState {
+       true
+    }
+ 
++   fn open_sheet(&mut self, sheet: Arc<Sheet>, now: Instant) {
++      self.sheets.push(Arc::clone(&sheet));
++      if matches!(self.active, None | Some(ActiveModal::Sheet(_))) {
++         self.open(ActiveModal::Sheet(sheet), now);
++      }
++   }
++
++   fn close_sheet(&mut self, id: u32, now: Instant) {
++      self.sheets.retain(|sheet| sheet.id != id);
++      if matches!(&self.active, Some(ActiveModal::Sheet(sheet)) if sheet.id == id) {
++         self.close(now);
++      }
++   }
++
++   /// Closes the active modal and unmounts it if it is a sheet. A sheet that
++   /// is not dismissible stays.
++   fn dismiss(&mut self, now: Instant) -> Dismissed {
++      let Some(ActiveModal::Sheet(sheet)) = &self.active else {
++         return if self.close(now) {
++            Dismissed::Modal
++         } else {
++            Dismissed::Nothing
++         };
++      };
++      if !sheet.dismissible() {
++         return Dismissed::Nothing;
++      }
++      let sheet = Arc::clone(sheet);
++      self.close_sheet(sheet.id, now);
++      Dismissed::Sheet(sheet)
++   }
++
+    fn render_frame(&mut self, now: Instant) -> Option<RenderFrame> {
+       if let Some(active) = self.active.as_mut() {
+          let (progress, animating) = match self.transition {
+@@ -1912,12 +1952,7 @@ pub fn close_page(id: u64) {
+ /// Shows `sheet`, newly mounted, over the sheet on screen. With a page, a
+ /// dialog or an editor on screen, it waits until none of them is open.
+ pub fn open_sheet(sheet: Arc<Sheet>) {
+-   let mut guard = active_modal();
+-   guard.sheets.push(Arc::clone(&sheet));
+-   if matches!(guard.active, None | Some(ActiveModal::Sheet(_))) {
+-      guard.open(ActiveModal::Sheet(sheet), Instant::now());
+-   }
+-   drop(guard);
++   active_modal().open_sheet(sheet, Instant::now());
+    force_redraw();
+ }
+ 
+@@ -1950,12 +1985,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+ /// Unmounts the sheet with this id, showing the sheet under it if it was on
+ /// screen.
+ pub fn close_sheet(id: u32) {
+-   let mut guard = active_modal();
+-   guard.sheets.retain(|sheet| sheet.id != id);
+-   if matches!(&guard.active, Some(ActiveModal::Sheet(sheet)) if sheet.id == id) {
+-      guard.close(Instant::now());
+-   }
+-   drop(guard);
++   active_modal().close_sheet(id, Instant::now());
+    force_redraw();
+ }
+ 
+@@ -2039,24 +2069,23 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
+ fn close_active() {
+    resolve_pending_choice();
+    let mut guard = active_modal();
+-   if let Some(ActiveModal::Sheet(sheet)) = guard.active.as_ref() {
+-      if !sheet.dismissible() {
+-         return;
+-      }
+-      let (id, dismiss) = (sheet.id, sheet.dismiss);
+-      guard.sheets.retain(|sheet| sheet.id != id);
+-      crate::js::mount::send(crate::js::mount::Input::Dismiss { mount: id, dismiss });
+-   }
+    if let Some(ActiveModal::Page { id, .. }) = guard.active.as_ref()
+       && let Some(on_close) = take_on_close(*id)
+    {
+       std::thread::spawn(move || on_close());
+    }
+-   let changed = guard.close(Instant::now());
+-   drop(guard);
+-   if changed {
+-      force_redraw();
++   match guard.dismiss(Instant::now()) {
++      Dismissed::Nothing => return,
++      Dismissed::Modal => {},
++      Dismissed::Sheet(sheet) => {
++         crate::js::mount::send(crate::js::mount::Input::Dismiss {
++            mount:   sheet.id,
++            dismiss: sheet.dismiss,
++         });
++      },
+    }
++   drop(guard);
++   force_redraw();
+ }
+ 
+ fn set_editor_status(status: FieldStatus) {
+@@ -4178,4 +4207,181 @@ mod tests {
+       assert_eq!(super::caret_indent("\tconst b = ;", 12), 14);
+       assert_eq!(super::caret_indent("x", 1), 0);
+    }
++
++   fn sheet(id: u32, dismiss: Option<u32>, props: &str) -> std::sync::Arc<crate::sheet::Sheet> {
++      let root = crate::sheet::Node {
++         kind:  crate::sheet::Kind::Sheet,
++         props: crate::sheet::Props::parse(props).unwrap(),
++         kids:  Vec::new(),
++         press: None,
++         key:   None,
++         id:    crate::sheet::next_node(),
++      };
++      std::sync::Arc::new(crate::sheet::Sheet::new(id, root, dismiss).unwrap())
++   }
++
++   fn page() -> super::PageModalSpec {
++      super::PageModalSpec {
++         title:    "Settings".to_owned(),
++         sections: Vec::new(),
++      }
++   }
++
++   fn page_modal() -> super::ActiveModal {
++      super::ActiveModal::Page {
++         id:   1,
++         spec: page(),
++      }
++   }
++
++   fn covers() -> [super::ActiveModal; 4] {
++      [
++         page_modal(),
++         super::ActiveModal::Choice {
++            spec:   page(),
++            choice: std::sync::Arc::new(super::Choice::new()),
++            under:  None,
++         },
++         super::ActiveModal::CodeEditor(super::CodeEditorModal {
++            plugin:       "p".to_owned(),
++            pending_init: None,
++            status:       super::FieldStatus::Idle,
++            excerpt:      None,
++            preview:      None,
++            under:        None,
++         }),
++         super::ActiveModal::InstallUrl(super::InstallUrlModal {
++            target:       super::FieldTarget::Install,
++            pending_init: None,
++            status:       super::FieldStatus::Idle,
++            under:        None,
++         }),
++      ]
++   }
++
++   fn shown(state: &super::ModalState) -> Option<u32> {
++      match &state.active {
++         Some(super::ActiveModal::Sheet(sheet)) => Some(sheet.id),
++         _ => None,
++      }
++   }
++
++   #[test]
++   fn a_sheet_waits_behind_a_page_dialog_or_editor() {
++      let now = std::time::Instant::now();
++      for cover in covers() {
++         let mut state = super::ModalState::empty();
++         state.open(cover, now);
++         state.open_sheet(sheet(7, None, "{}"), now);
++         assert!(state.active.is_some());
++         assert_eq!(shown(&state), None);
++         assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
++         assert_eq!(shown(&state), Some(7));
++      }
++   }
++
++   #[test]
++   fn a_dialog_gives_back_its_page_before_a_waiting_sheet() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(
++         super::ActiveModal::Choice {
++            spec:   page(),
++            choice: std::sync::Arc::new(super::Choice::new()),
++            under:  Some((1, page())),
++         },
++         now,
++      );
++      state.open_sheet(sheet(7, None, "{}"), now);
++      assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
++      assert!(matches!(
++         state.active,
++         Some(super::ActiveModal::Page { .. })
++      ));
++      assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
++      assert_eq!(shown(&state), Some(7));
++   }
++
++   #[test]
++   fn closing_the_top_sheet_shows_the_one_under_it() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(1, None, "{}"), now);
++      state.open_sheet(sheet(2, None, "{}"), now);
++      assert_eq!(shown(&state), Some(2));
++      state.close_sheet(2, now);
++      assert_eq!(shown(&state), Some(1));
++      assert!(state.closing.is_none());
++   }
++
++   #[test]
++   fn the_newest_waiting_sheet_shows_when_the_page_closes() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      state.open_sheet(sheet(1, None, "{}"), now);
++      state.open_sheet(sheet(2, None, "{}"), now);
++      assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
++      assert_eq!(shown(&state), Some(2));
++      state.close_sheet(2, now);
++      assert_eq!(shown(&state), Some(1));
++   }
++
++   #[test]
++   fn closing_a_covered_sheet_leaves_the_screen_alone() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(1, None, "{}"), now);
++      state.open_sheet(sheet(2, None, "{}"), now);
++      state.close_sheet(1, now);
++      assert_eq!(shown(&state), Some(2));
++      assert!(state.closing.is_none());
++      assert_eq!(state.sheets.len(), 1);
++   }
++
++   #[test]
++   fn a_sheet_closed_while_it_waits_never_shows() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      state.open_sheet(sheet(3, None, "{}"), now);
++      state.close_sheet(3, now);
++      assert!(matches!(
++         state.active,
++         Some(super::ActiveModal::Page { .. })
++      ));
++      assert!(state.closing.is_none());
++      assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
++      assert!(state.active.is_none());
++   }
++
++   #[test]
++   fn a_dismissed_sheet_does_not_come_back() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(1, Some(11), "{}"), now);
++      state.open_sheet(sheet(2, Some(12), "{}"), now);
++      let super::Dismissed::Sheet(top) = state.dismiss(now) else {
++         panic!("the top sheet is dismissed");
++      };
++      assert_eq!((top.id, top.dismiss), (2, Some(12)));
++      assert_eq!(shown(&state), Some(1));
++      let super::Dismissed::Sheet(under) = state.dismiss(now) else {
++         panic!("the sheet under it is dismissed next");
++      };
++      assert_eq!((under.id, under.dismiss), (1, Some(11)));
++      assert!(state.active.is_none());
++      assert_eq!(state.sheets.len(), 0);
++      assert!(matches!(state.dismiss(now), super::Dismissed::Nothing));
++   }
++
++   #[test]
++   fn a_sheet_that_is_not_dismissible_stays() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(1, Some(11), r#"{"dismissible":false}"#), now);
++      assert!(matches!(state.dismiss(now), super::Dismissed::Nothing));
++      assert_eq!(shown(&state), Some(1));
++      assert_eq!(state.sheets.len(), 1);
++   }
+ }

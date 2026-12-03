@@ -1,7 +1,7 @@
-From 7784dd3cf40bd40881ab3fff8eca9b3d8e881665 Mon Sep 17 00:00:00 2001
+From 25554d2e76d795553cb9ee39177aac0f5bdf3f81 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 14:47:07 +0000
-Subject: [PATCH 15/50] runtime: plugin answers are asked anew when Discord
+Subject: [PATCH 15/82] runtime: plugin answers are asked anew when Discord
  signs in another account
 
 A gateway READY names the account for its session. Changing accounts clears the cached plugin answers and starts a new render generation, as a theme change does. The runtime discards answers from an earlier generation.
@@ -11,15 +11,16 @@ Before the first READY, phoenix.discord.me() reads the cached account. After REA
  crates/runtime-mobile/src/js/ui.rs          | 11 ++-
  crates/runtime-mobile/src/patches/mod.rs    | 44 +++++++++--
  crates/runtime-mobile/src/patches/slots.rs  | 10 ++-
- crates/runtime-mobile/src/patches/worker.rs | 81 ++++++++++++--------
- crates/runtime-mobile/src/socket.rs         | 26 +++++--
+ crates/runtime-mobile/src/patches/tree.rs   | 35 ++++++---
+ crates/runtime-mobile/src/patches/worker.rs | 83 +++++++++++++--------
+ crates/runtime-mobile/src/socket.rs         | 27 +++++--
  crates/runtime/src/discord.rs               | 83 +++++++++++++++++++++
  crates/runtime/src/js/http.rs               |  3 +-
  crates/runtime/src/store.rs                 | 16 +++-
- 8 files changed, 221 insertions(+), 53 deletions(-)
+ 9 files changed, 247 insertions(+), 65 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 9428949..16cffe0 100644
+index eccd4f5..5ff8a7a 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -70,6 +70,7 @@ pub fn ui_evaluate(
@@ -61,10 +62,10 @@ index 9428949..16cffe0 100644
           let then = promise.then()?;
           then.call::<_, ()>((rquickjs::function::This(promise.clone()), ok?, err?))
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index b122c32..db6d466 100644
+index 70f9f28..00c0f90 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -487,6 +487,9 @@ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new()
+@@ -511,6 +511,9 @@ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new()
  static GUARDING: AtomicBool = AtomicBool::new(false);
  const ORIGINALS_CAP: usize = 256;
  const USERNAMES_CAP: usize = 512;
@@ -74,7 +75,7 @@ index b122c32..db6d466 100644
  
  /// Remembers that a plugin hook turned your message `original` into `shown`.
  pub fn remember_original(shown: String, original: String) {
-@@ -562,7 +565,7 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+@@ -601,7 +604,7 @@ pub fn update(id: ContributionId, place: Option<Place>) {
     let mut state = patches();
     if let Some(place) = place {
        if state.pending.insert((id, place.clone())) {
@@ -83,7 +84,7 @@ index b122c32..db6d466 100644
        }
        return;
     }
-@@ -622,23 +625,30 @@ pub fn update_user(id: ContributionId, user: &str) {
+@@ -661,23 +664,30 @@ pub fn update_user(id: ContributionId, user: &str) {
        .into_iter()
        .filter(|place| pending.insert((id, place.clone())))
        .collect::<Vec<_>>();
@@ -119,7 +120,7 @@ index b122c32..db6d466 100644
     queue(Job::Theme(dark));
     for target in targets {
        queue(Job::Refresh(target));
-@@ -680,6 +690,19 @@ pub fn profile_fetched(username: String, id: String) {
+@@ -719,6 +729,19 @@ pub fn profile_fetched(username: String, id: String) {
     }
  }
  
@@ -139,7 +140,7 @@ index b122c32..db6d466 100644
  /// What [`update_button`] does to a button's tint.
  #[derive(Clone, Copy)]
  pub enum TintChange {
-@@ -733,8 +756,13 @@ pub fn with_tree<R>(
+@@ -772,8 +795,13 @@ pub fn with_tree<R>(
  }
  
  /// A plugin settled a `render` or `visible` it returned as a promise.
@@ -156,10 +157,10 @@ index b122c32..db6d466 100644
  
  /// How many `onSend` interceptors plugins hold, so sends are taken only
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 92d9881..76b68bf 100644
+index b04bfea..9693c5f 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -131,7 +131,11 @@ impl Patches {
+@@ -141,7 +141,11 @@ impl Patches {
              && !self.results.contains_key(&key)
              && self.pending.insert(key)
           {
@@ -172,7 +173,7 @@ index 92d9881..76b68bf 100644
           }
        }
        let ids = contributions
-@@ -298,7 +302,11 @@ impl Patches {
+@@ -323,7 +327,11 @@ impl Patches {
        contribution: ContributionId,
        place: Place,
        outcome: Outcome,
@@ -184,11 +185,69 @@ index 92d9881..76b68bf 100644
        let key = (contribution, place);
        self.pending.remove(&key);
        let Some(target) = self
+diff --git a/crates/runtime-mobile/src/patches/tree.rs b/crates/runtime-mobile/src/patches/tree.rs
+index cc31bc5..6c1c3e2 100644
+--- a/crates/runtime-mobile/src/patches/tree.rs
++++ b/crates/runtime-mobile/src/patches/tree.rs
+@@ -100,19 +100,29 @@ pub fn show_tab(tab: ContributionId, user: u64, id: u64, page: &PageSpec) {
+       id,
+       tab: Some((tab, place.clone())),
+    });
+-   queue(Job::Evaluated(tab, place, Outcome::Tree {
+-      page: phone,
+-      root: page.root.clone(),
+-   }));
++   queue(Job::Evaluated(
++      tab,
++      place,
++      Outcome::Tree {
++         page: phone,
++         root: page.root.clone(),
++      },
++      super::generation(),
++   ));
+ }
+ 
+ pub fn update(id: u64, page: &PageSpec) {
+    match phone_page(id) {
+       Some((phone, Some((tab, place)))) => {
+-         queue(Job::Evaluated(tab, place, Outcome::Tree {
+-            page: phone,
+-            root: page.root.clone(),
+-         }));
++         queue(Job::Evaluated(
++            tab,
++            place,
++            Outcome::Tree {
++               page: phone,
++               root: page.root.clone(),
++            },
++            super::generation(),
++         ));
+       },
+       Some((phone, None)) => {
+          queue(Job::ReplaceTree {
+@@ -132,7 +142,14 @@ pub fn close(id: u64) {
+    pages.remove(&phone);
+    match tab {
+       Some(shown) if pages.values().any(|other| other.tab.as_ref() == Some(&shown)) => {},
+-      Some((tab, place)) => queue(Job::Evaluated(tab, place, Outcome::Page(Vec::new()))),
++      Some((tab, place)) => {
++         queue(Job::Evaluated(
++            tab,
++            place,
++            Outcome::Page(Vec::new()),
++            super::generation(),
++         ));
++      },
+       None => queue(Job::ClosePage(phone)),
+    }
+ }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 8173629..05ad415 100644
+index cb96467..9708928 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -1,17 +1,24 @@
+@@ -1,18 +1,25 @@
  //! The worker thread that runs plugin callbacks, and the jobs it takes.
  
 -use std::sync::{
@@ -217,11 +276,12 @@ index 8173629..05ad415 100644
  };
  
  use phoenix_runtime::{
+    PageEvent,
 +   discord::me_id,
     js::Engine,
     store,
  };
-@@ -71,8 +78,8 @@ pub enum Job {
+@@ -77,8 +84,8 @@ pub enum Job {
     Refresh(Target),
     /// The app switched to a dark theme (`true`) or the light one.
     Theme(bool),
@@ -232,7 +292,7 @@ index 8173629..05ad415 100644
     Press(ContributionId, Place),
     Suggest,
     Pick {
-@@ -273,9 +280,9 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -316,9 +323,9 @@ pub fn run(job: Job) -> Vec<Op> {
           text,
           input,
        } => profile::block(contribution, &place, index, text, input),
@@ -243,10 +303,10 @@ index 8173629..05ad415 100644
 +      Job::Evaluated(contribution, place, outcome, generation) => {
 +         patches().evaluated(contribution, place, outcome, generation)
        },
-       Job::Press(contribution, place) => {
-          let context = press_context(&place);
-@@ -342,26 +349,29 @@ fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
-    Vec::new()
+       Job::Press(contribution, place) => press(contribution, &place),
+       Job::Suggest => patches().suggested(),
+@@ -389,14 +396,17 @@ fn press(contribution: ContributionId, place: &Place) -> Vec<Op> {
+    })
  }
  
 -fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
@@ -254,19 +314,24 @@ index 8173629..05ad415 100644
 +   if generation != super::generation() {
 +      return Vec::new();
 +   }
-    let decorates = patches()
+    let target = patches()
        .contributions
        .iter()
        .find(|known| known.id == contribution)
-       .is_some_and(|known| known.target.decorates());
-    if decorates {
+       .map(|known| known.target);
+    if target.is_some_and(Target::decorates) {
 -      return decorate(contribution, place);
 +      return decorate(contribution, place, generation);
     }
-    let context = press_context(&place);
-    let outcome = phoenix_runtime::engine()
--      .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context));
-+      .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
+    // A wasm tab's page arrives later, when its plugin shows a tree.
+    if let Place::User(Some(user)) = &place
+@@ -414,16 +424,16 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
+    };
+    let outcome = owned.or_else(|| {
+       phoenix_runtime::engine()
+-         .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context))
++         .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation))
+    });
     outcome.map_or_else(Vec::new, |outcome| {
 -      patches().evaluated(contribution, place, outcome)
 +      patches().evaluated(contribution, place, outcome, generation)
@@ -280,13 +345,17 @@ index 8173629..05ad415 100644
     let known = patches().users.get(&place).cloned();
     let user = known.unwrap_or_else(|| {
        let user = match &place {
-@@ -378,16 +388,16 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
+@@ -440,19 +450,19 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
        user
     });
     let Some(user) = user else {
 -      return patches().evaluated(contribution, place, Outcome::Text(None));
 +      return patches().evaluated(contribution, place, Outcome::Text(None), generation);
     };
+    if let Some(outcome) = wasm::render(contribution, &user) {
+-      return patches().evaluated(contribution, place, outcome);
++      return patches().evaluated(contribution, place, outcome, generation);
+    }
     let context = UiContext {
        user_id: Some(user),
        ..UiContext::default()
@@ -300,7 +369,7 @@ index 8173629..05ad415 100644
     })
  }
  
-@@ -496,10 +506,22 @@ impl From<Snowflake> for String {
+@@ -565,10 +575,22 @@ impl From<Snowflake> for String {
     }
  }
  
@@ -327,7 +396,7 @@ index 8173629..05ad415 100644
  }
  
  /// The `selected` row of Phoenix's `meta` table.
-@@ -511,8 +533,9 @@ struct Selected {
+@@ -580,8 +602,9 @@ struct Selected {
  /// `ctx` for a press: the open channel, and the message when there is one.
  /// It reads Phoenix's cache, so it runs on the worker.
  pub fn press_context(place: &Place) -> UiContext {
@@ -339,7 +408,7 @@ index 8173629..05ad415 100644
     let rows = |sql: &str, args: &[String]| {
        let database = database.as_ref()?;
        store::query(database, sql, args)
-@@ -580,9 +603,7 @@ pub fn press_context(place: &Place) -> UiContext {
+@@ -649,9 +672,7 @@ pub fn press_context(place: &Place) -> UiContext {
           .ok()
           .flatten()
     };
@@ -351,7 +420,7 @@ index 8173629..05ad415 100644
        context.channel_id = meta("selected")
           .and_then(|selected| serde_json::from_str::<Selected>(&selected).ok())
 diff --git a/crates/runtime-mobile/src/socket.rs b/crates/runtime-mobile/src/socket.rs
-index 8815586..1e52b76 100644
+index 8631035..3714343 100644
 --- a/crates/runtime-mobile/src/socket.rs
 +++ b/crates/runtime-mobile/src/socket.rs
 @@ -1,6 +1,7 @@
@@ -363,31 +432,28 @@ index 8815586..1e52b76 100644
  
  use std::sync::OnceLock;
  
-@@ -27,6 +28,16 @@ use crate::{
+@@ -34,6 +35,11 @@ use crate::{
  /// and every other frame is skipped with one scan.
  const READY_TAG: &[u8] = br#""t":"READY""#;
  
 +#[derive(Deserialize)]
-+struct Ready {
-+   user: ReadyUser,
-+}
-+
-+#[derive(Deserialize)]
-+struct ReadyUser {
++struct Viewer {
 +   id: String,
 +}
 +
  #[derive(Deserialize)]
  struct Message<'a> {
     #[serde(borrow)]
-@@ -45,15 +56,15 @@ impl Sink for Socket {
+@@ -81,17 +87,17 @@ impl Sink for Socket {
     fn dispatch(&self, frame: &[u8]) -> Action {
        static READY: OnceLock<Option<EventId>> = OnceLock::new();
  
 -      let Some(ready) = *READY.get_or_init(|| gateway::event("READY")) else {
 -         return Action::Pass;
 -      };
--      if !gateway::listened(ready) || memmem::find(frame, READY_TAG).is_none() {
+-      // iOS has no native staff hook, so the flag rides in on READY instead.
+-      let staff = cfg!(target_os = "ios") && phoenix_runtime::staff_enabled();
+-      if !(staff || gateway::listened(ready)) || memmem::find(frame, READY_TAG).is_none() {
 +      if memmem::find(frame, READY_TAG).is_none() {
           return Action::Pass;
        }
@@ -397,23 +463,27 @@ index 8815586..1e52b76 100644
 +      let listened = READY
 +         .get_or_init(|| gateway::event("READY"))
 +         .filter(|ready| gateway::listened(*ready));
++      // iOS has no native staff hook, so the flag rides in on READY instead.
++      let staff = cfg!(target_os = "ios") && phoenix_runtime::staff_enabled();
        // Before the host names load, the body alone tells a gateway message.
        let ws = crate::host::table().and_then(|host| host.event(Event::Ws));
        let edits = items
-@@ -67,7 +78,10 @@ impl Sink for Socket {
+@@ -105,7 +111,12 @@ impl Sink for Socket {
              }
              let message = serde_json::from_slice::<Message<'_>>(body).ok()?;
              let data = message.d.filter(|_| message.t == Some("READY"))?.get();
--            let json = gateway::intercept(ready, data)?;
-+            if let Ok(ready) = serde_json::from_str::<Ready>(data) {
-+               crate::patches::viewer_seen(ready.user.id);
+-            let intercepted = gateway::intercept(ready, data);
++            if let Ok(ready) = serde_json::from_str::<Ready<'_>>(data)
++               && let Ok(viewer) = serde_json::from_str::<Viewer>(ready.user.get())
++            {
++               crate::patches::viewer_seen(viewer.id);
 +            }
-+            let json = gateway::intercept(listened?, data)?;
-             let start = data.as_ptr().addr() - body.as_ptr().addr();
-             let head = &frame[item.offset..item.offset + item.len - body.len()];
-             let mut out = Vec::with_capacity(head.len() + body.len() - data.len() + json.len());
++            let intercepted = listened.and_then(|ready| gateway::intercept(ready, data));
+             let marked = staff
+                .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))
+                .flatten();
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index 6e94213..5772d85 100644
+index 9e8d333..df15522 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
 @@ -9,6 +9,7 @@
@@ -443,7 +513,7 @@ index 6e94213..5772d85 100644
  };
  
  pub const TIMEOUT: Duration = Duration::from_secs(30);
-@@ -563,6 +569,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+@@ -569,6 +575,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
        .authorize(request)
  }
  
@@ -518,7 +588,7 @@ index 6e94213..5772d85 100644
  #[cfg(test)]
  mod tests {
     use super::*;
-@@ -592,4 +666,13 @@ mod tests {
+@@ -598,4 +672,13 @@ mod tests {
        assert!(!filter.matches("POST", "/users/@me/badges"));
        assert!(!filter.matches("GET", "/users/@me/profile"));
     }
@@ -533,7 +603,7 @@ index 6e94213..5772d85 100644
 +   }
  }
 diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
-index 4c28dfb..111f039 100644
+index 563dd8d..b036c2d 100644
 --- a/crates/runtime/src/js/http.rs
 +++ b/crates/runtime/src/js/http.rs
 @@ -26,7 +26,6 @@ use crate::{
@@ -544,7 +614,7 @@ index 4c28dfb..111f039 100644
  };
  
  /// `{status, ok, headers, text(), json()}`, a subset of the web's `Response`.
-@@ -254,7 +253,7 @@ pub fn discord_object<'js>(
+@@ -260,7 +259,7 @@ pub fn discord_object<'js>(
           allow(&ctx, &granted, "GET", "/users/@me")?;
           let files = state().files_dir();
           in_background(&ctx, &owner, move || {
@@ -554,10 +624,10 @@ index 4c28dfb..111f039 100644
        })?,
     )?;
 diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
-index ee7615c..05d259d 100644
+index dfa056d..947b6a7 100644
 --- a/crates/runtime/src/store.rs
 +++ b/crates/runtime/src/store.rs
-@@ -117,15 +117,23 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
+@@ -121,15 +121,23 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
     {
        return Ok(path);
     }

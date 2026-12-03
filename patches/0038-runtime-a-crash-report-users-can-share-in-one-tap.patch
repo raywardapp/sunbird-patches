@@ -1,9 +1,9 @@
-From 28a5a1d1c06401d8c01a57da8602ef3ba5080000 Mon Sep 17 00:00:00 2001
+From 962921e0c985bf6c7b8ff1679d3372863670a59b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 05:07:23 +0000
-Subject: [PATCH 38/50] runtime: a crash report users can share in one tap
+Subject: [PATCH 38/82] runtime: a crash report users can share in one tap
 
-The runtime writes its log to a file that stays after a crash. The runtime also logs each panic. On Android 11 and later, a banner offers a crash report after the app closes unexpectedly. Settings > Debug > Share crash report makes the same report. The report opens in Android's share sheet as one text file.
+The runtime writes its log to a file that stays after a crash. On Android 11 and later, a banner offers a crash report after the app closes unexpectedly. Settings > Debug > Share crash report makes the same report. The report opens in Android's share sheet as one text file.
 
 The report has the versions, the phone model and the recent runtime and Discord logs. On Android 11 and later, it also has Android's record of the recent exits and the thread dump of an ANR. On Android 12 and later, it also has the backtrace of the thread that caused a native crash. The report replaces ids, email addresses and long tokens with placeholders.
 
@@ -11,7 +11,7 @@ The report leaves out the log lines that a plugin the app did not come with writ
 
 This patch also removes upstream's /debug command from the mobile runtime. That command posts the recent log and the device details to a Discord channel. On Android, the crash report replaces it.
 ---
- crates/runtime-mobile/src/crash.rs            | 595 ++++++++++++++++
+ crates/runtime-mobile/src/crash.rs            | 590 ++++++++++++++++
  crates/runtime-mobile/src/install.rs          |  29 +-
  crates/runtime-mobile/src/js/messages.rs      |  13 -
  crates/runtime-mobile/src/lib.rs              |  61 +-
@@ -24,16 +24,16 @@ This patch also removes upstream's /debug command from the mobile runtime. That 
  crates/runtime/src/crash.rs                   | 664 ++++++++++++++++++
  crates/runtime/src/js/mod.rs                  |   2 +-
  crates/runtime/src/lib.rs                     |   1 +
- 13 files changed, 1486 insertions(+), 65 deletions(-)
+ 13 files changed, 1481 insertions(+), 65 deletions(-)
  create mode 100644 crates/runtime-mobile/src/crash.rs
  create mode 100644 crates/runtime/src/crash.rs
 
 diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
 new file mode 100644
-index 0000000..15c3d01
+index 0000000..a998807
 --- /dev/null
 +++ b/crates/runtime-mobile/src/crash.rs
-@@ -0,0 +1,595 @@
+@@ -0,0 +1,590 @@
 +//! The crash report: Android's record of how the app last closed, the
 +//! versions it ran and its recent logs, in one file the user shares through
 +//! Android's share sheet. Built by `phoenix_runtime::crash`.
@@ -119,14 +119,9 @@ index 0000000..15c3d01
 +/// banner and the Debug row can start one.
 +static WRITING: Mutex<()> = Mutex::new(());
 +
-+/// Keeps the runtime's log in a file in `home` and logs panics.
++/// Keeps the runtime's log in a file in `home`.
 +pub fn keep_log(home: &Path) {
 +   console::persist(&home.join(LOGS));
-+   let previous = std::panic::take_hook();
-+   std::panic::set_hook(Box::new(move |info| {
-+      log::error!("{info}");
-+      previous(info);
-+   }));
 +}
 +
 +/// Offers a report when the app's last exit was unexpected and no banner
@@ -736,7 +731,7 @@ index bf8774f..3f481fc 100644
           let result = match execute
              .call::<_, Value<'_>>((args, argument.clone()))
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index da2d680..4b642bc 100644
+index 4f41d99..e5424d4 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
 @@ -6,6 +6,7 @@
@@ -747,7 +742,7 @@ index da2d680..4b642bc 100644
  mod debug;
  mod discord;
  #[cfg(target_os = "android")] mod fetch;
-@@ -203,6 +204,11 @@ impl Platform for Mobile {
+@@ -214,6 +215,11 @@ impl Platform for Mobile {
        patches::remember_original(shown, original);
     }
  
@@ -759,7 +754,7 @@ index da2d680..4b642bc 100644
     #[cfg(target_os = "ios")]
     fn before_plugins(&self, _home: &Path) {
        if let Some(state) = phoenix_runtime::state() {
-@@ -214,7 +220,10 @@ impl Platform for Mobile {
+@@ -225,7 +231,10 @@ impl Platform for Mobile {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
        #[cfg(target_os = "android")]
@@ -771,7 +766,7 @@ index da2d680..4b642bc 100644
        std::thread::spawn(|| {
           if let Err(err) = host::load() {
              log::error!("host names: {err}");
-@@ -222,12 +231,6 @@ impl Platform for Mobile {
+@@ -233,12 +242,6 @@ impl Platform for Mobile {
        });
        settings::start();
        patches::start();
@@ -784,7 +779,7 @@ index da2d680..4b642bc 100644
        bridge::install(Box::new(socket::Socket));
     }
  
-@@ -283,32 +286,28 @@ impl Platform for Mobile {
+@@ -384,33 +387,29 @@ impl Platform for Mobile {
        debug::ROUTES
     }
  
@@ -836,7 +831,8 @@ index da2d680..4b642bc 100644
 +         ("Discord", about::running().unwrap_or_else(|err| err)),
 +      ]
     }
- }
+ 
+    fn mount_button(
 diff --git a/crates/runtime-mobile/src/patches/banners.rs b/crates/runtime-mobile/src/patches/banners.rs
 index f31d6e6..41c2fa7 100644
 --- a/crates/runtime-mobile/src/patches/banners.rs
@@ -861,10 +857,10 @@ index f31d6e6..41c2fa7 100644
           if let Some(engine) = phoenix_runtime::engine() {
              banner_press(&engine, id);
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index 9fbe9e4..177a5d7 100644
+index 52e7c30..c316ac3 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
-@@ -174,6 +174,10 @@ fn press(pressed: &Press) {
+@@ -178,6 +178,10 @@ fn press(pressed: &Press) {
        Press::ToggleRemoteShell => {
           phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
        },
@@ -888,7 +884,7 @@ index 4f318e8..03fe465 100644
  }
  
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 5f4e306..3afb7f2 100644
+index b5d1c4e..9667071 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -210,7 +210,7 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
@@ -900,7 +896,7 @@ index 5f4e306..3afb7f2 100644
        switch_row(
           None,
           "Staff unlock",
-@@ -231,6 +231,14 @@ fn debug_section() -> Tree {
+@@ -235,6 +235,14 @@ fn debug_section() -> Tree {
           Press::ToggleRemoteShell,
        ),
     ];
@@ -1794,10 +1790,10 @@ index 0000000..901efd1
 +   }
 +}
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 35cebe8..5aee0be 100644
+index faec6f9..aeb4d0c 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -550,7 +550,7 @@ impl Engine {
+@@ -549,7 +549,7 @@ impl Engine {
              None
           },
           Err(err) => {
@@ -1807,10 +1803,10 @@ index 35cebe8..5aee0be 100644
              Some(err)
           },
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 1858a6c..99b3f52 100644
+index 0083716..0287f28 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -37,6 +37,7 @@ use phoenix_sigs::{
+@@ -38,6 +38,7 @@ use phoenix_sigs::{
  
  mod atomic_file;
  pub mod console;

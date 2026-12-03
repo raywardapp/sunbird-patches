@@ -1,0 +1,842 @@
+From 13ed6bdcd5970d1353c51aee825dbfd6b4bc08f7 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 15:03:38 +0000
+Subject: [PATCH 59/82] runtime: draw profile name accessories on desktop
+
+On Desktop Phoenix for Linux x86_64, `phoenix.ui.addProfileNameAccessory` now draws its pill after the display name in the user popout and in the DM side panel. Both surfaces build the profile header with the same function, so one hook covers both. The pill is drawn and pressed like a user accessory pill. A left press runs the accessory's `onPress` and does not reach the header.
+
+The locator finds the header function by its `profile-name-text` element id. After the `profile-username-line` id, it finds the `Div::child` call that adds the copy of the display name element to its row. It also checks that the function calls the same `Div::child` at another site. Before the call, the function stores the address of the profile's user id in a frame slot. It computes the address with `lea r, [view+disp]`. The locator accepts the slot only if the function writes it once and reads it back as a pointer after the store. It fails if more than one slot passes. The locator decodes System V code only, and `sigscan check` reports it as "profile name".
+
+User accessories and profile name accessories are now two kinds. Each kind has its own answers per user, its own hooked flag and its own plugin list. A press runs the accessory of its own kind. In the context that `render` and `onPress` get, `channelId` is null. A desktop build without the profile name hook has no `addProfileNameAccessory`.
+---
+ crates/runtime-desktop/src/js/mod.rs  |  28 ++++--
+ crates/runtime-desktop/src/js/ui.rs   |  83 ++++++++++-------
+ crates/runtime-desktop/src/located.rs |   5 ++
+ crates/runtime-desktop/src/members.rs |  87 ++++++++++++++++--
+ crates/runtime-desktop/src/users.rs   | 125 ++++++++++++++++++--------
+ crates/runtime/phoenix.d.ts           |  12 ++-
+ crates/sigs/src/locate.rs             |  12 +++
+ crates/sigs/src/locate/rows.rs        | 120 ++++++++++++++++++++++++-
+ 8 files changed, 387 insertions(+), 85 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index 916a3e1..dab1da1 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -44,6 +44,7 @@ use crate::{
+    shortcuts,
+    sticker,
+    toolbar,
++   users,
+ };
+ 
+ /// What plugins registered with the desktop UI, kept in the runtime's userdata
+@@ -58,6 +59,8 @@ pub struct Desktop<'js> {
+    pub headers:          RefCell<Vec<DesktopMember<'js>>>,
+    /// `phoenix.ui.addUserAccessory` callbacks.
+    pub users:              RefCell<Vec<DesktopMember<'js>>>,
++   /// `phoenix.ui.addProfileNameAccessory` callbacks.
++   pub profile_names:      RefCell<Vec<DesktopMember<'js>>>,
+    /// `phoenix.ui.addServerTooltip` callbacks.
+    pub server_tooltips:  RefCell<Vec<DesktopMember<'js>>>,
+    /// `phoenix.ui.addChannelDecoration` callbacks.
+@@ -104,6 +107,14 @@ impl<'js> Desktop<'js> {
+          Place::Channels => &self.channels,
+       }
+    }
++
++   /// The accessories of `kind`.
++   pub const fn user_pills(&self, kind: users::Kind) -> &RefCell<Vec<DesktopMember<'js>>> {
++      match kind {
++         users::Kind::User => &self.users,
++         users::Kind::ProfileName => &self.profile_names,
++      }
++   }
+ }
+ 
+ // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+@@ -146,15 +157,16 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+ 
+    unload_server_tooltips(&registry, name);
+ 
+-   let mut list = registry.users.borrow_mut();
+-   let before = list.len();
+-   list.retain(|entry| entry.plugin != name);
+-   if list.len() != before {
+-      crate::users::USERS.set_count(list.len());
+-      crate::users::USERS.clear();
+-      accessories::invalidate_discord_windows();
++   for kind in [users::Kind::User, users::Kind::ProfileName] {
++      let mut list = registry.user_pills(kind).borrow_mut();
++      let before = list.len();
++      list.retain(|entry| entry.plugin != name);
++      if list.len() != before {
++         kind.cache().set_count(list.len());
++         kind.cache().clear();
++         accessories::invalidate_discord_windows();
++      }
+    }
+-   drop(list);
+ 
+    for place in [Place::Members, Place::Headers, Place::Channels] {
+       let mut decorations = registry.decorations(place).borrow_mut();
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 22f6651..d30130f 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -650,13 +650,19 @@ fn ask_pills<'js>(
+    }
+ }
+ 
+-/// Asks every user accessory about `user_id`, storing each answer as it
++/// Asks every accessory of `kind` about `user_id`, storing each answer as it
+ /// arrives. Desktop knows no open channel here, so `channelId` is null.
+-fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option<String>) {
++fn evaluate_users_in_ctx<'js>(
++   ctx: &Ctx<'js>,
++   kind: users::Kind,
++   user_id: u64,
++   ask: u64,
++   me: Option<String>,
++) {
+    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+       return;
+    };
+-   let snapshot = registry.users.borrow().clone();
++   let snapshot = registry.user_pills(kind).borrow().clone();
+    drop(registry);
+    let Ok(arg) = user_context(ctx, user_id, me) else {
+       return;
+@@ -668,7 +674,7 @@ fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option
+       .collect::<Vec<_>>();
+    ask_pills(
+       ctx,
+-      "addUserAccessory",
++      kind.api(),
+       snapshot,
+       &arg,
+       move |id, priority, pill| {
+@@ -678,12 +684,13 @@ fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option
+                ..pill
+             }
+          });
+-         users::USERS.set_pill(user_id, ask, id, priority, pill);
++         kind.cache().set_pill(user_id, ask, id, priority, pill);
+       },
+    );
+ }
+ 
+-/// What a user accessory's `render` and `onPress` get for `user_id`.
++/// What a user or profile name accessory's `render` and `onPress` get for
++/// `user_id`.
+ fn user_context<'js>(
+    ctx: &Ctx<'js>,
+    user_id: u64,
+@@ -700,16 +707,16 @@ fn user_context<'js>(
+    Ok(arg)
+ }
+ 
+-/// Runs user accessory `accessory`'s `onPress` for a press on its pill of
+-/// `user_id`.
+-pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
++/// Runs the `onPress` of the `kind` accessory `accessory` for a press on its
++/// pill of `user_id`.
++pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u64) {
+    let viewer = current_user_id();
+    engine.with(|ctx| {
+       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+          return;
+       };
+       let found = registry
+-         .users
++         .user_pills(kind)
+          .borrow()
+          .iter()
+          .find(|entry| entry.id == accessory)
+@@ -722,7 +729,7 @@ pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
+          .and_then(|arg| on_press.call::<_, Value<'_>>((arg,)))
+          .catch(&ctx);
+       if let Err(err) = called {
+-         log::error!("[{plugin}] addUserAccessory onPress: {err}");
++         log::error!("[{plugin}] {} onPress: {err}", kind.api());
+       }
+    });
+ }
+@@ -730,9 +737,21 @@ pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
+ /// Evaluates every user accessory for `user_id` while it still waits for
+ /// them.
+ pub fn render_users(engine: &Engine, user_id: u64) {
++   render_user_pills(engine, users::Kind::User, user_id);
++}
++
++/// Evaluates every profile name accessory for `user_id` while it still waits
++/// for them.
++pub fn render_profile_names(engine: &Engine, user_id: u64) {
++   render_user_pills(engine, users::Kind::ProfileName, user_id);
++}
++
++/// Evaluates every accessory of `kind` for `user_id` while it still waits for
++/// them.
++fn render_user_pills(engine: &Engine, kind: users::Kind, user_id: u64) {
+    engine.with(|ctx| {
+-      if let Some(ask) = users::USERS.claim(user_id) {
+-         evaluate_users_in_ctx(&ctx, user_id, ask, current_user_id());
++      if let Some(ask) = kind.cache().claim(user_id) {
++         evaluate_users_in_ctx(&ctx, kind, user_id, ask, current_user_id());
+       }
+    });
+ }
+@@ -967,11 +986,13 @@ fn add_decoration<'js>(
+    Ok(remove)
+ }
+ 
+-/// `addUserAccessory`: pills after names in the member list and DM list.
++/// `addUserAccessory` and `addProfileNameAccessory`: pills after names in the
++/// member list and DM list, or in a profile's header.
+ fn add_user_accessory<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
+    options: &Object<'js>,
++   kind: users::Kind,
+ ) -> rquickjs::Result<Function<'js>> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+ 
+@@ -979,15 +1000,15 @@ fn add_user_accessory<'js>(
+    let on_press = options.get::<_, Option<Function<'js>>>("onPress")?;
+    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+-   let clear = || {
+-      users::USERS.clear();
++   let clear = move || {
++      kind.cache().clear();
+       accessories::invalidate_discord_windows();
+    };
+    {
+       let registry = ctx
+          .userdata::<Desktop<'js>>()
+          .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+-      let mut list = registry.users.borrow_mut();
++      let mut list = registry.user_pills(kind).borrow_mut();
+       list.push(DesktopMember {
+          id,
+          plugin: plugin.to_owned(),
+@@ -996,15 +1017,15 @@ fn add_user_accessory<'js>(
+          end: false,
+          on_press,
+       });
+-      users::USERS.set_count(list.len());
++      kind.cache().set_count(list.len());
+    }
+    clear();
+ 
+    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+       if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+-         let mut list = registry.users.borrow_mut();
++         let mut list = registry.user_pills(kind).borrow_mut();
+          list.retain(|entry| entry.id != id);
+-         users::USERS.set_count(list.len());
++         kind.cache().set_count(list.len());
+          clear();
+       }
+    })?;
+@@ -1012,8 +1033,8 @@ fn add_user_accessory<'js>(
+       "update",
+       Function::new(ctx.clone(), move |user_id: Opt<String>| {
+          match user_id.0.and_then(|s| s.parse::<u64>().ok()) {
+-            Some(uid) => users::USERS.requeue(uid),
+-            None => users::USERS.requeue_all(),
++            Some(uid) => kind.cache().requeue(uid),
++            None => kind.cache().requeue_all(),
+          }
+       })?,
+    )?;
+@@ -2805,14 +2826,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+       })?,
+    )?;
+ 
+-   if users::hooked() {
+-      let user_owner = plugin.to_owned();
+-      ui.set(
+-         "addUserAccessory",
+-         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+-            add_user_accessory(&ctx, &user_owner, &options)
+-         })?,
+-      )?;
++   for kind in [users::Kind::User, users::Kind::ProfileName] {
++      if users::hooked(kind) {
++         let owner = plugin.to_owned();
++         ui.set(
++            kind.api(),
++            Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
++               add_user_accessory(&ctx, &owner, &options, kind)
++            })?,
++         )?;
++      }
+    }
+ 
+    let tab_owner = plugin.to_owned();
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index 894ecee..225e85a 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -105,6 +105,7 @@ use phoenix_sigs::{
+       rows::{
+          self,
+          DmRow,
++         ProfileName,
+       },
+       selectable::{
+          self,
+@@ -251,6 +252,8 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
+       menu::message_context_menu(ix)
+    });
+ pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
++pub static PROFILE_NAME: Locator<ProfileName> =
++   Locator::new("rows::profile_name", |ix| rows::profile_name(ix));
+ #[cfg(target_os = "linux")]
+ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
+    Locator::new("locate::linux_primary_display", |ix| {
+@@ -311,6 +314,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &ANIMATION_FRAME,
+       &MESSAGE_CONTEXT_MENU,
+       &DM_ROW,
++      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
++      &PROFILE_NAME,
+       &MODAL,
+       #[cfg(target_os = "linux")]
+       &PRIMARY_DISPLAY,
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index 0c3a3bf..b7b6304 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -1,6 +1,8 @@
+ //! Plugin decorations keyed by user id for Desktop Phoenix: the member list
+-//! and DM list (`phoenix.ui.addMemberDecoration`) and message headers
+-//! (`phoenix.ui.addMessageHeaderDecoration`, drawn by [`crate::headers`]).
++//! and DM list (`phoenix.ui.addMemberDecoration`), message headers
++//! (`phoenix.ui.addMessageHeaderDecoration`, drawn by [`crate::headers`]) and
++//! the profile header (`phoenix.ui.addProfileNameAccessory`, drawn by
++//! [`crate::users`]).
+ //!
+ //! In the member list's row renderer, the function formatting `member-{}-{}`
+ //! found by [`rows::member_row`], the calls adding the member's name to its
+@@ -30,6 +32,7 @@ use phoenix_sigs::locate::{
+       DmRow,
+       MemberName,
+       MemberRow,
++      ProfileName,
+       Recipient,
+    },
+ };
+@@ -369,6 +372,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       Ok(_) => log::warn!("desktop members: the DM row hooks no name call, skipping the DM list"),
+       Err(err) => log::warn!("desktop members: {err}, skipping the DM list"),
+    }
++   // `profile_name` decodes System V code only.
++   if crate::X86_CODE && phoenix_hook::x86::Abi::of(image) == phoenix_hook::x86::Abi::SysV {
++      match crate::located::PROFILE_NAME.get(ix) {
++         Ok(name) => install_profile(image, &name),
++         Err(err) => log::warn!("desktop members: {err}, skipping the profile name"),
++      }
++   }
+ }
+ 
+ /// The callee of the call at `site`, before it is hooked: `call rel32`, or
+@@ -398,7 +408,7 @@ fn install_dm(image: &Image<'static>, site: usize, frame: Frame, some: usize, us
+    // SAFETY: as in `install_name`.
+    match unsafe { image.hook_call(site, &island, dm_child_detour as *const () as usize) } {
+       Ok(_) => {
+-         users::set_hooked(image);
++         users::set_hooked(image, users::Kind::User);
+          log::info!("desktop members: hooked the DM name @ {site:#x}");
+       },
+       Err(err) => log::warn!("desktop members: DM name hook failed: {err}"),
+@@ -434,7 +444,7 @@ unsafe extern "C" fn dm_child_detour(
+       slot(&DM_USER)
+    };
+    decorate(row, user_id, DM_LEAD);
+-   users::decorate(row, user_id, DM_LEAD);
++   users::decorate(users::Kind::User, row, user_id, DM_LEAD);
+    row
+ }
+ 
+@@ -442,6 +452,71 @@ unsafe extern "C" fn dm_child_detour(
+ /// does not, so DM decorations add that space themselves.
+ const DM_LEAD: f32 = 4.0;
+ 
++static ORIG_PROFILE_CHILD: OnceLock<NameChildFn> = OnceLock::new();
++static PROFILE_USER: AtomicUsize = AtomicUsize::new(0);
++
++/// Points the call adding the display name to a profile's header, in the user
++/// popout and the DM side panel, at [`profile_child_detour`], so profile name
++/// accessories follow the name.
++fn install_profile(image: &Image<'static>, name: &ProfileName) {
++   let Some(target) = callee_at(image, name.site) else {
++      return;
++   };
++   PROFILE_USER.store(name.user, Ordering::Release);
++   // SAFETY: `target` is the call's own `Div::child`, stored before the call
++   // can reach the detour.
++   let _ = ORIG_PROFILE_CHILD.set(unsafe { std::mem::transmute::<usize, NameChildFn>(target) });
++   let frame = name.frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
++   // SAFETY: as in `install_name`.
++   match unsafe {
++      image.hook_call(
++         name.site,
++         &frame,
++         profile_child_detour as *const () as usize,
++      )
++   } {
++      Ok(_) => {
++         users::set_hooked(image, users::Kind::ProfileName);
++         log::info!(
++            "desktop members: hooked the profile name @ {:#x}",
++            name.site
++         );
++      },
++      Err(err) => log::warn!("desktop members: profile name hook failed: {err}"),
++   }
++}
++
++unsafe extern "C" fn profile_child_detour(
++   out: *mut c_void,
++   div: *mut c_void,
++   child: *mut c_void,
++   frame: *const u8,
++) -> *mut c_void {
++   let Some(orig) = ORIG_PROFILE_CHILD.get().copied() else {
++      return out;
++   };
++   // SAFETY: forwards `Div::child`'s own arguments.
++   let row = unsafe { orig(out, div, child) };
++   if !users::PROFILE_NAMES.active() || row.is_null() || frame.is_null() {
++      return row;
++   }
++   // SAFETY: `frame` is what the decoded slot is addressed from, and it holds
++   // the address of the profile's user id, which the header looks the user up
++   // by.
++   let user_id = unsafe {
++      frame
++         .add(PROFILE_USER.load(Ordering::Relaxed))
++         .cast::<*const u64>()
++         .read_unaligned()
++         .read_unaligned()
++   };
++   users::decorate(users::Kind::ProfileName, row, user_id, PROFILE_LEAD);
++   row
++}
++
++/// The space between the profile's display name and its first pill.
++const PROFILE_LEAD: f32 = 8.0;
++
+ /// Points the calls adding the member's name to its row at
+ /// [`name_child_detour`], so decorations follow the name inside that row. The
+ /// islands hand the detour the row function's frame or the closure's
+@@ -469,7 +544,7 @@ fn install_name(
+       // `Div::child` does not read.
+       match unsafe { image.hook_call(site, &island, name_child_detour as *const () as usize) } {
+          Ok(_) => {
+-            users::set_hooked(image);
++            users::set_hooked(image, users::Kind::User);
+             log::info!("desktop members: hooked the member name @ {site:#x}");
+          },
+          Err(err) => log::warn!("desktop members: member name hook failed: {err}"),
+@@ -512,7 +587,7 @@ unsafe extern "C" fn name_child_detour(
+       id.read_unaligned()
+    };
+    decorate(row, user_id, 0.0);
+-   users::decorate(row, user_id, 0.0);
++   users::decorate(users::Kind::User, row, user_id, 0.0);
+    row
+ }
+ 
+diff --git a/crates/runtime-desktop/src/users.rs b/crates/runtime-desktop/src/users.rs
+index 53e320a..c3111c7 100644
+--- a/crates/runtime-desktop/src/users.rs
++++ b/crates/runtime-desktop/src/users.rs
+@@ -1,7 +1,9 @@
+-//! User accessories (`phoenix.ui.addUserAccessory`) on Desktop Phoenix: pills
+-//! after the name in member list and DM list rows, added by the name hooks in
+-//! [`crate::members`]. A left press on a pill runs its accessory's `onPress`
+-//! and goes no further, so the row under it opens no popout and selects no DM.
++//! User accessories (`phoenix.ui.addUserAccessory`) and profile name
++//! accessories (`phoenix.ui.addProfileNameAccessory`) on Desktop Phoenix: pills
++//! after the name in member list and DM list rows and in a profile's header,
++//! added by the name hooks in [`crate::members`]. A left press on a pill runs
++//! its accessory's `onPress` and goes no further, so the row under it opens no
++//! popout and selects no DM.
+ 
+ use std::{
+    ffi::c_void,
+@@ -36,54 +38,105 @@ use crate::{
+ };
+ 
+ pub static USERS: PillCache<8192> = PillCache::new("sunbird-users", crate::js::ui::render_users);
++pub static PROFILE_NAMES: PillCache<8192> =
++   PillCache::new("sunbird-profile-names", crate::js::ui::render_profile_names);
+ /// Whether a name hook that draws user accessories is installed.
+-static HOOKED: AtomicBool = AtomicBool::new(false);
++static USERS_HOOKED: AtomicBool = AtomicBool::new(false);
++/// Whether the profile name hook is installed.
++static PROFILE_NAMES_HOOKED: AtomicBool = AtomicBool::new(false);
+ 
+-/// Records an installed name hook. Only System V builds draw user accessories,
+-/// since the image builders decode System V code only.
+-pub fn set_hooked(image: &Image<'_>) {
++/// The accessories drawn as pills after a user's name.
++#[derive(Clone, Copy, Debug)]
++pub enum Kind {
++   /// `addUserAccessory`, in member list and DM list rows.
++   User,
++   /// `addProfileNameAccessory`, in a profile's header.
++   ProfileName,
++}
++
++impl Kind {
++   /// What the accessories of this kind drew, per user.
++   pub const fn cache(self) -> &'static PillCache<8192> {
++      match self {
++         Self::User => &USERS,
++         Self::ProfileName => &PROFILE_NAMES,
++      }
++   }
++
++   /// Whether a name hook that draws this kind is installed.
++   const fn hooked(self) -> &'static AtomicBool {
++      match self {
++         Self::User => &USERS_HOOKED,
++         Self::ProfileName => &PROFILE_NAMES_HOOKED,
++      }
++   }
++
++   /// The plugin API registering this kind.
++   pub const fn api(self) -> &'static str {
++      match self {
++         Self::User => "addUserAccessory",
++         Self::ProfileName => "addProfileNameAccessory",
++      }
++   }
++}
++
++/// Records an installed name hook for `kind`. Only System V builds draw these
++/// accessories, since the image builders decode System V code only.
++pub fn set_hooked(image: &Image<'_>, kind: Kind) {
+    if Abi::of(image) == Abi::SysV {
+-      HOOKED.store(true, Ordering::Release);
++      kind.hooked().store(true, Ordering::Release);
+    }
+ }
+ 
+-/// Whether a member list or DM list row can draw user accessories.
+-pub fn hooked() -> bool {
+-   HOOKED.load(Ordering::Acquire)
++/// Whether a name hook can draw `kind`'s accessories.
++pub fn hooked(kind: Kind) -> bool {
++   kind.hooked().load(Ordering::Acquire)
+ }
+ 
+-/// Appends the pills the user accessories drew for `user_id` to `row`, `lead`
+-/// pixels after the name.
+-pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
+-   if !USERS.active() || user_id < MIN_SNOWFLAKE {
++/// Appends the pills `kind`'s accessories drew for `user_id` to `row`,
++/// `lead` pixels after the name.
++pub fn decorate(kind: Kind, row: *mut c_void, user_id: u64, lead: f32) {
++   let cache = kind.cache();
++   if !cache.active() || user_id < MIN_SNOWFLAKE {
+       return;
+    }
+-   if let Ok(pills) = panic::catch_unwind(|| USERS.pills_for(user_id))
++   if let Ok(pills) = panic::catch_unwind(|| cache.pills_for(user_id))
+       && !pills.is_empty()
+    {
+       let _ = panic::catch_unwind(|| {
+          gpui::append_pills(row, &pills, lead, |pill, accessory| {
+-            listen(pill, user_id, accessory)
++            listen(pill, Press {
++               user_id,
++               accessory,
++               kind,
++            })
+          });
+       });
+    }
+ }
+ 
+-/// Makes a left press on `pill` run `accessory`'s `onPress` for `user_id` and
++/// A press on a pill of `kind`'s accessory `accessory` for `user_id`.
++#[derive(Clone, Copy)]
++struct Press {
++   user_id:   u64,
++   accessory: u64,
++   kind:      Kind,
++}
++
++/// Makes a left press on `pill` run the pressed accessory's `onPress` and
+ /// keeps that press from reaching the row. Returns whether it added the
+ /// listener.
+-fn listen(pill: &mut RawDiv, user_id: u64, accessory: u64) -> bool {
+-   // SAFETY: `PRESS_VTBL` is a mouse-down listener's vtbl for a `(u64, u64)`
++fn listen(pill: &mut RawDiv, press: Press) -> bool {
++   // SAFETY: `PRESS_VTBL` is a mouse-down listener's vtbl for a `Press`
+    // `self`.
+-   unsafe { modal::listen_mouse_down_with(pill, (user_id, accessory), &PRESS_VTBL) }
++   unsafe { modal::listen_mouse_down_with(pill, press, &PRESS_VTBL) }
+ }
+ 
+-/// A press on a pill, whose `(user_id, accessory)` payload GPUI frees with the
+-/// listener.
++/// A press on a pill, whose [`Press`] payload GPUI frees with the listener.
+ static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+    drop_in_place: ptr::null(),
+-   size:          size_of::<(u64, u64)>(),
+-   align:         align_of::<(u64, u64)>(),
++   size:          size_of::<Press>(),
++   align:         align_of::<Press>(),
+    call_once:     pill_press as *const c_void,
+    call_mut:      pill_press as *const c_void,
+    call:          pill_press as *const c_void,
+@@ -92,7 +145,7 @@ static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+ 
+ /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
+ unsafe fn pill_press(
+-   data: *const (u64, u64),
++   data: *const Press,
+    event: *mut u8,
+    phase: u8,
+    hitbox: *const c_void,
+@@ -111,30 +164,30 @@ unsafe fn pill_press(
+          return;
+       }
+       // SAFETY: GPUI passes listeners the live `&mut App`, and `data` is the
+-      // pair `listen` gave the listener.
+-      let pair = unsafe {
++      // press `listen` gave the listener.
++      let press = unsafe {
+          modal::stop_propagation(app);
+          *data
+       };
+-      press(pair);
++      send(press);
+    });
+ }
+ 
+ /// Hands a pill's press to the worker thread that calls the plugin.
+-fn press(pair: (u64, u64)) {
+-   static WORKER: OnceLock<mpsc::Sender<(u64, u64)>> = OnceLock::new();
++fn send(press: Press) {
++   static WORKER: OnceLock<mpsc::Sender<Press>> = OnceLock::new();
+    let worker = WORKER.get_or_init(|| {
+-      let (tx, rx) = mpsc::channel::<(u64, u64)>();
++      let (tx, rx) = mpsc::channel::<Press>();
+       let _ = std::thread::Builder::new()
+          .name("sunbird-user-press".to_owned())
+          .spawn(move || {
+-            while let Ok((user_id, accessory)) = rx.recv() {
++            while let Ok(press) = rx.recv() {
+                if let Some(engine) = phoenix_runtime::engine() {
+-                  js::ui::press_user(&engine, user_id, accessory);
++                  js::ui::press_user(&engine, press.kind, press.user_id, press.accessory);
+                }
+             }
+          });
+       tx
+    });
+-   let _ = worker.send(pair);
++   let _ = worker.send(press);
+ }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 3cf1724..0d96f8b 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1488,8 +1488,8 @@ declare namespace Phoenix {
+   }
+ 
+   interface ProfileContext extends UiContext {
+-    /// The user the surface shows. On a profile with a default avatar it is the user whose
+-    /// profile answer has the header's username, and it is absent until that answer arrives.
++    /// The user the surface shows. On mobile, on a profile with a default avatar it is the user
++    /// whose profile answer has the header's username, and it is absent until that answer arrives.
+     userId?: string;
+   }
+ 
+@@ -1764,8 +1764,12 @@ declare namespace Phoenix {
+     /// from before it, and a no-op where the server list could not be hooked. `update` changes the
+     /// label (only `label` is read).
+     addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
+-    /// Mobile only. Text or a pill after the display name in a profile's header. Drawn the same way
+-    /// as a message accessory, and nothing when Phoenix's header has no name where it is expected.
++    /// Text or a pill after the display name in a profile's header. Drawn the same way as a message
++    /// accessory, and nothing when Phoenix's header has no name where it is expected. On Desktop
++    /// Phoenix for Linux x86_64, it shows after the name in the user popout and the DM side panel,
++    /// and is drawn and pressed like an `addUserAccessory` pill. Its result is kept per user, so
++    /// `update(userId)` redraws it in the popout and the side panel, and `ctx.channelId` is null.
++    /// A desktop build without the profile name hook has no `addProfileNameAccessory`.
+     addProfileNameAccessory?(options: {
+       priority?: number;
+       render(ctx: ProfileContext): Rendered | Promise<Rendered>;
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 9f92c9f..d8e4a63 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -631,6 +631,18 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| rows::dm_row(ix).map(|row| format!("{row:x?}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "profile name",
++      families: DESKTOP,
++      run:      |ix| {
++         if ix.isa == (crate::index::Isa::X86_64 { win64: false }) {
++            rows::profile_name(ix).map(|name| format!("{name:x?}"))
++         } else {
++            Ok("not x86-64 System V code".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "message row",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index 1d6cb8a..f8c82f8 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -1,4 +1,5 @@
+-//! The member and DM list rows, where `phoenix.ui.addMemberDecoration` draws.
++//! The member and DM list rows, where `phoenix.ui.addMemberDecoration` draws,
++//! and the profile header, where `phoenix.ui.addProfileNameAccessory` draws.
+ //!
+ //! x86 hooks the `Div::child` calls adding the name through islands, arm64
+ //! the name closure and the DM row at their entries.
+@@ -39,6 +40,8 @@ use crate::{
+ const MEMBER_ID: &[u8] = b"member-{}-{}";
+ const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
+ const DM_STATUS: &[u8] = b"dm-status";
++const PROFILE_NAME: &[u8] = b"profile-name-text";
++const PROFILE_USERNAME: &[u8] = b"profile-username-line";
+ /// How many steps before a call its arguments are set.
+ const NEAR: usize = 12;
+ const CALL_REACH: usize = 40;
+@@ -370,6 +373,121 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+    })
+ }
+ 
++/// The profile header's names, which the user popout and the DM side panel
++/// both build, and where the display name joins its row.
++///
++/// The function gives the names the element id `profile-name-text`. After the
++/// username line (`profile-username-line`), it copies the display name's
++/// element (`mov ecx, 88h; rep movsb` into the third argument) and adds it to
++/// a new row with `Div::child(sret, &row, &name)`. It keeps the address of the
++/// profile's user id, the one it looks the user up by, in a frame slot:
++/// `lea r, [view+disp]; mov [slot], r` with `view` its second argument, read
++/// back as `mov r, [slot]; mov r, [r]`.
++#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
++pub struct ProfileName {
++   pub func:  usize,
++   /// The call adding the display name to its row.
++   pub site:  usize,
++   /// What the island hands the detour, which the slot is read from.
++   pub frame: Frame,
++   /// `[frame+user]` is the address of the profile's user id.
++   pub user:  usize,
++}
++
++/// Locates [`ProfileName`], in x86-64 System V code only.
++pub fn profile_name(ix: &Index<'_>) -> Found<ProfileName> {
++   let isa = ix.isa;
++   if isa != (Isa::X86_64 { win64: false }) {
++      return Err("the profile name is decoded in x86-64 System V code only".to_owned());
++   }
++   let (base, frame) = x86_frame(false);
++   let (Some(view_arg), Some(child_arg), Some(dest)) = (isa.arg(1), isa.arg(2), isa.arg(0)) else {
++      return Err("no argument registers".to_owned());
++   };
++   let func = one_loader(ix, &ix.text(PROFILE_NAME), "profile name")?;
++   let steps = func.steps();
++   let view = steps
++      .iter()
++      .take(16)
++      .find_map(|step| {
++         match step.op {
++            Op::Move { dst, src } if src == view_arg => Some(dst),
++            _ => None,
++         }
++      })
++      .ok_or("profile name view register not found")?;
++   let usernames = ix.text(PROFILE_USERNAME);
++   let anchor = steps
++      .iter()
++      .position(|step| loaded(step).is_some_and(|target| usernames.contains(&target)))
++      .ok_or("profile username line id load not found")?;
++   let call = (anchor + 1..steps.len().min(anchor + 800))
++      .filter(|&at| matches!(steps[at].native, Native::X86(Mnemonic::Call)))
++      .find(|&at| {
++         let args = &steps[at.saturating_sub(8)..at];
++         let has = |op: Op| args.iter().any(|step| step.op == op);
++         has(Op::Imm {
++            reg:   1,
++            value: 0x88,
++         }) && args.iter().any(|step| {
++            decode(ix, step)
++               .is_some_and(|insn| insn.mnemonic() == Mnemonic::Movsb && insn.has_rep_prefix())
++         }) && has(Op::Move {
++            dst: dest,
++            src: child_arg,
++         })
++      })
++      .ok_or("profile display name child call not found")?;
++   if !hookable(ix, &steps[call]) {
++      return Err("profile name child call cannot be hooked".to_owned());
++   }
++   let child = callee(&steps[call]).ok_or("profile name child call is indirect")?;
++   // The function calls the same `Div::child` at another site.
++   if !steps.iter().enumerate().any(|(at, step)| {
++      at != call && callee(step).is_some_and(|other| other == child || same_code(ix, other, child))
++   }) {
++      return Err("profile name child is not Div::child".to_owned());
++   }
++   let slots = steps[..call]
++      .windows(2)
++      .enumerate()
++      .filter_map(|(at, pair)| {
++         let Op::Offset {
++            reg,
++            base: from,
++            offset: 1..,
++         } = pair[0].op
++         else {
++            return None;
++         };
++         let (value, to, slot) = store(&pair[1])?;
++         (from == view && value == reg && to == base).then_some((at + 1, slot))
++      })
++      .filter(|&(stored, slot)| {
++         let stores = steps
++            .iter()
++            .filter(|step| matches!(step.op, Op::Store { base: to, offset, .. } if to == base && offset == slot))
++            .count();
++         let read = steps[stored + 1..].windows(2).any(|pair| {
++            matches!(
++               (load(&pair[0]), load(&pair[1])),
++               (Some((reg, from, offset)), Some((to, deref, 0)))
++                  if from == base && offset == slot && to == reg && deref == reg
++            )
++         });
++         stores == 1 && read
++      })
++      .filter_map(|(_, slot)| usize::try_from(slot).ok())
++      .collect::<Vec<_>>();
++   let user = crate::one("profile user id slot", &slots)?;
++   Ok(ProfileName {
++      func: func.start,
++      site: steps[call].at,
++      frame,
++      user,
++   })
++}
++
+ /// Whether `target` can be `Div::child::<AnyElement>`, which on arm64 keeps
+ /// `x0` and `x8` and converts the child.
+ fn is_child(ix: &Index<'_>, target: usize) -> bool {
