@@ -1,0 +1,790 @@
+From b832bf5d607bc1fcb6c6700590ae71a30c4d1b14 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 09:39:56 +0000
+Subject: [PATCH 097/100] runtime: send a worker draw before Rust's next batch
+ can reuse its nodes
+
+The worker drew plugin UI from the patch state and then released the
+state lock. It sent the ops later, under the UI lock, so a Rust batch
+could go through between the two steps. That batch can delete a row, for
+example a member row that has a user accessory. Rust gives the deleted
+ids to the nodes of the next screen. The worker then added the accessory
+to a new node with the same id, such as a row in Discord's settings.
+
+Each worker job now draws and sends its ops with the UI lock held from
+before the draw until the host has the batch. A Rust batch goes before
+or after the draw, and the patch state always agrees with the tree. A
+job that runs a plugin callback runs it first, with neither lock held,
+and then draws. For example, a send on a profile tab finds its text box
+under the UI lock after the callback. A cancelled send and an emoji pick
+write to the message box only while it is still the open one. The
+settings worker also builds its page ops under the UI lock.
+---
+ crates/runtime-mobile/src/bridge/mod.rs       |  20 +++-
+ crates/runtime-mobile/src/patches/banners.rs  |  22 ++--
+ crates/runtime-mobile/src/patches/commands.rs |  35 ++++--
+ crates/runtime-mobile/src/patches/emoji.rs    |  45 +++----
+ crates/runtime-mobile/src/patches/events.rs   |   3 -
+ crates/runtime-mobile/src/patches/mod.rs      |   6 +-
+ crates/runtime-mobile/src/patches/mount.rs    |   7 +-
+ crates/runtime-mobile/src/patches/pages.rs    |  19 +--
+ crates/runtime-mobile/src/patches/profile.rs  |  41 +++----
+ crates/runtime-mobile/src/patches/worker.rs   | 111 +++++++++---------
+ crates/runtime-mobile/src/settings/mod.rs     |   7 +-
+ 11 files changed, 170 insertions(+), 146 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/bridge/mod.rs b/crates/runtime-mobile/src/bridge/mod.rs
+index 60f0e10..ea19522 100644
+--- a/crates/runtime-mobile/src/bridge/mod.rs
++++ b/crates/runtime-mobile/src/bridge/mod.rs
+@@ -32,6 +32,11 @@ use std::{
+ #[cfg(target_os = "ios")] use ios as backend;
+ #[cfg(target_os = "android")] use jni as backend;
+ 
++use phoenix_ui_mobile::{
++   Op,
++   encode,
++};
++
+ use crate::discord;
+ 
+ /// What to do with an observed frame.
+@@ -200,15 +205,22 @@ pub fn ready() -> bool {
+    backend::ready()
+ }
+ 
+-/// Sends a UI-op batch (version byte and ops) to the host's `UIManager`.
++/// Sends the ops `build` returns to the host's `UIManager`, with the UI lock
++/// held from before the build until the host has taken the batch. A batch Rust
++/// sends in between could delete a node the ops name, and Rust gives a deleted
++/// node's id to the next node it creates. No ops send nothing.
+ ///
+ /// Returns false until the guest has called the host once. Never call it on
+ /// the main thread, the guest may hold the UI lock while it waits on that
+ /// thread.
+-pub fn apply_ops(batch: &[u8]) -> bool {
+-   let mut frame = vec![0; 4];
+-   frame.extend_from_slice(batch);
++pub fn apply_ops(build: impl FnOnce() -> Vec<Op>) -> bool {
+    let _guard = UI_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
++   let ops = build();
++   if ops.is_empty() {
++      return true;
++   }
++   let mut frame = vec![0; 4];
++   frame.extend_from_slice(&encode(&ops));
+    invoke(&frame)
+ }
+ 
+diff --git a/crates/runtime-mobile/src/patches/banners.rs b/crates/runtime-mobile/src/patches/banners.rs
+index 41c2fa7..2b2c760 100644
+--- a/crates/runtime-mobile/src/patches/banners.rs
++++ b/crates/runtime-mobile/src/patches/banners.rs
+@@ -36,9 +36,9 @@ use crate::{
+       Place,
+       Slot,
+       SlotKind,
+-      patches,
+       worker::{
+          Job,
++         draw,
+          queue,
+       },
+    },
+@@ -475,16 +475,25 @@ fn banner_dismiss(id: u32) -> Draft {
+    }
+ }
+ 
+-pub fn dismiss(id: u32) -> Vec<Op> {
+-   let (ops, notify_js) = patches().close_banner(id);
++pub fn dismiss(id: u32) {
++   let mut notify_js = false;
++   draw(|state| {
++      let (ops, notify) = state.close_banner(id);
++      notify_js = notify;
++      ops
++   });
+    if notify_js && let Some(engine) = phoenix_runtime::engine() {
+       banner_closed(&engine, id);
+    }
+-   ops
+ }
+ 
+-pub fn pressed(id: u32) -> Vec<Op> {
+-   let (ops, action) = patches().press_banner(id);
++pub fn pressed(id: u32) {
++   let mut action = BannerAction::None;
++   draw(|state| {
++      let (ops, pressed) = state.press_banner(id);
++      action = pressed;
++      ops
++   });
+    match action {
+       BannerAction::None => {},
+       BannerAction::ApplyUpdate => {
+@@ -500,5 +509,4 @@ pub fn pressed(id: u32) -> Vec<Op> {
+          }
+       },
+    }
+-   ops
+ }
+diff --git a/crates/runtime-mobile/src/patches/commands.rs b/crates/runtime-mobile/src/patches/commands.rs
+index 2414a41..68c92da 100644
+--- a/crates/runtime-mobile/src/patches/commands.rs
++++ b/crates/runtime-mobile/src/patches/commands.rs
+@@ -35,6 +35,7 @@ use crate::{
+       patches,
+       worker::{
+          Job,
++         draw,
+          press_context,
+          queue,
+       },
+@@ -298,7 +299,7 @@ pub fn force_text(input: i32, text: &str) -> Op {
+ 
+ /// Runs the commands and send interceptors on `text`, then sends what they
+ /// left, or nothing.
+-pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
++pub fn submit(input: i32, text: &str, frame: &[u8]) {
+    let context = press_context(&Place::Screen);
+    let scripted = phoenix_runtime::engine().map_or(Sent::Unchanged, |engine| {
+       messages::submit(&engine, text, &context)
+@@ -315,26 +316,34 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
+          }
+       },
+    };
+-   if !matches!(sent, Sent::Cancel) {
+-      patches().resent.push(frame.to_vec());
++   if matches!(sent, Sent::Cancel) {
++      draw(|state| {
++         if state
++            .mirror
++            .composer()
++            .is_none_or(|(open, _)| open != input)
++         {
++            return Vec::new();
++         }
++         if !bridge::inject(&change_text(input, "")) {
++            log::warn!("patches: the message box did not take the clear");
++         }
++         state.mirror.set_composer_text(input, String::new());
++         let mut out = vec![force_text(input, "")];
++         state.suggest(&mut out);
++         out
++      });
++      return;
+    }
++   patches().resent.push(frame.to_vec());
+    let delivered = match &sent {
+-      Sent::Cancel => bridge::inject(&change_text(input, "")),
+       Sent::Text(text) => bridge::inject(&change_text(input, text)) && bridge::inject(frame),
+-      Sent::Unchanged => bridge::inject(frame),
++      Sent::Cancel | Sent::Unchanged => bridge::inject(frame),
+    };
+    if !delivered {
+       patches().resent.retain(|sent| sent != frame);
+       log::warn!("patches: the message box did not take the send back");
+    }
+-   let Sent::Cancel = sent else {
+-      return Vec::new();
+-   };
+-   let mut state = patches();
+-   state.mirror.set_composer_text(input, String::new());
+-   let mut out = vec![force_text(input, "")];
+-   state.suggest(&mut out);
+-   out
+ }
+ 
+ static FALLBACK_ROW: std::sync::LazyLock<Node> = std::sync::LazyLock::new(|| {
+diff --git a/crates/runtime-mobile/src/patches/emoji.rs b/crates/runtime-mobile/src/patches/emoji.rs
+index a36e51c..b6be937 100644
+--- a/crates/runtime-mobile/src/patches/emoji.rs
++++ b/crates/runtime-mobile/src/patches/emoji.rs
+@@ -3,8 +3,6 @@
+ //! check, which while a handler exists stops locking emojis that need Nitro in
+ //! the message box.
+ 
+-use phoenix_ui_mobile::Op;
+-
+ use crate::{
+    bridge,
+    js::messages::{
+@@ -17,14 +15,17 @@ use crate::{
+       aids,
+       commands,
+       patches,
+-      worker::press_context,
++      worker::{
++         draw,
++         press_context,
++      },
+    },
+ };
+ 
+ /// Puts what an `onEmojiPick` handler returned at the end of the message box,
+ /// or gives Phoenix the press back when none returned anything. Nothing is
+ /// written once `input` is no longer the open message box.
+-pub(super) fn pick(input: i32, id: &str, frame: &[u8]) -> Vec<Op> {
++pub(super) fn pick(input: i32, id: &str, frame: &[u8]) {
+    let context = press_context(&Place::Screen);
+    let channel = context.channel_id.as_deref().and_then(|id| id.parse().ok());
+    let wasm = id
+@@ -35,26 +36,29 @@ pub(super) fn pick(input: i32, id: &str, frame: &[u8]) -> Vec<Op> {
+       phoenix_runtime::engine().and_then(|engine| pick_emoji(&engine, id, &context))
+    }) else {
+       give_back(frame);
+-      return Vec::new();
+-   };
+-   let current = patches()
+-      .mirror
+-      .composer()
+-      .filter(|(open, _)| *open == input)
+-      .map(|(_, text)| text.to_owned());
+-   let Some(text) = current.map(|text| text + &insert) else {
+-      log::warn!("patches: the message box closed before the emoji went in");
+-      return Vec::new();
++      return;
+    };
+-   if !bridge::inject(&commands::change_text(input, &text)) {
+-      log::warn!("patches: the message box did not take the emoji");
+-   }
+-   patches().mirror.set_composer_text(input, text.clone());
+-   vec![commands::force_text(input, &text)]
++   draw(|state| {
++      let Some(text) = state
++         .mirror
++         .composer()
++         .filter(|(open, _)| *open == input)
++         .map(|(_, text)| text.to_owned() + &insert)
++      else {
++         log::warn!("patches: the message box closed before the emoji went in");
++         return Vec::new();
++      };
++      if !bridge::inject(&commands::change_text(input, &text)) {
++         log::warn!("patches: the message box did not take the emoji");
++      }
++      let out = vec![commands::force_text(input, &text)];
++      state.mirror.set_composer_text(input, text);
++      out
++   });
+ }
+ 
+ /// Gives Phoenix the press back unless an `onStickerPick` handler took it.
+-pub(super) fn pick_sticker_press(id: &str, frame: &[u8]) -> Vec<Op> {
++pub(super) fn pick_sticker_press(id: &str, frame: &[u8]) {
+    let context = press_context(&Place::Screen);
+    let channel = context.channel_id.as_deref().and_then(|id| id.parse().ok());
+    let taken = id
+@@ -64,7 +68,6 @@ pub(super) fn pick_sticker_press(id: &str, frame: &[u8]) -> Vec<Op> {
+    if !taken {
+       give_back(frame);
+    }
+-   Vec::new()
+ }
+ 
+ fn give_back(frame: &[u8]) {
+diff --git a/crates/runtime-mobile/src/patches/events.rs b/crates/runtime-mobile/src/patches/events.rs
+index b438e03..5af890c 100644
+--- a/crates/runtime-mobile/src/patches/events.rs
++++ b/crates/runtime-mobile/src/patches/events.rs
+@@ -302,7 +302,6 @@ impl Patches {
+                   place: slot.place.clone(),
+                   index,
+                   text: None,
+-                  input: None,
+                });
+             }
+          },
+@@ -387,7 +386,6 @@ impl Patches {
+                   place,
+                   index,
+                   text: Some(text.unwrap_or_default()),
+-                  input: Some(node),
+                });
+             }
+          },
+@@ -401,7 +399,6 @@ impl Patches {
+                   place: slot.place.clone(),
+                   index,
+                   text: None,
+-                  input: None,
+                });
+             }
+          },
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index ade7843..3ab35c2 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -63,7 +63,6 @@ use phoenix_ui_mobile::{
+    Prop,
+    Props,
+    ViewKind,
+-   encode,
+    inspect::TreeJson,
+    mirror::Mirror,
+    set_prop,
+@@ -617,10 +616,7 @@ pub fn start() {
+       .name(WORKER_THREAD.to_owned())
+       .spawn(move || {
+          for job in receiver {
+-            let ops = run(job);
+-            if !ops.is_empty() && !bridge::apply_ops(&encode(&ops)) {
+-               log::warn!("patches: the UI update did not apply");
+-            }
++            run(job);
+          }
+       });
+    if let Err(err) = spawned {
+diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
+index 50a3649..8d520c9 100644
+--- a/crates/runtime-mobile/src/patches/mount.rs
++++ b/crates/runtime-mobile/src/patches/mount.rs
+@@ -22,9 +22,9 @@ use crate::{
+       Place,
+       Slot,
+       SlotKind,
+-      patches,
+       worker::{
+          Job,
++         draw,
+          queue,
+       },
+    },
+@@ -288,12 +288,11 @@ pub(super) fn into_draft(node: MountNode, press: &impl Fn(&MountNode) -> Option<
+    }
+ }
+ 
+-pub fn close(id: u32) -> Vec<Op> {
+-   let ops = patches().close_mount(id);
++pub fn close(id: u32) {
++   draw(|state| state.close_mount(id));
+    if let Some(engine) = phoenix_runtime::engine() {
+       mount_closed(&engine, id);
+    }
+-   ops
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/runtime-mobile/src/patches/pages.rs b/crates/runtime-mobile/src/patches/pages.rs
+index 9e3285f..1cb88ba 100644
+--- a/crates/runtime-mobile/src/patches/pages.rs
++++ b/crates/runtime-mobile/src/patches/pages.rs
+@@ -24,9 +24,9 @@ use crate::{
+       Place,
+       Slot,
+       SlotKind,
+-      patches,
+       worker::{
+          Job,
++         draw,
+          queue,
+       },
+    },
+@@ -575,20 +575,23 @@ impl Placed {
+ 
+ /// Pushes wasm page `id`, and tells its plugin it closed when there was no
+ /// navigator to push it onto.
+-pub fn open(id: u32, title: &str, root: Draft) -> Vec<Op> {
+-   let ops = patches().open_tree(id, title, root);
+-   if ops.is_empty() {
++pub fn open(id: u32, title: &str, root: Draft) {
++   let mut opened = false;
++   draw(|state| {
++      let ops = state.open_tree(id, title, root);
++      opened = !ops.is_empty();
++      ops
++   });
++   if !opened {
+       tree::closed(id);
+    }
+-   ops
+ }
+ 
+-pub fn close(id: u32) -> Vec<Op> {
+-   let ops = patches().close_page(id);
++pub fn close(id: u32) {
++   draw(|state| state.close_page(id));
+    if !tree::closed(id)
+       && let Some(engine) = phoenix_runtime::engine()
+    {
+       page_closed(&engine, id);
+    }
+-   ops
+ }
+diff --git a/crates/runtime-mobile/src/patches/profile.rs b/crates/runtime-mobile/src/patches/profile.rs
+index 3ca302e..539cf85 100644
+--- a/crates/runtime-mobile/src/patches/profile.rs
++++ b/crates/runtime-mobile/src/patches/profile.rs
+@@ -35,6 +35,7 @@ use crate::{
+          self,
+          Target,
+       },
++      worker::draw,
+    },
+ };
+ 
+@@ -390,32 +391,26 @@ fn avatar_user(uri: &str) -> Option<String> {
+    digits(id).then(|| id.to_owned())
+ }
+ 
+-pub fn send(contribution: ContributionId, place: &Place, index: u32) -> Vec<Op> {
+-   let mut state = patches();
+-   let input = state.input_node(contribution, place, index);
+-   let text = state.typed.remove(&(contribution, place.clone(), index));
+-   drop(state);
+-   if let Some(engine) = phoenix_runtime::engine() {
+-      ui_block(
+-         &engine,
+-         contribution,
+-         place,
+-         index,
+-         Some(text.unwrap_or_default()),
+-      );
+-   }
+-   input.map_or_default(|input| vec![commands::force_text(input, "")])
++pub fn send(contribution: ContributionId, place: &Place, index: u32) {
++   let text = patches()
++      .typed
++      .remove(&(contribution, place.clone(), index));
++   block(contribution, place, index, Some(text.unwrap_or_default()));
+ }
+ 
+-pub fn block(
+-   contribution: ContributionId,
+-   place: &Place,
+-   index: u32,
+-   text: Option<String>,
+-   input: Option<i32>,
+-) -> Vec<Op> {
++/// Runs the block callback of `index`, then empties its text box if the
++/// callback got a text. The text box is looked up under the UI lock, because
++/// Rust can give its id to a new node while the callback runs.
++pub fn block(contribution: ContributionId, place: &Place, index: u32, text: Option<String>) {
++   let clear = text.is_some();
+    if let Some(engine) = phoenix_runtime::engine() {
+       ui_block(&engine, contribution, place, index, text);
+    }
+-   input.map_or_default(|input| vec![commands::force_text(input, "")])
++   if clear {
++      draw(|state| {
++         state
++            .input_node(contribution, place, index)
++            .map_or_default(|input| vec![commands::force_text(input, "")])
++      });
++   }
+ }
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index e25e379..06874c5 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -118,8 +118,6 @@ pub enum Job {
+       place:        Place,
+       index:        u32,
+       text:         Option<String>,
+-      /// The text box to empty.
+-      input:        Option<i32>,
+    },
+    PageHeight {
+       pager:        i32,
+@@ -283,24 +281,24 @@ pub fn queue(job: Job) {
+    }
+ }
+ 
+-/// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
+-/// The engine and the patch state are never held together.
++/// Runs `job`'s plugin calls and sends the ops it draws. The engine and the
++/// patch state are never held together.
+ #[expect(clippy::too_many_lines, reason = "one arm per job")]
+-pub fn run(job: Job) -> Vec<Op> {
++pub fn run(job: Job) {
+    match job {
+-      Job::Refresh(target) => patches().redraw(target),
++      Job::Refresh(target) => draw(|state| state.redraw(target)),
+       Job::Theme(dark) => callback(|engine| theme::theme_changed(engine, dark)),
+       Job::Select {
+          pager,
+          contribution,
+-      } => patches().select_tab(pager, contribution),
+-      Job::Open { contribution, user } => patches().open_tab(contribution, user),
+-      Job::Leave { pager, index } => patches().leave_tab(pager, Some(index)),
++      } => draw(|state| state.select_tab(pager, contribution)),
++      Job::Open { contribution, user } => draw(|state| state.open_tab(contribution, user)),
++      Job::Leave { pager, index } => draw(|state| state.leave_tab(pager, Some(index))),
+       Job::PageHeight {
+          pager,
+          contribution,
+          height,
+-      } => patches().page_height(pager, contribution, height),
++      } => draw(|state| state.page_height(pager, contribution, height)),
+       Job::Send {
+          contribution,
+          place,
+@@ -311,49 +309,46 @@ pub fn run(job: Job) -> Vec<Op> {
+          body,
+          items,
+          answer,
+-      } => patches().open_menu(title.as_deref(), body.as_ref(), items, answer),
+-      Job::CloseMenu { menu, index } => patches().close_menu(menu, index),
++      } => draw(|state| state.open_menu(title.as_deref(), body.as_ref(), items, answer)),
++      Job::CloseMenu { menu, index } => draw(|state| state.close_menu(menu, index)),
+       Job::ActionChild {
+          action,
+          child,
+          message,
+       } => {
+          phoenix_runtime::wasm_action_press(action, Some(child), &message);
+-         Vec::new()
+       },
+       Job::OpenPage {
+          id,
+          title,
+          sections,
+-      } => patches().open_page(id, &title, sections),
++      } => draw(|state| state.open_page(id, &title, sections)),
+       Job::OpenTree { id, title, root } => pages::open(id, &title, root),
+-      Job::ReplaceTree { id, root } => patches().replace_tree(id, root),
++      Job::ReplaceTree { id, root } => draw(|state| state.replace_tree(id, root)),
+       Job::TreeEvent { page, event } => {
+          tree::event(page, event);
+-         Vec::new()
+       },
+       Job::ClosePage(id) => pages::close(id),
+       Job::PagePress { page, index } => callback(|engine| page_press(engine, page, index)),
+-      Job::RefreshHidden => patches().reconcile_hidden(),
++      Job::RefreshHidden => draw(Patches::reconcile_hidden),
+       Job::Block {
+          contribution,
+          place,
+          index,
+          text,
+-         input,
+-      } => profile::block(contribution, &place, index, text, input),
++      } => profile::block(contribution, &place, index, text),
+       Job::Evaluate(contribution, place, generation) => evaluate(contribution, place, generation),
+       Job::Evaluated(contribution, place, outcome, generation) => {
+-         patches().evaluated(contribution, place, outcome, generation)
++         draw(|state| state.evaluated(contribution, place, outcome, generation));
+       },
+       Job::Press(contribution, place) => press(contribution, &place),
+-      Job::Suggest => patches().suggested(),
+-      Job::Pick { input, name } => patches().pick(input, &name),
++      Job::Suggest => draw(Patches::suggested),
++      Job::Pick { input, name } => draw(|state| state.pick(input, &name)),
+       Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
+       Job::Emoji { input, id, frame } => emoji::pick(input, &id, &frame),
+       Job::Sticker { id, frame } => emoji::pick_sticker_press(&id, &frame),
+-      Job::RefreshPropPatches => patches().refresh_list_patches(),
+-      Job::UpdateNode { node, props } => vec![Op::Update { id: node, props }],
++      Job::RefreshPropPatches => draw(Patches::refresh_list_patches),
++      Job::UpdateNode { node, props } => draw(|_| vec![Op::Update { id: node, props }]),
+       Job::ViewEvent {
+          node,
+          event,
+@@ -371,12 +366,12 @@ pub fn run(job: Job) -> Vec<Op> {
+             message_id.as_deref(),
+             mention,
+             frame,
+-         )
++         );
+       },
+       Job::NodeCreated { watchers, info } => node_created(&watchers, &info),
+-      Job::ShowBanner(spec) => patches().show_banner(spec),
+-      Job::FlushBanners => patches().flush_banners(),
+-      Job::FlushMounts => patches().flush_mounts(),
++      Job::ShowBanner(spec) => draw(|state| state.show_banner(spec)),
++      Job::FlushBanners => draw(Patches::flush_banners),
++      Job::FlushMounts => draw(Patches::flush_mounts),
+       Job::DismissBanner(id) => banners::dismiss(id),
+       Job::BannerPressed(id) => banners::pressed(id),
+       Job::Mount {
+@@ -384,9 +379,9 @@ pub fn run(job: Job) -> Vec<Op> {
+          parent,
+          before,
+          node,
+-      } => patches().open_mount(id, parent, before, node, bridge::ready()),
++      } => draw(|state| state.open_mount(id, parent, before, node, bridge::ready())),
+       Job::Unmount(id) => mount::close(id),
+-      Job::Replace { id, key, kids } => patches().replace_mount(id, &key, kids),
++      Job::Replace { id, key, kids } => draw(|state| state.replace_mount(id, &key, kids)),
+       Job::MountCallback {
+          mount,
+          callback: id,
+@@ -394,34 +389,41 @@ pub fn run(job: Job) -> Vec<Op> {
+    }
+ }
+ 
+-fn node_created(watchers: &[u64], info: &NodeInfo) -> Vec<Op> {
++fn node_created(watchers: &[u64], info: &NodeInfo) {
+    if watchers.contains(&double_tap::ID) {
+       double_tap::sheet_opened(info);
+    }
+-   callback(|engine| view::node_created(engine, watchers, info))
++   callback(|engine| view::node_created(engine, watchers, info));
+ }
+ 
+-fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
++/// Sends the ops `build` draws from the patch state before Rust's next batch
++/// can change the nodes they name.
++pub(super) fn draw(build: impl FnOnce(&mut Patches) -> Vec<Op>) {
++   if !bridge::apply_ops(|| build(&mut patches())) {
++      log::warn!("patches: the UI update did not apply");
++   }
++}
++
++fn callback(call: impl FnOnce(&Engine)) {
+    if let Some(engine) = phoenix_runtime::engine() {
+       call(&engine);
+    }
+-   Vec::new()
+ }
+ 
+ /// Runs `contribution`'s press in the engine that owns it.
+-fn press(contribution: ContributionId, place: &Place) -> Vec<Op> {
++fn press(contribution: ContributionId, place: &Place) {
+    let context = press_context(place);
+    if wasm::press(contribution, context.message.as_deref()) {
+-      return Vec::new();
++      return;
+    }
+    callback(|engine| {
+       ui_press(engine, contribution, &context);
+-   })
++   });
+ }
+ 
+-fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<Op> {
++fn evaluate(contribution: ContributionId, place: Place, generation: u64) {
+    if generation != super::generation() {
+-      return Vec::new();
++      return;
+    }
+    let target = patches()
+       .contributions
+@@ -435,7 +437,7 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+    if let Place::User(Some(user)) = &place
+       && wasm::tab_opened(contribution, user)
+    {
+-      return Vec::new();
++      return;
+    }
+    let key = (contribution, place);
+    let forget = |resolved: bool| {
+@@ -453,11 +455,11 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+       gone
+    };
+    if forget(true) {
+-      return Vec::new();
++      return;
+    }
+    let (context, resolved) = place_context(&key.1);
+    if forget(resolved) {
+-      return Vec::new();
++      return;
+    }
+    let (_, place) = key;
+    let owned = match &place {
+@@ -471,14 +473,14 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+       phoenix_runtime::engine()
+          .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation))
+    });
+-   outcome.map_or_else(Vec::new, |outcome| {
+-      patches().evaluated(contribution, place, outcome, generation)
+-   })
++   if let Some(outcome) = outcome {
++      draw(|state| state.evaluated(contribution, place, outcome, generation));
++   }
+ }
+ 
+ /// Evaluates member or header decoration `contribution` for the user `place`
+ /// is about, or draws nothing when there is none, like in a group DM.
+-fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<Op> {
++fn decorate(contribution: ContributionId, place: Place, generation: u64) {
+    let known = patches().users.get(&place).cloned();
+    let user = known.unwrap_or_else(|| {
+       let user = match &place {
+@@ -495,10 +497,12 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+       user
+    });
+    let Some(user) = user else {
+-      return patches().evaluated(contribution, place, Outcome::Text(None), generation);
++      draw(|state| state.evaluated(contribution, place, Outcome::Text(None), generation));
++      return;
+    };
+    if let Some(outcome) = wasm::render(contribution, &user) {
+-      return patches().evaluated(contribution, place, outcome, generation);
++      draw(|state| state.evaluated(contribution, place, outcome, generation));
++      return;
+    }
+    let context = UiContext {
+       user_id: Some(user),
+@@ -506,9 +510,9 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+    };
+    let outcome = phoenix_runtime::engine()
+       .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
+-   outcome.map_or_else(Vec::new, |outcome| {
+-      patches().evaluated(contribution, place, outcome, generation)
+-   })
++   if let Some(outcome) = outcome {
++      draw(|state| state.evaluated(contribution, place, outcome, generation));
++   }
+ }
+ 
+ /// A row of Phoenix's cache by its key, as JSON.
+@@ -575,7 +579,7 @@ fn view_event(
+    message_id: Option<&str>,
+    mention: Option<(MentionKey, usize)>,
+    frame: Option<Vec<u8>>,
+-) -> Vec<Op> {
++) {
+    let context = message_id.map(|id| {
+       let mut context = press_context(&Place::Message(id.to_owned()));
+       if let Some(((name, index), count)) = mention {
+@@ -587,7 +591,7 @@ fn view_event(
+    });
+    let message = context.as_ref().and_then(|context| context.message.as_deref());
+    if message.is_some_and(|message| double_tap::tapped(node, event, payload, message)) {
+-      return Vec::new();
++      return;
+    }
+    let consumed = phoenix_runtime::engine().is_some_and(|engine| {
+       view::view_event(
+@@ -609,7 +613,6 @@ fn view_event(
+          log::warn!("patches: view event re-inject failed");
+       }
+    }
+-   Vec::new()
+ }
+ 
+ /// A snowflake, which Phoenix's cache keeps as a string or a number.
+diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
+index 03fe465..b50eadd 100644
+--- a/crates/runtime-mobile/src/settings/mod.rs
++++ b/crates/runtime-mobile/src/settings/mod.rs
+@@ -46,7 +46,6 @@ use phoenix_runtime::PluginInfo;
+ use phoenix_ui_mobile::{
+    Op,
+    Props,
+-   encode,
+ };
+ 
+ use crate::{
+@@ -293,7 +292,7 @@ pub fn start() {
+             Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::Refresh
+          )
+          .then(phoenix_runtime::plugins);
+-         let ops = {
++         let sent = bridge::apply_ops(|| {
+             let mut state = settings();
+             if let Some(plugins) = plugins {
+                state.set_plugins(plugins);
+@@ -305,8 +304,8 @@ pub fn start() {
+                });
+             }
+             ops
+-         };
+-         if !ops.is_empty() && !bridge::apply_ops(&encode(&ops)) {
++         });
++         if !sent {
+             log::warn!("settings: the UI update did not apply");
+          }
+       }

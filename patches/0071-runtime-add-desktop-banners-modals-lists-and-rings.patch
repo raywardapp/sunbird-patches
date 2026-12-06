@@ -1,21 +1,34 @@
-From df1dc9f1a96e508aaa16b4ec7099ffcfc4bea8e0 Mon Sep 17 00:00:00 2001
+From 46dbea79122e5d973446d1e480b142dd82872ae5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 06:53:25 +0000
-Subject: [PATCH 71/82] runtime: add desktop banners, modals, lists and rings
+Subject: [PATCH 071/100] runtime: add desktop banners, modals, lists and rings
 
-Desktop now draws more of the view kinds that the phone draws. A plugin can mount a banner or a modal at the root, as it can mount a sheet. A banner is a strip at the top of the window, under the title bar, or at the bottom edge. It shows under a sheet or a modal. A press outside a banner reaches Discord. With passthrough set to true, a press that no onPress in the banner takes also reaches Discord. A modal draws as a sheet does, but it takes its width from its props, and its scrim can be clear.
+Desktop now draws more of the view kinds that the phone draws. A plugin
+can mount a banner or a modal at the root, as it can mount a sheet. A
+banner is a strip at the top of the window, under the title bar, or at
+the bottom edge. It shows under a sheet or a modal, and a press outside
+it reaches Discord. With passthrough set to true, a press that no
+onPress in the banner takes also reaches Discord. A modal draws as a
+sheet does, but it takes its width from its props, and its scrim can be
+clear.
 
-In a mounted tree, a list draws as a scroll, an hscroll scrolls across, and a ring draws as the still ring of a spinner. A ring does not show its progress, because desktop draws it with a border that has one colour.
+In a mounted tree, a list draws as a scroll, an hscroll scrolls across,
+and a ring draws as the still ring of a spinner. A ring does not show
+its progress, because desktop draws it with a border that has one color.
 
-In a view setting, a scroll, list or stack now keeps its own height and minimum height. In a sheet or a modal, these kinds shrink to fit the card and do not use their minimum height. One with no height takes the height that the card gives it. A sheet, modal or banner inside a view setting shows nothing, because these kinds draw only at the root.
+In a view setting, a scroll, list or stack now keeps its own height and
+minimum height. In a sheet or a modal, these kinds shrink to fit the
+card and do not use their minimum height. One with no height takes the
+height that the card gives it. A sheet, modal or banner inside a view
+setting shows nothing, because these kinds draw only at the root.
 ---
  crates/runtime-desktop/src/banner.rs   |  82 +++++
  crates/runtime-desktop/src/js/mount.rs |  88 +++--
  crates/runtime-desktop/src/lib.rs      |   1 +
- crates/runtime-desktop/src/modal.rs    |  24 +-
+ crates/runtime-desktop/src/modal.rs    |  28 +-
  crates/runtime-desktop/src/sheet.rs    | 467 +++++++++++++++++++++----
  crates/runtime/phoenix.d.ts            |  67 ++--
- 6 files changed, 605 insertions(+), 124 deletions(-)
+ 6 files changed, 607 insertions(+), 126 deletions(-)
  create mode 100644 crates/runtime-desktop/src/banner.rs
 
 diff --git a/crates/runtime-desktop/src/banner.rs b/crates/runtime-desktop/src/banner.rs
@@ -333,7 +346,7 @@ index ebec57e..434ad5d 100644
        });
     }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 0d6efc9..f9b0273 100644
+index df96f2f..3ba86cf 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -7,6 +7,7 @@
@@ -345,47 +358,59 @@ index 0d6efc9..f9b0273 100644
  mod call_buttons;
  mod call_idle;
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 20b3d48..78c9d2c 100644
+index 7734894..07d3e8a 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -2966,10 +2966,19 @@ unsafe extern "C" fn overlay_render_detour(
-    // SAFETY: always render Discord's own overlay stack first.
-    let out = unsafe { orig(sret, workspace, arg3, window, cx) };
-    WINDOW_SEEN.store(true, Ordering::Release);
-+   // Banners and notices go on the workspace's overlays even while Settings is
-+   // open and draws its own copy over itself: this one lies right under it, and
-+   // is already there the moment Settings closes instead of after
-+   // `SETTINGS_RECENT_MS`. Banners go under a sheet or modal, which blocks what
-+   // lies under it.
-+   if !sret.is_null() {
-+      let _ = std::panic::catch_unwind(|| {
-+         if let Some(banners) = crate::banner::build() {
-+            push_overlay(sret, banners);
-+         }
-+      });
-+   }
-    push_modal(sret, window, cx);
--   // Banners go here even while Settings is open and draws its own copy over
--   // itself: this one lies right under it, and is already there the moment
--   // Settings closes instead of after `SETTINGS_RECENT_MS`.
-    if !sret.is_null() {
-       let _ = std::panic::catch_unwind(|| {
-          if let Some(notices) = crate::notices::build() {
-@@ -3076,9 +3085,11 @@ unsafe extern "C" fn settings_layer_detour(
-       if scrim.is_some() {
-          register_dismiss("sunbird-modal-over-settings", window, app);
-       }
--      // Settings draws over the workspace's overlays, so banners go on it too.
-+      // Settings draws over the workspace's overlays, so banners and notices go
-+      // on it too.
-+      let banners = crate::banner::build();
-       let notices = crate::notices::build();
+@@ -2901,10 +2901,19 @@ unsafe extern "C" fn overlay_render_detour(
+       return out;
+    }
+    gpui::with_app(app, || {
++      // Banners and notices go on the workspace's overlays even while Settings
++      // is open and draws its own copy over itself: this one lies right under
++      // it, and is already there the moment Settings closes instead of after
++      // `SETTINGS_RECENT_MS`. Banners go under a sheet or modal, which blocks
++      // what lies under it.
++      if !sret.is_null() {
++         let _ = std::panic::catch_unwind(|| {
++            if let Some(banners) = crate::banner::build() {
++               push_overlay(sret, banners);
++            }
++         });
++      }
+       push_modal(sret, window, cx);
+-      // Banners go here even while Settings is open and draws its own copy over
+-      // itself: this one lies right under it, and is already there the moment
+-      // Settings closes instead of after `SETTINGS_RECENT_MS`.
+       if !sret.is_null() {
+          let _ = std::panic::catch_unwind(|| {
+             if let Some(notices) = crate::notices::build() {
+@@ -3018,7 +3027,7 @@ unsafe extern "C" fn settings_layer_detour(
+    let _ = std::panic::catch_unwind(|| {
+       // SAFETY: `[cx]` is `*mut App` inside the layer's `Context`.
+       let app = unsafe { *(cx.cast::<*mut c_void>()) };
+-      let (scrim, notices) = gpui::with_app(app, || {
++      let (scrim, banners, notices) = gpui::with_app(app, || {
+          let scrim = if modal {
+             build_overlay(window, app)
+          } else {
+@@ -3027,11 +3036,13 @@ unsafe extern "C" fn settings_layer_detour(
+          if scrim.is_some() {
+             register_dismiss("sunbird-modal-over-settings", window, app);
+          }
+-         // Settings draws over the workspace's overlays, so banners go on it too.
++         // Settings draws over the workspace's overlays, so banners and notices
++         // go on it too.
++         let banners = crate::banner::build();
+          let notices = crate::notices::build();
+-         (scrim, notices)
++         (scrim, banners, notices)
+       });
 -      if scrim.is_none() && notices.is_none() {
 +      if scrim.is_none() && banners.is_none() && notices.is_none() {
           return;
        }
        if scrim.is_some() {
-@@ -3100,7 +3111,7 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3053,7 +3064,7 @@ unsafe extern "C" fn settings_layer_detour(
           unsafe { ptr::write(sret, settings) };
           return;
        }
@@ -394,7 +419,7 @@ index 20b3d48..78c9d2c 100644
           over = gpui::push_div(over, layer);
        }
        gpui::write_any(over, sret);
-@@ -4280,6 +4291,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4224,6 +4235,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
           let mut card = crate::sheet::card(&sheet, interactive)?;
           let alpha = progress.clamp(0.0, 1.0);
           let mut scrim = scrim(sheet.scrim(SCRIM), alpha)?;
@@ -403,7 +428,7 @@ index 20b3d48..78c9d2c 100644
              gpui::style_div(&mut card, |s| {
                 s.float(s.at.opacity, alpha * sheet.opacity());
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
-index 359670b..672b916 100644
+index 66509fd..9a3220c 100644
 --- a/crates/runtime-desktop/src/sheet.rs
 +++ b/crates/runtime-desktop/src/sheet.rs
 @@ -1,6 +1,6 @@
@@ -416,7 +441,7 @@ index 359670b..672b916 100644
  
  use std::{
     collections::{
-@@ -36,6 +36,8 @@ use crate::gpui::{
+@@ -35,6 +35,8 @@ use crate::gpui::{
  
  /// The card's width, in px: about a phone's, which sheets are laid out for.
  const WIDTH: f32 = 480.0;
@@ -425,7 +450,7 @@ index 359670b..672b916 100644
  /// The share of the window the card may cover on each axis.
  const MAX_SHARE: f32 = 0.9;
  
-@@ -59,32 +61,72 @@ const FLEX_WRAP: u8 = 1;
+@@ -58,32 +60,72 @@ const FLEX_WRAP: u8 = 1;
  const CURSOR_POINTING_HAND: u8 = 5;
  const SPINNER_RING: f32 = 2.0;
  
@@ -498,7 +523,7 @@ index 359670b..672b916 100644
  }
  
  #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-@@ -111,6 +153,14 @@ enum Justify {
+@@ -110,6 +152,14 @@ enum Justify {
     End,
  }
  
@@ -513,7 +538,7 @@ index 359670b..672b916 100644
  #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
  #[serde(rename_all = "lowercase")]
  enum TextAlign {
-@@ -175,8 +225,21 @@ enum Shrink {
+@@ -174,8 +224,21 @@ enum Shrink {
     Factor(f32),
  }
  
@@ -536,7 +561,7 @@ index 359670b..672b916 100644
  #[serde(rename_all = "camelCase")]
  pub struct Props {
     direction:        Option<Direction>,
-@@ -216,8 +279,13 @@ pub struct Props {
+@@ -215,8 +278,13 @@ pub struct Props {
     dismissible:      Option<bool>,
     #[serde(default)]
     expanded:         bool,
@@ -550,7 +575,7 @@ index 359670b..672b916 100644
  }
  
  impl Props {
-@@ -233,15 +301,15 @@ pub struct Node {
+@@ -232,15 +300,15 @@ pub struct Node {
     pub kids:    Vec<Self>,
     /// The index of its `onPress` among the mount's callbacks.
     pub press:   Option<u32>,
@@ -569,7 +594,7 @@ index 359670b..672b916 100644
  /// holding itself throws instead of overflowing the stack.
  pub const MAX_DEPTH: usize = 64;
  
-@@ -292,10 +360,10 @@ impl Node {
+@@ -291,10 +359,10 @@ impl Node {
     }
  
     /// Why this subtree cannot be drawn: a key already in `taken` or used
@@ -583,7 +608,7 @@ index 359670b..672b916 100644
        }
        if let Some(key) = &self.key
           && !taken.insert(key.clone())
-@@ -306,7 +374,7 @@ impl Node {
+@@ -305,7 +373,7 @@ impl Node {
     }
  }
  
@@ -592,7 +617,7 @@ index 359670b..672b916 100644
  #[derive(Clone, Debug, PartialEq)]
  pub struct Sheet {
     pub id: u32,
-@@ -314,7 +382,8 @@ pub struct Sheet {
+@@ -313,7 +381,8 @@ pub struct Sheet {
  }
  
  impl Sheet {
@@ -602,7 +627,7 @@ index 359670b..672b916 100644
     pub fn new(id: u32, root: Node) -> Result<Self, String> {
        let mut taken = HashSet::new();
        taken.extend(root.key.clone());
-@@ -335,15 +404,22 @@ impl Sheet {
+@@ -334,15 +403,22 @@ impl Sheet {
     }
  
     /// The scrim's color, `default` unless `scrimColor` sets it, with
@@ -627,7 +652,7 @@ index 359670b..672b916 100644
     pub fn opacity(&self) -> f32 {
        self.root.props.opacity.unwrap_or(1.0)
     }
-@@ -432,31 +508,17 @@ unsafe fn press(
+@@ -421,31 +497,17 @@ unsafe fn press(
  /// `interactive`.
  pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
     let props = &sheet.root.props;
@@ -664,7 +689,7 @@ index 359670b..672b916 100644
        )?;
        card = gpui::push_div(card, kid);
     }
-@@ -464,26 +526,94 @@ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
+@@ -453,26 +515,94 @@ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
     Some(card)
  }
  
@@ -778,7 +803,7 @@ index 359670b..672b916 100644
     match node.kind {
        Kind::Text => {
           let mut text = gpui::str_to_any(props.text.as_deref().unwrap_or_default())?;
-@@ -505,12 +635,22 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
+@@ -494,12 +624,22 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
        },
        _ => {
           for (index, kid) in node.kids.iter().enumerate() {
@@ -804,7 +829,7 @@ index 359670b..672b916 100644
        crate::modal::set_div_id(&mut div, &scroll_id(id, node.id));
     }
     pressable(&mut div, node.press, mount, interactive);
-@@ -520,7 +660,61 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
+@@ -509,7 +649,61 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
  /// `node`'s tree with element ids under `id`, without presses, as a view
  /// setting draws it.
  pub fn view(node: &Node, id: &str) -> Option<RawDiv> {
@@ -867,7 +892,7 @@ index 359670b..672b916 100644
  }
  
  /// A row when `row`, a column otherwise.
-@@ -633,10 +827,7 @@ fn layout(s: &Style, props: &Props, sized: bool) {
+@@ -622,10 +816,7 @@ fn layout(s: &Style, props: &Props, sized: bool) {
        s.length(s.at.min_size[0], gpui_px(0.0));
     }
     if let Some(shrink) = props.shrink {
@@ -879,7 +904,7 @@ index 359670b..672b916 100644
        s.float(s.at.flex_shrink, factor);
        if factor > 0.0 {
           s.length(s.at.min_size[0], gpui_px(0.0));
-@@ -649,6 +840,10 @@ fn layout(s: &Style, props: &Props, sized: bool) {
+@@ -638,6 +829,10 @@ fn layout(s: &Style, props: &Props, sized: bool) {
        s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
        s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
     }
@@ -890,7 +915,7 @@ index 359670b..672b916 100644
     if props.absolute {
        s.set(s.at.position, POSITION_ABSOLUTE);
        s.length(s.at.inset[0], gpui_px(0.0));
-@@ -696,14 +891,6 @@ fn spinner(s: &Style, props: &Props) {
+@@ -685,14 +880,6 @@ fn spinner(s: &Style, props: &Props) {
     }
  }
  
@@ -905,7 +930,7 @@ index 359670b..672b916 100644
  #[cfg(test)]
  mod tests {
     use phoenix_sigs::locate::gpui_layout::StyleOffsets;
-@@ -766,7 +953,7 @@ mod tests {
+@@ -755,7 +942,7 @@ mod tests {
  
     // A byte that `apply` does not write stays `0xFF`, so an unset word reads
     // as `u64::MAX`.
@@ -914,7 +939,7 @@ index 359670b..672b916 100644
        let mut raw = vec![0xFF_u8; AT.bytes];
        // SAFETY: `Style` only writes, unaligned and inside `AT.bytes`, so `raw`
        // can stand in for a `StyleRefinement`, and it outlives the style.
-@@ -992,4 +1179,146 @@ mod tests {
+@@ -981,4 +1168,146 @@ mod tests {
           (u32::MAX - 1, u32::MAX)
        );
     }
@@ -1062,10 +1087,10 @@ index 359670b..672b916 100644
 +   }
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index c2bd9a7..c7f153b 100644
+index 6a05b4b..9e2ce9c 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1440,7 +1440,8 @@ declare namespace Phoenix {
+@@ -1447,7 +1447,8 @@ declare namespace Phoenix {
  
    /// A view setting's tree: a `MountNode` without callbacks. `settings.define` throws for a
    /// node with a callback or a kind Phoenix does not know. On desktop, a tree with a kind that
@@ -1075,7 +1100,7 @@ index c2bd9a7..c7f153b 100644
    interface SettingViewNode {
      kind?: string;
      props?: Record<string, unknown>;
-@@ -1929,31 +1930,45 @@ declare namespace Phoenix {
+@@ -1949,31 +1950,45 @@ declare namespace Phoenix {
      /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
      /// function that unmounts and deletes all created nodes.
      ///

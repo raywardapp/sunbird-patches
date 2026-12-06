@@ -1,0 +1,449 @@
+From 9edb7d51f85b09cef3fc6aa9b2cd6a4e530fe53a Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:57:55 +0000
+Subject: [PATCH 085/100] runtime: keep a desktop switch's pending value during
+ its press
+
+Each new draw of the page data forgot the value that the last key press
+on a switch sent. If that draw came before the worker applied the press,
+the next press sent the same value again.
+
+Now each switch keeps the value that its last press sent and the count
+of its presses that are still in flight. A press stays in flight until
+its handler has run or the runtime discarded it. On a plugin page, the
+handler runs when the plugin handles the event. A press flips the kept
+value. When the last press finishes, the runtime asks for a new frame.
+From that frame on, it trusts the drawn value again, whether the plugin
+applied the press or not.
+---
+ crates/runtime-desktop/src/focus.rs       | 130 +++++++++++++++++++---
+ crates/runtime-desktop/src/lib.rs         |   6 +-
+ crates/runtime-desktop/src/modal.rs       |  34 ++++--
+ crates/runtime-mobile/src/patches/tree.rs |   4 +-
+ crates/runtime/src/lib.rs                 |   6 +-
+ crates/runtime/src/wasm/pages.rs          |  12 +-
+ 6 files changed, 154 insertions(+), 38 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index 1d60a25..476e291 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -218,6 +218,26 @@ impl Armed {
+    }
+ }
+ 
++/// The value that the last key press on a switch sent, and how many of its
++/// presses are in flight.
++struct Pending {
++   sent:      bool,
++   in_flight: u32,
++}
++
++/// A key press on a switch that its handler has not finished. Dropping it
++/// records that the press finished, whether the handler ran or not.
++pub struct PressGuard(String);
++
++impl Drop for PressGuard {
++   fn drop(&mut self) {
++      let last = lock().finished(&self.0);
++      if last {
++         crate::modal::force_redraw();
++      }
++   }
++}
++
+ #[derive(Default)]
+ struct State {
+    stops:      Vec<Stop>,
+@@ -228,9 +248,11 @@ struct State {
+    owners:     Cache<usize>,
+    /// The page scrollers the stops drawn now sit in, see [`Stop::owners`].
+    chain:      Vec<usize>,
+-   /// The value each switch's last key press sent, by stop key, until the
+-   /// page draws new data.
+-   pending:    HashMap<String, bool>,
++   /// The value each switch's last key press sent, by stop key, and how many
++   /// of its presses are still in flight. From the first frame after the last
++   /// press finished, the drawn value is trusted again, whether the plugin
++   /// applied the press or not.
++   pending:    HashMap<String, Pending>,
+    /// Which draw of the page's data the stops come from.
+    generation: u64,
+    /// The modal page the stops belong to.
+@@ -358,6 +380,36 @@ impl State {
+       };
+    }
+ 
++   /// Returns the value that a press on the switch `key`, drawn `checked`,
++   /// sends. While a press of it is in flight, a press flips the value the
++   /// last one sent.
++   fn flip(&mut self, key: &str, checked: bool) -> bool {
++      let pending = self.pending.entry(key.to_owned()).or_insert(Pending {
++         sent:      checked,
++         in_flight: 0,
++      });
++      pending.sent = !pending.sent;
++      pending.in_flight += 1;
++      pending.sent
++   }
++
++   /// Records that a press on the switch `key` finished, whether the plugin
++   /// applied it or not, and returns whether it was the last one in flight.
++   fn finished(&mut self, key: &str) -> bool {
++      let pending = self
++         .pending
++         .get_mut(key)
++         .expect("a press in flight keeps its switch");
++      pending.in_flight -= 1;
++      pending.in_flight == 0
++   }
++
++   /// Forgets the switches with no press in flight, so their next press
++   /// flips the value the page draws.
++   fn forget_finished(&mut self) {
++      self.pending.retain(|_, pending| pending.in_flight > 0);
++   }
++
+    /// Arms `stop`, the one Enter and Space would press, for the release of
+    /// `key`. A repeat of the armed key keeps the arm as it is, and the other
+    /// of Enter and Space arms `stop` for itself. Without a stop the key is
+@@ -483,12 +535,10 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
+       };
+       state.visible = false;
+       state.reveal = false;
+-      state.pending.clear();
+       top(&state);
+    }
+    if state.generation != generation {
+       state.generation = generation;
+-      state.pending.clear();
+       state.reveal = state.visible;
+       if state.visible {
+          crate::modal::force_redraw();
+@@ -544,6 +594,12 @@ pub fn pointer() {
+    lock().pointer();
+ }
+ 
++/// Forgets the switches with no key press in flight. Runs before the modal
++/// takes the page data a frame draws.
++pub fn forget_finished() {
++   lock().forget_finished();
++}
++
+ /// Makes `div`, a page scroller with the div id `key`, one the stops drawn
+ /// next sit in, and returns what [`leave`] takes to end it.
+ pub fn enter(div: &mut RawDiv, key: &str) -> usize {
+@@ -588,22 +644,22 @@ pub fn leave(depth: usize) {
+    lock().chain.truncate(depth);
+ }
+ 
+-/// Makes `div` the tab stop of the switch `key`, drawn `checked`, whose
+-/// press sends `set` the flipped value. Presses before the page draws new
+-/// data build on the value the last one sent.
+-pub fn switch(div: &mut RawDiv, key: &str, checked: bool, set: Arc<dyn Fn(bool) + Send + Sync>) {
++/// Makes `div` the tab stop of the switch `key`, drawn `checked`. A press
++/// sends `set` the flipped value and the guard of that press, and `set` drops
++/// the guard after the handler has finished.
++pub fn switch(
++   div: &mut RawDiv,
++   key: &str,
++   checked: bool,
++   set: Arc<dyn Fn(bool, PressGuard) + Send + Sync>,
++) {
+    let owned = key.to_owned();
+    wrapped(
+       div,
+       key,
+       Arc::new(move || {
+-         let on = {
+-            let mut state = lock();
+-            let on = !state.pending.get(&owned).copied().unwrap_or(checked);
+-            state.pending.insert(owned.clone(), on);
+-            on
+-         };
+-         set(on);
++         let on = lock().flip(&owned, checked);
++         set(on, PressGuard(owned.clone()));
+       }),
+    );
+ }
+@@ -1207,12 +1263,14 @@ mod tests {
+       PRIMARY,
+       Painted,
+       Place,
++      PressGuard,
+       State,
+       Stop,
+       WHITE,
+       Wraps,
+       best_focus_color,
+       frame,
++      lock,
+       nest,
+       next,
+       owner,
+@@ -1505,6 +1563,46 @@ mod tests {
+       assert!(page().order(&paint()[..5]).is_none());
+    }
+ 
++   #[test]
++   fn a_switch_press_flips_the_last_one_while_it_is_in_flight() {
++      let mut state = State::default();
++      assert!(state.flip("s", false));
++      assert!(!state.flip("s", false));
++      state.forget_finished();
++      assert!(!state.finished("s"));
++      state.forget_finished();
++      assert!(state.flip("s", true));
++      assert!(!state.finished("s"));
++      assert!(state.finished("s"));
++      state.forget_finished();
++      assert!(state.flip("s", false));
++   }
++
++   #[test]
++   fn the_drawn_value_is_trusted_after_a_press_the_plugin_did_not_apply() {
++      let mut state = State::default();
++      assert!(state.flip("s", false));
++      state.finished("s");
++      state.forget_finished();
++      assert!(state.flip("s", false));
++   }
++
++   #[test]
++   fn a_press_dropped_before_its_handler_ran_finishes() {
++      assert!(lock().flip("dropped", false));
++      drop(PressGuard("dropped".to_owned()));
++      lock().forget_finished();
++      assert!(lock().flip("dropped", false));
++   }
++
++   #[test]
++   fn new_page_data_keeps_a_switch_press_in_flight() {
++      assert!(lock().flip("redrawn", false));
++      frame(Some(7), 7, std::ptr::null_mut(), std::ptr::null_mut());
++      frame(Some(7), 8, std::ptr::null_mut(), std::ptr::null_mut());
++      assert!(!lock().flip("redrawn", false));
++   }
++
+    #[test]
+    fn a_new_frame_drops_the_handles_the_last_one_painted() {
+       painted().push(handle(2, true));
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index b86a02d..1dc9f3e 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -172,7 +172,9 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+       sections: vec![modal::ModalSection::Tree {
+          page:     id,
+          root:     page.root.clone(),
+-         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
++         on_event: Arc::new(move |event, press| {
++            phoenix_runtime::wasm_page_event(id, event, press.map(|press| Box::new(press) as _));
++         }),
+       }],
+       back:     None,
+    }
+@@ -889,7 +891,7 @@ impl Platform for Desktop {
+          return Err(UiRefusal::NotFoundInThisBuild);
+       }
+       let dismissed: Arc<dyn Fn() + Send + Sync> =
+-         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
++         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed, None));
+       let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
+       PAGES
+          .lock()
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index be9c249..10d304c 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -77,6 +77,7 @@ use phoenix_sigs::{
+ };
+ 
+ use crate::{
++   focus::PressGuard,
+    gpui::{
+       self,
+       BtnSize,
+@@ -207,7 +208,7 @@ pub enum ModalSection {
+    Tree {
+       page:     u64,
+       root:     PageNode,
+-      on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
++      on_event: Arc<dyn Fn(PageEvent, Option<PressGuard>) + Send + Sync>,
+    },
+    /// Rows in one card under `title`, like a settings group on a phone.
+    Group {
+@@ -1387,7 +1388,7 @@ enum ModalAction {
+    Close,
+    PageButton(Arc<dyn Fn() + Send + Sync>),
+    PageRow(RowPress),
+-   Switch(Arc<dyn Fn(bool) + Send + Sync>),
++   Switch(Arc<dyn Fn(bool, Option<PressGuard>) + Send + Sync>),
+    SaveCode(String),
+    CopyCode,
+    TogglePreview,
+@@ -2038,7 +2039,7 @@ unsafe fn modal_switch_callback(
+       let id = unsafe { *self_ptr };
+       if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(id) {
+          let on = checked != 0;
+-         page_work(move || on_toggle(on));
++         page_work(move || on_toggle(on, None));
+       }
+    });
+ }
+@@ -3725,7 +3726,11 @@ fn build_page_body(
+             checked,
+             on_toggle,
+          } => {
+-            let action = page_action(kept, ModalAction::Switch(Arc::clone(on_toggle)));
++            let on_toggle = Arc::clone(on_toggle);
++            let action = page_action(
++               kept,
++               ModalAction::Switch(Arc::new(move |on, _press| on_toggle(on))),
++            );
+             if let Some(row) = modal_switch(id, label, description.as_deref(), *checked, action) {
+                body = gpui::push_div(body, row);
+             }
+@@ -3786,7 +3791,7 @@ fn build_page_body(
+ struct Tree<'a> {
+    msym:     &'a ModalSymbols,
+    page:     u64,
+-   on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
++   on_event: &'a Arc<dyn Fn(PageEvent, Option<PressGuard>) + Send + Sync>,
+    /// Drawn on an inert page, without actions or a live text box.
+    kept:     bool,
+    window:   *mut c_void,
+@@ -3848,8 +3853,8 @@ impl Tree<'_> {
+             let key = node.key;
+             let action = page_action(
+                self.kept,
+-               ModalAction::Switch(Arc::new(move |on| {
+-                  on_event(PageEvent::Toggled(key, on));
++               ModalAction::Switch(Arc::new(move |on, press| {
++                  on_event(PageEvent::Toggled(key, on), press);
+                })),
+             );
+             modal_switch(&self.id(node), label, None, *on, action)
+@@ -3931,7 +3936,7 @@ impl Tree<'_> {
+          self.kept,
+          ModalAction::PageButton(Arc::new(move || {
+             if !disabled {
+-               on_event(PageEvent::Pressed(key));
++               on_event(PageEvent::Pressed(key), None);
+             }
+          })),
+       );
+@@ -3957,7 +3962,7 @@ impl Tree<'_> {
+       let on_event = Arc::clone(self.on_event);
+       let key = node.key;
+       let on_change: Arc<dyn Fn(String) + Send + Sync> =
+-         Arc::new(move |text| on_event(PageEvent::Typed(key, text)));
++         Arc::new(move |text| on_event(PageEvent::Typed(key, text), None));
+       let id = self.id(node);
+       let field = PageFieldSpec {
+          id: &id,
+@@ -4062,7 +4067,11 @@ fn group_row(
+          checked,
+          on_toggle,
+       } => {
+-         let action = page_action(kept, ModalAction::Switch(Arc::clone(on_toggle)));
++         let on_toggle = Arc::clone(on_toggle);
++         let action = page_action(
++            kept,
++            ModalAction::Switch(Arc::new(move |on, _press| on_toggle(on))),
++         );
+          let picture = image.as_ref().and_then(|(uri, aspect_ratio)| {
+             gpui::image_styled(uri, |s| {
+                s.length(s.at.size[0], gpui_px(ROW_IMAGE_HEIGHT * aspect_ratio));
+@@ -4296,9 +4305,9 @@ fn switch_stop(row: &mut RawDiv, id: &str, checked: bool, action: u64) {
+       row,
+       id,
+       checked,
+-      Arc::new(move |on| {
++      Arc::new(move |on, press| {
+          if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(action) {
+-            page_work(move || on_toggle(on));
++            page_work(move || on_toggle(on, Some(press)));
+          }
+       }),
+    );
+@@ -4615,6 +4624,7 @@ unsafe fn field_element(
+    reason = "assembles the single active native Mana Modal and scrim overlay"
+ )]
+ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
++   crate::focus::forget_finished();
+    let msym = MODAL_SYM.get()?;
+ 
+    let Some(RenderFrame {
+diff --git a/crates/runtime-mobile/src/patches/tree.rs b/crates/runtime-mobile/src/patches/tree.rs
+index 6c1c3e2..7ee2349 100644
+--- a/crates/runtime-mobile/src/patches/tree.rs
++++ b/crates/runtime-mobile/src/patches/tree.rs
+@@ -162,7 +162,7 @@ pub fn closed(page: u32) -> bool {
+    }
+    let shown = pages().remove(&page);
+    if let Some(shown) = shown {
+-      phoenix_runtime::wasm_page_event(shown.id, PageEvent::Dismissed);
++      phoenix_runtime::wasm_page_event(shown.id, PageEvent::Dismissed, None);
+    }
+    true
+ }
+@@ -171,7 +171,7 @@ pub fn closed(page: u32) -> bool {
+ pub fn event(page: u32, event: PageEvent) {
+    let id = pages().get(&page).map(|shown| shown.id);
+    if let Some(id) = id {
+-      phoenix_runtime::wasm_page_event(id, event);
++      phoenix_runtime::wasm_page_event(id, event, None);
+    }
+ }
+ 
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 0c92299..66e1c61 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -701,8 +701,10 @@ pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option
+ }
+ 
+ /// Passes what the user did on wasm page `page` to the plugin that opened it.
+-pub fn wasm_page_event(page: u64, event: PageEvent) {
+-   wasm::pages::event(page, event);
++/// The runtime drops `guard` after the plugin handled the event, or when it
++/// discards the event.
++pub fn wasm_page_event(page: u64, event: PageEvent, guard: Option<Box<dyn Send>>) {
++   wasm::pages::event(page, event, guard);
+ }
+ 
+ /// Tells the plugin behind wasm profile tab `tab` that it opened on `user`.
+diff --git a/crates/runtime/src/wasm/pages.rs b/crates/runtime/src/wasm/pages.rs
+index 2b0a22c..ca909e8 100644
+--- a/crates/runtime/src/wasm/pages.rs
++++ b/crates/runtime/src/wasm/pages.rs
+@@ -312,8 +312,10 @@ pub(crate) fn close(id: u64) {
+    }
+ }
+ 
+-/// Sends what the user did on page `id` to the plugin that opened it.
+-pub fn event(id: u64, event: PageEvent) {
++/// Sends what the user did on page `id` to the plugin that opened it. The
++/// runtime drops `guard` after the plugin handled the event, or when it
++/// discards the event.
++pub fn event(id: u64, event: PageEvent, guard: Option<Box<dyn Send>>) {
+    let found = {
+       let mut pages = lock(&PAGES);
+       let Some(page) = pages.get(&id) else {
+@@ -356,10 +358,12 @@ pub fn event(id: u64, event: PageEvent) {
+    let place = place_here();
+    session.run(Box::new(move |accessor, exports| {
+       Box::pin(async move {
+-         match exports.ui.as_ref() {
++         let handled = match exports.ui.as_ref() {
+             Some(handler) => handler.call_on_event(accessor, tag, ui_event, place).await,
+             None => Ok(()),
+-         }
++         };
++         drop(guard);
++         handled
+       })
+    }));
+ }

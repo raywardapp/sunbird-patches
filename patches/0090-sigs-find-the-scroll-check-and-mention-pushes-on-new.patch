@@ -1,0 +1,421 @@
+From ac26c1bda3d4d3049af9d3f26b1d9468af1e52b5 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 09:22:14 +0000
+Subject: [PATCH 090/100] sigs: find the scroll check and mention pushes on
+ newer Linux builds
+
+Newer builds move the window's scroll check away from
+Hitbox::is_hovered. Thus the locator now looks at every function whose
+first instruction reads the window's hit-test list, not only the
+functions near is_hovered.
+
+These builds also pass the output slot of the text builder through a
+register that holds its stack address. They give the item to the next
+call through different registers. The mention locator now follows both,
+and counts only the pushes that come after the user mention handler's
+setter.
+---
+ crates/sigs/src/locate/message.rs      | 209 ++++++++++++++++++++-----
+ crates/sigs/src/locate/scroll_wheel.rs |  55 ++++---
+ 2 files changed, 199 insertions(+), 65 deletions(-)
+
+diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
+index 51d2227..ae89cce 100644
+--- a/crates/sigs/src/locate/message.rs
++++ b/crates/sigs/src/locate/message.rs
+@@ -27,6 +27,7 @@ use crate::{
+    index::{
+       Func,
+       Index,
++      Isa,
+       Native,
+       Op,
+       Reg,
+@@ -34,6 +35,7 @@ use crate::{
+       Value,
+       flow::{
+          self,
++         Regs,
+          Val,
+       },
+    },
+@@ -659,25 +661,23 @@ pub struct MessageMentions {
+ /// A call in the text builder, and what its first three arguments were set
+ /// to.
+ struct Call {
+-   index:  usize,
+-   at:     usize,
+-   target: usize,
+-   out:    Arg,
+-   item:   Arg,
+-   child:  Arg,
++   index:    usize,
++   at:       usize,
++   target:   usize,
++   out:      Arg,
++   item:     Arg,
++   /// What the item argument held at the call.
++   item_val: Val,
++   child:    Arg,
+ }
+ 
+ /// Finds [`MessageMentions`] from the `user-mention:{id}` template.
+ ///
+ /// The vtable of the closure formatting the template is stored by one setter,
+ /// which the text builder calls on a user mention's item. Every item leaves the
+-/// builder through one call taking the item and a stack slot no builder method
+-/// writes to, and the game mention's icon is added to its item by the first
+-/// call after its id is loaded.
+-#[expect(
+-   clippy::too_many_lines,
+-   reason = "one pass over the text builder's calls"
+-)]
++/// builder through one call after the handler's setter, taking the item and a
++/// stack slot no builder method writes to, and the game mention's icon is added
++/// to its item by the first call after its id is loaded.
+ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    let vtable = handler_vtable(ix)?;
+    // A vtable keeps its closure's size in its second word.
+@@ -690,34 +690,13 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    let (state, handler) = handler_slots(ix, &setter, vtable)?;
+    let builder = setter.callers().one("message text builder")?;
+ 
+-   let (out, item, child) = (
++   let args = [
+       ix.isa.arg(0).ok_or("no first argument register")?,
+       ix.isa.arg(1).ok_or("no second argument register")?,
+       ix.isa.arg(2).ok_or("no third argument register")?,
+-   );
++   ];
+    let steps = builder.flat_steps();
+-   let calls = steps
+-      .iter()
+-      .enumerate()
+-      .filter_map(|(index, step)| {
+-         let Op::Call(target) = step.op else {
+-            return None;
+-         };
+-         let before = &steps[index.saturating_sub(ARG_SETUP)..index];
+-         let before = before
+-            .iter()
+-            .rposition(flow::calls)
+-            .map_or(before, |call| &before[call + 1..]);
+-         Some(Call {
+-            index,
+-            at: step.at,
+-            target,
+-            out: set_by(ix, before, out),
+-            item: set_by(ix, before, item),
+-            child: set_by(ix, before, child),
+-         })
+-      })
+-      .collect::<Vec<_>>();
++   let calls = calls_of(ix.isa, &steps, args, &super::regs_of(ix, &steps));
+    let setter_call = calls
+       .iter()
+       .find(|call| call.target == setter.start)
+@@ -734,7 +713,8 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    let pushes = calls
+       .iter()
+       .filter(|call| {
+-         call.item == setter_call.item
++         call.index > setter_call.index
++            && same_item(call, setter_call)
+             && matches!(call.out, Arg::Slot(_))
+             && !calls
+                .iter()
+@@ -761,7 +741,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+       .iter()
+       .find(|call| call.index == first_call)
+       .ok_or("the first call after the game mention icon id has no known target")?;
+-   if add_child.item != setter_call.item {
++   if !same_item(add_child, setter_call) {
+       return Err("the call after the game mention icon id does not take the item".to_owned());
+    }
+    let (child_bytes, child_text_at) = child_copy(ix, add_child.target)?;
+@@ -816,7 +796,7 @@ fn press_slot(
+    for call in calls
+       .iter()
+       .rev()
+-      .filter(|call| call.index < setter_call.index && call.item == setter_call.item)
++      .filter(|call| call.index < setter_call.index && same_item(call, setter_call))
+    {
+       let setter = ix.func(call.target)?;
+       if id_setter(&setter) {
+@@ -1314,8 +1294,55 @@ enum Arg {
+    Unknown,
+ }
+ 
+-fn set_by(ix: &Index<'_>, before: &[Step], reg: Reg) -> Arg {
+-   let sp = ix.isa.sp();
++/// The calls in `steps`, with what the `out`, `item` and `child` argument
++/// registers were set to before each. `regs` holds the registers before each
++/// step.
++fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs]) -> Vec<Call> {
++   let sp = isa.sp();
++   steps
++      .iter()
++      .enumerate()
++      .filter_map(|(index, step)| {
++         let Op::Call(target) = step.op else {
++            return None;
++         };
++         let before = &steps[index.saturating_sub(ARG_SETUP)..index];
++         let before = before
++            .iter()
++            .rposition(flow::calls)
++            .map_or(before, |call| &before[call + 1..]);
++         Some(Call {
++            index,
++            at: step.at,
++            target,
++            // A build can pass the output slot through a register that holds
++            // its address.
++            out: match (
++               set_by(sp, before, out),
++               regs[index][usize::from(out)],
++               regs[index][usize::from(sp)],
++            ) {
++               (Arg::Reg(_), Val::Stack(at), Val::Stack(top)) => Arg::Slot(at - top),
++               (arg, ..) => arg,
++            },
++            item: set_by(sp, before, item),
++            item_val: regs[index][usize::from(item)],
++            child: set_by(sp, before, child),
++         })
++      })
++      .collect()
++}
++
++/// Whether two calls take the same item: the same stack address through any
++/// register, or else a copy of the same register.
++fn same_item(call: &Call, other: &Call) -> bool {
++   match (call.item_val, other.item_val) {
++      (Val::Stack(at), Val::Stack(other_at)) => at == other_at,
++      _ => call.item == other.item,
++   }
++}
++
++fn set_by(sp: Reg, before: &[Step], reg: Reg) -> Arg {
+    before
+       .iter()
+       .rev()
+@@ -1380,3 +1407,101 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
+       handler.ok_or("user mention handler store not found")?,
+    ))
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      Arg,
++      Call,
++      calls_of,
++      same_item,
++   };
++   use crate::index::{
++      Isa,
++      Native,
++      Op,
++      Reg,
++      Step,
++      flow,
++   };
++
++   const ISA: Isa = Isa::X86_64 { win64: false };
++   const RAX: Reg = 0;
++   const RDX: Reg = 2;
++   const RBX: Reg = 3;
++   const RSP: Reg = 4;
++   const RSI: Reg = 6;
++   const RDI: Reg = 7;
++
++   fn step(at: usize, op: Op, writes: u32) -> Step {
++      Step {
++         at,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   /// `lea reg, [rsp + offset]`.
++   fn lea(at: usize, reg: Reg, offset: isize) -> Step {
++      step(
++         at,
++         Op::Offset {
++            reg,
++            base: RSP,
++            offset,
++         },
++         1 << reg,
++      )
++   }
++
++   /// `mov dst, src`.
++   fn mov(at: usize, dst: Reg, src: Reg) -> Step {
++      step(at, Op::Move { dst, src }, 1 << dst)
++   }
++
++   fn call(at: usize, target: usize) -> Step {
++      step(at, Op::Call(target), 0)
++   }
++
++   fn calls(steps: &[Step]) -> Vec<Call> {
++      let mut regs = Vec::new();
++      flow::walk(ISA, steps, |_, _, before| regs.push(*before));
++      calls_of(ISA, steps, [RDI, RSI, RDX], &regs)
++   }
++
++   #[test]
++   fn an_output_slot_passed_through_a_register_is_a_slot() {
++      let calls = calls(&[lea(0, RAX, 0x20), mov(1, RDI, RAX), call(2, 0x100)]);
++      assert_eq!(calls[0].out, Arg::Slot(0x20));
++   }
++
++   #[test]
++   fn one_stack_address_through_two_registers_is_one_item() {
++      let calls = calls(&[
++         lea(0, RSI, 0x40),
++         call(1, 0x100),
++         lea(2, RBX, 0x40),
++         mov(3, RSI, RBX),
++         call(4, 0x200),
++      ]);
++      assert_ne!(calls[0].item, calls[1].item);
++      assert!(same_item(&calls[0], &calls[1]));
++   }
++
++   #[test]
++   fn two_stack_addresses_through_one_register_are_two_items() {
++      let calls = calls(&[
++         lea(0, RBX, 0x40),
++         mov(1, RSI, RBX),
++         call(2, 0x100),
++         lea(3, RBX, 0x80),
++         mov(4, RSI, RBX),
++         call(5, 0x200),
++      ]);
++      assert_eq!(calls[0].item, calls[1].item);
++      assert!(!same_item(&calls[0], &calls[1]));
++   }
++}
+diff --git a/crates/sigs/src/locate/scroll_wheel.rs b/crates/sigs/src/locate/scroll_wheel.rs
+index 19a1391..67043f3 100644
+--- a/crates/sigs/src/locate/scroll_wheel.rs
++++ b/crates/sigs/src/locate/scroll_wheel.rs
+@@ -2,7 +2,7 @@
+ //! wheel from what lies under it.
+ //!
+ //! GPUI's `on_scroll_wheel` boxes a closure whose wrapper asks the hitbox
+-//! whether it should handle the scroll. That check is a short sibling of
++//! whether it should handle the scroll. That check is a short function like
+ //! `Hitbox::is_hovered` that reads the same hit-test list from the window but
+ //! skips the window flag that `is_hovered` compares first, and the listeners
+ //! its wrappers push are the scroll-wheel ones. x86-64 only, like
+@@ -21,16 +21,14 @@ use super::{
+ use crate::{
+    Found,
+    index::{
+-      Func,
+       Index,
+       Isa,
+       Op,
++      Reg,
+       Step,
+    },
+ };
+ 
+-/// How many functions on each side of `is_hovered` its siblings sit.
+-const SIBLINGS: usize = 16;
+ /// The scroll check is this short.
+ const SHORT: usize = 0x80;
+ /// The scroll check reads at least the hit-test list's pointer and length.
+@@ -47,10 +45,10 @@ pub struct ScrollWheel {
+    pub should_scroll: usize,
+ }
+ 
+-/// Finds the scroll-wheel listeners that a short sibling of `is_hovered`
+-/// guards.
++/// Finds the scroll-wheel listeners guarded by a short function whose first
++/// instruction reads `is_hovered`'s hit-test list.
+ ///
+-/// The sibling takes `&Hitbox`, reads the hit-test list's pointer and
++/// The function takes `&Hitbox`, reads the hit-test list's pointer and
+ /// length, and only window fields that `is_hovered` reads, and compares none,
+ /// as the scroll check does. The lists at `taken` are left out, and the `Vec`
+ /// must fit in an `Interactivity` of `interactivity_size` bytes.
+@@ -61,22 +59,11 @@ pub fn scroll_wheel(
+    interactivity_size: usize,
+ ) -> Found<ScrollWheel> {
+    x86(ix)?;
+-   let hovered = ix.func(is_hovered)?;
+-   let (hit_test, ..) = reads(ix.isa, &hovered.steps())?;
+-   let mut near = std::iter::successors(Some(hovered), Func::next)
+-      .skip(1)
+-      .take(SIBLINGS)
+-      .collect::<Vec<Func<'_>>>();
+-   let mut before = hovered;
+-   for _ in 0..SIBLINGS {
+-      let Some(previous) = before.start.checked_sub(1).and_then(|at| ix.function(at)) else {
+-         break;
+-      };
+-      near.push(previous);
+-      before = previous;
+-   }
++   let (hit_test, ..) = reads(ix.isa, &ix.func(is_hovered)?.steps())?;
++   let window = ix.isa.arg(1).ok_or("no second argument register")?;
++   let checks = ix.heads(1, |head| opens_with_list_read(head, window, &hit_test));
+    let mut found = Vec::new();
+-   for check in near.into_iter().filter(|func| func.size() <= SHORT) {
++   for check in checks.iter().filter(|func| func.size() <= SHORT) {
+       if !scroll_check(ix.isa, &check.steps(), &hit_test)? {
+          continue;
+       }
+@@ -117,6 +104,14 @@ fn reads(isa: Isa, steps: &[Step]) -> Found<(BTreeSet<isize>, bool, bool)> {
+    Ok((read, compares, through_hitbox))
+ }
+ 
++/// Whether `head` opens by reading the hit-test list from `window`, as the
++/// scroll check of each build does before it reads the hitbox.
++fn opens_with_list_read(head: &[Step], window: Reg, hit_test: &BTreeSet<isize>) -> bool {
++   head.first().is_some_and(|step| {
++      matches!(step.op, Op::Load { base, offset, .. } if base == window && hit_test.contains(&offset))
++   })
++}
++
+ /// Whether `steps` are the scroll check: they read through the hitbox, read
+ /// at least `LIST_READS` window fields and only ones in `hit_test`, and
+ /// compare none.
+@@ -156,6 +151,7 @@ mod tests {
+ 
+    use super::{
+       one_list,
++      opens_with_list_read,
+       scroll_check,
+    };
+    use crate::index::{
+@@ -200,7 +196,20 @@ mod tests {
+ 
+    #[test]
+    fn a_check_that_reads_the_hitbox_and_the_list_is_the_scroll_check() {
+-      assert!(check(&[load(RDI, 0), load(RSI, 0x10), load(RSI, 0x18)]));
++      assert!(check(&[load(RSI, 0x18), load(RSI, 0x10), load(RDI, 0)]));
++   }
++
++   #[test]
++   fn only_a_function_that_opens_with_a_list_read_is_a_candidate() {
++      let list = BTreeSet::from([0x10, 0x18]);
++      assert!(opens_with_list_read(&[load(RSI, 0x18)], RSI, &list));
++      assert!(!opens_with_list_read(&[load(RDI, 0x18)], RSI, &list));
++      assert!(!opens_with_list_read(
++         &[load(RDI, 0), load(RSI, 0x18)],
++         RSI,
++         &list
++      ));
++      assert!(!opens_with_list_read(&[load(RSI, 0x28)], RSI, &list));
+    }
+ 
+    #[test]

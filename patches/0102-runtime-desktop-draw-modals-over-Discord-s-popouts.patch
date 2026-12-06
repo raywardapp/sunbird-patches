@@ -1,0 +1,457 @@
+From fa0c01194e8063fee78e5746fe081dd337b24f1e Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:50:51 +0000
+Subject: [PATCH] runtime-desktop: draw modals over Discord's popouts
+
+From build 2383, Discord draws each overlay layer as a GPUI Deferred
+element. The layers draw in order of priority, after the rest of the
+window. A profile popout has a low layer priority, and Discord's own
+modals have a higher one. Sunbird's modals and sheets went into the
+overlay list as plain elements, so a profile popout drew over a sheet
+that a press in that popout opened.
+
+sigs now finds Deferred::into_any_element and the layer priority
+function where the overlay list render calls them. The modal and the
+notices over it are now Deferred elements at the priority of
+Discord's modals. Thus they draw over a popout, as Discord's own
+modals do, and the popout stays visible, dimmed, under the scrim. If
+sigs cannot find the two functions, modals draw as before.
+---
+ crates/runtime-desktop/src/lib.rs     |   1 +
+ crates/runtime-desktop/src/located.rs |   3 +
+ crates/runtime-desktop/src/modal.rs   |  82 +++++++++-
+ crates/sigs/src/locate.rs             |   6 +
+ crates/sigs/src/locate/modal.rs       | 216 +++++++++++++++++++++++++-
+ 5 files changed, 299 insertions(+), 9 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 49d7d20..8c6f9dd 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -365,6 +365,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    modal::install_redraw(&ix);
+    modal::install(&image, &ix);
+    feature("modal_dismiss", || modal::install_dismiss(&ix));
++   feature("modal_layers", || modal::install_layers(&ix));
+    if X86_CODE {
+       feature("mouse_up", || modal::install_mouse_up(&ix));
+       feature("scroll_wheel", || modal::install_scroll_wheel(&ix));
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index e76e886..f8cd76a 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -100,6 +100,7 @@ use phoenix_sigs::{
+       },
+       modal::{
+          self,
++         Layers,
+          Modal,
+       },
+       rail::{
+@@ -299,6 +300,7 @@ pub static SELECTABLE: Locator<Selectable> =
+    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+ pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
+ pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
++pub static LAYERS: Locator<Layers> = Locator::new("modal::layers", |ix| modal::layers(ix));
+ pub static DISMISS_STACK: Locator<DismissStack> =
+    Locator::new("dismiss_stack::dismiss_stack", |ix| {
+       dismiss_stack::dismiss_stack(ix)
+@@ -362,6 +364,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &SELECTABLE,
+       &RAIL_ITEM,
+       &DISMISS_STACK,
++      &LAYERS,
+       &CHANNEL_SIDEBAR,
+       &STREAM_QUALITY,
+       &SERVER_TOOLTIP,
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 54e06d8..1258163 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -593,6 +593,27 @@ struct DismissStack {
+    ours:     &'static RcFnVtbl,
+ }
+ 
++/// `<Deferred as IntoElement>::into_any_element(out, deferred)`.
++type DeferredIntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut RawDeferred);
++/// `priority(kind, index)` of a mana layer.
++type LayerPriorityFn = unsafe extern "C" fn(u32, usize) -> usize;
++
++/// GPUI's `Deferred`, which draws its child after the rest of the window,
++/// in order of priority.
++#[repr(C)]
++struct RawDeferred {
++   child:    RawAnyElement,
++   priority: usize,
++}
++
++/// What [`push_layer`] draws with, from
++/// [`phoenix_sigs::locate::modal::layers`].
++struct Layers {
++   deferred_into_any: DeferredIntoAnyFn,
++   /// The priority Discord's own modals draw at, over its popouts.
++   modal:             usize,
++}
++
+ struct TextFieldSymbols {
+    cx_new_single:       CxNewFieldFn,
+    cx_new_multiline:    CxNewFieldFn,
+@@ -646,6 +667,7 @@ static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
+ static MOUSE_UP_SYM: OnceLock<MouseUpSymbols> = OnceLock::new();
+ static WHEEL_SYM: OnceLock<WheelSymbols> = OnceLock::new();
+ static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
++static LAYERS: OnceLock<Layers> = OnceLock::new();
+ static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
+ static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
+ static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
+@@ -1511,6 +1533,40 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
+    unsafe { (stack.register)(config.as_mut_ptr(), window, app) };
+ }
+ 
++/// Locates the `Deferred` that [`push_layer`] draws modals in.
++pub fn install_layers(ix: &crate::located::LazyIndex<'_>) {
++   // mana's layer kind for modals, which Discord's workspace passes for its
++   // own.
++   const MODAL_LAYER: u32 = 2;
++   let found = match crate::located::LAYERS.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("desktop modal: {err}, Discord's popouts draw over modals");
++         return;
++      },
++   };
++   let Ok(deferred_into_any) = sret_wrap(found.deferred_into_any) else {
++      log::warn!(
++         "desktop modal: no memory for a Deferred thunk, Discord's popouts draw over modals"
++      );
++      return;
++   };
++   // SAFETY: the functions `sigs` found where the overlay list calls them,
++   // with the signatures it calls them with.
++   let layers = unsafe {
++      let priority = std::mem::transmute::<usize, LayerPriorityFn>(found.priority);
++      Layers {
++         deferred_into_any: std::mem::transmute::<usize, DeferredIntoAnyFn>(deferred_into_any),
++         modal:             priority(MODAL_LAYER, 0),
++      }
++   };
++   log::info!(
++      "desktop modal: modals draw at layer priority {:#x}",
++      layers.modal
++   );
++   let _ = LAYERS.set(layers);
++}
++
+ /// Locates mana's dismiss stack registration for [`register_dismiss`].
+ pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
+    let found = crate::located::DISMISS_STACK.get(ix);
+@@ -3250,7 +3306,7 @@ unsafe extern "C" fn overlay_render_detour(
+       if !sret.is_null() {
+          let _ = std::panic::catch_unwind(|| {
+             if let Some(notices) = crate::notices::build() {
+-               push_overlay(sret, notices);
++               push_layer(sret, notices);
+             }
+          });
+       }
+@@ -3287,6 +3343,28 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
+    }
+ }
+ 
++/// Appends `div` to the overlays at the priority of Discord's modals, so it
++/// draws over Discord's popouts as they do.
++fn push_layer(sret: *mut RawVecAny, div: RawDiv) {
++   let (Some(layers), Some(msym)) = (LAYERS.get(), MODAL_SYM.get()) else {
++      push_overlay(sret, div);
++      return;
++   };
++   let mut deferred = MaybeUninit::<RawDeferred>::uninit();
++   let mut any = MaybeUninit::<RawAnyElement>::uninit();
++   // SAFETY: `write_any` fills the child, `deferred_into_any` moves the
++   // filled `Deferred` into `any`, and `vec_push_any` is Discord's own
++   // `Vec::<AnyElement>::push`.
++   unsafe {
++      let raw = deferred.as_mut_ptr();
++      gpui::write_any(div, &raw mut (*raw).child);
++      (&raw mut (*raw).priority).write(layers.modal);
++      (layers.deferred_into_any)(any.as_mut_ptr(), raw);
++      let mut any = any.assume_init();
++      (msym.vec_push_any)(sret, &raw mut any);
++   }
++}
++
+ /// Whether Settings drew within [`SETTINGS_RECENT_MS`], drawing the overlays
+ /// over itself. Redraws once that passes, in case it closed.
+ fn settings_drawn_recently() -> bool {
+@@ -3328,7 +3406,7 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
+       // SAFETY: `[cx]` is `*mut App` inside `Context<Workspace>`.
+       let app = unsafe { *(cx.cast::<*mut c_void>()) };
+       if let Some(scrim) = build_overlay(window, app) {
+-         push_overlay(sret, scrim);
++         push_layer(sret, scrim);
+          register_dismiss("sunbird-modal", window, app);
+          MODAL_RENDERED.store(true, Ordering::Release);
+       }
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 54ba189..e6ba7c9 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -585,6 +585,12 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| dismiss_stack::dismiss_stack(ix).map(|found| format!("{found:x?}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "mana layers",
++      families: DESKTOP,
++      run:      |ix| modal::layers(ix).map(|found| format!("{found:x?}")),
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "mana select",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/modal.rs b/crates/sigs/src/locate/modal.rs
+index eda143a..4a421b6 100644
+--- a/crates/sigs/src/locate/modal.rs
++++ b/crates/sigs/src/locate/modal.rs
+@@ -75,6 +75,17 @@ pub struct ModalLayout {
+    pub scale:    usize,
+ }
+ 
++/// GPUI's `Deferred`, in which the overlay list draws each overlay so that
++/// mana's layers stack by priority, not by their place in the tree.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct Layers {
++   /// `<Deferred as IntoElement>::into_any_element(out, deferred)`, where a
++   /// `Deferred` is its child's `AnyElement` and then its `usize` priority.
++   pub deferred_into_any: usize,
++   /// `priority(kind: u32, index: usize) -> usize` of a mana layer.
++   pub priority:          usize,
++}
++
+ /// What the overlay `backdrop` uses to close on a press outside the dialog.
+ #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+ pub struct Dismiss {
+@@ -266,14 +277,9 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize)> {
+    const THUNK: usize = 0x40;
+    let draw = overlay_draw(ix)?;
+    let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
+-   let dialogs = ix.text(b"overlay-dialog");
+-   let lists = draw
+-      .callers()
+-      .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
+-   if lists.is_empty() {
++   let Some(list) = overlay_list(ix, &draw)? else {
+       return Ok((draw, arity(&draw)));
+-   }
+-   let list = lists.one("overlay list render")?;
++   };
+    let thunk = list
+       .callers()
+       .filter(|caller| caller.size() <= THUNK)
+@@ -310,6 +316,120 @@ fn shifted_args(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
+    (shifted.len() == high - low + 1).then_some(high + 1 - sret)
+ }
+ 
++/// From 2383, the caller of [`overlay_draw`] that also loads `overlay-dialog`
++/// and renders the open overlays into a `Vec<AnyElement>`.
++fn overlay_list<'ix>(ix: &'ix Index<'ix>, draw: &Func<'ix>) -> Found<Option<Func<'ix>>> {
++   let dialogs = ix.text(b"overlay-dialog");
++   let lists = draw
++      .callers()
++      .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
++   if lists.is_empty() {
++      return Ok(None);
++   }
++   lists.one("overlay list render").map(Some)
++}
++
++/// Locates [`Layers`] in the overlay list render, which stores each
++/// overlay's priority into the `Deferred` it then erases.
++pub fn layers(ix: &Index<'_>) -> Found<Layers> {
++   let draw = overlay_draw(ix)?;
++   let list = overlay_list(ix, &draw)?.ok_or("no overlay list render, which 2383 added")?;
++   let deferred_arg = ix.isa.arg(1).ok_or("no argument registers")?;
++   let child = isize::try_from(layout::ANY_ELEMENT).map_err(|err| err.to_string())?;
++   let found = deferred_calls(ix.isa, &list.steps(), deferred_arg, child, |target| {
++      erases_deferred(ix, target, deferred_arg, child)
++   });
++   let deferred_into_any = one(
++      "Deferred::into_any_element",
++      &found
++         .iter()
++         .map(|&(func, _)| func)
++         .collect::<BTreeSet<_>>()
++         .into_iter()
++         .collect::<Vec<_>>(),
++   )?;
++   // An overlay's own priority calls the layer's and adds to it, so the layer
++   // function is the candidate another candidate calls.
++   let layer = found
++      .iter()
++      .map(|&(_, priority)| priority)
++      .collect::<BTreeSet<_>>()
++      .into_iter()
++      .filter(|&priority| {
++         found.iter().any(|&(_, other)| {
++            other != priority
++               && ix
++                  .func(other)
++                  .is_ok_and(|func| func.calls().contains(&priority))
++         })
++      })
++      .collect::<Vec<_>>();
++   Ok(Layers {
++      deferred_into_any,
++      priority: one("mana layer priority", &layer)?,
++   })
++}
++
++/// `(into_any, priority)` for each call in `steps` that `erases` and that gets,
++/// in `deferred_arg`, a `Deferred` whose priority the call before it returned
++/// and nothing changed in between.
++fn deferred_calls(
++   isa: Isa,
++   steps: &[Step],
++   deferred_arg: Reg,
++   child: isize,
++   erases: impl Fn(usize) -> bool,
++) -> BTreeSet<(usize, usize)> {
++   let ret = isa.ret();
++   let mut found = BTreeSet::new();
++   let mut called = None;
++   let mut stored = None;
++   walk(isa, steps, |_, step, regs| {
++      match step.op {
++         Op::Store {
++            value: Value::Reg(reg),
++            base,
++            offset,
++            size: 8,
++         } if reg == ret && called.is_some() => {
++            stored = match regs[usize::from(base)] {
++               Val::Stack(at) => Some(at + offset),
++               _ => None,
++            };
++         },
++         Op::Call(target) => {
++            if let (Some(priority), Some(slot)) = (called, stored)
++               && regs[usize::from(deferred_arg)] == Val::Stack(slot - child)
++               && erases(target)
++            {
++               found.insert((target, priority));
++            }
++            called = Some(target);
++            stored = None;
++         },
++         _ if step.writes & 1 << ret != 0 => {
++            called = None;
++            stored = None;
++         },
++         _ => {},
++      }
++   });
++   found
++}
++
++/// Whether `func` is a small `into_any_element` that reads a `Deferred`'s
++/// priority after its child.
++fn erases_deferred(ix: &Index<'_>, func: usize, deferred_arg: Reg, child: isize) -> bool {
++   ix.func(func).is_ok_and(|func| {
++      func.size() <= 0x60
++         && func.calls().len() == 1
++         && func.steps().iter().any(|step| {
++            matches!(step.op, Op::Load { base, offset, size: 8, .. }
++               if base == deferred_arg && offset == child)
++         })
++   })
++}
++
+ /// The one loader of `nav-overlay-popout-layer`, which draws an overlay and its
+ /// `backdrop`.
+ fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+@@ -933,3 +1053,85 @@ fn notifies(ix: &Index<'_>, start: usize) -> bool {
+    };
+    boxes && steps.iter().any(indirect)
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::deferred_calls;
++   use crate::index::{
++      Isa,
++      Native,
++      Op,
++      Reg,
++      Step,
++      Value,
++   };
++
++   const ISA: Isa = Isa::X86_64 { win64: false };
++   const RAX: Reg = 0;
++   const RSI: Reg = 6;
++   const PRIORITY: usize = 0x100;
++   const INTO_ANY: usize = 0x200;
++
++   const fn step(op: Op, writes: u32) -> Step {
++      Step {
++         at: 0,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   /// `call priority`, then `between`, then the priority stored after a child
++   /// at `[rsp + 0x20]` and `into_any(out, &deferred)`.
++   fn erase(between: Vec<Step>) -> Vec<Step> {
++      let mut steps = vec![step(Op::Call(PRIORITY), 1 << RAX)];
++      steps.extend(between);
++      steps.extend([
++         step(
++            Op::Store {
++               value:  Value::Reg(RAX),
++               base:   ISA.sp(),
++               offset: 0x40,
++               size:   8,
++            },
++            0,
++         ),
++         step(
++            Op::Offset {
++               reg:    RSI,
++               base:   ISA.sp(),
++               offset: 0x20,
++            },
++            1 << RSI,
++         ),
++         step(Op::Call(INTO_ANY), 1 << RAX),
++      ]);
++      steps
++   }
++
++   #[test]
++   fn a_priority_stored_straight_from_its_call_names_the_layer_function() {
++      let found = deferred_calls(ISA, &erase(Vec::new()), RSI, 0x20, |func| func == INTO_ANY);
++      assert_eq!(
++         found,
++         std::collections::BTreeSet::from([(INTO_ANY, PRIORITY)])
++      );
++   }
++
++   #[test]
++   fn a_priority_changed_after_its_call_names_nothing() {
++      let changed = step(
++         Op::Imm {
++            reg:   RAX,
++            value: 0,
++         },
++         1 << RAX,
++      );
++      let found = deferred_calls(ISA, &erase(vec![changed]), RSI, 0x20, |func| {
++         func == INTO_ANY
++      });
++      assert!(found.is_empty());
++   }
++}

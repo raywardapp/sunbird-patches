@@ -1,14 +1,24 @@
-From 3428d629b21b49d72ed85ab7a5ad919752eaad9a Mon Sep 17 00:00:00 2001
+From de63119c39aea805c5d51244fe5576a737e34ba1 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 20:19:17 +0000
-Subject: [PATCH 63/82] runtime: keep desktop mentions in a spoiler hidden
+Subject: [PATCH 063/100] runtime: keep desktop mentions in a spoiler hidden
  until it opens
 
-On Desktop Phoenix, a user mention in a spoiler that is still hidden now gets no icon. The runtime does not ask the accessories about it. The mention still counts toward the index and the count of the mentions with its name, as on mobile. When the user reveals the spoiler, the runtime asks the accessories about the mention. Phoenix can draw one message in more than one view, and a mention that one view reveals stays revealed for the message.
+On Desktop Phoenix, a user mention in a spoiler that is still hidden now
+gets no icon. The runtime does not ask the accessories about it. The
+mention still counts toward the index and the count of the mentions with
+its name, as on mobile. When the user reveals the spoiler, the runtime
+asks the accessories about the mention. Phoenix can draw one message in
+more than one view, and a mention that one view reveals stays revealed
+for the message.
 
-An ask covers a mention that a draw showed since the first draw after the message was last marked stale. A draw that shows a mention that is not covered, while no job waits, removes the mentions it hides from the next ask.
+An ask covers a mention that a draw showed since the first draw after
+the message was last marked stale. A draw that shows a mention that is
+not covered, while no job waits, removes the mentions it hides from the
+next ask.
 
-The text builder gives a mention in a hidden spoiler no press handler. The user mention locator now also finds the state field of that handler.
+The text builder gives a mention in a hidden spoiler no press handler.
+The user mention locator now also finds the state field of that handler.
 ---
  crates/runtime-desktop/src/js/ui.rs    |   3 +-
  crates/runtime-desktop/src/mentions.rs | 324 +++++++++++++++++++++----
@@ -16,7 +26,7 @@ The text builder gives a mention in a hidden spoiler no press handler. The user 
  3 files changed, 425 insertions(+), 86 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index d30130f..15bc8d2 100644
+index db9b80a..0db2818 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -553,7 +553,8 @@ fn evaluate_mentions_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) {
@@ -525,10 +535,10 @@ index 8dd70de..8fc78fa 100644
           "another name draws no icon"
        );
 diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
-index 7ee8fac..39f7ba3 100644
+index 8bc62e3..51d2227 100644
 --- a/crates/sigs/src/locate/message.rs
 +++ b/crates/sigs/src/locate/message.rs
-@@ -570,6 +570,10 @@ pub struct MessageMentions {
+@@ -627,6 +627,10 @@ pub struct MessageMentions {
     /// The vtable of the handler formatting `user-mention:{id}`. The handler
     /// closure is 8 bytes.
     pub vtable:          usize,
@@ -539,7 +549,7 @@ index 7ee8fac..39f7ba3 100644
     /// An item's size, the bytes the builder copies out of `add_child`'s
     /// `out`.
     pub item_bytes:      usize,
-@@ -666,6 +670,10 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -723,6 +727,10 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
           "the user mention setter does not take a stack slot and a register copy".to_owned(),
        );
     };
@@ -550,7 +560,7 @@ index 7ee8fac..39f7ba3 100644
     let pushes = calls
        .iter()
        .filter(|call| {
-@@ -715,6 +723,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -772,6 +780,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
        state,
        handler,
        vtable,
@@ -558,7 +568,7 @@ index 7ee8fac..39f7ba3 100644
        item_bytes,
        child_id,
        child_margin,
-@@ -726,6 +735,145 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -783,6 +792,145 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
     })
  }
  
@@ -704,7 +714,7 @@ index 7ee8fac..39f7ba3 100644
  /// The bytes `add_child` copies from its child with `rep movsb`, and the
  /// offset of the child field whose address an argument register holds at its
  /// first call.
-@@ -1147,39 +1295,7 @@ fn closure_vtable(ix: &Index<'_>, vtable: usize) -> bool {
+@@ -1204,39 +1352,7 @@ fn closure_vtable(ix: &Index<'_>, vtable: usize) -> bool {
  fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usize, usize)> {
     let item = ix.isa.arg(1).ok_or("no second argument register")?;
     let steps = setter.flat_steps();
@@ -745,7 +755,7 @@ index 7ee8fac..39f7ba3 100644
     let mut stores = Vec::new();
     flow::walk(ix.isa, &steps, |_, step, regs| {
        if let Op::Store {
-@@ -1193,7 +1309,7 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
+@@ -1250,7 +1366,7 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
        }
     });
     let mut handler = None;

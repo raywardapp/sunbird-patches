@@ -1,24 +1,55 @@
-From 766f4965dd6a0be77fc99e17e95350a2bbe5b63b Mon Sep 17 00:00:00 2001
+From 2e45d810a17109a583b32ded0ce7f146b3f04560 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:57:52 +0000
-Subject: [PATCH 66/82] runtime: draw plugin settings on desktop as on a phone
+Subject: [PATCH 066/100] runtime: draw plugin settings on desktop as on a
+ phone
 
-On Desktop Phoenix, the plugin page now draws its settings in cards, grouped by section as on mobile. Switches, buttons, pages and views without a section share one "Settings" card above the rest. A select without a section is a card of its own, and so is each text, number or secret field. A card takes Discord's card fill, and its border color for the inset lines between its rows, as on a phone.
+On Desktop Phoenix, the plugin page now draws its settings in cards,
+grouped by section as on mobile. Switches, buttons, pages and views
+without a section share one "Settings" card above the rest. A select
+without a section is a card of its own, and so is each text, number or
+secret field. A card takes Discord's card fill, and its border color for
+the inset lines between its rows, as on a phone.
 
-Every row label takes the size and weight of a Mana switch label. A select shows its options as rows with a checkmark, and a page or a pressable button with a value shows a chevron. A multiselect shows its options the same way, with a checkmark on each chosen option, and a press ticks or unticks one. A long value wraps. A secret is a row with "Set" or "Not set", its description and a chevron, in place of an Edit button. Selects, buttons and pages do not draw their descriptions, as on mobile. The gear now shows for a plugin whose only settings are pages or views.
+Every row label takes the size and weight of a Mana switch label. A
+select shows its options as rows with a checkmark, and a page or a
+pressable button with a value shows a chevron. A multiselect shows its
+options the same way, with a checkmark on each chosen option, and a
+press ticks or unticks one. A long value wraps.
 
-A page setting opens its settings in the same modal, scrolled to the top, with a back row to the plugin's page. When a setting changes or the plugin defines its settings again, the modal draws the open page again and stays on it. When the open page setting is gone or the plugin turns off, the modal goes back to the plugin's page. A refresh never undoes a page turn. A page under a dialog or editor also takes the refresh. When the plugin is gone, the modal closes, but when Remove restores a bundled plugin, the modal stays open on that plugin's page.
+A secret is a row with "Set" or "Not set", its description and a
+chevron, in place of an Edit button. Selects, buttons and pages do not
+draw their descriptions, as on mobile. A select on a plugin page no
+longer uses Discord's own select. The gear now shows for a plugin whose
+only settings are pages or views.
 
-Desktop now parses view settings with the mounted tree parser and its image rules, and draws them at the width of their card, without presses. A view setting with an `onPress` or `onDismiss` now throws a `TypeError` on desktop, as on mobile. A view setting with a kind that only mobile draws, or a prop value that desktop cannot read, shows nothing on desktop, and the other settings still register. A kind that Phoenix does not know still throws, as on mobile. A switch with an image draws the image in place of its title, and keeps its title where desktop cannot draw images.
+A page setting opens its settings in the same modal, scrolled to the
+top, with a back row to the plugin's page. When a setting changes or the
+plugin defines its settings again, the modal draws the open page again
+and stays on it. When the open page setting is gone or the plugin turns
+off, the modal goes back to the plugin's page. A refresh never undoes a
+page turn, and a page under a dialog or editor also takes the refresh.
+When the plugin is gone, the modal closes, but when Remove restores a
+bundled plugin, the modal stays open on that plugin's page.
+
+Desktop now parses view settings with the mounted tree parser and its
+image rules, and draws them at the width of their card, without presses.
+A view setting with an `onPress` or `onDismiss` now throws a `TypeError`
+on desktop, as on mobile. A view setting with a kind that only mobile
+draws, or a prop value that desktop cannot read, shows nothing on
+desktop. The other settings still register. A kind that Phoenix does not
+know still throws, as on mobile. A switch with an image draws the image
+in place of its title, and keeps its title where desktop cannot draw
+images.
 ---
  Cargo.lock                               |   1 +
  crates/runtime-desktop/Cargo.toml        |   1 +
- crates/runtime-desktop/src/gpui.rs       | 751 +++++++++++++++--------
+ crates/runtime-desktop/src/gpui.rs       | 753 +++++++++++++++--------
  crates/runtime-desktop/src/js/mount.rs   | 186 +++++-
  crates/runtime-desktop/src/js/ui.rs      |   7 +-
  crates/runtime-desktop/src/lib.rs        |  14 +-
  crates/runtime-desktop/src/mana_theme.rs |  21 +-
- crates/runtime-desktop/src/modal.rs      | 557 +++++++++++++----
+ crates/runtime-desktop/src/modal.rs      | 571 ++++++++++++-----
  crates/runtime-desktop/src/onboarding.rs |   1 +
  crates/runtime-desktop/src/sheet.rs      |  70 ++-
  crates/runtime-mobile/src/lib.rs         |   7 +-
@@ -26,10 +57,10 @@ Desktop now parses view settings with the mounted tree parser and its image rule
  crates/runtime/src/js/settings.rs        |   2 +-
  crates/runtime/src/lib.rs                |   2 +-
  crates/runtime/src/platform.rs           |   7 +-
- 15 files changed, 1167 insertions(+), 471 deletions(-)
+ 15 files changed, 1154 insertions(+), 500 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 35c274e..76866cb 100644
+index 4504f2c..722fba8 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1331,6 +1331,7 @@ dependencies = [
@@ -53,19 +84,20 @@ index d0f17e9..edc5244 100644
  serde              = { workspace = true }
  serde_json         = { workspace = true }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 6679ba4..e121e39 100644
+index d52965e..3a3457a 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -5,7 +5,7 @@
+@@ -5,8 +5,7 @@
  //! `ActionRow`) builders from unique string anchors during [`crate::prepare`] —
  //! no hardcoded addresses and no webview overlay. All controls render natively
- //! inside Discord's GPUI render tree with category tabs, rounded bordered
--//! cards, collapsible plugin settings dropdowns, and native select dropdowns.
-+//! cards, plugin settings pages, and the plugin filter dropdowns.
+ //! inside Discord's GPUI render tree with native sidebar pages, rounded
+-//! bordered cards, collapsible plugin settings dropdowns, and native select
+-//! dropdowns.
++//! bordered cards, plugin settings pages, and the plugin filter dropdowns.
  
  use std::{
     cell::Cell,
-@@ -19,6 +19,10 @@ use std::{
+@@ -21,6 +20,10 @@ use std::{
        Mutex,
        OnceLock,
        PoisonError,
@@ -76,15 +108,15 @@ index 6679ba4..e121e39 100644
     },
  };
  
-@@ -49,6 +53,7 @@ use phoenix_sigs::{
- 
- use crate::modal::{
-    ModalButton,
-+   ModalRow,
-    ModalSection,
-    PageModalSpec,
-    SettingField,
-@@ -373,7 +378,7 @@ unsafe impl Sync for GpuiSymbols {}
+@@ -53,6 +56,7 @@ use phoenix_sigs::{
+ use crate::{
+    modal::{
+       ModalButton,
++      ModalRow,
+       ModalSection,
+       PageModalSpec,
+       SettingField,
+@@ -394,7 +398,7 @@ unsafe impl Sync for GpuiSymbols {}
  static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
  
  // ---------------------------------------------------------------------------
@@ -93,7 +125,7 @@ index 6679ba4..e121e39 100644
  // ---------------------------------------------------------------------------
  
  #[derive(Clone, Copy, PartialEq, Eq)]
-@@ -1118,15 +1123,14 @@ impl Builder {
+@@ -1152,15 +1156,14 @@ impl Builder {
     }
  
     /// A dropdown: a half-width picker showing `chosen` and, while `open`, a
@@ -112,7 +144,7 @@ index 6679ba4..e121e39 100644
        clickable: impl Fn(RawDiv, Option<usize>) -> RawDiv,
     ) -> (RawDiv, Option<RawDiv>) {
        let pal = crate::mana_theme::sunbird_palette();
-@@ -1153,20 +1157,11 @@ impl Builder {
+@@ -1187,20 +1190,11 @@ impl Builder {
           s.length(s.at.size[0], fraction(0.5));
        });
        let chosen_bg = crate::mana_theme::color_to_hsla(pal.accent, Some(0.18));
@@ -133,9 +165,9 @@ index 6679ba4..e121e39 100644
 -            line
 -         };
           self.style_div(&mut option, |s| {
-             s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(8.0));
-             s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(10.0));
-@@ -1315,24 +1310,6 @@ pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
+             s.pad_xy(10.0, 8.0);
+             s.lengths(&s.at.corner_radii, gpui_px(6.0));
+@@ -1392,24 +1386,6 @@ pub fn h_row(gap_px: f32, space_between: bool) -> Option<RawDiv> {
     Some(Builder { sym }.h_row(gap_px, space_between))
  }
  
@@ -160,7 +192,25 @@ index 6679ba4..e121e39 100644
  pub fn push_div(parent: RawDiv, child: RawDiv) -> RawDiv {
     let Some(sym) = SYMBOLS.get() else {
        return parent;
-@@ -2594,7 +2571,7 @@ fn render_filters(
+@@ -1905,7 +1881,7 @@ pub fn locate_select(ix: &crate::located::LazyIndex<'_>) {
+ 
+ /// A native Mana `Select` over `labels`, showing `chosen`, whose `on_change`
+ /// calls `vtbl` with `action_id` and the picked option's index as its value.
+-pub fn native_select(
++fn native_select(
+    id: &str,
+    labels: &[&str],
+    chosen: Option<usize>,
+@@ -1965,7 +1941,7 @@ pub fn native_select(
+ ///
+ /// # Safety
+ /// `ss` points to a live `SharedString`.
+-pub unsafe fn shared_str(ss: *const SharedString) -> Option<String> {
++unsafe fn shared_str(ss: *const SharedString) -> Option<String> {
+    // SAFETY: the caller's live `SharedString`.
+    unsafe { (*ss).text() }.map(str::to_owned)
+ }
+@@ -2832,7 +2808,7 @@ fn render_filters(
        .iter()
        .map(|&(label, chosen, _)| (label, chosen))
        .collect();
@@ -169,7 +219,7 @@ index 6679ba4..e121e39 100644
        let action = at.map_or_else(
           || dropdown.toggle.clone(),
           |at| dropdown.options[at].2.clone(),
-@@ -2789,7 +2766,7 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
+@@ -3036,7 +3012,7 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
        desc.push_str(err);
     }
     let mut controls = b.h_row(8.0, false);
@@ -178,7 +228,7 @@ index 6679ba4..e121e39 100644
        (GEAR_SVG, "\u{2699}")
     } else {
        (INFO_SVG, "i")
-@@ -2935,22 +2912,20 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+@@ -3182,22 +3158,20 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
     grid_card(b, &item.title, &desc, badge, controls)
  }
  
@@ -213,7 +263,7 @@ index 6679ba4..e121e39 100644
  fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
     // Without text elements every label and option on the page would be blank.
     if !supports_accessories() {
-@@ -2958,35 +2933,94 @@ fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
+@@ -3205,35 +3179,94 @@ fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
        return;
     }
     crate::modal::refill_page_fields();
@@ -329,7 +379,7 @@ index 6679ba4..e121e39 100644
  }
  
  fn page_button(
-@@ -3003,11 +3037,15 @@ fn page_button(
+@@ -3250,11 +3283,15 @@ fn page_button(
  }
  
  /// A plugin's modal: what it is and reaches, its actions, and its settings
@@ -347,7 +397,7 @@ index 6679ba4..e121e39 100644
     let mut sections = Vec::new();
     if let Some(desc) = &plugin.header.description {
        sections.push(ModalSection::Text {
-@@ -3072,9 +3110,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+@@ -3320,87 +3357,251 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
           on_press: Arc::new(move || {
              // Removing a plugin does not touch the GPUI window or app context.
              run(Action::UninstallPlugin(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
@@ -358,9 +408,8 @@ index 6679ba4..e121e39 100644
           }),
        });
     }
-@@ -3084,78 +3120,244 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
-       buttons: actions,
-    });
+ 
+    sections.push(ModalSection::Footer(actions));
  
 -   if !plugin.settings.iter().any(drawn) {
 -      return Some(PageModalSpec {
@@ -601,7 +650,7 @@ index 6679ba4..e121e39 100644
 +                  as Arc<dyn Fn() + Send + Sync>
 +            }),
 +         }]
-+      },
+       },
 +      Control::Page(value) => {
 +         vec![ModalRow::Item {
 +            label:       setting.title.clone(),
@@ -618,7 +667,7 @@ index 6679ba4..e121e39 100644
 +               .downcast::<crate::sheet::Node>()
 +               .expect("setting_sections leaves out views desktop cannot read"),
 +         )]
-       },
++      },
 +      Control::Text(_) | Control::Secret(_) | Control::Number(_) => {
 +         unreachable!("setting_sections draws fields as sections of their own")
 +      },
@@ -652,7 +701,7 @@ index 6679ba4..e121e39 100644
        Control::Text(value) => {
           ModalSection::Field {
              id:          format!("sunbird-set-{plugin}-{key}"),
-@@ -3188,7 +3390,7 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
+@@ -3433,7 +3634,7 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
        // A secret is never drawn, so it is typed into the editor, which starts
        // empty.
        Control::Secret(value) => {
@@ -661,7 +710,7 @@ index 6679ba4..e121e39 100644
           let reopen = plugin.clone();
           let field = SettingField {
              plugin,
-@@ -3198,14 +3400,22 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
+@@ -3443,14 +3644,22 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
              // value.
              then: Some(Arc::new(move || refresh_plugin_page(&reopen))),
           };
@@ -690,7 +739,7 @@ index 6679ba4..e121e39 100644
  }
  
  /// A muted heading above a card, so a long tab reads as groups.
-@@ -3218,140 +3428,6 @@ fn section_title(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
+@@ -3463,141 +3672,6 @@ fn section_title(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
     root
  }
  
@@ -777,6 +826,7 @@ index 6679ba4..e121e39 100644
 -      })
 -      .collect();
 -   ModalSection::Select {
+-      id: format!("sunbird-set-{plugin}-{key}"),
 -      label: setting.title.clone(),
 -      description: setting.description.clone(),
 -      chosen: shown,
@@ -831,13 +881,10 @@ index 6679ba4..e121e39 100644
  fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
     root = section_title(b, root, "Developer");
     root = b.push_div(root, developer_card(b));
-@@ -3527,3 +3603,144 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
-       Action::CheckUpdates,
-    )
- }
-+
-+#[cfg(test)]
-+mod tests {
+@@ -3774,7 +3848,144 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+ 
+ #[cfg(test)]
+ mod tests {
 +   use std::sync::PoisonError;
 +
 +   use phoenix_runtime::{
@@ -846,6 +893,7 @@ index 6679ba4..e121e39 100644
 +      Setting,
 +   };
 +
+    use super::matches_query;
 +   use crate::modal::{
 +      ModalRow,
 +      ModalSection,
@@ -975,7 +1023,9 @@ index 6679ba4..e121e39 100644
 +         pressable: false,
 +      }));
 +   }
-+}
+ 
+    #[test]
+    fn search_ignores_dashes_and_word_order() {
 diff --git a/crates/runtime-desktop/src/js/mount.rs b/crates/runtime-desktop/src/js/mount.rs
 index 068e04f..ebec57e 100644
 --- a/crates/runtime-desktop/src/js/mount.rs
@@ -1234,7 +1284,7 @@ index 068e04f..ebec57e 100644
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 15bc8d2..38968c7 100644
+index 0db2818..1b6f5ab 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -1466,7 +1466,11 @@ fn open_page<'js>(
@@ -1259,10 +1309,10 @@ index 15bc8d2..38968c7 100644
  
     let previous = tab.shown.borrow().clone();
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index e6f7c88..b07aa66 100644
+index 4c08e80..044b760 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -163,6 +163,7 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+@@ -169,6 +169,7 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
           root:     page.root.clone(),
           on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
        }],
@@ -1270,7 +1320,7 @@ index e6f7c88..b07aa66 100644
     }
  }
  
-@@ -980,9 +981,13 @@ impl Platform for Desktop {
+@@ -1086,9 +1087,13 @@ impl Platform for Desktop {
        phoenix.set("native", js::native::object(ctx)?)
     }
  
@@ -1287,7 +1337,7 @@ index e6f7c88..b07aa66 100644
     }
  
     fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
-@@ -1038,6 +1043,9 @@ impl Platform for Desktop {
+@@ -1144,6 +1149,9 @@ impl Platform for Desktop {
     }
  
     fn refresh(&self) {
@@ -1374,10 +1424,10 @@ index 9042e4c..d6f1f95 100644
  }
  
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 6729bf7..eed4f46 100644
+index e51ec56..9eeae36 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -163,9 +163,6 @@ pub struct ModalButton {
+@@ -167,9 +167,6 @@ pub struct ModalButton {
     pub on_press: Arc<dyn Fn() + Send + Sync>,
  }
  
@@ -1387,7 +1437,7 @@ index 6729bf7..eed4f46 100644
  /// A section inside a native GPUI page modal (`phoenix.ui.openPage`).
  #[derive(Clone)]
  pub enum ModalSection {
-@@ -209,18 +206,39 @@ pub enum ModalSection {
+@@ -215,19 +212,39 @@ pub enum ModalSection {
        root:     PageNode,
        on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
     },
@@ -1408,9 +1458,14 @@ index 6729bf7..eed4f46 100644
 +   /// A Mana `Switch` row, with `image` (its URL and width over height) in
 +   /// place of its label when set.
 +   Switch {
-+      id:          String,
-+      label:       String,
-+      description: Option<String>,
+       id:          String,
+       label:       String,
+       description: Option<String>,
+-      chosen:      String,
+-      open:        bool,
+-      checks:      bool,
+-      toggle:      OnPress,
+-      options:     Vec<(String, bool, OnPress)>,
 +      image:       Option<(String, f32)>,
 +      checked:     bool,
 +      on_toggle:   Arc<dyn Fn(bool) + Send + Sync>,
@@ -1419,13 +1474,8 @@ index 6729bf7..eed4f46 100644
 +   /// when `checked` and a chevron when it `opens` a page. A press anywhere
 +   /// on it runs `on_press`.
 +   Item {
-       label:       String,
-       description: Option<String>,
--      chosen:      String,
--      open:        bool,
--      checks:      bool,
--      toggle:      OnPress,
--      options:     Vec<(String, bool, OnPress)>,
++      label:       String,
++      description: Option<String>,
 +      value:       Option<String>,
 +      checked:     bool,
 +      opens:       bool,
@@ -1436,7 +1486,7 @@ index 6729bf7..eed4f46 100644
  }
  
  /// Specification for a native GPUI plugin page (`phoenix.ui.openPage`).
-@@ -228,6 +246,8 @@ pub enum ModalSection {
+@@ -235,6 +252,8 @@ pub enum ModalSection {
  pub struct PageModalSpec {
     pub title:    String,
     pub sections: Vec<ModalSection>,
@@ -1445,7 +1495,7 @@ index 6729bf7..eed4f46 100644
  }
  
  /// A native `phoenix.ui.choose` / `showSheet` dialog whose answer a waiting
-@@ -738,6 +758,34 @@ impl ModalState {
+@@ -741,6 +760,34 @@ impl ModalState {
        self.active.is_some() || self.closing.is_some()
     }
  
@@ -1480,7 +1530,7 @@ index 6729bf7..eed4f46 100644
     fn sample_current(&self, now: Instant) -> (f32, f32) {
        match self.transition {
           Some(tr) => {
-@@ -763,6 +811,23 @@ impl ModalState {
+@@ -766,6 +813,23 @@ impl ModalState {
        self.active = Some(modal);
     }
  
@@ -1504,26 +1554,35 @@ index 6729bf7..eed4f46 100644
     fn close(&mut self, now: Instant) -> bool {
        let Some(taken) = self.active.take() else {
           return false;
-@@ -1265,18 +1330,6 @@ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-    extra:         ptr::null(),
- };
+@@ -1179,8 +1243,6 @@ enum ModalAction {
+    Close,
+    PageButton(Arc<dyn Fn() + Send + Sync>),
+    Switch(Arc<dyn Fn(bool) + Send + Sync>),
+-   /// A native `Select`'s options, picked by index.
+-   Select(Vec<OnPress>),
+    SaveCode(String),
+    CopyCode,
+    TogglePreview,
+@@ -1209,7 +1271,6 @@ fn lookup_modal_action(id: u64) -> Option<ModalAction> {
+ 
+ static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_close_callback as *const c_void);
+ static MODAL_SWITCH_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_switch_callback as *const c_void);
+-static MODAL_SELECT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_select_callback as *const c_void);
+ static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_button_callback as *const c_void);
+ 
+ // `Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>`
+@@ -1218,10 +1279,6 @@ static SCRIM_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(scrim_press as *const c_void);
+ static CARD_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(card_press as *const c_void);
+ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_press as *const c_void);
  
 -/// A press on a plain element on a page, like a dropdown's picker. It is
 -/// zero-sized, so the [`ModalAction`]'s id plus one rides in its data pointer.
--static MODAL_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
--   drop_in_place: noop_drop as *const c_void,
--   size:          0,
--   align:         1,
--   call_once:     modal_press as *const c_void,
--   call_mut:      modal_press as *const c_void,
--   call:          modal_press as *const c_void,
--   extra:         ptr::null(),
--};
+-static MODAL_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(modal_press as *const c_void);
 -
  pub const PHASE_BUBBLE: u8 = 0;
  pub const PHASE_CAPTURE: u8 = 1;
  
-@@ -1432,31 +1485,6 @@ unsafe fn card_press(
+@@ -1367,31 +1424,6 @@ unsafe fn card_press(
     });
  }
  
@@ -1555,7 +1614,47 @@ index 6729bf7..eed4f46 100644
  /// Ends a press on the element after its own listeners ran, so what lies
  /// under it never sees the press.
  unsafe fn swallow_press(
-@@ -1844,7 +1872,11 @@ pub fn open_choice(
+@@ -1566,30 +1598,6 @@ unsafe fn modal_switch_callback(
+    });
+ }
+ 
+-/// A native `Select`'s `on_change(&self, &value, window, app)`, its value
+-/// the picked option's index.
+-unsafe fn modal_select_callback(
+-   self_ptr: *const u64,
+-   value: *const gpui::SharedString,
+-   _window: *mut c_void,
+-   _app: *mut c_void,
+-) {
+-   if self_ptr.is_null() || value.is_null() {
+-      return;
+-   }
+-   let _ = std::panic::catch_unwind(|| {
+-      // SAFETY: `self_ptr` points to `RcInner.action_id`, and `value` is the
+-      // `SharedString` Discord lends for this call.
+-      let (id, value) = unsafe { (*self_ptr, gpui::shared_str(value)) };
+-      let Some(ModalAction::Select(options)) = lookup_modal_action(id) else {
+-         return;
+-      };
+-      if let Some(pick) = value.and_then(|at| options.get(at.parse::<usize>().ok()?).cloned()) {
+-         page_work(move || pick());
+-      }
+-   });
+-}
+-
+ /// Mana `Button::on_click` invokes `Fn::call(&self, event, window, app)` — 4
+ /// arguments, giving us a live `*mut App` for reading native `FieldState`s.
+ unsafe extern "C" fn modal_button_callback(
+@@ -1613,7 +1621,7 @@ unsafe extern "C" fn modal_button_callback(
+       match action {
+          ModalAction::Close => close_active(),
+          ModalAction::PageButton(cb) => page_work(move || cb()),
+-         ModalAction::Switch(_) | ModalAction::Select(_) => {},
++         ModalAction::Switch(_) => {},
+          ModalAction::CopyCode => {
+             if let Some(code) = read_field(app, FieldSlot::Code) {
+                match phoenix_ui_desktop::copy(&code) {
+@@ -1803,7 +1811,11 @@ pub fn open_choice(
        });
     }
     set_active(ActiveModal::Choice {
@@ -1568,7 +1667,7 @@ index 6729bf7..eed4f46 100644
        choice: Arc::clone(&choice),
        under,
     });
-@@ -1918,22 +1950,22 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
+@@ -1877,22 +1889,22 @@ fn uncover(closing: &ActiveModal) -> Option<ActiveModal> {
     }
  }
  
@@ -1605,7 +1704,7 @@ index 6729bf7..eed4f46 100644
     force_redraw();
     true
  }
-@@ -1941,9 +1973,7 @@ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
+@@ -1900,9 +1912,7 @@ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
  /// Closes an open page modal if its id still matches `id`.
  pub fn close_page(id: u64) {
     let mut guard = active_modal();
@@ -1616,7 +1715,7 @@ index 6729bf7..eed4f46 100644
        drop(guard);
        force_redraw();
     }
-@@ -2080,7 +2110,7 @@ fn close_active() {
+@@ -2039,7 +2049,7 @@ fn close_active() {
        Dismissed::Sheet(sheet) => {
           crate::js::mount::send(crate::js::mount::Input::Dismiss {
              mount:   sheet.id,
@@ -1625,7 +1724,7 @@ index 6729bf7..eed4f46 100644
           });
        },
     }
-@@ -2858,6 +2888,8 @@ const POSITION_ABSOLUTE: u8 = 1;
+@@ -2831,6 +2841,8 @@ const POSITION_ABSOLUTE: u8 = 1;
  const DISPLAY_FLEX: u8 = 1;
  const ALIGN_CENTER: u8 = 4;
  const ALIGN_START: u8 = 2;
@@ -1634,8 +1733,8 @@ index 6729bf7..eed4f46 100644
  
  /// Lines the plugin code editor shows; it scrolls past them.
  const EDITOR_ROWS: u8 = 30;
-@@ -3236,6 +3268,11 @@ fn build_page_body(
-    let muted = col_muted();
+@@ -3215,6 +3227,11 @@ fn build_page_body(
+ ) -> Option<RawDiv> {
     let mut body = gpui::v_stack(14.0)?;
     gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
 +   if let Some((label, on_press)) = &spec.back
@@ -1646,11 +1745,12 @@ index 6729bf7..eed4f46 100644
     for (sec_idx, section) in spec.sections.iter().enumerate() {
        match section {
           ModalSection::Buttons { title, buttons } => {
-@@ -3325,51 +3362,6 @@ fn build_page_body(
+@@ -3287,58 +3304,6 @@ fn build_page_body(
                 body = gpui::push_div(body, row);
              }
           },
 -         ModalSection::Select {
+-            id,
 -            label,
 -            description,
 -            chosen,
@@ -1659,14 +1759,20 @@ index 6729bf7..eed4f46 100644
 -            toggle,
 -            options,
 -         } => {
--            let mut block = gpui::v_stack(6.0)?;
--            if let Some(hdr) = plain_text_div(label, None, 14.0) {
--               block = gpui::push_div(block, hdr);
--            }
--            if let Some(desc) = description.as_deref().filter(|desc| !desc.is_empty())
--               && let Some(line) = plain_text_div(desc, Some(muted), 12.0)
--            {
--               block = gpui::push_div(block, line);
+-            let mut block = titled_block(6.0, Some(label), description.as_deref())?;
+-            // Discord's own single select, where this build has one.
+-            if !checks && gpui::supports_push_any() {
+-               let labels: Vec<&str> = options.iter().map(|(label, ..)| label.as_str()).collect();
+-               let picked = options.iter().position(|(_, chosen, _)| *chosen);
+-               let presses = options.iter().map(|(.., press)| Arc::clone(press)).collect();
+-               let action = register_modal_action(ModalAction::Select(presses));
+-               if let Some(mut select) =
+-                  gpui::native_select(id, &labels, picked, &raw const MODAL_SELECT_VTBL, action)
+-                  && gpui::push_any(&mut block, &mut select)
+-               {
+-                  body = gpui::push_div(body, block);
+-                  continue;
+-               }
 -            }
 -            let labels: Vec<(&str, bool)> = options
 -               .iter()
@@ -1698,7 +1804,7 @@ index 6729bf7..eed4f46 100644
           ModalSection::Field {
              id,
              label,
-@@ -3385,8 +3377,14 @@ fn build_page_body(
+@@ -3354,8 +3319,14 @@ fn build_page_body(
                 multiline: *multiline,
                 on_change,
              };
@@ -1715,7 +1821,7 @@ index 6729bf7..eed4f46 100644
           },
           ModalSection::Tree {
              page,
-@@ -3616,6 +3614,239 @@ const fn align_items(align: Align) -> u8 {
+@@ -3585,6 +3556,231 @@ const fn align_items(align: Align) -> u8 {
     }
  }
  
@@ -1916,15 +2022,7 @@ index 6729bf7..eed4f46 100644
 +
 +/// A press on a row from [`pressable_row`], whose action id plus one rides
 +/// in its data pointer.
-+static ROW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-+   drop_in_place: noop_drop as *const c_void,
-+   size:          0,
-+   align:         1,
-+   call_once:     row_press as *const c_void,
-+   call_mut:      row_press as *const c_void,
-+   call:          row_press as *const c_void,
-+   extra:         ptr::null(),
-+};
++static ROW_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(row_press as *const c_void);
 +
 +/// Rust ABI like the `Fn::call` slot it fills, see [`scrim_press`].
 +unsafe fn row_press(
@@ -1955,8 +2053,8 @@ index 6729bf7..eed4f46 100644
  /// What [`page_field`] draws and reports to.
  struct PageFieldSpec<'a> {
     id:          &'a str,
-@@ -3625,18 +3856,20 @@ struct PageFieldSpec<'a> {
-    on_change:   &'a Arc<dyn Fn(String) + Send + Sync>,
+@@ -3609,15 +3805,15 @@ fn titled_block(gap: f32, label: Option<&str>, description: Option<&str>) -> Opt
+    Some(block)
  }
  
 -/// A [`ModalSection::Field`]: its label, description, and text box.
@@ -1968,20 +2066,21 @@ index 6729bf7..eed4f46 100644
     description: Option<&str>,
     field: &PageFieldSpec<'_>,
  ) -> Option<RawDiv> {
-    let mut block = gpui::v_stack(6.0)?;
--   if let Some(hdr) = plain_text_div(label, None, 14.0) {
--      block = gpui::push_div(block, hdr);
--   }
-+   gpui::style_div(&mut block, |s| {
-+      s.length(s.at.padding[0], gpui_px(12.0));
-+      s.length(s.at.padding[1], gpui_px(16.0));
-+      s.length(s.at.padding[2], gpui_px(12.0));
-+      s.length(s.at.padding[3], gpui_px(16.0));
-+   });
-    if let Some(desc) = description.filter(|desc| !desc.is_empty())
-       && let Some(line) = plain_text_div(desc, Some(col_muted()), 12.0)
-    {
-@@ -4101,6 +4334,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+-   let mut block = titled_block(6.0, Some(label), description)?;
++   let mut block = titled_block(6.0, None, description)?;
++   gpui::style_div(&mut block, |s| s.pad_xy(16.0, 12.0));
+    // SAFETY: called while the overlay renders on the GPUI main thread, with
+    // that frame's live `window` and `app`.
+    if let Some(mut element) = unsafe { page_field(window, app, field) } {
+@@ -3878,6 +4074,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+          let spec = PageModalSpec {
+             title: spec.title,
+             sections,
++            back: spec.back,
+          };
+          let body = build_page_body(msym, &spec, instance_id, window, app);
+          (spec.title, None, 2, body, footer)
+@@ -4099,6 +4296,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                 s.float(s.at.opacity, alpha);
              }
           });
@@ -1991,7 +2090,7 @@ index 6729bf7..eed4f46 100644
           raw
        },
     };
-@@ -4210,20 +4446,22 @@ mod tests {
+@@ -4208,20 +4408,22 @@ mod tests {
  
     fn sheet(id: u32, dismiss: Option<u32>, props: &str) -> std::sync::Arc<crate::sheet::Sheet> {
        let root = crate::sheet::Node {
@@ -2019,7 +2118,7 @@ index 6729bf7..eed4f46 100644
        }
     }
  
-@@ -4234,13 +4472,12 @@ mod tests {
+@@ -4232,13 +4434,12 @@ mod tests {
        }
     }
  
@@ -2035,7 +2134,7 @@ index 6729bf7..eed4f46 100644
           },
           super::ActiveModal::CodeEditor(super::CodeEditorModal {
              plugin:       "p".to_owned(),
-@@ -4248,17 +4485,22 @@ mod tests {
+@@ -4246,17 +4447,22 @@ mod tests {
              status:       super::FieldStatus::Idle,
              excerpt:      None,
              preview:      None,
@@ -2062,7 +2161,7 @@ index 6729bf7..eed4f46 100644
     fn shown(state: &super::ModalState) -> Option<u32> {
        match &state.active {
           Some(super::ActiveModal::Sheet(sheet)) => Some(sheet.id),
-@@ -4266,6 +4508,53 @@ mod tests {
+@@ -4264,6 +4470,53 @@ mod tests {
        }
     }
  
@@ -2116,7 +2215,7 @@ index 6729bf7..eed4f46 100644
     #[test]
     fn a_sheet_waits_behind_a_page_dialog_or_editor() {
        let now = std::time::Instant::now();
-@@ -4364,12 +4653,12 @@ mod tests {
+@@ -4362,12 +4615,12 @@ mod tests {
        let super::Dismissed::Sheet(top) = state.dismiss(now) else {
           panic!("the top sheet is dismissed");
        };
@@ -2144,10 +2243,10 @@ index 660b350..e0e180b 100644
  }
  
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
-index f948db1..359670b 100644
+index 263b933..66509fd 100644
 --- a/crates/runtime-desktop/src/sheet.rs
 +++ b/crates/runtime-desktop/src/sheet.rs
-@@ -228,14 +228,17 @@ impl Props {
+@@ -227,14 +227,17 @@ impl Props {
  
  #[derive(Clone, Debug, PartialEq)]
  pub struct Node {
@@ -2171,7 +2270,7 @@ index f948db1..359670b 100644
  }
  
  /// How many levels a mounted tree may nest, counting the sheet, so a tree
-@@ -250,8 +253,8 @@ pub fn next_node() -> u64 {
+@@ -249,8 +252,8 @@ pub fn next_node() -> u64 {
  impl Node {
     /// Moves its callback indices and those of its subtree up by `by`.
     pub fn offset(&mut self, by: u32) {
@@ -2182,7 +2281,7 @@ index f948db1..359670b 100644
        }
        for kid in &mut self.kids {
           kid.offset(by);
-@@ -280,10 +283,11 @@ impl Node {
+@@ -279,10 +282,11 @@ impl Node {
        }
     }
  
@@ -2196,7 +2295,7 @@ index f948db1..359670b 100644
        }
     }
  
-@@ -302,23 +306,27 @@ impl Node {
+@@ -301,23 +305,27 @@ impl Node {
     }
  }
  
@@ -2230,7 +2329,7 @@ index f948db1..359670b 100644
     }
  
     /// Whether a press on the scrim or Escape closes it.
-@@ -363,7 +371,7 @@ impl Sheet {
+@@ -362,7 +370,7 @@ impl Sheet {
        }
        let mut freed = Vec::new();
        for kid in &node.kids {
@@ -2239,7 +2338,7 @@ index f948db1..359670b 100644
        }
        node.kids = kids;
        Ok(Some(freed))
-@@ -509,6 +517,12 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
+@@ -498,6 +506,12 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
     Some(div)
  }
  
@@ -2252,7 +2351,7 @@ index f948db1..359670b 100644
  /// A row when `row`, a column otherwise.
  fn container(row: bool) -> Option<RawDiv> {
     if row {
-@@ -702,6 +716,7 @@ mod tests {
+@@ -691,6 +705,7 @@ mod tests {
           props: Props::default(),
           kids,
           press,
@@ -2260,7 +2359,7 @@ index f948db1..359670b 100644
           key: key.map(str::to_owned),
           id: next_node(),
        }
-@@ -746,7 +761,7 @@ mod tests {
+@@ -735,7 +750,7 @@ mod tests {
     };
  
     fn sheet(kids: Vec<Node>) -> Sheet {
@@ -2269,7 +2368,7 @@ index f948db1..359670b 100644
     }
  
     // A byte that `apply` does not write stays `0xFF`, so an unset word reads
-@@ -848,7 +863,7 @@ mod tests {
+@@ -837,7 +852,7 @@ mod tests {
     fn a_scrim_takes_its_opacity() {
        let mut root = node(Kind::Sheet, None, None, vec![]);
        root.props = Props::parse(r#"{"scrimColor":4278190080,"scrimOpacity":0.5}"#).unwrap();
@@ -2278,7 +2377,7 @@ index f948db1..359670b 100644
        assert_eq!(sheet.scrim([0.0; 4]), [0.0, 0.0, 0.0, 0.5]);
        assert!(sheet.dismissible());
     }
-@@ -859,9 +874,9 @@ mod tests {
+@@ -848,9 +863,9 @@ mod tests {
           node(Kind::View, Some("a"), None, vec![]),
           node(Kind::Text, Some("a"), None, vec![]),
        ];
@@ -2290,7 +2389,7 @@ index f948db1..359670b 100644
     }
  
     #[test]
-@@ -877,6 +892,17 @@ mod tests {
+@@ -866,6 +881,17 @@ mod tests {
        assert_eq!(sheet.replace("body", vec![]).unwrap(), Some(vec![2]));
     }
  
@@ -2308,7 +2407,7 @@ index f948db1..359670b 100644
     #[test]
     fn a_replace_keeps_keys_unique() {
        let mut sheet = sheet(vec![
-@@ -918,7 +944,7 @@ mod tests {
+@@ -907,7 +933,7 @@ mod tests {
     fn a_scrim_opacity_alone_dims_the_default_color() {
        let mut root = node(Kind::Sheet, None, None, vec![]);
        root.props = Props::parse(r#"{"scrimOpacity":0}"#).unwrap();
@@ -2318,10 +2417,10 @@ index f948db1..359670b 100644
     }
  
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 0980fe0..e82ca5b 100644
+index 8d49216..f23c063 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -168,7 +168,12 @@ impl Platform for Mobile {
+@@ -179,7 +179,12 @@ impl Platform for Mobile {
        Ok(())
     }
  
@@ -2336,7 +2435,7 @@ index 0980fe0..e82ca5b 100644
     }
  
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 7ed40f7..95e0606 100644
+index 112eb6f..0483c08 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -978,9 +978,9 @@ declare namespace Phoenix {
@@ -2352,7 +2451,7 @@ index 7ed40f7..95e0606 100644
          image?: { uri: string; aspectRatio: number };
          onChange?(value: boolean): void;
        })
-@@ -1438,8 +1438,9 @@ declare namespace Phoenix {
+@@ -1445,8 +1445,9 @@ declare namespace Phoenix {
      key?: string;
    }
  
@@ -2378,10 +2477,10 @@ index 66bd8c4..304d5a8 100644
        other => {
           return Err(Exception::throw_type(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 122979b..2130766 100644
+index 4f74738..ac0fcc9 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -312,7 +312,7 @@ pub struct Setting {
+@@ -367,7 +367,7 @@ pub struct Setting {
     pub section:     Option<String>,
     /// The key of the page setting it draws on, instead of the plugin's page.
     pub page:        Option<String>,
@@ -2391,10 +2490,10 @@ index 122979b..2130766 100644
  }
  
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 25d2a66..c3d488b 100644
+index 83e30c8..2417a66 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
-@@ -466,7 +466,12 @@ pub trait Platform: Sync {
+@@ -523,7 +523,12 @@ pub trait Platform: Sync {
  
     /// Parses a "view" setting's tree, or throws a `TypeError` naming what it
     /// cannot draw.

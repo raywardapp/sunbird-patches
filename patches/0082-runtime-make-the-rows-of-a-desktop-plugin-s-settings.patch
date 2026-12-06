@@ -1,0 +1,2556 @@
+From 4edf10f410f0f512111095388cc9fa8026492945 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 07:44:39 +0000
+Subject: [PATCH 082/100] runtime: make the rows of a desktop plugin's settings
+ page tab stops
+
+The rows, switches and page buttons of a plugin's settings page on
+Desktop Phoenix are now tab stops. Before, a text field took typing, but
+Tab never reached a row or a switch. When the page opens, focus goes to
+its first stop without a ring. The first Tab shows the ring, and each
+later Tab moves focus to the next stop. Tab and Shift+Tab wrap inside
+the page, so focus stays in the modal.
+
+Enter and Space press the focused row or button, or flip the focused
+switch. A focused stop that is out of view scrolls into the page. Enter
+and Space with Ctrl, Alt or another modifier go on to Discord. When the
+page adds or removes a control, the focused row or switch keeps its
+focus and scrolls back into view. Each option row of a select or
+multiselect is a stop of its own. Its key is its value and the count of
+options before it with that value.
+
+The focused stop shows Discord's own focus ring, a 4 px band. Its color
+is the one that Discord's getBestFocusColor gives over the page. When
+High Contrast Mode sets a ring color, the ring uses that color. A
+pointer press hides the ring until the next key, as :focus-visible does.
+Discord's own Tab outside a plugin page does not change.
+
+Text fields and the Close, X and footer buttons of the modal are not
+stops. A Tab in a text field moves focus to the stops of the page. A
+held Enter or Space repeats its press, because X11 sends each key repeat
+as a new key press.
+
+Every address and field comes from a sigscan locator. The locator runs
+on every x86-64 build of Desktop Phoenix, on Linux and on Windows. When
+it does not find these functions, or a hook does not go in, the page
+takes no Tab, as before.
+---
+ crates/runtime-desktop/src/focus.rs | 1045 +++++++++++++++++++++++++++
+ crates/runtime-desktop/src/gpui.rs  |   81 ++-
+ crates/runtime-desktop/src/lib.rs   |    2 +
+ crates/runtime-desktop/src/modal.rs |  220 ++++--
+ crates/sigs/src/locate.rs           |   56 +-
+ crates/sigs/src/locate/focus.rs     |  736 +++++++++++++++++++
+ crates/sigs/src/locate/scroll.rs    |   10 +-
+ 7 files changed, 2073 insertions(+), 77 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/focus.rs
+ create mode 100644 crates/sigs/src/locate/focus.rs
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+new file mode 100644
+index 0000000..7665e0f
+--- /dev/null
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -0,0 +1,1045 @@
++//! Keyboard focus in the plugin modal: its rows, switches and page buttons
++//! are GPUI tab stops, Tab and Shift+Tab step through them and wrap inside
++//! the modal, Enter and Space press the focused one, and a focused stop
++//! scrolls into view and draws Discord's focus ring
++//! ([`phoenix_sigs::locate::focus`]).
++
++use std::{
++   collections::HashMap,
++   ffi::c_void,
++   sync::{
++      Arc,
++      LazyLock,
++      Mutex,
++      OnceLock,
++      PoisonError,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::{
++   focus::Focus,
++   scroll::ScrollHandle,
++};
++use phoenix_themes::Color;
++
++use crate::gpui::{
++   self,
++   RawDiv,
++   gpui_px,
++};
++
++/// What a stop runs when Enter or Space presses it.
++pub type Press = Arc<dyn Fn() + Send + Sync>;
++
++/// A `FocusHandle` as GPUI lays it out, the id in its first 8 bytes.
++type Handle = [u64; 4];
++
++type NewFn = unsafe extern "C" fn(*mut Handle, *mut c_void, *const std::panic::Location<'static>);
++type TabStopFn = unsafe extern "C" fn(*mut Handle, *const Handle, bool);
++type CloneFn = unsafe extern "C" fn(*mut Handle, *const Handle);
++type FocusFn = unsafe extern "C" fn(*mut c_void, *const Handle, *mut c_void);
++type ScrollNewFn = unsafe extern "C" fn() -> usize;
++type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
++type ForcedFn = unsafe extern "C" fn(*const c_void) -> *const u8;
++type MoveFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
++type TabFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut u8);
++type KeyFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut c_void) -> bool;
++type ClampFn = unsafe fn(*mut u8, *const [f32; 4], *const u8, *mut u8, *mut u8) -> (f32, f32);
++
++/// The ring's width, as web's react-focus-rings draws it.
++const RING: f32 = 4.0;
++/// `getBestFocusColor`: `var(--focus-primary)` over a background of at most
++/// this saturation, else `rgba(255,255,255,0.7)`.
++const PRIMARY: u32 = 0x00B0_F4FF;
++const WHITE: u32 = 0xFFFF_FFB3;
++const SATURATED: f32 = 0.4;
++/// How far inside its scroller a revealed stop ends up.
++const MARGIN: f32 = 8.0;
++const POSITION_ABSOLUTE: u8 = 1;
++/// The `bool`s of GPUI's `Modifiers`, one byte each from `Focus::modifiers`:
++/// control, alt, shift, platform and function.
++const MODIFIERS: usize = 5;
++
++struct Hooks {
++   focus:  Focus,
++   scroll: ScrollHandle,
++}
++
++static HOOKS: OnceLock<Hooks> = OnceLock::new();
++// Each trampoline is published as soon as its hook is in, so a detour always
++// has an original to forward to.
++static NEXT: OnceLock<MoveFn> = OnceLock::new();
++static PREV: OnceLock<MoveFn> = OnceLock::new();
++static TAB: OnceLock<TabFn> = OnceLock::new();
++static KEY: OnceLock<KeyFn> = OnceLock::new();
++static CLAMP: OnceLock<ClampFn> = OnceLock::new();
++/// Every hook is in, so the modal may draw stops and Tab may move between them.
++static READY: AtomicBool = AtomicBool::new(false);
++
++/// One tab stop drawn this frame, in Tab order.
++struct Stop {
++   handle: Handle,
++   press:  Press,
++   /// The `ScrollHandle` GPUI writes the stop's laid-out bounds into.
++   bounds: usize,
++   /// The scroll handles of the page scrollers drawn around the stop,
++   /// outermost first.
++   owners: Vec<usize>,
++}
++
++/// Handles by the id of the control they belong to. A handle whose control
++/// a frame did not draw, and that is not focused, goes to `spare`, for the
++/// next new control. `live` holds the handles of the controls the last frame
++/// drew, and the focused one.
++#[derive(Default)]
++struct Cache<T> {
++   /// Each control's handle, and whether the last frame drew the control.
++   live:  HashMap<String, (T, bool)>,
++   /// The last frame drew a control.
++   drew:  bool,
++   spare: Vec<T>,
++}
++
++impl<T: Copy> Cache<T> {
++   /// The handle of control `key`, and whether the control just took it.
++   fn take(&mut self, key: &str, make: impl FnOnce() -> T) -> (T, bool) {
++      self.drew = true;
++      if let Some((handle, drawn)) = self.live.get_mut(key) {
++         *drawn = true;
++         return (*handle, false);
++      }
++      let handle = self.spare.pop().unwrap_or_else(make);
++      self.live.insert(key.to_owned(), (handle, true));
++      (handle, true)
++   }
++
++   /// Frees the handles of the controls the frame did not draw, except the
++   /// ones `kept` holds on to. A frame that drew no control frees nothing,
++   /// so a second sweep before the next draw moves no handle.
++   fn sweep(&mut self, kept: impl Fn(&T) -> bool) {
++      if !std::mem::take(&mut self.drew) {
++         return;
++      }
++      let spare = &mut self.spare;
++      self.live.retain(|_, (handle, drawn)| {
++         let keep = std::mem::take(drawn) || kept(handle);
++         if !keep {
++            spare.push(*handle);
++         }
++         keep
++      });
++   }
++
++   fn handles(&self) -> impl Iterator<Item = &T> {
++      self.live.values().map(|(handle, _)| handle)
++   }
++}
++
++/// Where focus is on the page.
++#[derive(Default, PartialEq, Eq)]
++enum Place {
++   /// The page just opened, so the first stop drawn takes focus.
++   Enter,
++   /// Focus sits where the page put it, so the first Tab only shows the ring.
++   Placed,
++   /// A key moved focus, or none of the page's stops holds it.
++   #[default]
++   Moved,
++}
++
++#[derive(Default)]
++struct State {
++   stops:      Vec<Stop>,
++   /// Each stop's handle and scroll handle by its control's id, so focus
++   /// stays on the control wherever the page draws it.
++   handles:    Cache<(Handle, usize)>,
++   /// The scroll handle of each page scroller by its div's id.
++   owners:     Cache<usize>,
++   /// The page scrollers the stops drawn now sit in, see [`Stop::owners`].
++   chain:      Vec<usize>,
++   /// The value each switch's last key press sent, by stop key, until the
++   /// page draws new data.
++   pending:    HashMap<String, bool>,
++   /// Which draw of the page's data the stops come from.
++   generation: u64,
++   /// The modal page the stops belong to.
++   page:       Option<u64>,
++   place:      Place,
++   /// A key moved focus, so the ring shows, as `:focus-visible` does.
++   visible:    bool,
++   /// The focused stop moved and should be scrolled into view.
++   reveal:     bool,
++   /// Every other scroller laid out last frame: its offset cell and bounds.
++   scrollers:  Vec<(usize, [f32; 4])>,
++   /// The `ScrollHandle` GPUI writes the modal card's bounds into.
++   card:       usize,
++   window:     usize,
++   app:        usize,
++}
++
++static STATE: LazyLock<Mutex<State>> = LazyLock::new(Mutex::default);
++
++fn lock() -> std::sync::MutexGuard<'static, State> {
++   STATE.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let focus = crate::located::get("focus::focus", || phoenix_sigs::locate::focus::focus(ix));
++   let scroll = crate::located::get("scroll::scroll_handle", || {
++      phoenix_sigs::locate::scroll::scroll_handle(ix)
++   });
++   let (focus, scroll) = match (focus, scroll) {
++      (Ok(focus), Ok(scroll)) => (focus, scroll),
++      (Err(err), _) | (_, Err(err)) => {
++         log::warn!("keyboard focus: {err}, the plugin modal takes no Tab");
++         return;
++      },
++   };
++   if let Err(err) = phoenix_sigs::locate::padded_hookable(ix.image(), focus.key_listener) {
++      log::warn!("keyboard focus: {err}, the plugin modal takes no Tab");
++      return;
++   }
++   let hooks = Hooks { focus, scroll };
++   // SAFETY: runs before Discord's threads.
++   let hooked = unsafe { hook(image, &hooks) };
++   let _ = HOOKS.set(hooks);
++   match hooked {
++      Ok(()) => READY.store(true, Ordering::Release),
++      Err(err) => log::warn!("keyboard focus: {err}, the plugin modal takes no Tab"),
++   }
++}
++
++/// Puts in each detour and publishes its trampoline.
++///
++/// # Safety
++///
++/// Runs before Discord's threads.
++unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook::Error> {
++   let (focus, scroll) = (&hooks.focus, &hooks.scroll);
++   // SAFETY: each detour has its target's ABI, and so has its trampoline.
++   unsafe {
++      let hook = |at: usize, detour: usize| image.hook_entry(at, detour);
++      let _ = NEXT.set(std::mem::transmute::<usize, MoveFn>(hook(
++         focus.next,
++         on_next as *const () as usize,
++      )?));
++      let _ = PREV.set(std::mem::transmute::<usize, MoveFn>(hook(
++         focus.prev,
++         on_prev as *const () as usize,
++      )?));
++      let _ = TAB.set(std::mem::transmute::<usize, TabFn>(hook(
++         focus.tab_listener,
++         on_tab as *const () as usize,
++      )?));
++      let _ = KEY.set(std::mem::transmute::<usize, KeyFn>(hook(
++         focus.key_listener,
++         on_key as *const () as usize,
++      )?));
++      let _ = CLAMP.set(std::mem::transmute::<usize, ClampFn>(hook(
++         scroll.clamp,
++         clamp as *const () as usize,
++      )?));
++   }
++   Ok(())
++}
++
++/// Starts a modal frame for `page`, drawn from its data's `generation`, or
++/// for no page while no modal shows: scrolls the stop focused last frame
++/// into view, frees the handles it did not draw and forgets its stops.
++pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut c_void) {
++   let mut state = lock();
++   state.window = window as usize;
++   state.app = app as usize;
++   let focused = HOOKS.get().and_then(|hooks| focused(hooks, window));
++   state
++      .handles
++      .sweep(|&(handle, _)| Some(handle[0]) == focused);
++   state.owners.sweep(|_| false);
++   if state.page == page {
++      reveal(&mut state);
++   } else {
++      state.page = page;
++      state.place = if page.is_some() {
++         Place::Enter
++      } else {
++         Place::Moved
++      };
++      state.visible = false;
++      state.reveal = false;
++      state.pending.clear();
++      top(&state);
++   }
++   if state.generation != generation {
++      state.generation = generation;
++      state.pending.clear();
++      state.reveal = state.visible;
++      if state.visible {
++         crate::modal::force_redraw();
++      }
++   }
++   state.chain.clear();
++   state.scrollers.clear();
++   state.stops.clear();
++}
++
++/// Tracks the bounds of the modal's `card`, so a focused stop scrolls into
++/// view inside the card's outermost scroller.
++pub fn card(div: &mut RawDiv) {
++   let Some(hooks) = HOOKS.get().filter(|_| READY.load(Ordering::Acquire)) else {
++      return;
++   };
++   let Some(inter) = crate::modal::interactivity(div) else {
++      return;
++   };
++   let mut state = lock();
++   // SAFETY: `inter` is the div's live `Interactivity`, and the handle is
++   // made by GPUI's own function and kept alive by the count we add.
++   unsafe {
++      let slot = inter.add(hooks.scroll.tracked);
++      if slot.cast::<usize>().read_unaligned() != 0 {
++         return;
++      }
++      if state.card == 0 {
++         state.card = std::mem::transmute::<usize, ScrollNewFn>(hooks.scroll.new)();
++      }
++      let strong = std::ptr::with_exposed_provenance_mut::<usize>(state.card);
++      strong.write(strong.read() + 1);
++      slot.cast::<usize>().write_unaligned(state.card);
++   }
++}
++
++/// Scrolls every page scroller back to its top, so a new page does not open
++/// at the scroll another page left there.
++fn top(state: &State) {
++   let Some(hooks) = HOOKS.get() else {
++      return;
++   };
++   for handle in state.owners.handles() {
++      // SAFETY: GPUI's `ScrollHandle::set_offset` on a live handle of ours,
++      // between frames.
++      unsafe {
++         std::mem::transmute::<usize, SetOffsetFn>(hooks.scroll.set_offset)(handle, 0.0, 0.0);
++      }
++   }
++}
++
++/// A pointer press hides the ring until the next key.
++pub fn pointer() {
++   lock().visible = false;
++}
++
++/// Makes `div`, a page scroller with the div id `key`, one the stops drawn
++/// next sit in, and returns what [`leave`] takes to end it.
++pub fn enter(div: &mut RawDiv, key: &str) -> usize {
++   let mut state = lock();
++   let depth = state.chain.len();
++   let Some(hooks) = HOOKS
++      .get()
++      .filter(|_| READY.load(Ordering::Acquire) && state.page.is_some())
++   else {
++      return depth;
++   };
++   let Some(inter) = crate::modal::interactivity(div) else {
++      return depth;
++   };
++   // SAFETY: `inter` is the div's live `Interactivity`, and the handle is
++   // made by GPUI's own function and kept alive by the count we add.
++   unsafe {
++      let slot = inter.add(hooks.scroll.tracked);
++      if slot.cast::<usize>().read_unaligned() != 0 {
++         return depth;
++      }
++      let (handle, taken) = state.owners.take(key, || {
++         std::mem::transmute::<usize, ScrollNewFn>(hooks.scroll.new)()
++      });
++      if taken {
++         std::mem::transmute::<usize, SetOffsetFn>(hooks.scroll.set_offset)(
++            &raw const handle,
++            0.0,
++            0.0,
++         );
++      }
++      let strong = std::ptr::with_exposed_provenance_mut::<usize>(handle);
++      strong.write(strong.read() + 1);
++      slot.cast::<usize>().write_unaligned(handle);
++      state.chain.push(handle);
++   }
++   depth
++}
++
++/// Ends the scroller [`enter`] began.
++pub fn leave(depth: usize) {
++   lock().chain.truncate(depth);
++}
++
++/// Makes `div` the tab stop of the switch `key`, drawn `checked`, whose
++/// press sends `set` the flipped value. Presses before the page draws new
++/// data build on the value the last one sent.
++pub fn switch(div: &mut RawDiv, key: &str, checked: bool, set: Arc<dyn Fn(bool) + Send + Sync>) {
++   let owned = key.to_owned();
++   stop(
++      div,
++      key,
++      Arc::new(move || {
++         let on = {
++            let mut state = lock();
++            let on = !state.pending.get(&owned).copied().unwrap_or(checked);
++            state.pending.insert(owned.clone(), on);
++            on
++         };
++         set(on);
++      }),
++   );
++}
++
++/// Makes `div` the next tab stop, for the control with the unique id `key`
++/// on its page, that Enter and Space run `press` on.
++pub fn stop(div: &mut RawDiv, key: &str, press: Press) {
++   let Some(hooks) = HOOKS.get().filter(|_| READY.load(Ordering::Acquire)) else {
++      return;
++   };
++   let Some(inter) = crate::modal::interactivity(div) else {
++      return;
++   };
++   let mut state = lock();
++   if state.page.is_none() {
++      return;
++   }
++   let (window, app) = (state.window as *mut c_void, state.app as *mut c_void);
++   let f = &hooks.focus;
++   // SAFETY: `inter` is the div's live `Interactivity`, the handles are
++   // made and cloned by GPUI's own functions, and each field is at the
++   // offset `sigs` decoded from this build.
++   unsafe {
++      if inter.add(f.tracked + f.tab_stop_flag).read() != 2
++         || inter
++            .add(hooks.scroll.tracked)
++            .cast::<usize>()
++            .read_unaligned()
++            != 0
++      {
++         return;
++      }
++      let ((handle, bounds), _) = state.handles.take(key, || {
++         let mut plain = Handle::default();
++         std::mem::transmute::<usize, NewFn>(f.new)(
++            &raw mut plain,
++            app,
++            std::panic::Location::caller(),
++         );
++         let mut handle = Handle::default();
++         std::mem::transmute::<usize, TabStopFn>(f.tab_stop)(
++            &raw mut handle,
++            &raw const plain,
++            true,
++         );
++         (
++            handle,
++            std::mem::transmute::<usize, ScrollNewFn>(hooks.scroll.new)(),
++         )
++      });
++      let mut tracked = Handle::default();
++      std::mem::transmute::<usize, CloneFn>(f.clone)(&raw mut tracked, &raw const handle);
++      inter
++         .add(f.tracked)
++         .cast::<Handle>()
++         .write_unaligned(tracked);
++      let strong = std::ptr::with_exposed_provenance_mut::<usize>(bounds);
++      strong.write(strong.read() + 1);
++      inter
++         .add(hooks.scroll.tracked)
++         .cast::<usize>()
++         .write_unaligned(bounds);
++      if state.place == Place::Enter {
++         state.place = Place::Placed;
++         state.visible = false;
++         std::mem::transmute::<usize, FocusFn>(f.focus)(window, &raw const handle, app);
++      }
++      let owners = state.chain.clone();
++      state.stops.push(Stop {
++         handle,
++         press,
++         bounds,
++         owners,
++      });
++      if state.visible
++         && focused(hooks, window) == Some(handle[0])
++         && let Some(ring) = ring(hooks, app)
++      {
++         *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), ring);
++      }
++   }
++}
++
++fn focused(hooks: &Hooks, window: *mut c_void) -> Option<u64> {
++   // SAFETY: the live window's focused id, at the offset `sigs` decoded.
++   (!window.is_null()).then(|| unsafe {
++      window
++         .cast::<u8>()
++         .add(hooks.focus.focused)
++         .cast::<u64>()
++         .read_unaligned()
++   })
++}
++
++/// Mana's ring, drawn inside the stop because the card clips its rows.
++fn ring(hooks: &Hooks, app: *mut c_void) -> Option<RawDiv> {
++   let color = Color::from_rgba_u32(ring_color(hooks, app));
++   let mut ring = gpui::raw_div()?;
++   gpui::style_div(&mut ring, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.lengths(&s.at.inset, gpui_px(0.0));
++      s.lengths(&s.at.border_widths, gpui_px(RING));
++      s.lengths(&s.at.corner_radii, gpui_px(RING));
++      s.hsla(
++         s.at.border_color,
++         crate::mana_theme::color_to_hsla(color, None),
++      );
++   });
++   Some(ring)
++}
++
++/// The forced colors global's ring color when one is set, else
++/// `getBestFocusColor` over the card the stops sit on.
++fn ring_color(hooks: &Hooks, app: *mut c_void) -> u32 {
++   // SAFETY: `try_global` reads the live `App`, and a global it returns
++   // holds the color at the offset `sigs` decoded.
++   let forced = unsafe { std::mem::transmute::<usize, ForcedFn>(hooks.focus.forced_colors)(app) };
++   if !forced.is_null() {
++      // SAFETY: as above.
++      return unsafe {
++         forced
++            .add(hooks.focus.forced_color)
++            .cast::<u32>()
++            .read_unaligned()
++      };
++   }
++   best_focus_color(crate::mana_theme::sunbird_palette().card)
++}
++
++fn best_focus_color(background: Color) -> u32 {
++   if background.to_hsla().s <= SATURATED {
++      PRIMARY
++   } else {
++      WHITE
++   }
++}
++
++/// The stop after or before the one with `focused` id, wrapping, or the first
++/// or last when focus is elsewhere.
++fn next(ids: &[u64], focused: Option<u64>, forward: bool) -> Option<usize> {
++   let count = ids.len();
++   if count == 0 {
++      return None;
++   }
++   Some(match ids.iter().position(|&id| Some(id) == focused) {
++      Some(at) if forward => (at + 1) % count,
++      Some(at) => (at + count - 1) % count,
++      None if forward => 0,
++      None => count - 1,
++   })
++}
++
++/// Whether a `KeyDownEvent` carries the key `name`.
++///
++/// # Safety
++///
++/// `event` is the live event GPUI passes a key-down listener.
++unsafe fn is_key(hooks: &Hooks, event: *const u8, name: &[u8]) -> bool {
++   // SAFETY: the event's key string, at the offsets `sigs` decoded.
++   name
++      == unsafe {
++         std::slice::from_raw_parts(
++            event
++               .add(hooks.focus.key_ptr)
++               .cast::<*const u8>()
++               .read_unaligned(),
++            event
++               .add(hooks.focus.key_len)
++               .cast::<usize>()
++               .read_unaligned(),
++         )
++      }
++}
++
++/// Mana's focus lock moves focus until it lands inside its root, which a
++/// stop drawn by us only joins on the next frame, so the modal takes Tab
++/// here and stops it.
++unsafe extern "C" fn on_tab(
++   this: *const c_void,
++   event: *const u8,
++   window: *mut c_void,
++   app: *mut u8,
++) {
++   let hooks = HOOKS.wait();
++   // SAFETY: GPUI passes the live event and `App`, read at the offsets
++   // `sigs` decoded.
++   unsafe {
++      let f = &hooks.focus;
++      let shift = event.add(f.shift).read() != 0;
++      let other = (f.modifiers..f.modifiers + MODIFIERS)
++         .any(|at| at != f.shift && event.add(at).read() != 0);
++      if !other && is_key(hooks, event, b"tab") && step(hooks, window, app.cast(), !shift) {
++         app.add(f.propagate).write(0);
++         crate::modal::force_redraw();
++         return;
++      }
++      (*TAB.wait())(this, event, window, app);
++   }
++}
++
++/// Every key while the modal's scroll area holds focus: Enter and Space
++/// press the focused stop, and Mana's autoscroll still sees the key.
++unsafe extern "C" fn on_key(
++   this: *const c_void,
++   event: *const u8,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> bool {
++   let hooks = HOOKS.wait();
++   // SAFETY: GPUI passes the live event, read at the offsets `sigs` decoded.
++   let plain =
++      unsafe { (0..MODIFIERS).all(|at| event.add(hooks.focus.modifiers + at).read() == 0) };
++   // SAFETY: as above.
++   if plain && unsafe { is_key(hooks, event, b"enter") || is_key(hooks, event, b"space") } {
++      press(hooks, window);
++   }
++   // SAFETY: the trampoline runs Mana's listener with its own arguments.
++   unsafe { (*KEY.wait())(this, event, window, app) }
++}
++
++fn press(hooks: &Hooks, window: *mut c_void) {
++   let live = crate::modal::live_instance();
++   let state = lock();
++   if window as usize != state.window
++      || state.page.is_none()
++      || state.page != live
++      || state.place == Place::Placed
++   {
++      return;
++   }
++   let focused = focused(hooks, window);
++   let Some(press) = state
++      .stops
++      .iter()
++      .find(|stop| Some(stop.handle[0]) == focused)
++      .map(|stop| Arc::clone(&stop.press))
++   else {
++      return;
++   };
++   drop(state);
++   press();
++   lock().visible = true;
++   crate::modal::force_redraw();
++}
++
++/// Moves focus to the next or previous stop while the modal shows them in
++/// `window`.
++fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) -> bool {
++   if !READY.load(Ordering::Acquire) {
++      return false;
++   }
++   let live = crate::modal::live_instance();
++   let mut state = lock();
++   if window as usize != state.window || state.page.is_none() || state.page != live {
++      return false;
++   }
++   let focused = focused(hooks, window);
++   let ids = state
++      .stops
++      .iter()
++      .map(|stop| stop.handle[0])
++      .collect::<Vec<u64>>();
++   let Some(at) = target(
++      &ids,
++      focused,
++      forward,
++      std::mem::take(&mut state.place) == Place::Placed,
++   ) else {
++      return false;
++   };
++   state.visible = true;
++   state.reveal = true;
++   let handle = state.stops[at].handle;
++   drop(state);
++   // SAFETY: GPUI's `Window::focus` with a live handle of ours.
++   unsafe {
++      std::mem::transmute::<usize, FocusFn>(hooks.focus.focus)(window, &raw const handle, app);
++   }
++   true
++}
++
++/// The stop a Tab moves to. While focus waits on the first stop of a page
++/// that just opened, `placed`, the first Tab shows the ring there and the
++/// first Shift+Tab enters at the last stop.
++fn target(ids: &[u64], focused: Option<u64>, forward: bool, placed: bool) -> Option<usize> {
++   match ids.iter().position(|&id| Some(id) == focused) {
++      Some(at) if placed && forward => Some(at),
++      _ if placed => next(ids, None, forward),
++      _ => next(ids, focused, forward),
++   }
++}
++
++unsafe extern "C" fn on_next(window: *mut c_void, app: *mut c_void) {
++   let hooks = HOOKS.wait();
++   if step(hooks, window, app, true) {
++      crate::modal::force_redraw();
++      return;
++   }
++   // SAFETY: the trampoline runs GPUI's own `focus_next`.
++   unsafe { (*NEXT.wait())(window, app) }
++}
++
++unsafe extern "C" fn on_prev(window: *mut c_void, app: *mut c_void) {
++   let hooks = HOOKS.wait();
++   if step(hooks, window, app, false) {
++      crate::modal::force_redraw();
++      return;
++   }
++   // SAFETY: the trampoline runs GPUI's own `focus_prev`.
++   unsafe { (*PREV.wait())(window, app) }
++}
++
++/// Records each scroller other than the stops while a modal shows, so the
++/// next frame can scroll the focused stop into view inside it.
++unsafe fn clamp(
++   this: *mut u8,
++   bounds: *const [f32; 4],
++   style: *const u8,
++   window: *mut u8,
++   app: *mut u8,
++) -> (f32, f32) {
++   let hooks = HOOKS.wait();
++   // SAFETY: the trampoline runs GPUI's clamp with its own arguments.
++   let out = unsafe { (*CLAMP.wait())(this, bounds, style, window, app) };
++   let mut state = lock();
++   if state.stops.is_empty() || window as usize != state.window {
++      return out;
++   }
++   // SAFETY: `this` is the live `Interactivity` and `bounds` its laid-out
++   // bounds, read at the offsets `sigs` decoded.
++   let (offset, tracked, bounds) = unsafe {
++      (
++         this
++            .add(hooks.scroll.scroll_offset)
++            .cast::<usize>()
++            .read_unaligned(),
++         this
++            .add(hooks.scroll.tracked)
++            .cast::<usize>()
++            .read_unaligned(),
++         bounds.read(),
++      )
++   };
++   if offset != 0
++      && tracked != state.card
++      && !state.stops.iter().any(|stop| stop.bounds == tracked)
++      && !state.owners.handles().any(|&handle| handle == tracked)
++   {
++      state.scrollers.push((offset, bounds));
++   }
++   out
++}
++
++fn reveal(state: &mut State) {
++   let scrollers = std::mem::take(&mut state.scrollers);
++   if !std::mem::take(&mut state.reveal) || state.card == 0 {
++      return;
++   }
++   let Some(hooks) = HOOKS.get() else {
++      return;
++   };
++   let focused = focused(hooks, state.window as *mut c_void);
++   let Some(stop) = state
++      .stops
++      .iter()
++      .find(|stop| Some(stop.handle[0]) == focused)
++   else {
++      return;
++   };
++   let scroll = hooks.scroll;
++   let inner = stop
++      .owners
++      .iter()
++      .rev()
++      .map(|&handle| {
++         // SAFETY: a live scroll handle of ours, whose offset cell is free
++         // between frames, at the offsets `sigs` decoded.
++         unsafe {
++            let at = std::ptr::with_exposed_provenance::<u8>(handle);
++            let cell = at.add(scroll.offset).cast::<*const u8>().read_unaligned();
++            (
++               bounds(hooks, handle),
++               cell.add(scroll.point).cast::<[f32; 2]>().read_unaligned(),
++               at.add(scroll.max_offset)
++                  .cast::<[f32; 2]>()
++                  .read_unaligned()[1],
++            )
++         }
++      })
++      .collect::<Vec<_>>();
++   let (points, row) = nest(bounds(hooks, stop.bounds), &inner);
++   for (&handle, (&(_, before, _), after)) in stop.owners.iter().rev().zip(inner.iter().zip(points))
++   {
++      if (after[1] - before[1]).abs() > f32::EPSILON {
++         // SAFETY: GPUI's `ScrollHandle::set_offset` on a live handle of
++         // ours, between frames.
++         unsafe {
++            std::mem::transmute::<usize, SetOffsetFn>(scroll.set_offset)(
++               &raw const handle,
++               after[0],
++               after[1],
++            );
++         }
++         crate::modal::force_redraw();
++      }
++   }
++   let card = bounds(hooks, state.card);
++   if let Some(at) = owner(
++      row,
++      card,
++      &scrollers
++         .iter()
++         .map(|&(_, bounds)| bounds)
++         .collect::<Vec<_>>(),
++   ) {
++      self::scroll(hooks, scrollers[at].0, shift(row, scrollers[at].1));
++   }
++}
++
++/// Scrolls each of `scrollers`, innermost first as `(bounds, point, max)`, so
++/// `row` sits inside it, and returns each scroller's new point with the
++/// bounds `row` ends up at.
++fn nest(mut row: [f32; 4], scrollers: &[([f32; 4], [f32; 2], f32)]) -> (Vec<[f32; 2]>, [f32; 4]) {
++   let points = scrollers
++      .iter()
++      .map(|&(bounds, [x, y], max)| {
++         let to = (y + shift(row, bounds)).clamp(-max.max(0.0), 0.0);
++         row[1] += to - y;
++         [x, to]
++      })
++      .collect();
++   (points, row)
++}
++
++/// The bounds GPUI wrote into the scroll handle `handle`.
++const fn bounds(hooks: &Hooks, handle: usize) -> [f32; 4] {
++   // SAFETY: a live scroll handle of ours, at the offset `sigs` decoded.
++   unsafe {
++      std::ptr::with_exposed_provenance::<u8>(handle)
++         .add(hooks.scroll.bounds)
++         .cast::<[f32; 4]>()
++         .read_unaligned()
++   }
++}
++
++/// Moves the content of the scroller with offset cell `cell` by `shift`.
++fn scroll(hooks: &Hooks, cell: usize, shift: f32) {
++   if shift != 0.0 {
++      write_point(hooks, cell, |[x, y]| [x, (y + shift).min(0.0)]);
++      crate::modal::force_redraw();
++   }
++}
++
++/// Rewrites the scroll point in offset cell `cell` unless it is borrowed or
++/// not laid out yet. GPUI clamps the point again when it lays the scroller out.
++fn write_point(hooks: &Hooks, cell: usize, change: impl FnOnce([f32; 2]) -> [f32; 2]) {
++   if cell == 0 {
++      return;
++   }
++   let scroll = hooks.scroll;
++   // SAFETY: a live offset cell, at the offsets `sigs` decoded.
++   unsafe {
++      let cell = std::ptr::with_exposed_provenance_mut::<u8>(cell);
++      if cell.add(scroll.borrow).cast::<isize>().read_unaligned() != 0 {
++         return;
++      }
++      #[expect(
++         clippy::cast_ptr_alignment,
++         reason = "the point uses unaligned reads and writes"
++      )]
++      let point = cell.add(scroll.point).cast::<[f32; 2]>();
++      point.write_unaligned(change(point.read_unaligned()));
++   }
++}
++
++/// The page scroller that holds `row`: the first scroller laid out inside
++/// the modal `card`, other than the card, that is as wide as the row. GPUI lays
++/// a scroller out before its children, so that is the outermost one.
++fn owner(row: [f32; 4], card: [f32; 4], scrollers: &[[f32; 4]]) -> Option<usize> {
++   let within = |outer: [f32; 4], inner: [f32; 4]| {
++      outer[0] <= inner[0] + 0.5 && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
++   };
++   let inside = |[x, y, width, height]: [f32; 4]| {
++      within(card, [x, y, width, height])
++         && card[1] <= y + 0.5
++         && y + height <= card[1] + card[3] + 0.5
++   };
++   scrollers
++      .iter()
++      .position(|&scroller| inside(scroller) && within(scroller, row) && scroller[3] > 0.0)
++}
++
++/// How far to move a scroller's content so `row` sits `MARGIN` inside it,
++/// both as `[x, y, width, height]`.
++fn shift(row: [f32; 4], scroller: [f32; 4]) -> f32 {
++   let (top, bottom) = (row[1], row[1] + row[3]);
++   let (inside_top, inside_bottom) = (scroller[1], scroller[1] + scroller[3]);
++   if bottom > inside_bottom {
++      inside_bottom - bottom - MARGIN
++   } else if top < inside_top {
++      inside_top - top + MARGIN
++   } else {
++      0.0
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use phoenix_themes::Color;
++
++   use super::{
++      Cache,
++      PRIMARY,
++      WHITE,
++      best_focus_color,
++      nest,
++      next,
++      owner,
++      shift,
++      target,
++   };
++
++   #[test]
++   fn distinct_keys_keep_distinct_handles() {
++      let mut cache = Cache::<u32>::default();
++      assert_eq!(cache.take("row 0 1", || 1), (1, true));
++      assert_eq!(cache.take("row 2 1", || 2), (2, true));
++      cache.sweep(|_| false);
++      assert_eq!(cache.take("row 2 1", || 3), (2, false));
++      assert_eq!(cache.take("row 0 1", || 3), (1, false));
++   }
++
++   #[test]
++   fn removing_the_stop_before_the_focused_one_keeps_its_handle() {
++      let mut cache = Cache::<u32>::default();
++      cache.take("a", || 1);
++      cache.take("b", || 2);
++      cache.sweep(|&handle| handle == 2);
++      assert_eq!(cache.take("b", || 3), (2, false));
++      cache.sweep(|&handle| handle == 2);
++      assert_eq!(cache.take("c", || 3), (1, true));
++      assert_eq!(cache.take("b", || 3), (2, false));
++   }
++
++   #[test]
++   fn a_new_key_leaves_the_handle_of_a_key_drawn_last_frame() {
++      let mut cache = Cache::<u32>::default();
++      cache.take("scroll", || 1);
++      cache.sweep(|_| false);
++      assert_eq!(cache.take("new", || 2), (2, true));
++      assert_eq!(cache.take("scroll", || 3), (1, false));
++   }
++
++   #[test]
++   fn the_focused_handle_is_never_given_to_another_control() {
++      let mut cache = Cache::<u32>::default();
++      cache.take("a", || 1);
++      cache.take("b", || 2);
++      cache.sweep(|&handle| handle == 1);
++      cache.take("b", || 3);
++      cache.sweep(|&handle| handle == 1);
++      assert_eq!(cache.take("c", || 3), (3, true));
++      assert_eq!(cache.take("a", || 4), (1, false));
++   }
++
++   #[test]
++   fn a_frame_that_draws_nothing_moves_no_handle() {
++      let mut cache = Cache::<u32>::default();
++      cache.take("a", || 1);
++      cache.take("b", || 2);
++      cache.sweep(|_| false);
++      cache.sweep(|_| false);
++      assert_eq!(cache.take("b", || 3), (2, false));
++      assert_eq!(cache.take("a", || 3), (1, false));
++   }
++
++   #[test]
++   fn tab_wraps_inside_the_modal() {
++      let ids = [10, 20, 30];
++      assert_eq!(next(&ids, Some(30), true), Some(0));
++      assert_eq!(next(&ids, Some(10), false), Some(2));
++      assert_eq!(next(&ids, Some(20), true), Some(2));
++   }
++
++   #[test]
++   fn tab_from_outside_the_modal_enters_at_either_end() {
++      let ids = [10, 20, 30];
++      assert_eq!(next(&ids, Some(99), true), Some(0));
++      assert_eq!(next(&ids, None, false), Some(2));
++      assert_eq!(next(&[], None, true), None);
++   }
++
++   #[test]
++   fn a_stop_below_or_above_the_scroller_moves_inside_it() {
++      let scroller = [0.0, 100.0, 400.0, 300.0];
++      assert_eq!(shift([0.0, 380.0, 400.0, 40.0], scroller), -28.0);
++      assert_eq!(shift([0.0, 90.0, 400.0, 40.0], scroller), 18.0);
++      assert_eq!(shift([0.0, 200.0, 400.0, 40.0], scroller), 0.0);
++   }
++
++   #[test]
++   fn the_first_tab_on_a_new_page_only_shows_the_ring() {
++      let ids = [10, 20, 30];
++      assert_eq!(target(&ids, Some(10), true, true), Some(0));
++      assert_eq!(target(&ids, Some(10), false, true), Some(2));
++      assert_eq!(target(&ids, Some(10), true, false), Some(1));
++      assert_eq!(target(&ids, Some(10), false, false), Some(2));
++   }
++
++   #[test]
++   fn a_focused_row_scrolls_the_cards_outermost_scroller() {
++      let card = [0.0, 50.0, 400.0, 400.0];
++      let behind = [-200.0, 0.0, 1200.0, 800.0];
++      let page = [0.0, 100.0, 400.0, 300.0];
++      let strip = [0.0, 360.0, 400.0, 40.0];
++      let row = [0.0, 380.0, 400.0, 40.0];
++      assert_eq!(owner(row, card, &[behind, page, strip]), Some(1));
++      assert_eq!(owner([50.0, 380.0, 400.0, 40.0], card, &[page]), None);
++   }
++
++   #[test]
++   fn a_row_passes_its_own_bounds_from_each_scroller_to_the_next() {
++      let card = [0.0, 50.0, 400.0, 400.0];
++      let page = [0.0, 100.0, 400.0, 300.0];
++      let strip = [0.0, 0.0, 400.0, 100.0];
++      let tall = [0.0, -400.0, 400.0, 900.0];
++      let (points, row) = nest([0.0, 150.0, 400.0, 40.0], &[
++         (strip, [0.0, 0.0], 500.0),
++         (tall, [0.0, -200.0], 1000.0),
++      ]);
++      assert_eq!(points, [[0.0, -98.0], [0.0, -200.0]]);
++      assert_eq!(row, [0.0, 52.0, 400.0, 40.0]);
++      assert_eq!(owner(row, card, &[page]), Some(0));
++      assert_eq!(shift(row, page), 56.0);
++   }
++
++   #[test]
++   fn a_scroller_moves_no_further_than_its_content() {
++      let strip = [0.0, 0.0, 400.0, 100.0];
++      let (points, row) = nest([0.0, 150.0, 400.0, 40.0], &[(strip, [0.0, 0.0], 30.0)]);
++      assert_eq!(points, [[0.0, -30.0]]);
++      assert_eq!(row, [0.0, 120.0, 400.0, 40.0]);
++   }
++
++   #[test]
++   fn the_ring_turns_white_only_over_a_saturated_background() {
++      assert_eq!(best_focus_color(Color::rgb(0x2B, 0x2D, 0x31)), PRIMARY);
++      assert_eq!(best_focus_color(Color::rgb(0x58, 0x65, 0xF2)), WHITE);
++   }
++}
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 3fffca1..03b40c4 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -3301,6 +3301,7 @@ fn plugin_page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageMo
+       }
+    } else {
+       ModalRow::Item {
++         id: format!("sunbird-enabled-{owned}"),
+          label: "Enabled".to_owned(),
+          description: None,
+          value: Some("Unsupported".to_owned()),
+@@ -3353,6 +3354,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+    if !phoenix_runtime::runs_wasm(&plugin.name) {
+       let owned = plugin.name.clone();
+       actions.push(ModalRow::Item {
++         id:          "sunbird-row-edit-code".to_owned(),
+          label:       "Edit code".to_owned(),
+          description: None,
+          value:       None,
+@@ -3373,6 +3375,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+    if plugin.state.supported() {
+       let owned = plugin.name.clone();
+       actions.push(ModalRow::Item {
++         id:          "sunbird-row-reload".to_owned(),
+          label:       "Reload".to_owned(),
+          description: None,
+          value:       None,
+@@ -3389,6 +3392,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+    if plugin.installed {
+       let owned = plugin.name.clone();
+       actions.push(ModalRow::Item {
++         id:          "sunbird-row-uninstall".to_owned(),
+          label:       "Uninstall".to_owned(),
+          description: None,
+          value:       None,
+@@ -3414,6 +3418,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+ fn about_sections(plugin: &phoenix_runtime::PluginInfo) -> [ModalSection; 2] {
+    let value = |label: &str, value: &str| {
+       ModalRow::Item {
++         id:          format!("sunbird-row-about-{label}"),
+          label:       label.to_owned(),
+          description: None,
+          value:       Some(value.to_owned()),
+@@ -3552,9 +3557,11 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+       Control::Select { options, chosen } => {
+          options
+             .iter()
+-            .map(|option| {
++            .enumerate()
++            .map(|(at, option)| {
++               let id = option_id(&plugin, &key, options, at);
+                let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
+-               option_row(&option.label, option.value == *chosen, move || {
++               option_row(id, &option.label, option.value == *chosen, move || {
+                   phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(value.clone()));
+                   refresh_plugin_page(&plugin);
+                })
+@@ -3564,17 +3571,25 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+       Control::Multi { options, chosen } => {
+          options
+             .iter()
+-            .map(|option| {
++            .enumerate()
++            .map(|(at, option)| {
++               let id = option_id(&plugin, &key, options, at);
+                let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
+-               option_row(&option.label, chosen.contains(&option.value), move || {
+-                  toggle_choice(&plugin, &key, &value);
+-                  refresh_plugin_page(&plugin);
+-               })
++               option_row(
++                  id,
++                  &option.label,
++                  chosen.contains(&option.value),
++                  move || {
++                     toggle_choice(&plugin, &key, &value);
++                     refresh_plugin_page(&plugin);
++                  },
++               )
+             })
+             .collect()
+       },
+       Control::Button { value, pressable } => {
+          vec![ModalRow::Item {
++            id:          format!("sunbird-row-{plugin:?}-{key:?}"),
+             label:       setting.title.clone(),
+             description: None,
+             value:       value.clone(),
+@@ -3590,6 +3605,7 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+       },
+       Control::Page(value) => {
+          vec![ModalRow::Item {
++            id:          format!("sunbird-row-{plugin:?}-{key:?}"),
+             label:       setting.title.clone(),
+             description: None,
+             value:       value.clone(),
+@@ -3613,10 +3629,27 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+    }
+ }
+ 
+-/// The row of a select or multiselect option, with a checkmark when it is
+-/// chosen.
+-fn option_row(label: &str, checked: bool, on_press: impl Fn() + Send + Sync + 'static) -> ModalRow {
++/// The row id of option `at`: its value, and how many options before it have
++/// the same value, so the row keeps its id when options move.
++fn option_id(plugin: &str, key: &str, options: &[phoenix_runtime::Choice], at: usize) -> String {
++   let value = &options[at].value;
++   let nth = options[..at]
++      .iter()
++      .filter(|option| option.value == *value)
++      .count();
++   format!("sunbird-row-{plugin:?}-{key:?}-{value:?}-{nth}")
++}
++
++/// The row `id` of a select or multiselect option, with a checkmark when it
++/// is chosen.
++fn option_row(
++   id: String,
++   label: &str,
++   checked: bool,
++   on_press: impl Fn() + Send + Sync + 'static,
++) -> ModalRow {
+    ModalRow::Item {
++      id,
+       label: label.to_owned(),
+       description: None,
+       value: None,
+@@ -3700,6 +3733,7 @@ fn own_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection
+          ModalSection::Group {
+             title: None,
+             rows:  vec![ModalRow::Item {
++               id:          format!("sunbird-row-{plugin:?}-{:?}", setting.key),
+                label:       setting.title.clone(),
+                description: setting.description.clone(),
+                value:       Some(shown.to_owned()),
+@@ -4107,4 +4141,31 @@ mod tests {
+       assert_eq!(labels(PluginState::Off, true), all);
+       assert_eq!(labels(PluginState::On, false), all[..2]);
+    }
++
++   #[test]
++   fn option_ids_stay_distinct_and_follow_their_value() {
++      let options = |values: &[&str]| {
++         values
++            .iter()
++            .map(|value| {
++               phoenix_runtime::Choice {
++                  value: (*value).to_owned(),
++                  label: String::new(),
++               }
++            })
++            .collect::<Vec<_>>()
++      };
++      let ids = |values: &[&str]| {
++         let options = options(values);
++         (0..options.len())
++            .map(|at| super::option_id("p", "k", &options, at))
++            .collect::<Vec<_>>()
++      };
++      let before = ids(&["a", "b", "a"]);
++      assert_ne!(before[0], before[2]);
++      let after = ids(&["c", "b", "a", "a"]);
++      assert_eq!(after[1], before[1]);
++      assert_eq!(after[2], before[0]);
++      assert_eq!(after[3], before[2]);
++   }
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 4349e16..b86a02d 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -28,6 +28,7 @@ mod emoji;
+ mod favorite_media;
+ mod fetch;
+ mod folder_icons;
++mod focus;
+ mod forward;
+ mod gateway_send;
+ mod gpui;
+@@ -365,6 +366,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+       feature("scroll_wheel", || modal::install_scroll_wheel(&ix));
+       selectable::install(&ix);
+       edge_scroll::install(&ix);
++      focus::install(&image, &ix);
+    }
+    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
+    health::record("notices", health::Kind::Feature, modal.clone());
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index e9f3eac..c728f06 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -233,8 +233,11 @@ pub enum ModalRow {
+    /// `icon` (a Discord icon path) when set, then `label` over
+    /// `description`, with `value` on its right, a checkmark when `checked`
+    /// and a chevron when it `opens` a page. `danger` draws the icon and label
+-   /// in the danger color. A click anywhere on it runs `on_press`.
++   /// in the danger color. A click anywhere on it runs `on_press`. With
++   /// `on_press`, `id` keys its tab stop, so it is unique on the page and
++   /// names the same row in every draw.
+    Item {
++      id:          String,
+       label:       String,
+       description: Option<String>,
+       value:       Option<String>,
+@@ -748,6 +751,8 @@ struct RenderFrame {
+    animating:   bool,
+    interactive: bool,
+    instance_id: u64,
++   /// Which swap of page data the snapshot shows.
++   generation:  u64,
+    /// The active modal is a page with no Back row.
+    root_page:   bool,
+    root:        Option<(u64, PageModalSpec)>,
+@@ -766,6 +771,8 @@ struct ModalState {
+    closing:     Option<ActiveModal>,
+    transition:  Option<Transition>,
+    instance_id: u64,
++   /// Counts the pages swapped for new data.
++   generation:  u64,
+    /// The root page while a subpage shows, with its instance, kept rendered
+    /// out of sight so Back shows it at the scroll it had.
+    root:        Option<(u64, PageModalSpec)>,
+@@ -781,6 +788,7 @@ impl ModalState {
+          closing:     None,
+          transition:  None,
+          instance_id: 0,
++         generation:  0,
+          root:        None,
+          sheets:      Vec::new(),
+       }
+@@ -824,6 +832,7 @@ impl ModalState {
+       };
+       let back = spec.back.is_some();
+       let left = std::mem::replace(slot, spec);
++      self.generation = self.generation.wrapping_add(1);
+       if !turned || covered {
+          return true;
+       }
+@@ -1005,6 +1014,7 @@ impl ModalState {
+             animating,
+             interactive: true,
+             instance_id: self.instance_id,
++            generation: self.generation,
+             root: self.root.clone(),
+          });
+       }
+@@ -1025,6 +1035,7 @@ impl ModalState {
+          animating: true,
+          interactive: false,
+          instance_id: self.instance_id,
++         generation: self.generation,
+          root: None,
+       })
+    }
+@@ -1105,6 +1116,12 @@ fn active_modal() -> ActiveGuard {
+    ActiveGuard(ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner))
+ }
+ 
++/// The instance of the modal that takes input now, if one shows.
++pub fn live_instance() -> Option<u64> {
++   let modal = active_modal();
++   modal.active.as_ref().map(|_| modal.instance_id)
++}
++
+ /// Has GPUI render the view rendering now again next frame, as its own
+ /// animations do, and returns whether it asked. Does nothing where
+ /// `animation_frame` was not located.
+@@ -1518,6 +1535,7 @@ unsafe fn scrim_press(
+    let _ = std::panic::catch_unwind(|| {
+       if phase == PHASE_CAPTURE {
+          PRESS_IN_CARD.store(false, Ordering::Relaxed);
++         crate::focus::pointer();
+          return;
+       }
+       let Some(sym) = DISMISS_SYM.get() else {
+@@ -3203,6 +3221,7 @@ unsafe extern "C" fn settings_layer_detour(
+          let scrim = if modal {
+             build_overlay(window, app)
+          } else {
++            crate::focus::frame(None, 0, window, app);
+             None
+          };
+          if scrim.is_some() {
+@@ -3648,8 +3667,10 @@ fn build_page_body(
+             let mut row = gpui::h_row(8.0, false)?;
+             gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
+             for (btn_idx, b) in buttons.iter().enumerate() {
++               let action = page_action(kept, ModalAction::PageButton(Arc::clone(&b.on_press)));
++               let id = format!("sunbird-modal-btn-{sec_idx}-{btn_idx}");
+                let Some(button) = make_modal_button(
+-                  &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
++                  &id,
+                   &b.label,
+                   if b.danger {
+                      BtnVariant::Critical
+@@ -3659,11 +3680,13 @@ fn build_page_body(
+                      BtnVariant::Secondary
+                   },
+                   BtnSize::Small,
+-                  page_action(kept, ModalAction::PageButton(Arc::clone(&b.on_press))),
++                  action,
+                ) else {
+                   continue;
+                };
+-               row = gpui::push_raw_button(row, button);
++               let mut wrap = gpui::push_raw_button(gpui::raw_div()?, button);
++               button_stop(&mut wrap, &id, action);
++               row = gpui::push_div(row, wrap);
+             }
+             block = gpui::push_div(block, row);
+             body = gpui::push_div(body, block);
+@@ -3703,14 +3726,7 @@ fn build_page_body(
+             on_toggle,
+          } => {
+             let action = page_action(kept, ModalAction::Switch(Arc::clone(on_toggle)));
+-            if let Some(row) = gpui::build_raw_switch(
+-               id,
+-               label,
+-               description.as_deref(),
+-               *checked,
+-               &raw const MODAL_SWITCH_VTBL,
+-               action,
+-            ) {
++            if let Some(row) = modal_switch(id, label, description.as_deref(), *checked, action) {
+                body = gpui::push_div(body, row);
+             }
+          },
+@@ -3812,33 +3828,7 @@ impl Tree<'_> {
+          PageKind::Scroll {
+             max_height,
+             columns,
+-         } => {
+-            let mut scroll = gpui::v_stack(8.0)?;
+-            gpui::style_div(&mut scroll, |s| {
+-               s.length(s.at.size[0], W_FULL);
+-               if let Some(height) = max_height {
+-                  let height = f32::from(u16::try_from(*height).unwrap_or(u16::MAX));
+-                  s.length(s.at.max_size[1], gpui_px(height));
+-                  s.set(s.at.overflow_y, OVERFLOW_SCROLL);
+-               }
+-            });
+-            if max_height.is_some() {
+-               scroll = div_with_id(self.msym, scroll, &self.id(node));
+-            }
+-            if *columns <= 1 {
+-               return Some(self.children(scroll, node));
+-            }
+-            for chunk in node.children.chunks(usize::from(*columns)) {
+-               let mut row = gpui::h_row(8.0, false)?;
+-               for child in chunk {
+-                  if let Some(drawn) = self.build(child) {
+-                     row = gpui::push_div(row, drawn);
+-                  }
+-               }
+-               scroll = gpui::push_div(scroll, row);
+-            }
+-            Some(scroll)
+-         },
++         } => self.scroll(node, *max_height, *columns),
+          PageKind::Text { text, style, color } => self.text(node, text, *style, *color),
+          PageKind::Button {
+             label,
+@@ -3862,14 +3852,7 @@ impl Tree<'_> {
+                   on_event(PageEvent::Toggled(key, on));
+                })),
+             );
+-            gpui::build_raw_switch(
+-               &self.id(node),
+-               label,
+-               None,
+-               *on,
+-               &raw const MODAL_SWITCH_VTBL,
+-               action,
+-            )
++            modal_switch(&self.id(node), label, None, *on, action)
+          },
+          PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
+             let path = crate::icons::path(icon)?;
+@@ -3892,6 +3875,42 @@ impl Tree<'_> {
+       }
+    }
+ 
++   fn scroll(&self, node: &PageNode, max_height: Option<u32>, columns: u8) -> Option<RawDiv> {
++      let mut scroll = gpui::v_stack(8.0)?;
++      gpui::style_div(&mut scroll, |s| {
++         s.length(s.at.size[0], W_FULL);
++         if let Some(height) = max_height {
++            let height = f32::from(u16::try_from(height).unwrap_or(u16::MAX));
++            s.length(s.at.max_size[1], gpui_px(height));
++            s.set(s.at.overflow_y, OVERFLOW_SCROLL);
++         }
++      });
++      let outer = if max_height.is_some() {
++         let id = self.id(node);
++         scroll = div_with_id(self.msym, scroll, &id);
++         Some(crate::focus::enter(&mut scroll, &id))
++      } else {
++         None
++      };
++      if columns <= 1 {
++         scroll = self.children(scroll, node);
++      } else {
++         for chunk in node.children.chunks(usize::from(columns)) {
++            let mut row = gpui::h_row(8.0, false)?;
++            for child in chunk {
++               if let Some(drawn) = self.build(child) {
++                  row = gpui::push_div(row, drawn);
++               }
++            }
++            scroll = gpui::push_div(scroll, row);
++         }
++      }
++      if let Some(outer) = outer {
++         crate::focus::leave(outer);
++      }
++      Some(scroll)
++   }
++
+    fn button(
+       &self,
+       node: &PageNode,
+@@ -3916,13 +3935,16 @@ impl Tree<'_> {
+             }
+          })),
+       );
++      let id = self.id(node);
+       let wrap = gpui::raw_div()?;
+-      Some(
+-         match make_modal_button(&self.id(node), label, variant, BtnSize::Small, action) {
+-            Some(button) => gpui::push_raw_button(wrap, button),
+-            None => wrap,
+-         },
+-      )
++      let Some(button) = make_modal_button(&id, label, variant, BtnSize::Small, action) else {
++         return Some(wrap);
++      };
++      let mut wrap = gpui::push_raw_button(wrap, button);
++      if !disabled {
++         button_stop(&mut wrap, &id, action);
++      }
++      Some(wrap)
+    }
+ 
+    fn input(
+@@ -4073,16 +4095,19 @@ fn group_row(
+             &raw const MODAL_SWITCH_VTBL,
+             action,
+          )?;
+-         match picture.or_else(|| icon.and_then(|path| row_icon(path, false))) {
++         let mut row = match picture.or_else(|| icon.and_then(|path| row_icon(path, false))) {
+             Some(mut lead) => {
+                let mut line = gpui::h_row(12.0, true)?;
+                gpui::push_any(&mut line, &mut lead);
+                gpui::push_div(line, switch)
+             },
+             None => switch,
+-         }
++         };
++         switch_stop(&mut row, switch_id, *checked, action);
++         row
+       },
+       ModalRow::Item {
++         id: row_id,
+          label,
+          description,
+          value,
+@@ -4125,6 +4150,7 @@ fn group_row(
+                   at: Some((section, row_idx)),
+                   label: label.clone(),
+                },
++               row_id,
+                on_press,
+             );
+          }
+@@ -4225,18 +4251,83 @@ fn back_row(
+          at: None,
+          label: label.to_owned(),
+       },
++      "sunbird-row-back",
+       on_press,
+    );
+    Some(row)
+ }
+ 
+-/// Makes a left click anywhere on `row` run `on_press` on a worker thread.
+-/// `id` names the row.
+-fn pressable_row(row: &mut RawDiv, id: RowId, on_press: &Arc<dyn Fn() + Send + Sync>) {
++/// Makes a left click anywhere on `row`, at `at`, run `on_press` on a
++/// worker thread, and makes `row` the tab stop of the row `id`.
++fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn() + Send + Sync>) {
+    let on_press = Arc::clone(on_press);
+-   let action = register_modal_action(ModalAction::PageRow(RowPress { id, on_press }));
++   let action = register_modal_action(ModalAction::PageRow(RowPress { id: at, on_press }));
+    gpui::style_div(row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+    listen_click::<RowClick>(row, action);
++   crate::focus::stop(
++      row,
++      id,
++      Arc::new(move || {
++         if let Some(press) = RowClick::key(action) {
++            RowClick::click(press, ptr::null_mut(), ptr::null_mut());
++         }
++      }),
++   );
++}
++
++/// A Mana switch that is also a tab stop, which Space and Enter flip.
++fn modal_switch(
++   id: &str,
++   label: &str,
++   description: Option<&str>,
++   checked: bool,
++   action: u64,
++) -> Option<RawDiv> {
++   let mut switch = gpui::build_raw_switch(
++      id,
++      label,
++      description,
++      checked,
++      &raw const MODAL_SWITCH_VTBL,
++      action,
++   )?;
++   switch_stop(&mut switch, id, checked, action);
++   Some(switch)
++}
++
++/// Makes `row`, which holds the switch `id` for `action`, the tab stop that
++/// flips it.
++fn switch_stop(row: &mut RawDiv, id: &str, checked: bool, action: u64) {
++   if action == KEPT_ACTION {
++      return;
++   }
++   crate::focus::switch(
++      row,
++      id,
++      checked,
++      Arc::new(move |on| {
++         if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(action) {
++            page_work(move || on_toggle(on));
++         }
++      }),
++   );
++}
++
++/// Makes `wrap`, which holds the button for `action`, the tab stop of the
++/// control `key` that presses it.
++fn button_stop(wrap: &mut RawDiv, key: &str, action: u64) {
++   if action == KEPT_ACTION {
++      return;
++   }
++   crate::focus::stop(
++      wrap,
++      key,
++      Arc::new(move || {
++         if let Some(ModalAction::PageButton(on_press)) = lookup_modal_action(action) {
++            page_work(move || on_press());
++         }
++      }),
++   );
+ }
+ 
+ /// A click on a row from [`pressable_row`].
+@@ -4523,15 +4614,21 @@ unsafe fn field_element(
+ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+    let msym = MODAL_SYM.get()?;
+ 
+-   let RenderFrame {
++   let Some(RenderFrame {
+       snapshot: modal_snapshot,
+       progress,
+       animating,
+       interactive,
+       instance_id,
++      generation,
+       root_page,
+       root,
+-   } = active_modal().render_frame(Instant::now())?;
++   }) = active_modal().render_frame(Instant::now())
++   else {
++      crate::focus::frame(None, 0, window, app);
++      return None;
++   };
++   crate::focus::frame(interactive.then_some(instance_id), generation, window, app);
+    if animating {
+       schedule_next_frame(window, app);
+    }
+@@ -4800,6 +4897,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+    if interactive {
+       on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
+       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
++      crate::focus::card(&mut card);
+    }
+    Some(gpui::push_div(
+       with_hidden_root(scrim, root, msym, window, app),
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index a378a2b..40b42ed 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -23,6 +23,7 @@ pub mod counts;
+ pub mod dismiss_stack;
+ #[cfg(desktop_locators)]
+ pub mod fields;
++#[cfg(desktop_locators)] pub mod focus;
+ #[cfg(desktop_locators)]
+ pub mod favorite_media;
+ #[cfg(desktop_locators)]
+@@ -771,6 +772,24 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "keyboard focus",
++      families: DESKTOP,
++      run:      |ix| {
++         if ix.isa == crate::index::Isa::Aarch64 {
++            Ok("arm64 not supported yet".to_owned())
++         } else {
++            let found = focus::focus(ix)?;
++            let clamp = scroll::scroll_handle(ix)?.clamp;
++            for func in [found.next, found.prev, found.tab_listener, clamp] {
++               hookable(ix, func)?;
++            }
++            padded_hookable(ix.image, found.key_listener)?;
++            Ok(format!("{found:x?}"))
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "scroll handle",
+       families: DESKTOP,
+@@ -2234,13 +2253,44 @@ pub(crate) fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
+ #[cfg(desktop_locators)]
+ pub fn hookable(ix: &Index<'_>, func: usize) -> Found<String> {
+    match ix.isa {
+-      crate::index::Isa::X86_64 { .. } => {
+-         entry_moved(ix.image, func).map(|moved| format!("{func:#x} ({moved} bytes moved)"))
+-      },
++      crate::index::Isa::X86_64 { .. } => moved(ix.image, func),
+       _ => entry_hookable(ix, func).map(|()| format!("{func:#x}")),
+    }
+ }
+ 
++/// [`hookable`] for an x86-64 thunk, which can be shorter than the entry jump.
++///
++/// A short thunk takes the jump when only `int3` padding follows it within
++/// the jump, so the jump covers no other function and the relocated opening
++/// is the whole thunk.
++#[cfg(desktop_locators)]
++pub fn padded_hookable(image: &Image<'_>, func: usize) -> Found<String> {
++   let jump = phoenix_hook::x86::ENTRY_JUMP_LEN;
++   let jump_end = func + jump;
++   let end = match image.function_bounds(func) {
++      Some((start, end)) if start == func => end,
++      _ => return Err(format!("{func:#x}: no unwind data bounds the thunk")),
++   };
++   if end >= jump_end {
++      return moved(image, func);
++   }
++   let padding = image
++      .read(end, jump_end - end)
++      .ok_or_else(|| format!("{func:#x}: the thunk is unmapped"))?;
++   if padding.iter().any(|&byte| byte != 0xCC) {
++      return Err(format!(
++         "{func:#x}: another function starts within the {jump}-byte jump"
++      ));
++   }
++   Ok(format!("{func:#x} ({} bytes of padding)", padding.len()))
++}
++
++/// [`entry_moved`] as a locator's result.
++#[cfg(desktop_locators)]
++fn moved(image: &Image<'_>, func: usize) -> Found<String> {
++   entry_moved(image, func).map(|bytes| format!("{func:#x} ({bytes} bytes moved)"))
++}
++
+ /// How many bytes of `func`'s opening `Image::hook_entry` moves to a
+ /// trampoline, or why it cannot.
+ #[cfg(desktop_locators)]
+diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
+new file mode 100644
+index 0000000..4f9e11e
+--- /dev/null
++++ b/crates/sigs/src/locate/focus.rs
+@@ -0,0 +1,736 @@
++//! GPUI keyboard focus as the desktop runtime needs it to put its own rows
++//! in the Tab order.
++//!
++//! It finds focus handles, the window's focused id, where an `Interactivity`
++//! keeps its tab stop, Mana's Tab and autoscroll key listeners and its forced
++//! colors global. x86-64 only, like [`super::scroll`].
++//!
++//! `Window::focus_next` and `focus_prev` are the two `tab_stop.rs` functions
++//! that clone the next handle and pass it to `Window::focus`, which stores the
++//! handle's id in the window. The paint step that registers an element's tab
++//! stop tests the `tab_stop` byte of `tracked_focus_handle` for `None` before
++//! it inserts the handle. Mana's focus lock listens for a three-byte key,
++//! checks the modifiers and calls `focus_prev` when shift is held. Mana's
++//! `getBestFocusColor` loads its two colors as immediates, and its callers run
++//! it only when the forced colors global is absent.
++
++use std::collections::BTreeSet;
++
++use super::{
++   scroll::x86,
++   selectable::holders,
++};
++use crate::{
++   Found,
++   index::{
++      Index,
++      Isa,
++      Op,
++      Step,
++      Value,
++   },
++   one,
++};
++
++const TAB_STOP: &str = "src/tab_stop.rs";
++const DIV: &str = "elements/div.rs";
++const FOCUS_RING: &str = "components/focus_ring.rs";
++const AUTOSCROLL: &str = "components/autoscroll.rs";
++/// A listener thunk only passes its `App` on.
++const THUNK: usize = 0x10;
++/// `App::focus_handle` is no longer than this.
++const FOCUS_HANDLE: usize = 0x200;
++/// `getBestFocusColor`'s `var(--focus-primary)` and `rgba(255,255,255,0.7)`.
++const RING_COLORS: [u64; 2] = [0x00B0_F4FF, 0xFFFF_FFB3];
++/// How far into a function its argument setup reaches.
++const HEAD: usize = 16;
++/// `Option<FocusHandle>::None` in the `tab_stop: bool` niche.
++const NONE: u64 = 2;
++/// How many steps after the niche test the insert is called.
++const REACH: usize = 6;
++
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct Focus {
++   /// `App::focus_handle(out, &App, &'static Location) -> FocusHandle`.
++   pub new:           usize,
++   /// `FocusHandle::tab_stop(out, &FocusHandle, bool) -> FocusHandle`, which
++   /// also marks the handle's entry in the focus map.
++   pub tab_stop:      usize,
++   /// `FocusHandle::clone(out, &FocusHandle)`.
++   pub clone:         usize,
++   /// `Window::focus(&mut Window, &FocusHandle, &mut App)`.
++   pub focus:         usize,
++   /// `Window::focus_next(&mut Window, &mut App)` and `focus_prev`, which
++   /// GPUI's own Tab and Shift+Tab run.
++   pub next:          usize,
++   pub prev:          usize,
++   /// `Window::focus: Option<FocusId>`, the id as the handle's first 8 bytes.
++   pub focused:       usize,
++   /// `FocusHandle::tab_stop: bool`, the niche of `Option<FocusHandle>`.
++   pub tab_stop_flag: usize,
++   /// `Interactivity::tracked_focus_handle: Option<FocusHandle>`.
++   pub tracked:       usize,
++   /// Mana's focus lock Tab listener,
++   /// `fn(&self, &KeyDownEvent, &mut Window, &mut App)`.
++   pub tab_listener:  usize,
++   /// Mana's autoscroll key-down listener, which every key reaches while a
++   /// Mana scroll area holds focus,
++   /// `fn(&self, &KeyDownEvent, &mut Window, &mut App) -> bool`.
++   pub key_listener:  usize,
++   /// `KeyDownEvent::keystroke.key: String`, pointer and length.
++   pub key_ptr:       usize,
++   pub key_len:       usize,
++   /// The five `Modifiers` bools in the `KeyDownEvent`, from the first,
++   /// and `Modifiers::shift` among them.
++   pub modifiers:     usize,
++   pub shift:         usize,
++   /// `App::propagate_event: bool`.
++   pub propagate:     usize,
++   /// `App::try_global::<ForcedColorsGlobal>(&App) -> Option<&_>`.
++   pub forced_colors: usize,
++   /// The forced ring color in that global, `0xRRGGBBAA`.
++   pub forced_color:  usize,
++}
++
++pub fn focus(ix: &Index<'_>) -> Found<Focus> {
++   x86(ix)?;
++   let (clone, focus, focused) = moves(ix)?;
++   let (tab_stop, tab_stop_flag, lock) = tab_stop(ix)?;
++   let new = new(ix, lock, tab_stop_flag)?;
++   let tracked = tracked(ix, tab_stop_flag, clone)?;
++   let (tab_listener, listener, prev) = tab_listener(ix)?;
++   let next = ix
++      .source(TAB_STOP)
++      .filter(|func| func.start != prev && func.calls().contains(&focus))
++      .one("Window::focus_next")?
++      .start;
++   let (forced_colors, forced_color) = forced_colors(ix)?;
++   Ok(Focus {
++      new,
++      tab_stop,
++      clone,
++      focus,
++      focused,
++      next,
++      prev,
++      tab_stop_flag,
++      tracked,
++      tab_listener,
++      key_listener: key_listener(ix)?,
++      key_ptr: listener.key_ptr,
++      key_len: listener.key_len,
++      modifiers: listener.modifiers,
++      shift: listener.shift,
++      propagate: listener.propagate,
++      forced_colors,
++      forced_color,
++   })
++}
++
++/// `(clone, focus, focused)` from the calls `focus_next` and `focus_prev`
++/// make: `Window::focus` is the callee that stores the handle's id in the
++/// window, and the clone is the call just before it.
++fn moves(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
++   let mut found = BTreeSet::new();
++   for mover in ix.source(TAB_STOP).iter() {
++      let calls = mover.calls();
++      for (at, &callee) in calls.iter().enumerate().skip(1) {
++         let Ok(func) = ix.func(callee) else {
++            continue;
++         };
++         if let Some(field) = stores_id(ix.isa, &func.head(HEAD * 2)) {
++            found.insert((calls[at - 1], callee, field));
++         }
++      }
++   }
++   one("Window::focus", &found.into_iter().collect::<Vec<_>>())
++}
++
++/// The window field `steps` copy the handle's id into: the first two dwords
++/// of the second argument stored at `field` and `field + 4` of the first.
++fn stores_id(isa: Isa, steps: &[Step]) -> Option<usize> {
++   let (window, handle) = (isa.arg(0)?, isa.arg(1)?);
++   let windows = holders(isa, steps, window);
++   let handles = holders(isa, steps, handle);
++   let mut loaded = [None::<u8>; 2];
++   let mut stored = [None::<isize>; 2];
++   for (index, step) in steps.iter().enumerate() {
++      match step.op {
++         Op::Load {
++            reg,
++            base,
++            offset: offset @ (0 | 4),
++            size: 4,
++         } if handles[index] & 1 << base != 0 => {
++            loaded[usize::from(offset == 4)] = Some(reg);
++         },
++         Op::Store {
++            value: Value::Reg(reg),
++            base,
++            offset,
++            size: 4,
++         } if windows[index] & 1 << base != 0 => {
++            if let Some(half) = loaded.iter().position(|&held| held == Some(reg)) {
++               stored[half] = Some(offset);
++            }
++         },
++         _ => {},
++      }
++   }
++   let [Some(low), Some(high)] = stored else {
++      return None;
++   };
++   (high == low + 4)
++      .then(|| usize::try_from(low).ok())
++      .flatten()
++}
++
++/// `FocusHandle::tab_stop`: it stores its `bool` argument into the handle,
++/// then write-locks the focus map the handle's `Arc` points to. Returns the
++/// function, the flag's offset and the lock's offset in the map.
++fn tab_stop(ix: &Index<'_>) -> Found<(usize, usize, isize)> {
++   let found = ix
++      .heads(HEAD, |steps| tab_stop_shape(ix.isa, steps).is_some())
++      .iter()
++      .filter_map(|func| {
++         tab_stop_shape(ix.isa, &func.head(HEAD)).map(|(flag, lock)| (func.start, flag, lock))
++      })
++      .collect::<Vec<_>>();
++   one("FocusHandle::tab_stop", &found)
++}
++
++fn tab_stop_shape(isa: Isa, steps: &[Step]) -> Option<(usize, isize)> {
++   let (handle, flag) = (isa.arg(1)?, isa.arg(2)?);
++   let handles = holders(isa, steps, handle);
++   let flags = holders(isa, steps, flag);
++   let mut stored = None;
++   let mut map = None;
++   for (index, step) in steps.iter().enumerate() {
++      match step.op {
++         Op::Store {
++            value: Value::Reg(reg),
++            base,
++            offset,
++            size: 1,
++         } if stored.is_none()
++            && flags[index] & 1 << reg != 0
++            && handles[index] & 1 << base != 0 =>
++         {
++            stored = Some(offset);
++         },
++         Op::Load {
++            reg,
++            base,
++            offset: 8,
++            size: 8,
++         } if stored.is_some() && handles[index] & 1 << base != 0 => {
++            map = Some(reg);
++         },
++         Op::Atomic { base, offset } if map == Some(base) => {
++            return Some((usize::try_from(stored?).ok()?, offset));
++         },
++         _ => {},
++      }
++   }
++   None
++}
++
++/// `App::focus_handle`: it write-locks the focus map at the same offset as
++/// [`tab_stop`], and returns a handle whose `tab_index` is 0 and whose
++/// `tab_stop` is false.
++fn new(ix: &Index<'_>, lock: isize, flag: usize) -> Found<usize> {
++   let flag = isize::try_from(flag).map_err(|err| err.to_string())?;
++   let found = ix
++      .heads(HEAD, |steps| locks_app_map(ix.isa, steps, lock))
++      .iter()
++      .filter(|func| func.size() <= FOCUS_HANDLE && returns_new_handle(ix.isa, &func.steps(), flag))
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   one("App::focus_handle", &found)
++}
++
++fn locks_app_map(isa: Isa, steps: &[Step], lock: isize) -> bool {
++   let Some(app) = isa.arg(1) else {
++      return false;
++   };
++   let apps = holders(isa, steps, app);
++   let mut map = None;
++   steps.iter().enumerate().any(|(index, step)| {
++      match step.op {
++         Op::Load {
++            reg, base, size: 8, ..
++         } if map.is_none() && apps[index] & 1 << base != 0 => {
++            map = Some(reg);
++            false
++         },
++         Op::Atomic { base, offset } => map == Some(base) && offset == lock,
++         _ => false,
++      }
++   })
++}
++
++fn returns_new_handle(isa: Isa, steps: &[Step], flag: isize) -> bool {
++   let Some(out) = isa.arg(0) else {
++      return false;
++   };
++   let outs = holders(isa, steps, out);
++   let stores = |want: isize, width: u8| {
++      steps.iter().enumerate().any(|(index, step)| {
++         matches!(step.op, Op::Store { value: Value::Imm(0), base, offset, size }
++            if offset == want && size == width && outs[index] & 1 << base != 0)
++      })
++   };
++   stores(flag, 1) && stores(flag - 8, 8)
++}
++
++/// `Interactivity::tracked_focus_handle`, from the `div.rs` paint step that
++/// skips the tab-stop insert when the handle is `None`: it compares the
++/// handle's `tab_stop` byte with the niche, then passes the handle's address
++/// to the insert, which clones it.
++fn tracked(ix: &Index<'_>, flag: usize, clone: usize) -> Found<usize> {
++   let flag = isize::try_from(flag).map_err(|err| err.to_string())?;
++   let mut found = BTreeSet::new();
++   for func in ix.source(DIV).iter() {
++      let steps = func.head(HEAD * 2);
++      for (index, step) in steps.iter().enumerate() {
++         let Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: NONE,
++         } = step.op
++         else {
++            continue;
++         };
++         let field = offset - flag;
++         let after = &steps[index + 1..steps.len().min(index + 1 + REACH)];
++         let takes = after
++            .iter()
++            .any(|next| matches!(next.op, Op::Offset { base: b, offset: o, .. } if b == base && o == field));
++         let inserts = after.iter().any(|next| {
++            matches!(next.op, Op::Call(callee) if ix.func(callee).is_ok_and(|insert| insert.calls().contains(&clone)))
++         });
++         if takes
++            && inserts
++            && let Ok(field) = usize::try_from(field)
++         {
++            found.insert(field);
++         }
++      }
++   }
++   one(
++      "tracked_focus_handle",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++struct Listener {
++   key_ptr:   usize,
++   key_len:   usize,
++   modifiers: usize,
++   shift:     usize,
++   propagate: usize,
++}
++
++/// Mana's focus lock key listener, and `focus_prev`, which it calls when
++/// shift is held: it compares the key's length with 3 for `"tab"`, tests four
++/// modifier bytes and passes the fifth, shift, on. After the Tab it stops
++/// propagation.
++fn tab_listener(ix: &Index<'_>) -> Found<(usize, Listener, usize)> {
++   let movers = ix
++      .source(TAB_STOP)
++      .iter()
++      .map(|func| func.start)
++      .collect::<BTreeSet<usize>>();
++   let found = ix
++      .source(TAB_STOP)
++      .callers()
++      .iter()
++      .filter_map(|func| {
++         let steps = func.steps();
++         let shape = listener_shape(ix.isa, &steps)?;
++         let shift = isize::try_from(shape.shift).ok()?;
++         let test = steps
++            .iter()
++            .rposition(|step| matches!(step.op, Op::CmpMem { offset, size: 1, value: 0, .. } if offset == shift))?;
++         let prev = steps[test..].iter().find_map(|step| match step.op {
++            Op::Call(callee) if movers.contains(&callee) => Some(callee),
++            _ => None,
++         })?;
++         Some((func.start, shape, prev))
++      })
++      .collect::<BTreeSet<(usize, Listener, usize)>>();
++   one(
++      "focus lock Tab listener",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++fn listener_shape(isa: Isa, steps: &[Step]) -> Option<Listener> {
++   let (event, cx) = (isa.arg(1)?, isa.arg(3)?);
++   let events = holders(isa, steps, event);
++   let cxs = holders(isa, steps, cx);
++   let mut key_len = None;
++   let mut key_ptr = None;
++   let mut tested = BTreeSet::new();
++   let mut shift = None;
++   let mut propagate = None;
++   for (index, step) in steps.iter().enumerate() {
++      let on_event = |base: u8| events[index] & 1 << base != 0;
++      match step.op {
++         Op::CmpMem {
++            base,
++            offset,
++            size: 8,
++            value: 3,
++         } if key_len.is_none() && on_event(base) => {
++            key_len = Some(offset);
++         },
++         Op::Load {
++            base,
++            offset,
++            size: 8,
++            ..
++         } if key_len.is_some() && key_ptr.is_none() && on_event(base) => {
++            key_ptr = Some(offset);
++         },
++         Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: 0,
++         } if on_event(base) => {
++            tested.insert(offset);
++         },
++         Op::Load {
++            base,
++            offset,
++            size: 1,
++            ..
++         } if tested.len() == 4 && shift.is_none() && on_event(base) => {
++            shift = Some(offset);
++         },
++         Op::Store {
++            value: Value::Imm(0),
++            base,
++            offset,
++            size: 1,
++         } if shift.is_some() && propagate.is_none() && cxs[index] & 1 << base != 0 => {
++            propagate = Some(offset);
++         },
++         _ => {},
++      }
++   }
++   let shift = shift?;
++   let low = *tested.first()?;
++   let mut modifiers = tested;
++   modifiers.insert(shift);
++   (modifiers == (low..=low + 4).collect::<BTreeSet<isize>>()).then_some(())?;
++   Some(Listener {
++      key_ptr:   usize::try_from(key_ptr?).ok()?,
++      key_len:   usize::try_from(key_len?).ok()?,
++      modifiers: usize::try_from(low).ok()?,
++      shift:     usize::try_from(shift).ok()?,
++      propagate: usize::try_from(propagate?).ok()?,
++   })
++}
++
++/// The key-down listener thunk Mana's autoscroll boxes: a vtable points to it,
++/// and it only passes its `&mut App` to an `autoscroll.rs` function.
++fn key_listener(ix: &Index<'_>) -> Found<usize> {
++   let found = ix
++      .source(AUTOSCROLL)
++      .callers()
++      .filter(|thunk| {
++         thunk.size() <= THUNK
++            && !ix.image.pointers_to(thunk.start).is_empty()
++            && passes_app(ix.isa, &thunk.steps())
++      })
++      .iter()
++      .map(|thunk| thunk.start)
++      .collect::<Vec<usize>>();
++   one("autoscroll key listener", &found)
++}
++
++fn passes_app(isa: Isa, steps: &[Step]) -> bool {
++   let (Some(app), Some(first)) = (isa.arg(3), isa.arg(0)) else {
++      return false;
++   };
++   steps
++      .iter()
++      .any(|step| matches!(step.op, Op::Move { dst, src } if dst == first && src == app))
++}
++
++/// `App::try_global::<ForcedColorsGlobal>`: each caller of
++/// `getBestFocusColor` first asks it for a forced color and reads that at a
++/// fixed offset, and only falls back to the adaptive color when it is absent.
++fn forced_colors(ix: &Index<'_>) -> Found<(usize, usize)> {
++   let best = ix
++      .source(FOCUS_RING)
++      .filter(|func| {
++         let steps = func.steps();
++         RING_COLORS.iter().all(|&color| {
++            steps
++               .iter()
++               .any(|step| matches!(step.op, Op::Imm { value, .. } if value == color))
++         })
++      })
++      .one("getBestFocusColor")?;
++   let mut found = BTreeSet::new();
++   for caller in best.callers().iter() {
++      let steps = caller.steps();
++      let Some(call) = steps
++         .iter()
++         .position(|step| matches!(step.op, Op::Call(at) if at == best.start))
++      else {
++         continue;
++      };
++      if let Some(query) = forced_query(ix.isa, &steps[..call]) {
++         found.insert(query);
++      }
++   }
++   one("ForcedColorsGlobal", &found.into_iter().collect::<Vec<_>>())
++}
++
++/// The last call before `getBestFocusColor` that returns a reference, and the
++/// 4-byte field read through it.
++fn forced_query(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
++   let ret = isa.ret();
++   steps.iter().enumerate().rev().find_map(|(at, step)| {
++      let Op::Call(query) = step.op else {
++         return None;
++      };
++      steps[at + 1..].iter().find_map(|next| {
++         match next.op {
++            Op::Load {
++               base,
++               offset,
++               size: 4,
++               ..
++            } if base == ret => Some((query, usize::try_from(offset).ok()?)),
++            _ => None,
++         }
++      })
++   })
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      listener_shape,
++      passes_app,
++      stores_id,
++      tab_stop_shape,
++   };
++   use crate::index::{
++      Isa,
++      Native,
++      Op,
++      Reg,
++      Step,
++      Value,
++   };
++
++   const ISA: Isa = Isa::X86_64 { win64: false };
++   const RAX: Reg = 0;
++   const RCX: Reg = 1;
++   const RDX: Reg = 2;
++   const RBX: Reg = 3;
++   const RBP: Reg = 5;
++   const RSI: Reg = 6;
++   const RDI: Reg = 7;
++   const R12: Reg = 12;
++   const R15: Reg = 15;
++
++   const fn step(op: Op, writes: u32) -> Step {
++      Step {
++         at: 0,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   fn window_focus(high: isize) -> Vec<Step> {
++      vec![
++         step(Op::Move { dst: RBX, src: RDI }, 1 << RBX),
++         step(
++            Op::Load {
++               reg:    RCX,
++               base:   RSI,
++               offset: 0,
++               size:   4,
++            },
++            1 << RCX,
++         ),
++         step(
++            Op::Load {
++               reg:    RAX,
++               base:   RSI,
++               offset: 4,
++               size:   4,
++            },
++            1 << RAX,
++         ),
++         step(
++            Op::Store {
++               value:  Value::Reg(RCX),
++               base:   RBX,
++               offset: 0x39E0,
++               size:   4,
++            },
++            0,
++         ),
++         step(
++            Op::Store {
++               value:  Value::Reg(RAX),
++               base:   RBX,
++               offset: high,
++               size:   4,
++            },
++            0,
++         ),
++      ]
++   }
++
++   #[test]
++   fn the_focused_id_is_the_handles_two_dwords_side_by_side() {
++      assert_eq!(stores_id(ISA, &window_focus(0x39E4)), Some(0x39E0));
++      assert_eq!(stores_id(ISA, &window_focus(0x39E8)), None);
++   }
++
++   fn tab_stop(flag_from: Reg) -> Vec<Step> {
++      vec![
++         step(
++            Op::Move {
++               dst: RBP,
++               src: flag_from,
++            },
++            1 << RBP,
++         ),
++         step(Op::Move { dst: RBX, src: RSI }, 1 << RBX),
++         step(
++            Op::Store {
++               value:  Value::Reg(RBP),
++               base:   RSI,
++               offset: 0x18,
++               size:   1,
++            },
++            0,
++         ),
++         step(
++            Op::Load {
++               reg:    R12,
++               base:   RSI,
++               offset: 8,
++               size:   8,
++            },
++            1 << R12,
++         ),
++         step(
++            Op::Atomic {
++               base:   R12,
++               offset: 0x10,
++            },
++            0,
++         ),
++      ]
++   }
++
++   #[test]
++   fn tab_stop_stores_its_bool_argument_before_locking_the_map() {
++      assert_eq!(tab_stop_shape(ISA, &tab_stop(RDX)), Some((0x18, 0x10)));
++      assert_eq!(tab_stop_shape(ISA, &tab_stop(RCX)), None);
++   }
++
++   fn listener(skipped: isize) -> Vec<Step> {
++      let mut steps = vec![
++         step(
++            Op::CmpMem {
++               base:   RSI,
++               offset: 0x10,
++               size:   8,
++               value:  3,
++            },
++            0,
++         ),
++         step(Op::Move { dst: RBX, src: RCX }, 1 << RBX),
++         step(Op::Move { dst: R15, src: RSI }, 1 << R15),
++         step(
++            Op::Load {
++               reg:    RAX,
++               base:   RSI,
++               offset: 8,
++               size:   8,
++            },
++            1 << RAX,
++         ),
++      ];
++      steps.extend(
++         [0x30, 0x31, 0x33, 0x34]
++            .into_iter()
++            .filter(|&offset| offset != skipped)
++            .map(|offset| {
++               step(
++                  Op::CmpMem {
++                     base: R15,
++                     offset,
++                     size: 1,
++                     value: 0,
++                  },
++                  0,
++               )
++            }),
++      );
++      steps.push(step(
++         Op::Load {
++            reg:    RDI,
++            base:   R15,
++            offset: 0x32,
++            size:   1,
++         },
++         1 << RDI,
++      ));
++      steps.push(step(
++         Op::Store {
++            value:  Value::Imm(0),
++            base:   RBX,
++            offset: 0x5E0,
++            size:   1,
++         },
++         0,
++      ));
++      steps
++   }
++
++   #[test]
++   fn the_key_listener_thunk_passes_its_app_first() {
++      assert!(passes_app(ISA, &[step(
++         Op::Move { dst: RDI, src: RCX },
++         1 << RDI
++      )]));
++      assert!(!passes_app(ISA, &[step(
++         Op::Move { dst: RDI, src: RSI },
++         1 << RDI
++      )]));
++   }
++
++   #[test]
++   fn the_tab_listener_passes_on_the_one_modifier_it_does_not_test() {
++      let found = listener_shape(ISA, &listener(0)).expect("listener");
++      assert_eq!(
++         (
++            found.key_ptr,
++            found.key_len,
++            found.modifiers,
++            found.shift,
++            found.propagate
++         ),
++         (8, 0x10, 0x30, 0x32, 0x5E0)
++      );
++      assert!(listener_shape(ISA, &listener(0x33)).is_none());
++   }
++}
+diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
+index f1724df..da4c429 100644
+--- a/crates/sigs/src/locate/scroll.rs
++++ b/crates/sigs/src/locate/scroll.rs
+@@ -65,6 +65,9 @@ pub struct ScrollHandle {
+    pub tracked:       usize,
+    /// `Interactivity::scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>`.
+    pub scroll_offset: usize,
++   /// `Interactivity::clamp_scroll_position(&self, &Bounds, &Style, &mut
++   /// Window, &mut App) -> Point<Pixels>`.
++   pub clamp:         usize,
+ }
+ 
+ /// The mouse-move listeners a `Div` paints, and what they are called with:
+@@ -107,9 +110,9 @@ pub fn scroll_handle(ix: &Index<'_>) -> Found<ScrollHandle> {
+    let source = ix.source(SOURCE);
+    let clamps = source
+       .iter()
+-      .filter_map(|func| clamp_layout(ix, func))
+-      .collect::<Vec<Clamp>>();
+-   let [clamp] = clamps[..] else {
++      .filter_map(|func| clamp_layout(ix, func).map(|layout| (func.start, layout)))
++      .collect::<Vec<(usize, Clamp)>>();
++   let [(clamp_at, clamp)] = clamps[..] else {
+       return Err(format!(
+          "clamp_scroll_position matched {} times",
+          clamps.len()
+@@ -137,6 +140,7 @@ pub fn scroll_handle(ix: &Index<'_>) -> Found<ScrollHandle> {
+       max_offset: clamp.max_offset,
+       tracked: clamp.tracked,
+       scroll_offset: clamp.scroll_offset,
++      clamp: clamp_at,
+    })
+ }
+ 

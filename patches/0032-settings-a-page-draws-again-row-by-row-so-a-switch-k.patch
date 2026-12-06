@@ -1,20 +1,43 @@
-From 17085a25241bdd7c88f937d7cd4e002c08767a10 Mon Sep 17 00:00:00 2001
+From dcf48799af3d4c9af91a0aaaffe0de8c51bed535 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:27:44 +0000
-Subject: [PATCH 32/82] settings: a page draws again row by row, so a switch
+Subject: [PATCH 032/100] settings: a page draws again row by row, so a switch
  keeps its node
 
-A page drew again in place only when every section kept its shape. In all other cases, the runtime built all the sections again, which replaced every native node below the page title. TalkBack lost its focus on the switch that was just toggled, and the springs that still ran on other switches stopped. This happened when a view setting gained or lost nodes, or when a row came or went next to a switch.
+A page drew again in place only when every section kept its shape. In
+all other cases, the runtime built all the sections again, which
+replaced every native node below the page title. TalkBack lost its focus
+on the switch that was just toggled, and the springs that still ran on
+other switches stopped. This happened when a view setting gained or lost
+nodes, or when a row came or went next to a switch.
 
-Now the runtime matches the nodes of the new page to the old nodes, one parent at a time. A node matches by its key, or by its place when it has no key. Keys of different kinds never match.
+Now the runtime matches the nodes of the new page to the old nodes, one
+parent at a time. A node matches by its key, or by its place when it has
+no key. Keys of different kinds never match.
 
-A field or a select that is a section of its own has the setting's key. A group or the "Settings" section has the keys of its settings. It matches an old group that shares one of them, so it keeps its node when its title changes. A built-in section has its title. The node that holds a section's rows has a key of its own, so a header that comes or goes cannot take its place.
+A field or a select that is a section of its own has the setting's key.
+A group or the "Settings" section has the keys of its settings. It
+matches an old group that shares one of them, so it keeps its node when
+its title changes. A built-in section has its title. The node that holds
+a section's rows has a key of its own, so a header that comes or goes
+cannot take its place.
 
-Each row of a setting has the setting's key. Each option row of a select has the setting's key and the option's value. Each plugin row on the main page has the plugin's name. A node of a plugin's view has the key that the plugin gave it. The type of a view setting's tree now declares that key.
+Each row of a setting has the setting's key. Each option row of a select
+has the setting's key and the option's value. Each plugin row on the
+main page has the plugin's name. A node of a plugin's view has the key
+that the plugin gave it. The type of a view setting's tree now declares
+that key.
 
-A node with a key takes the next old node with a matching key, and the runtime deletes the old nodes that it skips. A node without a key, such as a divider, takes the old node in its place only when that node has no key either. If a node cannot update the old node that it takes, the new node replaces the old node. The runtime builds the other nodes and sends the rows that come and go as child edits. A switch keeps its native node and its focus when the runtime matches its row and the nodes above it.
+A node with a key takes the next old node with a matching key, and the
+runtime deletes the old nodes that it skips. A node without a key, such
+as a divider, takes the old node in its place only when that node has no
+key either. If a node cannot update the old node that it takes, the new
+node replaces the old node. The runtime builds the other nodes and sends
+the rows that come and go as child edits. A switch keeps its native node
+and its focus when the runtime matches its row and the nodes above it.
 
-A redraw also gives an open page its new title, for example a sub-page title in another language.
+A redraw also gives an open page its new title, for example a sub-page
+title in another language.
 ---
  crates/runtime-mobile/src/settings/cards.rs  |   1 +
  crates/runtime-mobile/src/settings/mod.rs    |  48 +-
@@ -117,7 +140,7 @@ index 06ce0a4..4f318e8 100644
  static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
  /// Set while a [`Job::Log`] is queued, so a burst of lines costs one update.
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 7952465..b5d1c4e 100644
+index 5e0544e..9b6439e 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -40,6 +40,7 @@ use crate::settings::{
@@ -128,7 +151,7 @@ index 7952465..b5d1c4e 100644
        Tree,
        text,
     },
-@@ -57,14 +58,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -65,14 +66,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
                 .error()
                 .map(|error| format!("Failed: {error}"))
                 .or_else(|| plugin.header.description.clone());
@@ -148,7 +171,7 @@ index 7952465..b5d1c4e 100644
           .collect()
     };
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 4b3dedb..bfd139d 100644
+index 31b303c..8ca33e5 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
 @@ -30,7 +30,10 @@ use crate::{
@@ -163,7 +186,7 @@ index 4b3dedb..bfd139d 100644
     },
  };
  
-@@ -117,14 +120,18 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+@@ -123,14 +126,18 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
  /// under it, and every text, secret and number field and every select and
  /// multiselect without a section is a section of its own.
  pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
@@ -185,7 +208,7 @@ index 4b3dedb..bfd139d 100644
        let is_field = matches!(
           setting.control,
           Control::Text(_) | Control::Secret(_) | Control::Number(_)
-@@ -136,30 +143,48 @@ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
+@@ -142,30 +149,48 @@ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
           );
        let joined = setting.section.as_deref().filter(|_| !is_field);
        if group.as_ref().map(|(title, _)| *title) != joined
@@ -249,7 +272,7 @@ index 4b3dedb..bfd139d 100644
  /// The rows a setting of plugin `name` draws as.
  fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
     let description = setting.description.as_deref();
-@@ -213,11 +238,13 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+@@ -219,11 +244,13 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
           options
              .iter()
              .map(|choice| {
@@ -547,7 +570,7 @@ index c876fb3..c3178b1 100644
              sections,
              slots,
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 1fece02..fa4f3c5 100644
+index 7c65d04..605e747 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
 @@ -26,6 +26,7 @@ use crate::{
@@ -1211,10 +1234,10 @@ index 05a82c1..da50ab4 100644
  
  pub fn text(value: &str) -> Value {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 89be1c4..797dfe1 100644
+index b20747d..f5b404b 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1424,6 +1424,8 @@ declare namespace Phoenix {
+@@ -1431,6 +1431,8 @@ declare namespace Phoenix {
      kind?: string;
      props?: Record<string, unknown>;
      children?: SettingViewNode[];

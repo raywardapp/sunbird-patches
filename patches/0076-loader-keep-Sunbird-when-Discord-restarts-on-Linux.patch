@@ -1,22 +1,31 @@
-From e13ade150d5c8d17f89b652ba7f24d6b61c1c694 Mon Sep 17 00:00:00 2001
+From badbb3cd51a87b8a51e8a9c2927d06c93e1ff999 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 13:38:18 +0000
-Subject: [PATCH 76/82] loader: keep Sunbird when Discord restarts on Linux
+Subject: [PATCH 076/100] loader: keep Sunbird when Discord restarts on Linux
 
 Discord restarts with a script that waits for it to exit and then starts
 its AppImage again. The loader takes itself out of LD_PRELOAD, so the
 programs that Discord starts do not load it. Discord then started again
-without Sunbird. The loader now gives that script the launcher in place of
-the AppImage. The launcher then preloads Sunbird, as it does at every start.
+without Sunbird.
+
+The loader now gives that script the launcher in place of the AppImage,
+and the launcher preloads Sunbird, as it does at every start. The
+launcher that the installer writes exports its own path in
+SUNBIRD_RESTART_EXE for this. The restart runs the launcher with
+Discord's APPIMAGE in its environment, as every child of Discord has it.
+Thus the launcher now stops only a process with that APPIMAGE that runs
+from the AppImage's mount. It does not stop itself, the restart script
+or a browser that Discord opened.
 ---
  crates/loader/src/lib.rs | 95 +++++++++++++++++++++++++++++++++++++++-
- 1 file changed, 93 insertions(+), 2 deletions(-)
+ scripts/sunbird-linux.sh |  9 +++-
+ 2 files changed, 101 insertions(+), 3 deletions(-)
 
 diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
-index 58cd712..32d9cee 100644
+index d20a82a..b318cde 100644
 --- a/crates/loader/src/lib.rs
 +++ b/crates/loader/src/lib.rs
-@@ -382,11 +382,36 @@ mod unix {
+@@ -445,11 +445,36 @@ mod windows {
  mod linux {
     use std::{
        env,
@@ -52,10 +61,10 @@ index 58cd712..32d9cee 100644
 +      *const *mut c_char,
 +   ) -> c_int;
 +
-    /// The Linux client's executable. `AppRun` is a shell script, so the
-    /// preload reaches it and every process it starts.
-    const CLIENT: &str = "discord-phoenix";
-@@ -425,6 +450,72 @@ mod linux {
+    /// Whether this process is the client. If so, takes this library out of
+    /// `LD_PRELOAD` so the client's children (`discord_media`, the CEF helper,
+    /// `xdg-open`) never load it.
+@@ -523,6 +548,72 @@ mod linux {
           }
        }
     }
@@ -128,3 +137,30 @@ index 58cd712..32d9cee 100644
  }
  
  #[cfg(target_os = "macos")]
+diff --git a/scripts/sunbird-linux.sh b/scripts/sunbird-linux.sh
+index c1b5e9f..fef205c 100644
+--- a/scripts/sunbird-linux.sh
++++ b/scripts/sunbird-linux.sh
+@@ -203,7 +203,13 @@ exes=\$(QUOTING_STYLE=literal ls -l /proc/[0-9]*/exe 2>/dev/null | D=" -> \$disc
+    substr(\$0, index(\$0, " -> ")) == ENVIRON["D"] {
+       match(\$0, /\\/proc\\/[0-9]+\\/exe/); print substr(\$0, RSTART, RLENGTH - 4) }')
+ envs=\$(grep -lxzF "APPIMAGE=\$discord" /proc/[0-9]*/environ 2>/dev/null | sed 's|/environ\$||')
+-for p in \$(printf '%s\\n' \$exes \$envs | sort -u); do
++# Every child of Discord inherits its APPIMAGE, this launcher on a restart
++# included, but only a process run from the AppImage's mount is Discord.
++for p in \$envs; do
++   appdir=\$(sed -zn 's/^APPDIR=//p' "\$p/environ" 2>/dev/null | tr -d '\\0')
++   [ -n "\$appdir" ] && case "\$(readlink "\$p/exe" 2>/dev/null)" in "\$appdir"/*) exes="\$exes \$p" ;; esac
++done
++for p in \$(printf '%s\\n' \$exes | sort -u); do
+    pids="\$pids \${p#/proc/}"
+    grep -q libphoenix "\$p/maps" 2>/dev/null && sunbird=1
+ done
+@@ -216,6 +222,7 @@ if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
+       sleep 0.5
+    done
+ fi
++export SUNBIRD_RESTART_EXE="\$home/sunbird"
+ export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
+ EOF
+ if [ -n "$runner" ]; then

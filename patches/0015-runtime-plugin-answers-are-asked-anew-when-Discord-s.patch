@@ -1,12 +1,18 @@
-From 25554d2e76d795553cb9ee39177aac0f5bdf3f81 Mon Sep 17 00:00:00 2001
+From 273b3dbbe003ef5303e31cb336e4252779049b23 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 14:47:07 +0000
-Subject: [PATCH 15/82] runtime: plugin answers are asked anew when Discord
+Subject: [PATCH 015/100] runtime: plugin answers are asked anew when Discord
  signs in another account
 
-A gateway READY names the account for its session. Changing accounts clears the cached plugin answers and starts a new render generation, as a theme change does. The runtime discards answers from an earlier generation.
+On mobile, a gateway READY names the account for its session. Changing
+accounts clears the cached plugin answers and starts a new render
+generation, as a theme change does. The runtime discards answers from an
+earlier generation.
 
-Before the first READY, phoenix.discord.me() reads the cached account. After READY, it waits up to five seconds for the cache to name that account. If the cache still cannot be read after five seconds, the runtime logs the error and phoenix.discord.me() returns null.
+Before the first READY, phoenix.discord.me() reads the cached account.
+After READY, it waits up to five seconds for the cache to name that
+account. If the cache still cannot be read after five seconds, the
+runtime logs the error and phoenix.discord.me() returns null.
 ---
  crates/runtime-mobile/src/js/ui.rs          | 11 ++-
  crates/runtime-mobile/src/patches/mod.rs    | 44 +++++++++--
@@ -14,13 +20,13 @@ Before the first READY, phoenix.discord.me() reads the cached account. After REA
  crates/runtime-mobile/src/patches/tree.rs   | 35 ++++++---
  crates/runtime-mobile/src/patches/worker.rs | 83 +++++++++++++--------
  crates/runtime-mobile/src/socket.rs         | 27 +++++--
- crates/runtime/src/discord.rs               | 83 +++++++++++++++++++++
+ crates/runtime/src/discord.rs               | 82 ++++++++++++++++++++
  crates/runtime/src/js/http.rs               |  3 +-
  crates/runtime/src/store.rs                 | 16 +++-
- 9 files changed, 247 insertions(+), 65 deletions(-)
+ 9 files changed, 246 insertions(+), 65 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index eccd4f5..5ff8a7a 100644
+index bcecd9b..3b76c82 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -70,6 +70,7 @@ pub fn ui_evaluate(
@@ -483,26 +489,18 @@ index 8631035..3714343 100644
                 .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))
                 .flatten();
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index 9e8d333..df15522 100644
+index 26d26e3..ecfa0ab 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
-@@ -9,6 +9,7 @@
- 
- use std::{
-    collections::HashMap,
+@@ -12,6 +12,7 @@ use std::{
+       HashMap,
+       VecDeque,
+    },
 +   path::Path,
     sync::{
        Arc,
-       LazyLock,
-@@ -20,6 +21,7 @@ use std::{
-       },
-       mpsc,
-    },
-+   thread,
-    time::{
-       Duration,
-       Instant,
-@@ -32,6 +34,10 @@ use crate::{
+       Condvar,
+@@ -41,6 +42,10 @@ use crate::{
        Permission,
        Permissions,
     },
@@ -513,7 +511,7 @@ index 9e8d333..df15522 100644
  };
  
  pub const TIMEOUT: Duration = Duration::from_secs(30);
-@@ -569,6 +575,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+@@ -787,6 +792,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
        .authorize(request)
  }
  
@@ -588,7 +586,7 @@ index 9e8d333..df15522 100644
  #[cfg(test)]
  mod tests {
     use super::*;
-@@ -598,4 +672,13 @@ mod tests {
+@@ -835,4 +908,13 @@ mod tests {
        assert!(!filter.matches("POST", "/users/@me/badges"));
        assert!(!filter.matches("GET", "/users/@me/profile"));
     }

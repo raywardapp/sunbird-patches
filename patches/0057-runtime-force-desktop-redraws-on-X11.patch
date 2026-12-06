@@ -1,13 +1,25 @@
-From d45bfdb784bbd037ad8071bf63563085e47481cf Mon Sep 17 00:00:00 2001
+From 0b2cc79750bcdd1a1e2fc6079a258dc05fb0f03b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 10:51:50 +0000
-Subject: [PATCH 57/82] runtime: force desktop redraws on X11
+Subject: [PATCH 057/100] runtime: force desktop redraws on X11
 
-Desktop plugin UI forces a redraw when it changes, for example when a sheet opens. On Linux, this worked only on Wayland. On X11, an idle GPUI window gets a refresh only after an X event, such as Expose. A refresh renders only the views that changed. As a result, a sheet stayed hidden until something else drew the window.
+Desktop plugin UI forces a redraw when it changes, for example when a
+sheet opens. On Linux, this worked only on Wayland. On X11, an idle GPUI
+window gets a refresh only after an X event, such as Expose. A refresh
+renders only the views that changed. As a result, a sheet stayed hidden
+until something else drew the window.
 
-On Linux x86-64, the runtime now hooks the X11 refresh. When the runtime forces a redraw, it sends an Expose event to each GPUI window that is still open. At each window's next refresh, the hook sets the force_render_after_recovery flag of the window. The xcb event hooks in the shortcuts module add a window on each Expose event and remove it on each DestroyNotify event. The first Expose pins GPUI's connection, and the hooks ignore the Expose and DestroyNotify events of other connections.
+On Linux x86-64, the runtime now hooks the X11 refresh. When the runtime
+forces a redraw, it sends an Expose event to each GPUI window that is
+still open. At each window's next refresh, the hook sets the
+force_render_after_recovery flag of the window. The xcb event hooks in
+the shortcuts module add a window on each Expose event and remove it on
+each DestroyNotify event. The first Expose pins GPUI's connection, and
+the hooks ignore the Expose and DestroyNotify events of other
+connections.
 
-The locator of patch 0056 reads only x86-64 code, so on Linux arm64 X11 redraws do not change.
+The locator of the X11 window refresh reads only x86-64 code, so on
+Linux arm64 X11 redraws do not change.
 ---
  crates/runtime-desktop/src/located.rs   |   5 +
  crates/runtime-desktop/src/os.rs        |  76 +++++++++++++++
@@ -15,10 +27,10 @@ The locator of patch 0056 reads only x86-64 code, so on Linux arm64 X11 redraws 
  3 files changed, 204 insertions(+)
 
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index 94d799d..894ecee 100644
+index 9d78008..ac1c145 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -259,6 +259,9 @@ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
+@@ -267,6 +267,9 @@ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
  #[cfg(target_os = "linux")]
  pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
     Locator::new("locate::wayland_frame", |ix| locate::wayland_frame(ix));
@@ -28,7 +40,7 @@ index 94d799d..894ecee 100644
  pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
  pub static MANA_THEME: Locator<ManaTheme> =
     Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
-@@ -313,6 +316,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -336,6 +339,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &PRIMARY_DISPLAY,
        #[cfg(target_os = "linux")]
        &WAYLAND_FRAME,
@@ -38,10 +50,10 @@ index 94d799d..894ecee 100644
        &BUILD_EXPIRY,
        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index f140009..9a27df1 100644
+index 6aad968..b001672 100644
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
-@@ -231,6 +231,15 @@ mod linux {
+@@ -242,6 +242,15 @@ mod linux {
     type FrameFn = unsafe fn(*const usize, usize, usize, usize) -> usize;
     /// calloop's `Ping::ping(&ping)`.
     type PingFn = unsafe fn(*const usize);
@@ -57,7 +69,7 @@ index f140009..9a27df1 100644
  
     struct Frame {
        orig:         FrameFn,
-@@ -259,9 +268,12 @@ mod linux {
+@@ -270,9 +279,12 @@ mod linux {
     const FORCE_MS: u64 = 100;
  
     static FRAME: OnceLock<Frame> = OnceLock::new();
@@ -70,7 +82,7 @@ index f140009..9a27df1 100644
  
     fn now_ms() -> u64 {
        u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
-@@ -291,6 +303,31 @@ mod linux {
+@@ -302,6 +314,31 @@ mod linux {
        unsafe { (frame.orig)(window, requested, b, c) }
     }
  
@@ -102,7 +114,7 @@ index f140009..9a27df1 100644
     fn remember(window: Window) {
        let mut windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
        if windows.contains(&window) {
-@@ -341,6 +378,34 @@ mod linux {
+@@ -352,6 +389,34 @@ mod linux {
        unsafe { (frame.ping)(&raw const ping) };
     }
  
@@ -137,7 +149,7 @@ index f140009..9a27df1 100644
     /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
     /// drivers and freeze the clip.
     fn skip_va_scaler(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-@@ -620,6 +685,10 @@ mod linux {
+@@ -635,6 +700,10 @@ mod linux {
           allow_avdec_h264(image, ix);
           offer_system_frames();
           install_primary_display(image, ix);
@@ -148,7 +160,7 @@ index f140009..9a27df1 100644
           let found = crate::located::WAYLAND_FRAME.get(ix);
           let found = match found {
              Ok(found) => found,
-@@ -650,6 +719,13 @@ mod linux {
+@@ -665,6 +734,13 @@ mod linux {
        }
  
        fn force_redraw(_validation_offset: usize) {
@@ -163,7 +175,7 @@ index f140009..9a27df1 100644
              return;
           };
 diff --git a/crates/runtime-desktop/src/shortcuts.rs b/crates/runtime-desktop/src/shortcuts.rs
-index dfb5cdd..9b6f68b 100644
+index 5bf67c0..6d10ac5 100644
 --- a/crates/runtime-desktop/src/shortcuts.rs
 +++ b/crates/runtime-desktop/src/shortcuts.rs
 @@ -102,6 +102,7 @@ pub mod linux {
@@ -225,15 +237,15 @@ index dfb5cdd..9b6f68b 100644
     static ADD_DISPATCHER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static POLL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 @@ -145,6 +174,8 @@ pub mod linux {
-    static WAYLAND_MODS: AtomicU32 = AtomicU32::new(0);
+    static MODIFIERS: AtomicU32 = AtomicU32::new(0);
     /// The evdev code of the taken key still held down, 0 for none.
     static HELD: AtomicU32 = AtomicU32::new(0);
 +   static XCB: OnceLock<Xcb> = OnceLock::new();
 +   static X11_WINDOWS: Mutex<Option<X11Windows>> = Mutex::new(None);
  
-    /// Hooks both libraries before GPUI connects, loading libwayland-client
-    /// early when it is installed. libxkbcommon-x11, which Discord links,
-@@ -153,6 +184,24 @@ pub mod linux {
+    pub fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+       let state = MODIFIERS.load(Ordering::Relaxed);
+@@ -161,6 +192,24 @@ pub mod linux {
        if let Some(xcb) = open(c"libxcb.so.1") {
           attach(xcb, c"xcb_poll_for_event", poll_detour as *const (), &POLL);
           attach(xcb, c"xcb_wait_for_event", wait_detour as *const (), &WAIT);
@@ -258,7 +270,7 @@ index dfb5cdd..9b6f68b 100644
        }
        let Some(wayland) = open(c"libwayland-client.so.0") else {
           log::info!("shortcuts: no libwayland-client, X11 keys only");
-@@ -195,6 +244,72 @@ pub mod linux {
+@@ -203,6 +252,72 @@ pub mod linux {
        }
     }
  
@@ -331,7 +343,7 @@ index dfb5cdd..9b6f68b 100644
     /// Whether Discord loses the key with evdev `code`. Releases and repeats of
     /// a taken key go with it, so GPUI never sees half a key.
     fn filter(code: u32, pressed: bool, mods: u32) -> bool {
-@@ -242,6 +357,7 @@ pub mod linux {
+@@ -250,6 +365,7 @@ pub mod linux {
     fn next_event(connection: *mut c_void, slot: &AtomicPtr<c_void>) -> *mut u8 {
        const KEY_PRESS: u8 = 2;
        const KEY_RELEASE: u8 = 3;
@@ -339,7 +351,7 @@ index dfb5cdd..9b6f68b 100644
        const EVDEV: u32 = 8;
  
        // SAFETY: sunhook filled `slot` with the original before hooking.
-@@ -262,6 +378,13 @@ pub mod linux {
+@@ -270,6 +386,13 @@ pub mod linux {
                 u32::from(event.add(28).cast::<u16>().read_unaligned()),
              )
           };
@@ -352,4 +364,4 @@ index dfb5cdd..9b6f68b 100644
 +         }
           let key = matches!(kind, KEY_PRESS | KEY_RELEASE)
              && filter(code.wrapping_sub(EVDEV), kind == KEY_PRESS, state);
-          if !key {
+          // X11 button, motion and crossing events carry the same modifier

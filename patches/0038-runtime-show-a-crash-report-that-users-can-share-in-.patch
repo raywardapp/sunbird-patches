@@ -1,15 +1,30 @@
-From 962921e0c985bf6c7b8ff1679d3372863670a59b Mon Sep 17 00:00:00 2001
+From 93c0b2d4916acda2cebc4e63b85e981d6447e0dc Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 05:07:23 +0000
-Subject: [PATCH 38/82] runtime: a crash report users can share in one tap
+Subject: [PATCH 038/100] runtime: show a crash report that users can share in
+ one tap
 
-The runtime writes its log to a file that stays after a crash. On Android 11 and later, a banner offers a crash report after the app closes unexpectedly. Settings > Debug > Share crash report makes the same report. The report opens in Android's share sheet as one text file.
+The runtime writes its log to a file that stays after a crash. On
+Android 11 and later, a banner offers a crash report after the app
+closes unexpectedly. Settings > Debug > Share crash report makes the
+same report. The report opens in Android's share sheet as one text file.
 
-The report has the versions, the phone model and the recent runtime and Discord logs. On Android 11 and later, it also has Android's record of the recent exits and the thread dump of an ANR. On Android 12 and later, it also has the backtrace of the thread that caused a native crash. The report replaces ids, email addresses and long tokens with placeholders.
+The report has the versions, the phone model and the recent runtime and
+Discord logs. On Android 11 and later, it also has Android's record of
+the recent exits and the thread dump of an ANR. On Android 12 and later,
+it also has the backtrace of the thread that caused a native crash. The
+report replaces ids, email addresses and long tokens with placeholders.
 
-The report leaves out the log lines that a plugin the app did not come with writes under its own name. A plugin that fails to load now logs the failure under its own name, so the same rule leaves that text out. For such a plugin, the report gives only the state, without its error. Lines that the runtime writes for an install, a save or an update stay in the report.
+The report leaves out the log lines that a plugin the app did not come
+with writes under its own name. A plugin that fails to load now logs the
+failure under its own name, so the same rule leaves that text out. For
+such a plugin, the report gives only the state, without its error. Lines
+that the runtime writes for an install, a save or an update stay in the
+report.
 
-This patch also removes upstream's /debug command from the mobile runtime. That command posts the recent log and the device details to a Discord channel. On Android, the crash report replaces it.
+This patch also removes upstream's /debug command from the mobile
+runtime. That command posts the recent log and the device details to a
+Discord channel. On Android, the crash report replaces it.
 ---
  crates/runtime-mobile/src/crash.rs            | 590 ++++++++++++++++
  crates/runtime-mobile/src/install.rs          |  29 +-
@@ -731,7 +746,7 @@ index bf8774f..3f481fc 100644
           let result = match execute
              .call::<_, Value<'_>>((args, argument.clone()))
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 4f41d99..e5424d4 100644
+index 4b30651..cae86f7 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
 @@ -6,6 +6,7 @@
@@ -741,8 +756,8 @@ index 4f41d99..e5424d4 100644
 +#[cfg(target_os = "android")] mod crash;
  mod debug;
  mod discord;
- #[cfg(target_os = "android")] mod fetch;
-@@ -214,6 +215,11 @@ impl Platform for Mobile {
+ #[cfg(all(target_os = "android", target_arch = "aarch64"))] mod favorite_media;
+@@ -225,6 +226,11 @@ impl Platform for Mobile {
        patches::remember_original(shown, original);
     }
  
@@ -754,7 +769,7 @@ index 4f41d99..e5424d4 100644
     #[cfg(target_os = "ios")]
     fn before_plugins(&self, _home: &Path) {
        if let Some(state) = phoenix_runtime::state() {
-@@ -225,7 +231,10 @@ impl Platform for Mobile {
+@@ -236,7 +242,10 @@ impl Platform for Mobile {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
        #[cfg(target_os = "android")]
@@ -766,7 +781,7 @@ index 4f41d99..e5424d4 100644
        std::thread::spawn(|| {
           if let Err(err) = host::load() {
              log::error!("host names: {err}");
-@@ -233,12 +242,6 @@ impl Platform for Mobile {
+@@ -244,12 +253,6 @@ impl Platform for Mobile {
        });
        settings::start();
        patches::start();
@@ -779,7 +794,7 @@ index 4f41d99..e5424d4 100644
        bridge::install(Box::new(socket::Socket));
     }
  
-@@ -384,33 +387,29 @@ impl Platform for Mobile {
+@@ -410,33 +413,29 @@ impl Platform for Mobile {
        debug::ROUTES
     }
  
@@ -884,10 +899,10 @@ index 4f318e8..03fe465 100644
  }
  
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index b5d1c4e..9667071 100644
+index 9b6439e..c251646 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -210,7 +210,7 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -220,7 +220,7 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
  }
  
  fn debug_section() -> Tree {
@@ -896,7 +911,7 @@ index b5d1c4e..9667071 100644
        switch_row(
           None,
           "Staff unlock",
-@@ -235,6 +235,14 @@ fn debug_section() -> Tree {
+@@ -245,6 +245,14 @@ fn debug_section() -> Tree {
           Press::ToggleRemoteShell,
        ),
     ];
@@ -1790,10 +1805,10 @@ index 0000000..901efd1
 +   }
 +}
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index faec6f9..aeb4d0c 100644
+index 0df7c1e..0c50926 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -549,7 +549,7 @@ impl Engine {
+@@ -558,7 +558,7 @@ impl Engine {
              None
           },
           Err(err) => {
@@ -1803,10 +1818,10 @@ index faec6f9..aeb4d0c 100644
              Some(err)
           },
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 0083716..0287f28 100644
+index 061bde9..6d2c754 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -38,6 +38,7 @@ use phoenix_sigs::{
+@@ -41,6 +41,7 @@ use phoenix_sigs::{
  
  mod atomic_file;
  pub mod console;

@@ -1,0 +1,539 @@
+From 5ecb125f32eeaeff25ef0ef80546139def6cf70e Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 17:22:26 +0000
+Subject: [PATCH] runtime-desktop: keep the page and sheets under a dialog
+ drawn
+
+On desktop, a choice dialog showed alone over the window, and the page
+under it went out of view. A sheet over a sheet showed only the page
+under them, not the older sheets. On Android, the page and the sheets
+under a dialog or sheet stay visible, dimmed by its scrim.
+
+A dialog or sheet now draws the page and the sheets that come back as
+the covers over them close. They take no input. Each sheet keeps the
+element ids it has when it shows, so it keeps its scroll position. A
+sheet mounted while a dialog is open still waits, and a dialog does
+not draw it. A page closed under a dialog now redraws the screen.
+---
+ crates/runtime-desktop/src/modal.rs | 324 ++++++++++++++++++++++++----
+ crates/runtime-desktop/src/sheet.rs |   9 +-
+ 2 files changed, 284 insertions(+), 49 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 1258163..ff4298d 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -433,6 +433,8 @@ enum ActiveModal {
+    /// A mounted sheet, over the page it returns to when it closes.
+    Sheet {
+       sheet: Arc<Sheet>,
++      /// Its layer while mounted, kept while it closes.
++      layer: usize,
+       under: Option<(u64, PageModalSpec)>,
+    },
+ }
+@@ -441,10 +443,26 @@ enum ActiveModal {
+ /// dialog draws as the page it is.
+ enum Snapshot {
+    Page(PageModalSpec),
+-   Choice(PageModalSpec),
++   Choice(PageModalSpec, Underlay),
+    CodeEditor(CodeEditorModal),
+    InstallUrl(InstallUrlModal),
+-   Sheet(Arc<Sheet>, Option<PageModalSpec>),
++   Sheet(Layer, Underlay),
++}
++
++/// What a dialog or sheet covers, drawn dimmed under it: the page and the
++/// sheets that show again as each cover over them closes, oldest first.
++struct Underlay {
++   page:   Option<PageModalSpec>,
++   sheets: Vec<Layer>,
++}
++
++/// A sheet and the layer that names its element ids.
++type Layer = (Arc<Sheet>, usize);
++
++impl Underlay {
++   const fn is_empty(&self) -> bool {
++      self.page.is_none() && self.sheets.is_empty()
++   }
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -805,6 +823,12 @@ struct ModalState {
+    /// Mounted sheets, oldest first. The newest always shows over the page,
+    /// and waits while a dialog or editor is open.
+    sheets:      Vec<Arc<Sheet>>,
++   /// The sheets mounted when the dialog or editor on screen opened, which a
++   /// dialog draws under it. Sheets mounted after them wait.
++   covered:     Vec<u32>,
++   /// The layer of each sheet in `sheets`, the lowest one free when it
++   /// mounted, which names its element ids for as long as it stays mounted.
++   layers:      Vec<usize>,
+ }
+ 
+ impl ModalState {
+@@ -818,6 +842,8 @@ impl ModalState {
+          showing:     0,
+          root:        None,
+          sheets:      Vec::new(),
++         covered:     Vec::new(),
++         layers:      Vec::new(),
+       }
+    }
+ 
+@@ -907,17 +933,23 @@ impl ModalState {
+       let modal = match modal {
+          ActiveModal::Page { id, spec } => {
+             self.root = None;
+-            match self.sheets.last() {
+-               Some(sheet) => {
++            match self.sheets.last().zip(self.layers.last()) {
++               Some((sheet, layer)) => {
+                   ActiveModal::Sheet {
+                      sheet: Arc::clone(sheet),
++                     layer: *layer,
+                      under: Some((id, spec)),
+                   }
+                },
+                None => ActiveModal::Page { id, spec },
+             }
+          },
+-         modal => modal,
++         modal => {
++            if !matches!(modal, ActiveModal::Sheet { .. }) {
++               self.covered = self.sheets.iter().map(|sheet| sheet.id).collect();
++            }
++            modal
++         },
+       };
+       self.closing = None;
+       self.active = Some(modal);
+@@ -926,6 +958,7 @@ impl ModalState {
+ 
+    /// Closes page `id` on screen. Under a dialog, editor or sheet the page is
+    /// dropped, so the cover stays and its close does not bring the page back.
++   /// True when the screen changed, also under a dialog, which draws the page.
+    fn close_page(&mut self, id: u64, now: Instant) -> bool {
+       match self.active.as_mut() {
+          Some(ActiveModal::Page { id: cur, .. }) if *cur == id => self.close(now),
+@@ -936,9 +969,15 @@ impl ModalState {
+             self.root = None;
+             true
+          },
++         Some(ActiveModal::Choice { under, .. })
++            if under.as_ref().is_some_and(|(cur, _)| *cur == id) =>
++         {
++            *under = None;
++            self.root = None;
++            true
++         },
+          Some(
+-            ActiveModal::Choice { under, .. }
+-            | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
++            ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+             | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+          ) if under.as_ref().is_some_and(|(cur, _)| *cur == id) => {
+             *under = None;
+@@ -955,10 +994,11 @@ impl ModalState {
+       };
+       let page_under = under(&taken);
+       let root_page = page_under.as_ref().map(|(_, spec)| spec.back.is_none());
+-      let restored = match self.sheets.last() {
+-         Some(sheet) => {
++      let restored = match self.sheets.last().zip(self.layers.last()) {
++         Some((sheet, layer)) => {
+             Some(ActiveModal::Sheet {
+                sheet: Arc::clone(sheet),
++               layer: *layer,
+                under: page_under,
+             })
+          },
+@@ -986,6 +1026,10 @@ impl ModalState {
+    }
+ 
+    fn open_sheet(&mut self, sheet: Arc<Sheet>, now: Instant) {
++      let layer = (0..self.layers.len())
++         .find(|free| !self.layers.contains(free))
++         .unwrap_or(self.layers.len());
++      self.layers.push(layer);
+       self.sheets.push(Arc::clone(&sheet));
+       if matches!(
+          self.active,
+@@ -994,11 +1038,21 @@ impl ModalState {
+          return;
+       }
+       let under = self.page();
+-      self.open(ActiveModal::Sheet { sheet, under }, now);
++      self.open(
++         ActiveModal::Sheet {
++            sheet,
++            layer,
++            under,
++         },
++         now,
++      );
+    }
+ 
+    fn close_sheet(&mut self, id: u32, now: Instant) {
+-      self.sheets.retain(|sheet| sheet.id != id);
++      if let Some(index) = self.sheets.iter().position(|sheet| sheet.id == id) {
++         self.sheets.remove(index);
++         self.layers.remove(index);
++      }
+       if matches!(&self.active, Some(ActiveModal::Sheet { sheet, .. }) if sheet.id == id) {
+          self.close(now);
+       }
+@@ -1053,7 +1107,7 @@ impl ModalState {
+          };
+          return Some(RenderFrame {
+             root_page: is_root_page(active),
+-            snapshot: snapshot_modal(active, true),
++            snapshot: snapshot_modal(active, true, &self.sheets, &self.layers, &self.covered),
+             progress,
+             animating,
+             interactive: true,
+@@ -1075,7 +1129,7 @@ impl ModalState {
+       }
+       Some(RenderFrame {
+          root_page: is_root_page(closing),
+-         snapshot: snapshot_modal(closing, false),
++         snapshot: snapshot_modal(closing, false, &[], &[], &[]),
+          progress,
+          animating: true,
+          interactive: false,
+@@ -1091,10 +1145,30 @@ const fn is_root_page(modal: &ActiveModal) -> bool {
+    matches!(modal, ActiveModal::Page { spec, .. } if spec.back.is_none())
+ }
+ 
+-fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
++/// `sheets` are the mounted sheets with their layers and `covered` the ones
++/// under a dialog, all empty for a closing modal, which covers nothing.
++fn snapshot_modal(
++   modal: &mut ActiveModal,
++   take_init: bool,
++   sheets: &[Arc<Sheet>],
++   layers: &[usize],
++   covered: &[u32],
++) -> Snapshot {
++   let page = |under: &Option<(u64, PageModalSpec)>| under.as_ref().map(|(_, spec)| spec.clone());
++   let mounted = sheets
++      .iter()
++      .zip(layers)
++      .map(|(sheet, layer)| (Arc::clone(sheet), *layer));
+    match modal {
+       ActiveModal::Page { spec, .. } => Snapshot::Page(spec.clone()),
+-      ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
++      ActiveModal::Choice { spec, under, .. } => {
++         Snapshot::Choice(spec.clone(), Underlay {
++            page:   page(under),
++            sheets: mounted
++               .filter(|(sheet, _)| covered.contains(&sheet.id))
++               .collect(),
++         })
++      },
+       ActiveModal::CodeEditor(ed) => {
+          Snapshot::CodeEditor(CodeEditorModal {
+             plugin:       ed.plugin.clone(),
+@@ -1121,11 +1195,18 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
+             under:        None,
+          })
+       },
+-      ActiveModal::Sheet { sheet, under } => {
+-         Snapshot::Sheet(
+-            Arc::clone(sheet),
+-            under.as_ref().map(|(_, spec)| spec.clone()),
+-         )
++      ActiveModal::Sheet {
++         sheet,
++         layer,
++         under,
++      } => {
++         let below = mounted
++            .take_while(|(mounted, _)| mounted.id != sheet.id)
++            .collect();
++         Snapshot::Sheet((Arc::clone(sheet), *layer), Underlay {
++            page:   page(under),
++            sheets: below,
++         })
+       },
+    }
+ }
+@@ -4864,7 +4945,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       return None;
+    };
+    let mounted = match &modal_snapshot {
+-      Snapshot::Sheet(sheet, _) => Some(sheet.id),
++      Snapshot::Sheet((sheet, _), _) => Some(sheet.id),
+       _ => None,
+    };
+    crate::focus::frame(
+@@ -4895,33 +4976,23 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       )
+    };
+ 
++   let mut covered = None;
+    let parts: ModalParts = match modal_snapshot {
+-      Snapshot::Sheet(sheet, under) => {
+-         let mut card = crate::sheet::card(&sheet, interactive)?;
+-         let alpha = progress.clamp(0.0, 1.0);
+-         let mut sheet_scrim = scrim(sheet.scrim(SCRIM), alpha)?;
+-         gpui::style_div(&mut sheet_scrim, crate::sheet::scrim_padding);
+-         if alpha < 1.0 {
+-            gpui::style_div(&mut card, |s| {
+-               s.float(s.at.opacity, alpha * sheet.opacity());
+-            });
+-         }
+-         swallow_wheel(&mut sheet_scrim);
+-         if interactive {
+-            let card_click = crate::sheet::card_needs_click(&sheet);
+-            listen_scrim(&mut sheet_scrim, &mut card, card_click, showing);
+-         }
+-         let overlay = gpui::push_div(sheet_scrim, card);
+-         let Some(spec) = under else {
++      Snapshot::Sheet((sheet, layer), under) => {
++         let overlay = sheet_layer(
++            &sheet,
++            layer,
++            progress.clamp(0.0, 1.0),
++            interactive.then_some(showing),
++         )?;
++         if under.is_empty() {
+             return Some(overlay);
+-         };
+-         let slot = card_slot(instance_id, spec.back.is_none());
+-         let page = inert_page(msym, &spec, instance_id, slot, window, app)?;
+-         let backdrop = with_hidden_root(scrim(SCRIM, 1.0)?, root, msym, window, app);
+-         return Some(gpui::push_div(gpui::push_div(backdrop, page), overlay));
++         }
++         return over_underlay(msym, overlay, &under, instance_id, root, window, app);
+       },
+       Snapshot::Page(spec) => page_parts(msym, &spec, instance_id, false, window, app),
+-      Snapshot::Choice(spec) => {
++      Snapshot::Choice(spec, under) => {
++         covered = Some(under).filter(|under| !under.is_empty());
+          // A dialog's options are its footer buttons, the first one rightmost
+          // like Discord's own confirms. A picker keeps its list in the body.
+          // Either closes from the header's X.
+@@ -5146,12 +5217,72 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       listen_scrim(&mut scrim, &mut card, true, showing);
+       crate::focus::card(&mut card);
+    }
++   if let Some(under) = covered {
++      // The dialog and the page under it are modal cards of one instance, so
++      // the dialog takes an id that keeps their ids apart.
++      return over_underlay(
++         msym,
++         div_with_id(msym, gpui::push_div(scrim, card), "sunbird-cover"),
++         &under,
++         instance_id,
++         root,
++         window,
++         app,
++      );
++   }
+    Some(gpui::push_div(
+       with_hidden_root(scrim, root, msym, window, app),
+       card,
+    ))
+ }
+ 
++/// `sheet`'s card in `layer` over its scrim, faded to `alpha`. Only a sheet
++/// that is `showing` takes presses and closes at a click on its scrim.
++fn sheet_layer(sheet: &Sheet, layer: usize, alpha: f32, showing: Option<u64>) -> Option<RawDiv> {
++   let mut card = crate::sheet::card(sheet, showing.is_some(), layer)?;
++   let mut sheet_scrim = scrim(sheet.scrim(SCRIM), alpha)?;
++   gpui::style_div(&mut sheet_scrim, crate::sheet::scrim_padding);
++   if alpha < 1.0 {
++      gpui::style_div(&mut card, |s| {
++         s.float(s.at.opacity, alpha * sheet.opacity());
++      });
++   }
++   swallow_wheel(&mut sheet_scrim);
++   if let Some(showing) = showing {
++      let card_click = crate::sheet::card_needs_click(sheet);
++      listen_scrim(&mut sheet_scrim, &mut card, card_click, showing);
++   }
++   Some(gpui::push_div(sheet_scrim, card))
++}
++
++/// `cover` over the inert page and sheets it covers, each dimmed by the scrim
++/// above it. Those keep the element ids they had on screen, so they keep their
++/// scroll.
++fn over_underlay(
++   msym: &ModalSymbols,
++   cover: RawDiv,
++   under: &Underlay,
++   instance_id: u64,
++   root: Option<(u64, PageModalSpec)>,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> Option<RawDiv> {
++   // The page's own scrim, clear for a sheet with no page under it.
++   let alpha = if under.page.is_some() { 1.0 } else { 0.0 };
++   let mut backdrop = with_hidden_root(scrim(SCRIM, alpha)?, root, msym, window, app);
++   if let Some(spec) = &under.page {
++      let slot = card_slot(instance_id, spec.back.is_none());
++      backdrop = gpui::push_div(
++         backdrop,
++         inert_page(msym, spec, instance_id, slot, window, app)?,
++      );
++   }
++   for (sheet, layer) in &under.sheets {
++      backdrop = gpui::push_div(backdrop, sheet_layer(sheet, *layer, 1.0, None)?);
++   }
++   Some(gpui::push_div(backdrop, cover))
++}
++
+ /// `scrim` holding the kept `root` page out of sight, when there is one.
+ fn with_hidden_root(
+    scrim: RawDiv,
+@@ -5729,6 +5860,107 @@ mod tests {
+       assert!(frame.root.is_some());
+    }
+ 
++   #[test]
++   fn a_choice_draws_the_page_and_sheet_its_close_shows_again_under_it() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      let [choice, ..] = covering(Some((1, page())));
++      state.open(choice, now);
++      let frame = state.render_frame(now).expect("a choice is open");
++      let super::Snapshot::Choice(_, under) = frame.snapshot else {
++         panic!("a choice shows");
++      };
++      assert!(under.page.is_some());
++      assert_eq!(under.sheets.len(), 0);
++      assert!(state.close(now));
++      state.open_sheet(sheet(7, None, "{}"), now);
++      state.open_sheet(sheet(8, None, "{}"), now);
++      let [choice, ..] = covering(Some((1, page())));
++      state.open(choice, now);
++      state.open_sheet(sheet(9, None, "{}"), now);
++      let frame = state.render_frame(now).expect("a choice is open");
++      let super::Snapshot::Choice(_, under) = frame.snapshot else {
++         panic!("a choice shows");
++      };
++      assert!(under.page.is_some());
++      let ids: Vec<u32> = under.sheets.iter().map(|(sheet, _)| sheet.id).collect();
++      assert_eq!(ids, [7, 8]);
++   }
++
++   #[test]
++   fn a_sheet_keeps_its_layer_while_it_stays_mounted() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      for id in [7, 8, 9] {
++         state.open_sheet(sheet(id, None, "{}"), now);
++      }
++      let layers = |state: &mut super::ModalState| {
++         let frame = state.render_frame(now).expect("a modal is open");
++         let (super::Snapshot::Sheet(_, under) | super::Snapshot::Choice(_, under)) =
++            frame.snapshot
++         else {
++            panic!("a sheet or dialog shows");
++         };
++         under
++            .sheets
++            .iter()
++            .map(|(sheet, layer)| (sheet.id, *layer))
++            .collect::<Vec<_>>()
++      };
++      assert_eq!(layers(&mut state), [(7, 0), (8, 1)]);
++      let [choice, ..] = covering(None);
++      state.open(choice, now);
++      assert_eq!(layers(&mut state), [(7, 0), (8, 1), (9, 2)]);
++      state.close(now);
++      state.close_sheet(7, now);
++      state.open_sheet(sheet(10, None, "{}"), now);
++      assert_eq!(layers(&mut state), [(8, 1), (9, 2)]);
++      let frame = state.render_frame(now).expect("a sheet is open");
++      let super::Snapshot::Sheet((top, layer), _) = frame.snapshot else {
++         panic!("a sheet shows");
++      };
++      assert_eq!((top.id, layer), (10, 0));
++   }
++
++   #[test]
++   fn a_closing_sheet_keeps_its_layer() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(7, None, "{}"), now);
++      state.open_sheet(sheet(8, None, "{}"), now);
++      let shown = now + std::time::Duration::from_millis(50);
++      state.close_sheet(7, shown);
++      state.close_sheet(8, shown);
++      let frame = state.render_frame(shown).expect("the sheet is closing");
++      let super::Snapshot::Sheet((top, layer), _) = frame.snapshot else {
++         panic!("the closing sheet shows");
++      };
++      assert_eq!((top.id, layer), (8, 1));
++   }
++
++   #[test]
++   fn a_sheet_draws_the_sheet_its_close_shows_again_under_it() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(7, None, "{}"), now);
++      let frame = state.render_frame(now).expect("a sheet is open");
++      let super::Snapshot::Sheet(_, under) = frame.snapshot else {
++         panic!("a sheet shows");
++      };
++      assert!(under.is_empty());
++      state.open_sheet(sheet(8, None, "{}"), now);
++      state.open_sheet(sheet(9, None, "{}"), now);
++      let frame = state.render_frame(now).expect("a sheet is open");
++      let super::Snapshot::Sheet((top, _), under) = frame.snapshot else {
++         panic!("a sheet shows");
++      };
++      assert_eq!(top.id, 9);
++      assert!(under.page.is_none());
++      let ids: Vec<u32> = under.sheets.iter().map(|(sheet, _)| sheet.id).collect();
++      assert_eq!(ids, [7, 8]);
++   }
++
+    #[test]
+    fn a_return_to_the_root_under_a_dialog_shows_it_when_the_dialog_closes() {
+       let now = std::time::Instant::now();
+@@ -5886,9 +6118,11 @@ mod tests {
+       let now = std::time::Instant::now();
+       for cover in covering(Some((1, page()))) {
+          let kind = std::mem::discriminant(&cover);
++         // A dialog draws the page under it, so the screen changes.
++         let drawn = matches!(cover, super::ActiveModal::Choice { .. });
+          let mut state = super::ModalState::empty();
+          state.open(cover, now);
+-         assert!(!state.close_page(1, now));
++         assert_eq!(state.close_page(1, now), drawn);
+          assert_eq!(
+             state.active.as_ref().map(std::mem::discriminant),
+             Some(kind)
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index a69fab1..2ea1f2f 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -492,9 +492,10 @@ const fn unpack(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
+ }
+ 
+-/// The card `sheet` draws as. Its presses reach the plugin only when
+-/// `interactive`.
+-pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
++/// The card `sheet` draws as, with element ids under `layer`, so two sheets
++/// drawn at once keep their scroll positions apart. Its presses reach the
++/// plugin only when `interactive`.
++pub fn card(sheet: &Sheet, interactive: bool, layer: usize) -> Option<RawDiv> {
+    let presses = if interactive {
+       Presses::Stop
+    } else {
+@@ -518,7 +519,7 @@ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
+       let kid = node(
+          kid,
+          sheet.id,
+-         &format!("sunbird-sheet-{index}"),
++         &format!("sunbird-sheet-{layer}-{index}"),
+          presses,
+          true,
+          row,

@@ -1,24 +1,34 @@
-From 6b84db67c26fa347476e21477c35c02e581c36ee Mon Sep 17 00:00:00 2001
+From 811e014184590759543a9bd1ed1c1fee9c705b99 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:15:14 +0000
-Subject: [PATCH 07/82] runtime: phoenix.installFromUrl for a plugin that
+Subject: [PATCH 007/100] runtime: add phoenix.installFromUrl for a plugin that
  updates itself
 
-A plugin can download a new version of its own code from an https URL. The runtime saves it and reloads the plugin. The runtime refuses a URL whose file names another plugin. It also refuses a download whose sha256 is not the value that the plugin gives.
+A plugin can download a new version of its own code from an https URL.
+The runtime saves it and reloads the plugin. The runtime refuses a URL
+whose file names another plugin. It also refuses a download whose sha256
+is not the value that the plugin gives.
 
-The plugin needs the http permission, and the call throws for a URL that the plugin cannot fetch. The runtime refuses new code that asks for a permission that neither the running copy nor the copy the app came with allows. The runtime also refuses the update when the plugin was removed or replaced before the download finished.
+The plugin needs the http permission, and the call throws for a URL that
+the plugin cannot fetch. The runtime refuses new code that asks for a
+permission that neither the running copy nor the copy the app came with
+allows. The runtime also refuses the update when the plugin was removed
+or replaced before the download finished.
 
-The promise rejects for a failure before the runtime loads the new code. After that, the runtime unloads the calling copy, so the promise never settles. This is also true when the new code does not compile or throws and the old copy loads again.
+The promise rejects for a failure before the runtime loads the new code.
+After that, the runtime unloads the calling copy, so the promise never
+settles. This is also true when the new code does not compile or throws
+and the old copy loads again.
 ---
  crates/runtime/phoenix.d.ts         |  9 ++++
  crates/runtime/src/js/background.rs |  6 ++-
  crates/runtime/src/js/mod.rs        | 29 +++++++++++-
- crates/runtime/src/lib.rs           | 72 +++++++++++++++++++++++++++++
- crates/runtime/src/update.rs        |  4 +-
- 5 files changed, 115 insertions(+), 5 deletions(-)
+ crates/runtime/src/lib.rs           | 70 +++++++++++++++++++++++++++++
+ crates/runtime/src/update.rs        |  6 +--
+ 5 files changed, 114 insertions(+), 6 deletions(-)
 
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index de76fe6..2de9a5d 100644
+index a78b9b2..38bd843 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -1065,6 +1065,15 @@ declare namespace Phoenix {
@@ -62,10 +72,10 @@ index bd6bf6b..0fb66ef 100644
  
  /// Runs `work` on its own thread and returns a promise it settles. The
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 2a80e65..1ef7306 100644
+index 22541f3..9e4574e 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -511,7 +511,7 @@ impl Engine {
+@@ -520,7 +520,7 @@ impl Engine {
              let permissions = Arc::new(permissions);
              self.with(|ctx| {
                 let run = || -> rquickjs::Result<()> {
@@ -74,7 +84,7 @@ index 2a80e65..1ef7306 100644
                    compile(&ctx, source)?.call((phoenix,))
                 };
                 run()
-@@ -750,7 +750,7 @@ impl Engine {
+@@ -767,7 +767,7 @@ impl Engine {
        let result = self.console.with(|ctx| {
           let run = || -> rquickjs::Result<String> {
              if !ctx.globals().contains_key("phoenix")? {
@@ -83,7 +93,7 @@ index 2a80e65..1ef7306 100644
                 if let Some(platform) = crate::platform() {
                    platform.console(&ctx, &phoenix)?;
                 }
-@@ -924,6 +924,7 @@ fn camel_case(name: &str) -> String {
+@@ -941,6 +941,7 @@ fn camel_case(name: &str) -> String {
  fn api<'js>(
     ctx: &Ctx<'js>,
     plugin: &str,
@@ -91,7 +101,7 @@ index 2a80e65..1ef7306 100644
     permissions: &Arc<Permissions>,
  ) -> rquickjs::Result<Object<'js>> {
     ctx.userdata::<Registry<'js>>()
-@@ -967,6 +968,30 @@ fn api<'js>(
+@@ -984,6 +985,30 @@ fn api<'js>(
     api.set("discord", discord_object(ctx, plugin, permissions)?)?;
     let granted = Arc::clone(permissions);
     let owner = plugin.to_owned();
@@ -123,10 +133,10 @@ index 2a80e65..1ef7306 100644
        "fetch",
        Function::new(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 1ba5f66..b853182 100644
+index bb9c7c0..57b0fe5 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -152,6 +152,12 @@ pub enum Error {
+@@ -161,6 +161,12 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -139,7 +149,7 @@ index 1ba5f66..b853182 100644
  }
  
  pub struct State {
-@@ -713,6 +719,72 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+@@ -778,6 +784,70 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
     add(name, bytes, &download)
  }
  
@@ -157,7 +167,20 @@ index 1ba5f66..b853182 100644
 +               "{name} was removed or replaced before its update finished"
 +            ));
 +         }
-+         update::install_update(name, update::Fetched::Js(code))
++         match update::install_update(name, update::Fetched::Js(code), |_| false)? {
++            update::Outcome::Installed => Ok(()),
++            update::Outcome::Declined(adds) => {
++               Err(format!(
++                  "the update asks for {}, which neither the running copy nor the bundled one \
++                   allows",
++                  adds
++                     .iter()
++                     .map(permissions::Permission::to_string)
++                     .collect::<Vec<_>>()
++                     .join(" ")
++               ))
++            },
++         }
 +      },
 +      _ => {
 +         Err(
@@ -194,29 +217,23 @@ index 1ba5f66..b853182 100644
 +   hex(&sha2::Sha256::digest(bytes))
 +}
 +
-+#[must_use]
-+pub fn hex(bytes: &[u8]) -> String {
-+   const DIGITS: &[u8; 16] = b"0123456789abcdef";
-+   bytes
-+      .iter()
-+      .flat_map(|byte| {
-+         [
-+            DIGITS[usize::from(byte >> 4)],
-+            DIGITS[usize::from(byte & 0xF)],
-+         ]
-+      })
-+      .map(char::from)
-+      .collect()
-+}
-+
  /// Installs a bundle the user picked from the device, named by its file name.
  pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, Error> {
     let name = installer::name_of(file, &[file], None).map_err(|err| {
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 038e577..aa66388 100644
+index 1b3792d..31333ea 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
-@@ -439,7 +439,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -84,7 +84,7 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
+ static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
+ 
+ /// How far a plugin update got.
+-enum Outcome {
++pub(crate) enum Outcome {
+    Installed,
+    /// The user kept the running copy over an update that adds these.
+    Declined(Vec<Permission>),
+@@ -501,7 +501,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
  }
  
  /// A plugin as the site ships it.
@@ -225,12 +242,12 @@ index 038e577..aa66388 100644
     Js(String),
     Wasm(Vec<u8>),
  }
-@@ -453,7 +453,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
-    download_plugin(name, crc).map(Fetched::Js)
- }
+@@ -517,7 +517,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
  
--fn install_update(name: &str, fetched: Fetched) -> Result<(), String> {
-+pub(crate) fn install_update(name: &str, fetched: Fetched) -> Result<(), String> {
-    if let Fetched::Js(source) = &fetched
-       && let Some(min) = crate::Header::from(source.as_str()).min_sunbird
-       && outdated(&min)
+ /// Installs `fetched` as plugin `name`, asking `allow` first when it reaches
+ /// past what the user agreed to.
+-fn install_update(
++pub(crate) fn install_update(
+    name: &str,
+    fetched: Fetched,
+    allow: impl FnOnce(&[Permission]) -> bool,

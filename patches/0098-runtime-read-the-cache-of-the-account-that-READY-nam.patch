@@ -1,0 +1,178 @@
+From 13ef6e155de318abfba0d88a4e30935b3b21cf5e Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 10:01:34 +0000
+Subject: [PATCH 098/100] runtime: read the cache of the account that READY
+ named
+
+On a phone with more than one Discord account, each account has a cache
+in files/store/<account>/cache.sqlite. The runtime read the cache with
+the newest file time. That cache can belong to an account that is not
+signed in, for example after the user switches accounts. Then
+phoenix.discord.me found a different account, waited 5 seconds and
+returned null.
+
+A plugin that compares the viewer with me() then stopped its work. Thus
+a press on a plugin accessory did not open a sheet. phoenix.stores.sql
+also read the other account's cache. The problem stopped when Phoenix
+wrote the cache of the signed-in account again, for example when the
+user opened a different channel.
+
+On Android and iOS, the runtime now reads the cache of the account that
+the last gateway READY named, when that cache exists. Before READY, or
+when that account has no cache yet, it reads the newest cache. The
+worker that gives a press its channel and message uses the newest cache
+before READY. After READY, it uses only the cache of the account that
+READY named. Desktop continues to use desktop.main_account or the newest
+cache.
+---
+ crates/runtime-mobile/src/patches/worker.rs | 30 ++++--------
+ crates/runtime/src/discord.rs               |  2 +-
+ crates/runtime/src/store.rs                 | 52 +++++++++++++++------
+ 3 files changed, 49 insertions(+), 35 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index 06874c5..5459990 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -632,24 +632,6 @@ impl From<Snowflake> for String {
+    }
+ }
+ 
+-/// The cache whose `me` row names `viewer`, or the one Phoenix wrote to last
+-/// before any READY named one.
+-fn viewer_cache(files: &Path, viewer: Option<&str>) -> Option<PathBuf> {
+-   let caches = store::caches(files);
+-   let Some(viewer) = viewer else {
+-      return caches.into_iter().next();
+-   };
+-   caches.into_iter().find(|database| {
+-      store::meta(database, "me")
+-         .ok()
+-         .flatten()
+-         .as_deref()
+-         .and_then(me_id)
+-         .as_deref()
+-         == Some(viewer)
+-   })
+-}
+-
+ /// A `channels` row, for the user a DM is with.
+ #[derive(Deserialize)]
+ struct Dm {
+@@ -689,12 +671,20 @@ pub fn press_context(place: &Place) -> UiContext {
+    place_context(place).0
+ }
+ 
++/// The cache that [`store::database`] picks, while it is `viewer`'s. Before
++/// the viewer's cache exists, the newest cache is another account's.
++fn viewer_database(viewer: Option<&str>) -> Option<PathBuf> {
++   let database = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
++   viewer
++      .is_none_or(|viewer| database.parent().and_then(Path::file_name) == Some(viewer.as_ref()))
++      .then_some(database)
++}
++
+ /// `ctx` at `place`, and whether it is whole: false for a DM Phoenix's
+ /// cache has no row for yet.
+ fn place_context(place: &Place) -> (UiContext, bool) {
+    let viewer = phoenix_runtime::discord::viewer();
+-   let database = phoenix_runtime::state()
+-      .and_then(|state| viewer_cache(&state.files_dir(), viewer.as_deref()));
++   let database = viewer_database(viewer.as_deref());
+    let rows = |sql: &str, args: &[String]| {
+       let database = database.as_ref()?;
+       store::query(database, sql, args)
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index fc741df..d6ea5ad 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -814,7 +814,7 @@ pub fn set_viewer(viewer: String) -> bool {
+    true
+ }
+ 
+-/// The `me` row of the cache Phoenix wrote to last, once it names the
++/// The `me` row of the cache [`store::database`] picks, once it names the
+ /// [`viewer`].
+ ///
+ /// On mobile, Phoenix writes the row only after it applies READY. On Desktop,
+diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
+index 3727094..b73d0e7 100644
+--- a/crates/runtime/src/store.rs
++++ b/crates/runtime/src/store.rs
+@@ -131,33 +131,36 @@ pub enum StoreError {
+ /// The cache of the account Phoenix shows.
+ ///
+ /// Desktop keeps every signed-in account syncing, so the newest write can be
+-/// any of them: it names the one in front in `device_prefs.json`. Otherwise,
+-/// the account written to last.
++/// any of them: it names the one in front in `device_prefs.json`. On a phone
++/// with more than one account, the newest write can be another account's, so
++/// it takes the account the last `READY` named. Otherwise, the account written
++/// to last.
+ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
++   #[cfg(any(target_os = "android", target_os = "ios"))]
++   let viewer = crate::discord::viewer();
++   #[cfg(not(any(target_os = "android", target_os = "ios")))]
++   let viewer = None;
++   shown_cache(files, viewer)
++}
++
++fn shown_cache(files: &Path, viewer: Option<String>) -> Result<PathBuf, StoreError> {
+    let dir = files.join("store");
+    if let Some(path) = main_account(files)
++      .or(viewer)
+       .map(|id| dir.join(id).join("cache.sqlite"))
+       .filter(|path| path.is_file())
+    {
+       return Ok(path);
+    }
+-   caches(files)
+-      .into_iter()
+-      .next()
+-      .ok_or(StoreError::Missing { dir })
+-}
+-
+-/// Every account's cache, the one Phoenix wrote to last first.
+-pub fn caches(files: &Path) -> Vec<PathBuf> {
+-   let mut caches = fs::read_dir(files.join("store"))
++   fs::read_dir(&dir)
+       .into_iter()
+       .flatten()
+       .filter_map(Result::ok)
+       .map(|entry| entry.path().join("cache.sqlite"))
+       .filter_map(|path| Some((fs::metadata(&path).ok()?.modified().ok()?, path)))
+-      .collect::<Vec<_>>();
+-   caches.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+-   caches.into_iter().map(|(_, path)| path).collect()
++      .max()
++      .map(|(_, path)| path)
++      .ok_or(StoreError::Missing { dir })
+ }
+ 
+ /// Desktop's `desktop.main_account`, the account switched to last.
+@@ -1009,4 +1012,25 @@ mod tests {
+       }
+       fs::remove_dir_all(&files).unwrap();
+    }
++
++   #[test]
++   fn database_takes_the_viewers_cache_over_a_newer_one() {
++      let files = std::env::temp_dir().join(format!("phoenix-viewer-{}", std::process::id()));
++      let _ = fs::remove_dir_all(&files);
++      let cache = |id: &str, age: u64| {
++         let dir = files.join("store").join(id);
++         fs::create_dir_all(&dir).unwrap();
++         let file = fs::File::create(dir.join("cache.sqlite")).unwrap();
++         file
++            .set_modified(SystemTime::now() - Duration::from_secs(age))
++            .unwrap();
++         dir.join("cache.sqlite")
++      };
++      let viewer = cache("1", 60);
++      let newest = cache("2", 0);
++      assert_eq!(shown_cache(&files, Some("1".to_owned())).unwrap(), viewer);
++      assert_eq!(shown_cache(&files, Some("3".to_owned())).unwrap(), newest);
++      assert_eq!(shown_cache(&files, None).unwrap(), newest);
++      fs::remove_dir_all(&files).unwrap();
++   }
+ }

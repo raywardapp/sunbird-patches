@@ -1,28 +1,39 @@
-From acd749537a472f5e293a32c98d06a6fae82ff70b Mon Sep 17 00:00:00 2001
+From fe5cee3a8d5aaa75ead452ca74139caef7917738 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 16:23:21 +0000
-Subject: [PATCH 50/82] sigs: also find the build expiry state that returns
+Subject: [PATCH 050/100] sigs: also find the build expiry state that returns
  through memory on Linux Desktop Phoenix
 
-On Linux Desktop Phoenix, build_expiry has a second state function besides the one that returns in registers. This function returns the state through memory, and the build reaches it only through a pointer. So it is not among the callees of the functions that panic in build_expiry.rs. A second locator applies the same opening check to every function. It then checks for the 14-day and 7-day constants.
+On Linux Desktop Phoenix, build_expiry has a second state function
+besides the one that returns in registers. This function returns the
+state through memory. The build reaches it only through a pointer, so it
+is not among the callees of the functions that panic in build_expiry.rs.
+A second locator applies the same opening check to every function. It
+then checks for the 14-day and 7-day constants.
 
-That function has no separate "not expiring" arm. The entry zeroes the tag register. All arms share one tail: a store through the return slot, a move of the slot into the return register, and the return. The locator gives the instruction after the zeroing as the place to write the shared store and return. The rewritten entry then stores the zero tag and returns.
+That function has no separate "not expiring" arm. The entry zeroes the
+tag register. All arms share one tail: a store through the return slot,
+a move of the slot into the return register, and the return. The locator
+gives the instruction after the zeroing as the place to write the shared
+store and return. The rewritten entry then stores the zero tag and
+returns.
 
 On Linux x86-64, the runtime rewrites both state functions.
 
-sigscan check finds the state function and the shared tail on the pinned build.
+sigscan check finds the state function and the shared tail on the pinned
+build.
 ---
  crates/runtime-desktop/src/lib.rs      |  36 ++++++--
  crates/runtime-desktop/src/located.rs  |   7 ++
  crates/sigs/src/locate.rs              |  12 +++
- crates/sigs/src/locate/build_expiry.rs | 112 +++++++++++++++++++++++--
- 4 files changed, 153 insertions(+), 14 deletions(-)
+ crates/sigs/src/locate/build_expiry.rs | 123 +++++++++++++++++++++++--
+ 4 files changed, 161 insertions(+), 17 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index ebb2cc6..3f6874d 100644
+index f7015c0..213ce63 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -591,28 +591,46 @@ fn open_notification_gate(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+@@ -636,28 +636,46 @@ fn open_notification_gate(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
     }
  }
  
@@ -79,10 +90,10 @@ index ebb2cc6..3f6874d 100644
  }
  
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index f1d2389..94d799d 100644
+index be9e4ba..9d78008 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -229,6 +229,11 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
+@@ -237,6 +237,11 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
  });
  pub static BUILD_EXPIRY: Locator<BuildExpiry> =
     Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
@@ -94,7 +105,7 @@ index f1d2389..94d799d 100644
  pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
  pub static GPUI_LAYOUTS: Locator<GpuiLayout> = Locator::new("gpui_layout::gpui_layouts", |ix| {
     gpui_layout::gpui_layouts(ix, &GPUI.get(ix)?)
-@@ -310,6 +315,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -333,6 +338,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &WAYLAND_FRAME,
        &SUBMENU,
        &BUILD_EXPIRY,
@@ -104,10 +115,10 @@ index f1d2389..94d799d 100644
        &COMMANDS,
        &GUILD_AFK,
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index fdb2d34..54e602d 100644
+index 26c0421..cb55103 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -427,6 +427,18 @@ pub const LOCATORS: &[Locator] = &[
+@@ -487,6 +487,18 @@ pub const LOCATORS: &[Locator] = &[
        families: DESKTOP,
        run:      |ix| build_expiry::state(ix).map(|found| format!("{found:x?}")),
     },
@@ -127,10 +138,10 @@ index fdb2d34..54e602d 100644
        name:     "media fetch",
        families: DESKTOP,
 diff --git a/crates/sigs/src/locate/build_expiry.rs b/crates/sigs/src/locate/build_expiry.rs
-index 94a5edb..0596b69 100644
+index 4c93dfb..3843f77 100644
 --- a/crates/sigs/src/locate/build_expiry.rs
 +++ b/crates/sigs/src/locate/build_expiry.rs
-@@ -74,6 +74,31 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
+@@ -78,6 +78,31 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
     crate::one("build expiry state", &found)
  }
  
@@ -159,10 +170,10 @@ index 94a5edb..0596b69 100644
 +   crate::one("build expiry state in memory", &found)
 +}
 +
- /// A one-byte load of the channel, then a compare on it.
+ /// A one-byte load of the channel, then a compare on it, or a compare of
+ /// the channel in place.
  fn opens(head: &[Step]) -> bool {
-    let Some(load) = head.iter().position(|step| {
-@@ -86,8 +111,8 @@ fn opens(head: &[Step]) -> bool {
+@@ -96,8 +121,8 @@ fn opens(head: &[Step]) -> bool {
        .any(|step| matches!(step.op, Op::Cmp { .. }))
  }
  
@@ -173,7 +184,7 @@ index 94a5edb..0596b69 100644
     // x86 adds the 14 days to a register and compares with the 7; arm64 builds
     // both with `mov` and `movk`.
     let holds = |want: u64| {
-@@ -99,7 +124,12 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+@@ -109,7 +134,12 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
           }
        })
     };
@@ -187,7 +198,7 @@ index 94a5edb..0596b69 100644
        return None;
     }
     let slot = ix.isa.slot()?;
-@@ -144,9 +174,34 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+@@ -171,12 +201,42 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
     })
  }
  
@@ -210,23 +221,34 @@ index 94a5edb..0596b69 100644
 +            .get(at + 1)
 +            .is_some_and(|next| next.op == Op::Move { dst: 0, src: slot })
 +      })
-+      .find_map(|at| tail(steps, at, slot, Some(reg)))?;
++      .find_map(|at| {
++         match tail(steps, at, slot, Some(reg))? {
++            (None, start, len) => Some((start, len)),
++            (Some(_), ..) => None,
++         }
++      })?;
 +   Some((steps[1].at, shared, len))
 +}
 +
  /// The tail around the zero store at `steps[at]`: the zeroing of its register
 -/// right before it unless it stores the zero register, then nothing but
--/// moving the slot into the return register until the return.
+-/// moving the slot into the return register until the return. With a branch
+-/// right before it and no other control flow ahead of that, the entry falls
+-/// through to it with the register zeroed, so the tail is written over the
+-/// branch, the site returned first.
 +/// right before it unless it stores `zero`, then nothing but moving the slot
-+/// into the return register until the return. `zero` is a register that is
-+/// already zero where the tail runs: the ISA's zero register, or the register
-+/// the entry zeroes before a shared tail.
- fn tail(steps: &[Step], at: usize, slot: u8, zero: Option<u8>) -> Option<(usize, usize)> {
-    let start = match (at.checked_sub(1).map(|before| steps[before].op), steps[at].op) {
-       (_, Op::Store { value: Value::Imm(0), .. }) => at,
-@@ -169,3 +224,50 @@ fn tail(steps: &[Step], at: usize, slot: u8, zero: Option<u8>) -> Option<(usize,
++/// into the return register until the return. With a branch right before it
++/// and no other control flow ahead of that, the entry falls through to it
++/// with the register zeroed, so the tail is written over the branch, the site
++/// returned first. `zero` is a register that is already zero where the tail
++/// runs: the ISA's zero register, or the register the entry zeroes before a
++/// shared tail.
+ fn tail(
+    steps: &[Step],
+    at: usize,
+@@ -213,3 +273,50 @@ fn tail(
     let end = after[ret].at + usize::from(after[ret].len);
-    Some((steps[start].at, end - steps[start].at))
+    Some((site, steps[start].at, end - steps[start].at))
  }
 +
 +#[cfg(test)]

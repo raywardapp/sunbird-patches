@@ -1,25 +1,35 @@
-From 66b8cc3daecf3254654d87825a37b3edbf159c8e Mon Sep 17 00:00:00 2001
+From 2a5919a13c71df705c5a842b35cb9c575688ec8a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:32:20 +0000
-Subject: [PATCH 36/82] patcher: a caller can add files to the APK's assets
+Subject: [PATCH 036/100] patcher: a caller can add files to the APK's assets
 
-The EUPL-1.2 requires a copy of the licence and the notices with each copy of the runtime. A caller can now give the patcher files for the assets/ directory of the merged APK. A page that uses patcher-web adds a file with Build.addAsset, and a Rust caller sets the assets field of Payload. The merge fails when the APK already has a file with the same path. The command line adds no assets.
+The EUPL-1.2 requires a copy of the license and the notices with each
+copy of the runtime. A caller can now give the patcher files for the
+assets/ directory of the merged APK. A page that uses patcher-web adds a
+file with Build.addAsset, which merge and mergeBlobs both use. A Rust
+caller sets the assets field of Payload. The merge fails when the APK
+already has a file with the same path. The command line adds no assets.
 
-phoenix.rebuild takes a notices map of file names to SHA-256, like its files map. It fetches LICENSE, NOTICE, THIRD_PARTY.txt and RUST_LIBRARY_COPYRIGHT.html from notices/<sha256>/<file> under the public base. It checks each file against its pin and adds it to the APK's assets. The rebuild fails when the map has no pin for one of these files.
+phoenix.rebuild takes a notices map of file names to SHA-256, like its
+files map. It fetches LICENSE, NOTICE, THIRD_PARTY.txt and
+RUST_LIBRARY_COPYRIGHT.html from notices/<sha256>/<file> under the
+public base. It checks each file against its pin and adds it to the
+APK's assets. The rebuild fails when the map has no pin for one of these
+files.
 ---
  crates/patcher-web/src/lib.rs        |  8 ++++++
- crates/patcher/src/lib.rs            | 19 +++++++++++++-
+ crates/patcher/src/lib.rs            | 27 ++++++++++++++++++-
  crates/patcher/src/main.rs           |  6 ++++-
  crates/runtime-mobile/src/rebuild.rs | 39 +++++++++++++++++++++-------
  crates/runtime/phoenix.d.ts          | 19 +++++++++-----
  crates/runtime/src/fetch.rs          |  2 +-
- 6 files changed, 73 insertions(+), 20 deletions(-)
+ 6 files changed, 81 insertions(+), 20 deletions(-)
 
 diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
-index ad81dd9..d9f6ff8 100644
+index 0ba67c2..3501589 100644
 --- a/crates/patcher-web/src/lib.rs
 +++ b/crates/patcher-web/src/lib.rs
-@@ -49,6 +49,7 @@ pub struct Build {
+@@ -61,6 +61,7 @@ pub struct Build {
     plugins:   BTreeMap<String, Bundled>,
     scripts:   Vec<(String, String)>,
     frida:     Option<Frida>,
@@ -27,7 +37,7 @@ index ad81dd9..d9f6ff8 100644
     prepared:  Option<Prepared>,
  }
  
-@@ -85,6 +86,12 @@ impl Build {
+@@ -103,6 +104,12 @@ impl Build {
        self.plugins.insert(name, Bundled::Wasm(bytes));
     }
  
@@ -40,16 +50,16 @@ index ad81dd9..d9f6ff8 100644
     #[wasm_bindgen(js_name = addFridaScript)]
     pub fn add_frida_script(&mut self, name: String, code: String) {
        self.scripts.push((name, code));
-@@ -128,6 +135,7 @@ impl Build {
+@@ -235,6 +242,7 @@ impl Build {
        let payload = Payload {
           runtime,
           frida: self.frida.take(),
 +         assets: std::mem::take(&mut self.assets),
        };
-       let prepared = self.prepared.insert(payload.prepare()?);
-       let mut log = |line: &str| {
+       Ok((package, payload.prepare()?))
+    }
 diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
-index 46408b6..78eb555 100644
+index 9eed3bb..f9d7a9d 100644
 --- a/crates/patcher/src/lib.rs
 +++ b/crates/patcher/src/lib.rs
 @@ -6,6 +6,7 @@
@@ -60,21 +70,25 @@ index 46408b6..78eb555 100644
  //! - Output is signed with the caller's [`SigningKey`], either split by split
  //!   for `adb install-multiple` or merged into one APK, which is what a browser
  //!   download can install.
-@@ -293,6 +294,8 @@ impl Frida {
+@@ -305,6 +306,9 @@ impl Frida {
  pub struct Payload {
     pub runtime: Option<Runtime>,
     pub frida:   Option<Frida>,
-+   /// Files that [`merge`] puts in the APK's `assets/`, by name.
++   /// Files that [`merge`] and [`merge_stream`] put in the APK's `assets/`,
++   /// by name.
 +   pub assets:  BTreeMap<String, Vec<u8>>,
  }
  
  /// An Android package name, which also has to fit the 127 UTF-16 units of a
-@@ -346,11 +349,16 @@ pub struct Prepared {
+@@ -358,6 +362,7 @@ pub struct Prepared {
     bundle:    Option<Vec<u8>>,
     plugins:   Option<Vec<String>>,
     frida:     Option<Frida>,
 +   assets:    BTreeMap<String, Vec<u8>>,
  }
+ 
+ impl Prepared {
+@@ -381,7 +386,11 @@ impl Prepared {
  
  impl Payload {
     pub fn prepare(self) -> Result<Prepared, Error> {
@@ -87,7 +101,7 @@ index 46408b6..78eb555 100644
        let Some(Runtime {
           mut libraries,
           plugins,
-@@ -362,6 +370,7 @@ impl Payload {
+@@ -393,6 +402,7 @@ impl Payload {
              bundle: None,
              plugins: None,
              frida,
@@ -95,15 +109,15 @@ index 46408b6..78eb555 100644
           });
        };
        if frida.is_some() {
-@@ -378,6 +387,7 @@ impl Payload {
-          bundle: Some(bundle(&plugins)?),
+@@ -409,6 +419,7 @@ impl Payload {
+          bundle: (!plugins.is_empty()).then(|| bundle(&plugins)).transpose()?,
           plugins: Some(plugins.into_keys().collect()),
           frida,
 +         assets,
        })
     }
  }
-@@ -748,6 +758,13 @@ pub fn merge<'a, Split: AsMut<[u8]>>(
+@@ -772,6 +783,13 @@ pub fn merge<'a, Split: AsMut<[u8]>>(
     log(&format!(
        "resources: added {added} file(s) from config splits"
     ));
@@ -117,6 +131,20 @@ index 46408b6..78eb555 100644
  
     log("signing");
     signed(out, key)
+@@ -934,6 +952,13 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+    log(&format!(
+       "resources: added {added} file(s) from config splits"
+    ));
++   for (name, data) in &prepared.assets {
++      let path = format!("assets/{name}");
++      if names.contains(&path) {
++         return Err(Error::Input(format!("{path} is already in the APK")));
++      }
++      stream.emit_entry(Entry::stored(path, &data[..])?)?;
++   }
+ 
+    log("signing");
+    stream.finish()
 diff --git a/crates/patcher/src/main.rs b/crates/patcher/src/main.rs
 index a9c899b..a7298ea 100644
 --- a/crates/patcher/src/main.rs
@@ -211,7 +239,7 @@ index cc9eabe..931e1a8 100644
     .prepare()
     .map_err(|err| err.to_string())?;
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index b1b96b2..ebe0854 100644
+index 242b770..dfa912e 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -1050,6 +1050,10 @@ declare namespace Phoenix {

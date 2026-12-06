@@ -1,0 +1,558 @@
+From f2fa6987ff98c9ff4faa440760a5dbfb01c4010c Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 04:32:41 +0000
+Subject: [PATCH 087/100] runtime: keep Tab inside a desktop sheet and a
+ Sunbird dialog
+
+Tab on a mounted sheet, such as a plugin's profile sheet, moved focus to
+Discord's composer behind it. The sheet drew no tab stops. A dialog with
+only a message and its buttons has no Sunbird stops either. After its
+last button, Tab moved focus to Discord's own controls behind the modal.
+
+Now each pressable node of a mounted sheet or modal, its root included,
+is a tab stop that shows the focus ring. Enter and Space press it, and a
+node's stop comes before the stops inside it.
+
+The sheet puts focus on its first stop when it opens, and a focused stop
+scrolls into view. Tab and Shift+Tab wrap inside the sheet. On a sheet
+without stops, focus stays where it is. On a page without stops, such as
+a dialog, Tab moves through Mana's X and footer buttons only. Sunbird
+takes this Tab only when its window's map ends with one tab stop for
+each button that Mana draws.
+---
+ crates/runtime-desktop/src/focus.rs | 209 +++++++++++++++++++++-------
+ crates/runtime-desktop/src/modal.rs |   9 +-
+ crates/runtime-desktop/src/sheet.rs |  76 ++++++++--
+ 3 files changed, 230 insertions(+), 64 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index 40a6f39..db7bbac 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -1,8 +1,9 @@
+-//! Keyboard focus in the plugin modal: its rows, switches, page buttons and
+-//! text fields are GPUI tab stops. Tab and Shift+Tab step through them and
+-//! through Mana's own header and footer buttons, and focus wraps inside the
+-//! modal. Enter and Space press the focused stop, and a focused stop scrolls
+-//! into view and draws Discord's focus ring ([`phoenix_sigs::locate::focus`]).
++//! Keyboard focus in the plugin modal and a mounted sheet: the modal's rows,
++//! switches, page buttons and text fields and the sheet's pressable nodes are
++//! GPUI tab stops. Tab and Shift+Tab step through them and through Mana's own
++//! header and footer buttons, and focus wraps inside the modal or sheet. Enter
++//! and Space press the focused stop, and a focused stop scrolls into view and
++//! draws Discord's focus ring ([`phoenix_sigs::locate::focus`]).
+ 
+ use std::{
+    collections::HashMap,
+@@ -280,7 +281,7 @@ struct State {
+    reveal:     bool,
+    /// Every other scroller laid out last frame: its offset cell and bounds.
+    scrollers:  Vec<(usize, [f32; 4])>,
+-   /// The `ScrollHandle` GPUI writes the modal card's bounds into.
++   /// The `ScrollHandle` GPUI writes the modal or sheet card's bounds into.
+    card:       usize,
+    window:     usize,
+    app:        usize,
+@@ -338,9 +339,29 @@ impl State {
+    /// stops of the run painted just before the first stop. Then come the
+    /// stops, with a field stop as its field. Mana's footer buttons, which are
+    /// the last tab stops of the run painted just after the last stop, come at
+-   /// the end.
++   /// the end. For a page without stops, such as a dialog, the order is the
++   /// run of tab stops painted last in the modal window's map, when that run
++   /// has as many stops as Mana's buttons. That map takes the first handle
++   /// painted after the frame starts, because GPUI paints a window right after
++   /// it renders the modal. A sheet without stops has no buttons either, so its
++   /// order is empty.
+    fn order(&self, painted: &[Painted]) -> Option<Vec<Painted>> {
+-      let (first, last) = (self.stops.first()?, self.stops.last()?);
++      let (Some(first), Some(last)) = (self.stops.first(), self.stops.last()) else {
++         let buttons = self.header + self.footer;
++         if buttons == 0 {
++            return Some(Vec::new());
++         }
++         let map = painted.first()?.map;
++         let mut run = painted
++            .iter()
++            .rev()
++            .filter(|handle| handle.map == map)
++            .take_while(|handle| handle.tab_stop)
++            .copied()
++            .collect::<Vec<Painted>>();
++         run.reverse();
++         return (run.len() == buttons).then_some(run);
++      };
+       let at = painted
+          .iter()
+          .rposition(|handle| handle.id == last.handle[0])?;
+@@ -568,10 +589,13 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
+    state.chain.clear();
+    state.scrollers.clear();
+    state.stops.clear();
++   state.header = 0;
++   state.footer = 0;
+ }
+ 
+-/// Tracks the bounds of the modal's `card`, so a focused stop scrolls into
+-/// view inside the card's outermost scroller.
++/// Tracks the bounds of a modal or sheet `card`, so a focused stop scrolls into
++/// view inside the card's outermost scroller. A stop added on the card after
++/// this call shares these bounds.
+ pub fn card(div: &mut RawDiv) {
+    let Some(hooks) = HOOKS.get().filter(|_| READY.load(Ordering::Acquire)) else {
+       return;
+@@ -686,21 +710,33 @@ pub fn switch(
+ }
+ 
+ /// Makes `div` the next tab stop, for the control with the unique id `key`
+-/// on its page, that Enter and Space run `press` on.
+-pub fn stop(div: &mut RawDiv, key: &str, press: Press) {
+-   add(div, key, Some(press), Wraps::Nothing);
++/// on its page, that Enter and Space run `press` on. Returns the focus ring
++/// while the stop shows it, which [`push_ring`] puts after the div's kids.
++#[must_use]
++pub fn stop(div: &mut RawDiv, key: &str, press: Press) -> Option<RawDiv> {
++   add(div, key, Some(press), Wraps::Nothing)
++}
++
++/// Pushes `ring`, from [`stop`], into `div` after its kids, so it paints over
++/// them.
++pub fn push_ring(div: &mut RawDiv, ring: Option<RawDiv>) {
++   if let Some(ring) = ring {
++      *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), ring);
++   }
+ }
+ 
+ /// Makes `div`, the wrapper of a Mana control with its own tab stop, a stop
+ /// as [`stop`] does.
+ pub fn wrapped(div: &mut RawDiv, key: &str, press: Press) {
+-   add(div, key, Some(press), Wraps::Control);
++   let ring = add(div, key, Some(press), Wraps::Control);
++   push_ring(div, ring);
+ }
+ 
+ /// Makes `div`, the wrapper of a text field, a stop whose Tab focuses the
+ /// field.
+ pub fn field(div: &mut RawDiv, key: &str) {
+-   add(div, key, None, Wraps::Field);
++   let ring = add(div, key, None, Wraps::Field);
++   push_ring(div, ring);
+ }
+ 
+ /// Sets how many buttons Mana's modal draws in its header before the page's
+@@ -711,31 +747,23 @@ pub fn buttons(header: usize, footer: usize) {
+    state.footer = footer;
+ }
+ 
+-fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
+-   let Some(hooks) = HOOKS.get().filter(|_| READY.load(Ordering::Acquire)) else {
+-      return;
+-   };
+-   let Some(inter) = crate::modal::interactivity(div) else {
+-      return;
+-   };
++fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) -> Option<RawDiv> {
++   let hooks = HOOKS.get().filter(|_| READY.load(Ordering::Acquire))?;
++   let inter = crate::modal::interactivity(div)?;
+    let mut state = lock();
+-   if state.page.is_none() {
+-      return;
+-   }
++   state.page?;
+    let (window, app) = (state.window as *mut c_void, state.app as *mut c_void);
+    let f = &hooks.focus;
+    // SAFETY: `inter` is the div's live `Interactivity`, the handles are
+    // made and cloned by GPUI's own functions, and each field is at the
+    // offset `sigs` decoded from this build.
+    unsafe {
+-      if inter.add(f.tracked + f.tab_stop_flag).read() != 2
+-         || inter
+-            .add(hooks.scroll.tracked)
+-            .cast::<usize>()
+-            .read_unaligned()
+-            != 0
+-      {
+-         return;
++      let held = inter
++         .add(hooks.scroll.tracked)
++         .cast::<usize>()
++         .read_unaligned();
++      if inter.add(f.tracked + f.tab_stop_flag).read() != 2 || (held != 0 && held != state.card) {
++         return None;
+       }
+       let ((handle, bounds), _) = state.handles.take(key, || {
+          let mut plain = Handle::default();
+@@ -761,12 +789,17 @@ fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
+          .add(f.tracked)
+          .cast::<Handle>()
+          .write_unaligned(tracked);
+-      let strong = std::ptr::with_exposed_provenance_mut::<usize>(bounds);
+-      strong.write(strong.read() + 1);
+-      inter
+-         .add(hooks.scroll.tracked)
+-         .cast::<usize>()
+-         .write_unaligned(bounds);
++      let bounds = if held == 0 {
++         let strong = std::ptr::with_exposed_provenance_mut::<usize>(bounds);
++         strong.write(strong.read() + 1);
++         inter
++            .add(hooks.scroll.tracked)
++            .cast::<usize>()
++            .write_unaligned(bounds);
++         bounds
++      } else {
++         held
++      };
+       if state.claim_entry(wraps) {
+          std::mem::transmute::<usize, FocusFn>(f.focus)(window, &raw const handle, app);
+       }
+@@ -778,11 +811,10 @@ fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
+          bounds,
+          owners,
+       });
+-      if state.visible
+-         && focused(hooks, window) == Some(handle[0])
+-         && let Some(ring) = ring(hooks, app)
+-      {
+-         *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), ring);
++      if state.visible && focused(hooks, window) == Some(handle[0]) {
++         ring(hooks, app)
++      } else {
++         None
+       }
+    }
+ }
+@@ -983,7 +1015,8 @@ fn pressable(state: &State, hooks: &Hooks, window: *mut c_void) -> Option<u64> {
+ }
+ 
+ /// Moves focus to the next or previous stop while the modal shows them in
+-/// `window`.
++/// `window`. When the order is empty, it keeps Tab and leaves focus where it
++/// is.
+ fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) -> bool {
+    if !READY.load(Ordering::Acquire) {
+       return false;
+@@ -997,6 +1030,9 @@ fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) ->
+    let Some(order) = state.order(&painted()) else {
+       return false;
+    };
++   if order.is_empty() {
++      return true;
++   }
+    let ids = order.iter().map(|handle| handle.id).collect::<Vec<u64>>();
+    let Some(at) = target(
+       &ids,
+@@ -1243,8 +1279,8 @@ fn write_point(hooks: &Hooks, cell: usize, change: impl FnOnce([f32; 2]) -> [f32
+ }
+ 
+ /// The page scroller that holds `row`: the first scroller laid out inside
+-/// the modal `card`, other than the card, that is as wide as the row. GPUI lays
+-/// a scroller out before its children, so that is the outermost one.
++/// the modal or sheet `card`, other than the card, that is as wide as the row.
++/// GPUI lays a scroller out before its children, so that is the outermost one.
+ fn owner(row: [f32; 4], card: [f32; 4], scrollers: &[[f32; 4]]) -> Option<usize> {
+    let within = |outer: [f32; 4], inner: [f32; 4]| {
+       outer[0] <= inner[0] + 0.5 && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
+@@ -1360,6 +1396,85 @@ mod tests {
+          .collect()
+    }
+ 
++   #[test]
++   fn a_page_without_stops_steps_through_manas_buttons() {
++      let state = State {
++         header: 1,
++         footer: 2,
++         ..State::default()
++      };
++      let painted = [
++         handle(5, true),
++         handle(1, false),
++         handle(2, true),
++         handle(3, true),
++         handle(4, true),
++      ];
++      assert_eq!(ids(&state, &painted), [2, 3, 4]);
++   }
++
++   #[test]
++   fn a_page_without_stops_takes_the_buttons_of_the_modal_window() {
++      let state = State {
++         header: 1,
++         footer: 2,
++         ..State::default()
++      };
++      let mut painted = vec![
++         handle(1, false),
++         handle(2, true),
++         handle(3, true),
++         handle(4, true),
++      ];
++      painted.extend([6, 7, 8, 9].map(|id| {
++         Painted {
++            map: 2,
++            ..handle(id, id != 6)
++         }
++      }));
++      assert_eq!(ids(&state, &painted), [2, 3, 4]);
++   }
++
++   #[test]
++   fn a_sheet_without_stops_has_an_empty_order() {
++      assert_eq!(ids(&State::default(), &[handle(1, true)]), [] as [u64; 0]);
++   }
++
++   #[test]
++   fn a_kid_registered_before_its_painted_parent_gives_no_order() {
++      let state = State {
++         stops: vec![stop(20, Wraps::Nothing), stop(10, Wraps::Nothing)],
++         header: 1,
++         footer: 1,
++         ..State::default()
++      };
++      let painted = [
++         handle(1, false),
++         handle(2, true),
++         handle(10, true),
++         handle(20, true),
++         handle(3, true),
++      ];
++      assert!(state.order(&painted).is_none());
++   }
++
++   #[test]
++   fn a_page_without_stops_takes_no_tab_past_another_tab_stop() {
++      let state = State {
++         header: 1,
++         footer: 2,
++         ..State::default()
++      };
++      let painted = [
++         handle(1, false),
++         handle(2, true),
++         handle(6, true),
++         handle(3, true),
++         handle(4, true),
++      ];
++      assert!(state.order(&painted).is_none());
++   }
++
+    #[test]
+    fn a_held_key_presses_once_on_its_release() {
+       let mut state = page();
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 10d304c..bf6db05 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -752,7 +752,8 @@ struct RenderFrame {
+    animating:   bool,
+    interactive: bool,
+    instance_id: u64,
+-   /// Which swap of page data the snapshot shows.
++   /// Which swap of page data or update of the sheet on screen the snapshot
++   /// shows.
+    generation:  u64,
+    /// The active modal is a page with no Back row.
+    root_page:   bool,
+@@ -772,7 +773,7 @@ struct ModalState {
+    closing:     Option<ActiveModal>,
+    transition:  Option<Transition>,
+    instance_id: u64,
+-   /// Counts the pages swapped for new data.
++   /// Counts the swaps of page data and the updates of the sheet on screen.
+    generation:  u64,
+    /// The root page while a subpage shows, with its instance, kept rendered
+    /// out of sight so Back shows it at the scroll it had.
+@@ -2371,6 +2372,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+       && shown.id == sheet.id
+    {
+       *shown = sheet;
++      guard.generation = guard.generation.wrapping_add(1);
+    }
+    drop(guard);
+    force_redraw();
+@@ -4264,7 +4266,7 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
+    let action = register_modal_action(ModalAction::PageRow(RowPress { id: at, on_press }));
+    gpui::style_div(row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+    listen_click::<RowClick>(row, action);
+-   crate::focus::stop(
++   let ring = crate::focus::stop(
+       row,
+       id,
+       Arc::new(move || {
+@@ -4273,6 +4275,7 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
+          }
+       }),
+    );
++   crate::focus::push_ring(row, ring);
+ }
+ 
+ /// A Mana switch that is also a tab stop, which Space and Enter flip.
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 885ba97..998920e 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -10,6 +10,7 @@ use std::{
+    ffi::c_void,
+    num::NonZeroUsize,
+    sync::{
++      Arc,
+       LazyLock,
+       Mutex,
+       PoisonError,
+@@ -510,22 +511,37 @@ unsafe fn press(
+ /// The card `sheet` draws as. Its presses reach the plugin only when
+ /// `interactive`.
+ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
++   let presses = if interactive {
++      Presses::Stop
++   } else {
++      Presses::Off
++   };
+    let props = &sheet.root.props;
+    let row = props.direction == Some(Direction::Row);
+    let mut card = container(row)?;
+    gpui::style_div(&mut card, |s| card_style(s, sheet.root.kind, props));
++   if interactive {
++      crate::focus::card(&mut card);
++   }
++   let ring = pressable(
++      &mut card,
++      sheet.root.press,
++      sheet.id,
++      presses,
++      sheet.root.id,
++   );
+    for (index, kid) in sheet.root.kids.iter().enumerate() {
+       let kid = node(
+          kid,
+          sheet.id,
+          &format!("sunbird-sheet-{index}"),
+-         interactive,
++         presses,
+          true,
+          row,
+       )?;
+       card = gpui::push_div(card, kid);
+    }
+-   pressable(&mut card, sheet.root.press, sheet.id, interactive);
++   crate::focus::push_ring(&mut card, ring);
+    Some(card)
+ }
+ 
+@@ -587,7 +603,7 @@ pub fn banner(sheet: &Sheet, slot: usize) -> Option<RawDiv> {
+          kid,
+          sheet.id,
+          &format!("sunbird-banner-{slot}-{index}"),
+-         true,
++         Presses::Click,
+          false,
+          row,
+       )?;
+@@ -596,7 +612,13 @@ pub fn banner(sheet: &Sheet, slot: usize) -> Option<RawDiv> {
+    if !props.passthrough {
+       crate::modal::swallow_presses(&mut strip);
+    }
+-   pressable(&mut strip, sheet.root.press, sheet.id, true);
++   pressable(
++      &mut strip,
++      sheet.root.press,
++      sheet.id,
++      Presses::Click,
++      sheet.root.id,
++   );
+    Some(strip)
+ }
+ 
+@@ -608,7 +630,7 @@ fn node(
+    node: &Node,
+    mount: u32,
+    id: &str,
+-   interactive: bool,
++   presses: Presses,
+    capped: bool,
+    in_row: bool,
+ ) -> Option<RawDiv> {
+@@ -617,6 +639,7 @@ fn node(
+       matches!(node.kind, Kind::Flow | Kind::HScroll) || props.direction == Some(Direction::Row);
+    let mut div = container(across)?;
+    gpui::style_div(&mut div, |s| style(s, node.kind, props, capped, in_row));
++   let ring = pressable(&mut div, node.press, mount, presses, node.id);
+    match node.kind {
+       Kind::Text => {
+          let mut text = gpui::str_to_any(props.text.as_deref().unwrap_or_default())?;
+@@ -644,7 +667,7 @@ fn node(
+                kid,
+                mount,
+                &format!("{id}-{index}"),
+-               interactive,
++               presses,
+                kid_capped,
+                across,
+             )?;
+@@ -655,17 +678,17 @@ fn node(
+          }
+       },
+    }
++   crate::focus::push_ring(&mut div, ring);
+    if node.kind.scroll_axis().is_some() {
+       crate::modal::set_div_id(&mut div, &scroll_id(id, node.id));
+    }
+-   pressable(&mut div, node.press, mount, interactive);
+    Some(div)
+ }
+ 
+ /// `node`'s tree with element ids under `id`, without presses, as a view
+ /// setting draws it.
+ pub fn view(node: &Node, id: &str) -> Option<RawDiv> {
+-   self::node(node, 0, id, false, false, false)
++   self::node(node, 0, id, Presses::Off, false, false)
+ }
+ 
+ /// An item of a scroll, list or hscroll does not shrink along its `axis`
+@@ -758,15 +781,40 @@ fn scroll_id(path: &str, node: u64) -> String {
+    format!("{path}-{slot}")
+ }
+ 
+-/// Makes a press on `div` run the callback at `press` of `mount`, when
+-/// `interactive`.
+-fn pressable(div: &mut RawDiv, press: Option<u32>, mount: u32, interactive: bool) {
+-   let Some(index) = press.filter(|_| interactive) else {
+-      return;
+-   };
++/// What a press on a node does.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Presses {
++   /// Nothing.
++   Off,
++   /// A click runs its `onPress`.
++   Click,
++   /// A click runs its `onPress`, and the node is a tab stop that Enter and
++   /// Space press.
++   Stop,
++}
++
++/// Makes a press on `div`, the div of `node`, run the callback at `press` of
++/// `mount` as `presses` says. Returns the focus ring while the stop
++/// shows it, which [`crate::focus::push_ring`] puts after the div's kids.
++fn pressable(
++   div: &mut RawDiv,
++   press: Option<u32>,
++   mount: u32,
++   presses: Presses,
++   node: u64,
++) -> Option<RawDiv> {
++   let index = press.filter(|_| presses != Presses::Off)?;
+    gpui::style_div(div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+    // SAFETY: `PRESS_VTBL` is zero-sized, so GPUI never reads or frees the data.
+    unsafe { crate::modal::listen_mouse_down(div, pack(mount, index) as *mut u8, &PRESS_VTBL) };
++   if presses != Presses::Stop {
++      return None;
++   }
++   crate::focus::stop(
++      div,
++      &format!("sunbird-node-{node}"),
++      Arc::new(move || crate::js::mount::send(crate::js::mount::Input::Press { mount, index })),
++   )
+ }
+ 
+ /// The box props every kind takes, heights only when `sized`.

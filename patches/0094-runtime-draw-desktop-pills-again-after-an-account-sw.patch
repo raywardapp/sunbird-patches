@@ -1,0 +1,544 @@
+From e8f6ae4e23d8520b38cbf500633a63894fd23c65 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 01:36:25 +0000
+Subject: [PATCH 094/100] runtime: draw desktop pills again after an account
+ switch
+
+Desktop keeps every signed-in account syncing. Thus a switch to another
+account did not change the cached answers of pills, profile names,
+message accessories, mentions, decorations and server tooltips. They
+kept what the plugins drew for the previous account.
+
+Once a second, a thread reads the account that Phoenix's store follows.
+When it changes, every pill cache is dropped and Discord redraws.
+Desktop keeps that account in the shared viewer that mobile sets on a
+READY. After a switch, a plugin's me() call can wait up to one second
+for it.
+
+Renders get that stored account as currentUserId, so a render and a
+clear use the same account. The cache does not keep a decoration that
+was drawn during the switch. It also drops the answers to asks that
+started before the switch. Message actions read the stored account too,
+so their own message flag and currentUserId can be up to one second
+behind a switch.
+---
+ crates/runtime-desktop/src/js/ui.rs   |  65 ++++++---------
+ crates/runtime-desktop/src/lib.rs     |   2 +
+ crates/runtime-desktop/src/members.rs | 101 +++++++++++++++++++----
+ crates/runtime-desktop/src/viewer.rs  | 112 ++++++++++++++++++++++++++
+ crates/runtime/src/discord.rs         |  31 +++++--
+ 5 files changed, 247 insertions(+), 64 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/viewer.rs
+
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 16e568e..5aed73f 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -711,7 +711,7 @@ fn user_context<'js>(
+ /// Runs the `onPress` of the `kind` accessory `accessory` for a press on its
+ /// pill of `user_id`.
+ pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u64) {
+-   let viewer = current_user_id();
++   let viewer = phoenix_runtime::discord::viewer();
+    engine.with(|ctx| {
+       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+          return;
+@@ -752,7 +752,7 @@ pub fn render_profile_names(engine: &Engine, user_id: u64) {
+ fn render_user_pills(engine: &Engine, kind: users::Kind, user_id: u64) {
+    engine.with(|ctx| {
+       if let Some(ask) = kind.cache().claim(user_id) {
+-         evaluate_users_in_ctx(&ctx, kind, user_id, ask, current_user_id());
++         evaluate_users_in_ctx(&ctx, kind, user_id, ask, phoenix_runtime::discord::viewer());
+       }
+    });
+ }
+@@ -974,15 +974,19 @@ fn add_decoration<'js>(
+    })?;
+    remove.set(
+       "update",
+-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, user_id: Opt<Option<String>>| {
+-         if let Some(uid) = user_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
+-            let items = evaluate_decorations_in_ctx(&ctx, place, uid);
+-            decorations.set_rendered(uid, items);
+-         } else {
+-            decorations.clear_cache();
+-            accessories::invalidate_discord_windows();
+-         }
+-      })?,
++      Function::new(
++         ctx.clone(),
++         move |ctx: Ctx<'js>, user_id: Opt<Option<String>>| {
++            if let Some(uid) = user_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
++               let generation = decorations.generation();
++               let items = evaluate_decorations_in_ctx(&ctx, place, uid);
++               decorations.set_rendered(uid, items, generation);
++            } else {
++               decorations.clear_cache();
++               accessories::invalidate_discord_windows();
++            }
++         },
++      )?,
+    )?;
+    Ok(remove)
+ }
+@@ -1127,18 +1131,13 @@ fn add_message_accessory<'js>(
+ 
+ /// The author of `message_id` in Phoenix's message store.
+ pub fn cached_author(message_id: u64) -> Option<u64> {
+-   let json = cached_message_and_me(0, message_id).0?;
++   let json = cached_message(0, message_id)?;
+    let message = serde_json::from_str::<serde_json::Value>(&json).ok()?;
+    message.get("author")?.get("id")?.as_str()?.parse().ok()
+ }
+ 
+-fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, Option<String>) {
+-   let Some(state) = phoenix_runtime::state() else {
+-      return (None, None);
+-   };
+-   let Ok(db) = store::database(&state.files_dir()) else {
+-      return (None, None);
+-   };
++fn cached_message(channel_id: u64, message_id: u64) -> Option<String> {
++   let db = store::database(&phoenix_runtime::state()?.files_dir()).ok()?;
+    // Phoenix keys messages `<channel>:<message>`, each zero-padded to 20
+    // digits.
+    let rows = if channel_id != 0 {
+@@ -1150,22 +1149,9 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
+          format!("%:{message_id:020}"),
+       ])
+    };
+-   let msg_json = rows
++   rows
+       .ok()
+-      .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
+-   (msg_json, me_in(&db))
+-}
+-
+-/// The signed-in user's id in Phoenix's store at `db`.
+-fn me_in(db: &std::path::Path) -> Option<String> {
+-   let raw = store::meta(db, "me").ok().flatten()?;
+-   let me = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+-   me.get("id")?.as_str().map(str::to_owned)
+-}
+-
+-/// The signed-in user's id, when Phoenix's store has it.
+-fn current_user_id() -> Option<String> {
+-   me_in(&store::database(&phoenix_runtime::state()?.files_dir()).ok()?)
++      .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned))
+ }
+ 
+ /// The channel and author of message `message_id`, and whether the current
+@@ -1180,15 +1166,14 @@ pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
+       channel_id: String,
+       author:     Author,
+    }
+-   let (cached, me) = cached_message_and_me(0, message_id);
+    let json = context_menu::menu_message(message_id)
+       .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()))
+-      .or(cached)?;
++      .or_else(|| cached_message(0, message_id))?;
+    let message: Message = serde_json::from_str(&json).ok()?;
+    Some((
+       message.channel_id.parse().ok()?,
+       message.author.id.parse().ok()?,
+-      me.as_deref() == Some(message.author.id.as_str()),
++      phoenix_runtime::discord::viewer().as_deref() == Some(message.author.id.as_str()),
+    ))
+ }
+ fn build_message_context<'js>(
+@@ -1209,8 +1194,10 @@ fn build_message_context<'js>(
+    let (msg_json, me_id) = if include_message {
+       let memory = context_menu::menu_message(message_id)
+          .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()));
+-      let (cached, me) = cached_message_and_me(channel_id, message_id);
+-      (memory.or(cached), me)
++      (
++         memory.or_else(|| cached_message(channel_id, message_id)),
++         phoenix_runtime::discord::viewer(),
++      )
+    } else {
+       (None, None)
+    };
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 1dc9f3e..0546cbc 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -73,6 +73,7 @@ mod stream;
+ mod toolbar;
+ mod user_panel;
+ mod users;
++mod viewer;
+ mod views;
+ #[cfg(target_os = "linux")] mod wheel;
+ 
+@@ -1176,6 +1177,7 @@ impl Platform for Desktop {
+       }
+       // The desktop loader installs no panic hook, unlike Android's.
+       std::panic::set_hook(Box::new(|info| log::error!("{info}")));
++      viewer::watch();
+    }
+ 
+    fn toast(&self, message: &str) {
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index b7b6304..aa2e0cb 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -16,6 +16,7 @@ use std::{
+       RwLock,
+       atomic::{
+          AtomicBool,
++         AtomicU64,
+          AtomicUsize,
+          Ordering,
+       },
+@@ -112,12 +113,14 @@ impl Place {
+ /// What a [`Place`]'s decorations drew per user, filled on a worker thread so
+ /// Discord's render never waits on plugins.
+ pub struct Decorations {
+-   place:  Place,
+-   active: AtomicUsize,
+-   cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
+-   worker: OnceLock<mpsc::Sender<u64>>,
++   place:      Place,
++   active:     AtomicUsize,
++   cache:      LazyLock<RwLock<BoundedCache<CacheEntry>>>,
++   worker:     OnceLock<mpsc::Sender<u64>>,
+    /// Whether renders took too long to run inline.
+-   slow:   AtomicBool,
++   slow:       AtomicBool,
++   /// Bumped by each clear, so a render from before one is not kept.
++   generation: AtomicU64,
+ }
+ 
+ pub static MEMBERS: Decorations = Decorations::new(Place::Members);
+@@ -132,6 +135,7 @@ impl Decorations {
+          cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
+          worker: OnceLock::new(),
+          slow: AtomicBool::new(false),
++         generation: AtomicU64::new(0),
+       }
+    }
+ 
+@@ -154,9 +158,11 @@ impl Decorations {
+          self.ensure_worker();
+       }
+       if let Ok(mut map) = self.cache.write() {
+-         match id {
+-            Some(id) => map.remove(id),
+-            None => map.clear(),
++         if let Some(id) = id {
++            map.remove(id);
++         } else {
++            self.generation.fetch_add(1, Ordering::AcqRel);
++            map.clear();
+          }
+       }
+       self.redraw();
+@@ -172,22 +178,40 @@ impl Decorations {
+    pub fn clear_cache(&self) {
+       self.slow.store(false, Ordering::Relaxed);
+       if let Ok(mut map) = self.cache.write() {
++         self.generation.fetch_add(1, Ordering::AcqRel);
+          map.clear();
+       }
+    }
+ 
++   /// Where the cache stands, read before a render so [`Self::set_rendered`]
++   /// drops what was rendered before a clear.
++   pub fn generation(&self) -> u64 {
++      self.generation.load(Ordering::Acquire)
++   }
++
+    /// Stores what the decorations drew for `user_id` (a channel id for
+    /// [`Place::Channels`]) and repaints when it changed.
+-   pub fn set_rendered(&'static self, user_id: u64, items: Vec<RenderedAccessory>) {
+-      if self.store_js(user_id, items) {
++   pub fn set_rendered(
++      &'static self,
++      user_id: u64,
++      items: Vec<RenderedAccessory>,
++      generation: u64,
++   ) {
++      if self.store_js(user_id, items, generation) == Some(true) {
+          self.redraw();
+       }
+    }
+ 
+    /// Caches what JS plugins drew for `user_id`, as `Partial` for the worker
+-   /// to add wasm decorations to while any are active. Tells whether the
+-   /// entry changed.
+-   fn store_js(&'static self, user_id: u64, mut items: Vec<RenderedAccessory>) -> bool {
++   /// to add wasm decorations to while any are active. Nothing is kept once
++   /// the cache was cleared since `generation`. Returns `None` when the entry
++   /// was not kept, and otherwise whether it changed.
++   fn store_js(
++      &'static self,
++      user_id: u64,
++      mut items: Vec<RenderedAccessory>,
++      generation: u64,
++   ) -> Option<bool> {
+       items.sort_by_key(|a| a.priority);
+       let wasm_after = self.wasm_active();
+       let entry = if wasm_after {
+@@ -195,10 +219,13 @@ impl Decorations {
+       } else {
+          CacheEntry::Ready(items)
+       };
+-      let changed = self.cache.write().is_ok_and(|mut map| {
++      let changed = self.cache.write().ok().and_then(|mut map| {
++         if self.generation() != generation {
++            return None;
++         }
+          let same = map.get(user_id) == Some(&entry);
+          map.insert(user_id, entry);
+-         !same
++         Some(!same)
+       });
+       if wasm_after {
+          let _ = self.ensure_worker().send(user_id);
+@@ -302,6 +329,7 @@ impl Decorations {
+       if !queue {
+          return None;
+       }
++      let generation = self.generation();
+       let Some(mut items) = render_now(&self.slow, |engine| {
+          crate::js::ui::render_decorations(engine, self.place, user_id)
+       }) else {
+@@ -309,8 +337,8 @@ impl Decorations {
+          return None;
+       };
+       items.sort_by_key(|a| a.priority);
+-      self.store_js(user_id, items.clone());
+-      (!items.is_empty()).then_some(items)
++      let kept = self.store_js(user_id, items.clone(), generation).is_some();
++      (kept && !items.is_empty()).then_some(items)
+    }
+ }
+ 
+@@ -796,3 +824,42 @@ mod arm64 {
+       row
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   static DECORATIONS: Decorations = Decorations::new(Place::Members);
++
++   fn drew(text: &str) -> Vec<RenderedAccessory> {
++      vec![RenderedAccessory {
++         priority: 0,
++         text:     text.to_owned(),
++         color:    None,
++         tint:     None,
++         icons:    Vec::new(),
++         end:      false,
++      }]
++   }
++
++   fn kept(user_id: u64) -> bool {
++      DECORATIONS.cache.read().unwrap().contains_key(user_id)
++   }
++
++   #[test]
++   fn a_render_from_before_a_clear_is_not_kept() {
++      let before = DECORATIONS.generation();
++      DECORATIONS.clear_cache();
++      assert_eq!(DECORATIONS.store_js(1, drew("old"), before), None);
++      assert!(!kept(1), "a clear drops a render that started before it");
++
++      let before = DECORATIONS.generation();
++      DECORATIONS.redecorate(None);
++      assert_eq!(DECORATIONS.store_js(2, drew("old"), before), None);
++      assert!(!kept(2), "so does a redecorate of every user");
++
++      let now = DECORATIONS.generation();
++      assert_eq!(DECORATIONS.store_js(3, drew("new"), now), Some(true));
++      assert!(kept(3));
++   }
++}
+diff --git a/crates/runtime-desktop/src/viewer.rs b/crates/runtime-desktop/src/viewer.rs
+new file mode 100644
+index 0000000..afb4261
+--- /dev/null
++++ b/crates/runtime-desktop/src/viewer.rs
+@@ -0,0 +1,112 @@
++//! The account on screen. Desktop keeps every signed-in account syncing, so a
++//! gateway `READY` is not a switch. Phoenix's store follows Desktop's main
++//! account, so that names the account that pills are drawn for. This module
++//! keeps that account in the shared viewer, which mobile sets on a `READY`.
++//! After a switch, `signed_in_account` waits for up to one poll.
++
++use std::{
++   fs,
++   path::Path,
++   time::Duration,
++};
++
++use phoenix_runtime::{
++   discord,
++   store,
++};
++
++use crate::{
++   accessories,
++   headers,
++   members,
++   mentions,
++   server_tooltip,
++   users,
++};
++
++const POLL: Duration = Duration::from_secs(1);
++
++/// Stores the account on screen, then reads it once a second on a thread of
++/// its own.
++pub fn watch() {
++   if let Some(seen) = signed_in() {
++      discord::set_viewer(seen);
++   }
++   let _ = std::thread::Builder::new()
++      .name("sunbird-viewer".to_owned())
++      .spawn(|| {
++         loop {
++            std::thread::sleep(POLL);
++            if let Some(seen) = signed_in()
++               && discord::set_viewer(seen)
++            {
++               clear_answers();
++            }
++         }
++      });
++}
++
++fn signed_in() -> Option<String> {
++   account(&phoenix_runtime::state()?.files_dir())
++}
++
++/// The id of Desktop's main account in `files`, even before its cache exists.
++/// Desktop names none while one account is signed in, so then that one. With
++/// several and none named, the account on screen is not known.
++fn account(files: &Path) -> Option<String> {
++   #[derive(serde::Deserialize)]
++   struct Account {
++      id: String,
++   }
++   store::main_account(files).or_else(|| {
++      let accounts: Vec<Account> =
++         serde_json::from_slice(&fs::read(files.join("accounts.json")).ok()?).ok()?;
++      let [only] = <[Account; 1]>::try_from(accounts).ok()?;
++      Some(only.id)
++   })
++}
++
++/// Drops every answer drawn for the previous account, and redraws.
++fn clear_answers() {
++   accessories::clear_cache();
++   headers::clear_pills();
++   mentions::clear();
++   users::USERS.clear();
++   users::PROFILE_NAMES.clear();
++   for decorations in [&members::MEMBERS, &members::HEADERS, &members::CHANNELS] {
++      decorations.clear_cache();
++   }
++   server_tooltip::clear_cache();
++   accessories::invalidate_discord_windows();
++}
++
++#[cfg(test)]
++mod tests {
++   use std::fs;
++
++   use super::account;
++
++   #[test]
++   fn the_account_is_the_main_account_or_else_the_only_one() {
++      let files = std::env::temp_dir().join(format!("sunbird-viewer-{}", std::process::id()));
++      fs::create_dir_all(&files).unwrap();
++      let signed_in = |ids: &[&str]| {
++         let accounts = ids.iter().map(|id| format!(r#"{{"id":"{id}"}}"#));
++         fs::write(
++            files.join("accounts.json"),
++            format!("[{}]", accounts.collect::<Vec<_>>().join(",")),
++         )
++         .unwrap();
++         account(&files)
++      };
++      assert_eq!(signed_in(&["111"]).as_deref(), Some("111"));
++      assert_eq!(signed_in(&["111", "222"]), None, "several and none named");
++      fs::write(
++         files.join("device_prefs.json"),
++         r#"{"desktop.main_account":"222"}"#,
++      )
++      .unwrap();
++      assert_eq!(signed_in(&["111", "222"]).as_deref(), Some("222"));
++      fs::remove_dir_all(&files).unwrap();
++   }
++}
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index ecfa0ab..fc741df 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -792,7 +792,7 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+       .authorize(request)
+ }
+ 
+-/// The Discord account the last gateway `READY` named.
++/// The Discord account on screen.
+ static VIEWER: Mutex<Option<String>> = Mutex::new(None);
+ 
+ pub fn viewer() -> Option<String> {
+@@ -802,7 +802,8 @@ pub fn viewer() -> Option<String> {
+       .clone()
+ }
+ 
+-/// Remembers the account a gateway `READY` named. False when it is the one
++/// Remembers the account on screen: on mobile the one a gateway `READY`
++/// named, on Desktop the one Phoenix's store follows. False when it is the one
+ /// already remembered.
+ pub fn set_viewer(viewer: String) -> bool {
+    let mut current = VIEWER.lock().unwrap_or_else(PoisonError::into_inner);
+@@ -813,13 +814,14 @@ pub fn set_viewer(viewer: String) -> bool {
+    true
+ }
+ 
+-/// The `me` row of the cache Phoenix wrote to last, once it names the account
+-/// the last READY did.
++/// The `me` row of the cache Phoenix wrote to last, once it names the
++/// [`viewer`].
+ ///
+-/// Phoenix writes it only after it applies READY, so this waits up to five
+-/// seconds and answers no one if the two still disagree or the cache still
+-/// cannot be read. Before the first login there is no cache, which also
+-/// answers no one.
++/// On mobile, Phoenix writes the row only after it applies READY. On Desktop,
++/// the viewer follows the row after up to one poll. This waits up to five
++/// seconds for the two to agree, and answers no one if they still disagree or
++/// the cache still cannot be read. Before the first login there is no cache,
++/// which also answers no one.
+ pub fn signed_in_account(files: &Path) -> Result<Option<String>, StoreError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+@@ -909,8 +911,21 @@ mod tests {
+       assert!(!filter.matches("GET", "/users/@me/profile"));
+    }
+ 
++   /// Serializes the tests that read or set the shared viewer.
++   static VIEWER_TESTS: Mutex<()> = Mutex::new(());
++
++   #[test]
++   fn set_viewer_tells_a_switch() {
++      let _serial = VIEWER_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
++      assert!(set_viewer("1".to_owned()), "the first account is a switch");
++      assert!(!set_viewer("1".to_owned()), "the same account is no switch");
++      assert!(set_viewer("2".to_owned()), "another account is a switch");
++      *VIEWER.lock().unwrap() = None;
++   }
++
+    #[test]
+    fn no_store_before_ready_is_no_one() {
++      let _serial = VIEWER_TESTS.lock().unwrap_or_else(PoisonError::into_inner);
+       let files = std::env::temp_dir().join(format!("phoenix-files-{}", std::process::id()));
+       std::fs::create_dir_all(&files).unwrap();
+       let answer = signed_in_account(&files);

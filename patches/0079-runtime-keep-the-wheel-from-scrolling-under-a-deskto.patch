@@ -1,35 +1,37 @@
-From bfb46941c4e038a21e45e25b921f5cd88615891f Mon Sep 17 00:00:00 2001
+From b498eb23ad2e005f70707426ec3160ab848cf16a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 22:49:55 +0000
-Subject: [PATCH 79/82] runtime: keep the wheel from scrolling under a desktop scrim
+Subject: [PATCH 079/100] runtime: keep the wheel from scrolling under a
+ desktop scrim
 
-On desktop, a mouse wheel or trackpad gesture over the scrim of a sheet or
-of the plugin page scrolled what was under it, such as the plugin page
-under a sheet or a Discord list. The scrim now takes the wheel, also while
-it fades out, so what is under it keeps its position. A scroll box in the
-sheet or page still scrolls. The scrim uses the same check as GPUI's scroll
-boxes, so it keeps the wheel after the user types. This applies to x86-64
-builds only, as for the mouse-up listeners.
+On desktop, a mouse wheel or trackpad gesture over the scrim of a sheet
+or of the plugin page scrolled what was under it. For example, the
+plugin page under a sheet scrolled, or a Discord list. The scrim now
+takes the wheel, also while it fades out, so what is under it keeps its
+position. A scroll box in the sheet or page still scrolls. The scrim
+uses the same check as GPUI's scroll boxes, so it keeps the wheel after
+the user types. This applies to x86-64 builds only, as for the mouse-up
+listeners.
 
 sigscan finds where a GPUI element keeps its scroll-wheel listeners and
-that check, and reports them with the other desktop locators. The search
-for the list that a listener is pushed into, and the vote on its push,
-move out of the mouse-up locator so that both locators use them.
+that check, and reports them with the other desktop locators. The
+mouse-up locator and this locator now share the search for the list that
+gets a listener and the vote on its push.
 ---
- crates/runtime-desktop/src/lib.rs   |   1 +
- crates/runtime-desktop/src/modal.rs |  95 +++++++++-
- crates/sigs/src/locate.rs           |   1 +
- crates/sigs/src/locate/mouse_up.rs  | 117 ++++++++-----
- crates/sigs/src/locate/wheel.rs     | 259 ++++++++++++++++++++++++++++
- crates/sigscan/src/main.rs          |  20 ++-
- 6 files changed, 448 insertions(+), 45 deletions(-)
- create mode 100644 crates/sigs/src/locate/wheel.rs
+ crates/runtime-desktop/src/lib.rs      |   1 +
+ crates/runtime-desktop/src/modal.rs    |  87 ++++++++-
+ crates/sigs/src/locate.rs              |   1 +
+ crates/sigs/src/locate/mouse_up.rs     | 117 +++++++----
+ crates/sigs/src/locate/scroll_wheel.rs | 259 +++++++++++++++++++++++++
+ crates/sigscan/src/main.rs             |  20 +-
+ 6 files changed, 440 insertions(+), 45 deletions(-)
+ create mode 100644 crates/sigs/src/locate/scroll_wheel.rs
 
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 9764f24..f3b628c 100644
+index 62c4b84..4349e16 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -327,6 +327,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -362,6 +362,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     feature("modal_dismiss", || modal::install_dismiss(&ix));
     if X86_CODE {
        feature("mouse_up", || modal::install_mouse_up(&ix));
@@ -38,10 +40,10 @@ index 9764f24..f3b628c 100644
        edge_scroll::install(&ix);
     }
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 05e2a62..37c9d91 100644
+index bcb08d9..e9f3eac 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -545,6 +545,13 @@ struct MouseUpSymbols {
+@@ -564,6 +564,13 @@ struct MouseUpSymbols {
     button:    usize,
  }
  
@@ -63,25 +65,17 @@ index 05e2a62..37c9d91 100644
  static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
  static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
  static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
-@@ -1462,6 +1470,17 @@ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-    extra:         ptr::null(),
- };
+@@ -1400,6 +1408,9 @@ static SCRIM_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(scrim_press as *const c_void);
+ static CARD_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(card_press as *const c_void);
+ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_press as *const c_void);
  
 +// The same for a `Box<dyn Fn(&ScrollWheelEvent, ..)>` listener.
-+static SWALLOW_SCROLL_VTBL: RcFnVtbl = RcFnVtbl {
-+   drop_in_place: noop_drop as *const c_void,
-+   size:          0,
-+   align:         1,
-+   call_once:     swallow_scroll as *const c_void,
-+   call_mut:      swallow_scroll as *const c_void,
-+   call:          swallow_scroll as *const c_void,
-+   extra:         ptr::null(),
-+};
++static SWALLOW_SCROLL_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_scroll as *const c_void);
 +
  pub const PHASE_BUBBLE: u8 = 0;
  pub const PHASE_CAPTURE: u8 = 1;
  
-@@ -1642,8 +1661,46 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
+@@ -1570,8 +1581,46 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
     on_mouse_down(div, &SWALLOW_PRESS_VTBL)
  }
  
@@ -130,7 +124,7 @@ index 05e2a62..37c9d91 100644
  ///
  /// # Safety
  ///
-@@ -1978,6 +2035,38 @@ pub fn install_mouse_up(ix: &crate::located::LazyIndex<'_>) {
+@@ -1906,6 +1955,38 @@ pub fn install_mouse_up(ix: &crate::located::LazyIndex<'_>) {
     }
  }
  
@@ -140,8 +134,8 @@ index 05e2a62..37c9d91 100644
 +   let (Some(sym), Some(up)) = (DISMISS_SYM.get(), MOUSE_UP_SYM.get()) else {
 +      return;
 +   };
-+   let found = crate::located::get("wheel::scroll_wheel", || {
-+      phoenix_sigs::locate::wheel::scroll_wheel(
++   let found = crate::located::get("scroll_wheel::scroll_wheel", || {
++      phoenix_sigs::locate::scroll_wheel::scroll_wheel(
 +         ix,
 +         sym.is_hovered as usize,
 +         &[sym.mouse_down_listeners, up.listeners],
@@ -169,7 +163,7 @@ index 05e2a62..37c9d91 100644
  /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
  /// click event argument.
  unsafe extern "C" fn modal_close_callback(
-@@ -4530,6 +4619,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4483,6 +4564,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                 s.float(s.at.opacity, alpha * sheet.opacity());
              });
           }
@@ -177,7 +171,7 @@ index 05e2a62..37c9d91 100644
           if interactive {
              on_mouse_down(&mut sheet_scrim, &SCRIM_PRESS_VTBL);
              on_mouse_down(&mut card, &CARD_PRESS_VTBL);
-@@ -4761,6 +4851,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4714,6 +4796,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        &MODAL_CLOSE_VTBL,
     )?;
     let mut scrim = scrim(SCRIM, progress.clamp(0.0, 1.0))?;
@@ -186,17 +180,17 @@ index 05e2a62..37c9d91 100644
        on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
        on_mouse_down(&mut card, &CARD_PRESS_VTBL);
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index f46b986..d316f59 100644
+index 7dd748a..a378a2b 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -76,6 +76,7 @@ pub mod user_panel;
- pub mod video;
+@@ -64,6 +64,7 @@ pub mod rows;
+ pub mod scale_fade;
  #[cfg(desktop_locators)]
- pub mod views;
-+#[cfg(desktop_locators)] pub mod wheel;
- 
+ pub mod scroll;
++#[cfg(desktop_locators)] pub mod scroll_wheel;
  #[cfg(desktop_locators)]
- pub mod gpui;
+ pub mod selectable;
+ #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
 index 82fd340..37feb27 100644
 --- a/crates/sigs/src/locate/mouse_up.rs
@@ -360,11 +354,11 @@ index 82fd340..37feb27 100644
 +      assert!(most_called([], "pushes").is_err());
 +   }
  }
-diff --git a/crates/sigs/src/locate/wheel.rs b/crates/sigs/src/locate/wheel.rs
+diff --git a/crates/sigs/src/locate/scroll_wheel.rs b/crates/sigs/src/locate/scroll_wheel.rs
 new file mode 100644
 index 0000000..19a1391
 --- /dev/null
-+++ b/crates/sigs/src/locate/wheel.rs
++++ b/crates/sigs/src/locate/scroll_wheel.rs
 @@ -0,0 +1,259 @@
 +//! An `Interactivity`'s scroll-wheel listeners, so a sheet's scrim keeps the
 +//! wheel from what lies under it.
@@ -626,10 +620,10 @@ index 0000000..19a1391
 +   }
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 6168725..bc83346 100644
+index 4714630..ca03737 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -426,16 +426,32 @@ fn check(
+@@ -436,16 +436,32 @@ fn check(
                 .map_err(Clone::clone)
                 .map(|(m, _)| modal_line(m)),
           );
@@ -656,7 +650,7 @@ index 6168725..bc83346 100644
                 .and_then(|(m, div)| {
 -                  locate::mouse_up::mouse_up(
 +                  let up = mouse_up.as_ref().map_err(Clone::clone)?;
-+                  locate::wheel::scroll_wheel(
++                  locate::scroll_wheel::scroll_wheel(
                       ix,
                       m.dismiss.hitbox_is_hovered,
 -                     m.dismiss.mouse_down_listeners,

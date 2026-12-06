@@ -1,14 +1,30 @@
-From 464a0abd1a4606788183e71b88f6a7597a6b5406 Mon Sep 17 00:00:00 2001
+From 4c225de8aaaed194c0462276d0b9debd6ece8761 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 09:22:08 +0000
-Subject: [PATCH 37/82] runtime: each user mention has its own accessory answer
- and can show another name
+Subject: [PATCH 037/100] runtime: each user mention has its own accessory
+ answer and can show another name
 
-The runtime asks a mention accessory once for each user mention in the message text. It gives ctx.mention, ctx.mentionIndex and ctx.mentionCount. ctx.mentionIndex is the number of earlier mentions that show the same name. ctx.mentionCount is the number of mentions that show that name. The runtime counts inside each copy of the message on screen, in the order its texts show. It does not give ctx.mentionCount while the copies that show a user mention show different numbers. A mention in a hidden spoiler counts, but the runtime does not ask about it.
+The runtime asks a mention accessory once for each user mention in the
+message text. It gives ctx.mention, ctx.mentionIndex and
+ctx.mentionCount. ctx.mentionIndex is the number of earlier mentions
+with the same name. ctx.mentionCount is the number of mentions that show
+that name.
 
-The mention shows the name that the answer gives in place of its own name. The runtime keeps each answer for the name, the index and the count that it was given for. It asks again when Phoenix draws the spans of a message text again.
+The runtime counts inside each copy of the message on screen, in the
+order its texts show. It does not give ctx.mentionCount while the copies
+that show a user mention show different numbers. A mention in a hidden
+spoiler counts, but the runtime does not ask about it.
 
-An onEvent handler for linkPress on a user mention gets event.mention, event.mentionIndex and event.mentionCount. event.mentionCount is the number of mentions that show that name in the pressed copy. An intercepting handler can take the press. An event from the text of a message also gets event.messageId.
+The mention shows the name that the answer gives in place of its own
+name. The runtime keeps each answer for the name, the index and the
+count that it was given for. It asks again when Phoenix draws the spans
+of a message text again.
+
+An onEvent handler for linkPress on a user mention gets event.mention,
+event.mentionIndex and event.mentionCount. event.mentionCount is the
+number of mentions that show that name in the pressed copy. An
+intercepting handler can take the press. An event from the text of a
+message also gets event.messageId.
 ---
  crates/runtime-mobile/src/js/ui.rs            |  15 +
  crates/runtime-mobile/src/js/view.rs          |   9 +
@@ -23,7 +39,7 @@ An onEvent handler for linkPress on a user mention gets event.mention, event.men
  10 files changed, 933 insertions(+), 95 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index cfe20ab..465eac8 100644
+index 1854e04..c9a4d5a 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -212,6 +212,12 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
@@ -1411,7 +1427,7 @@ index 5c3d1dc..20ba30d 100644
  
     pub fn emit(
 diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
-index 6c27e8f..b2448a1 100644
+index 5af1689..d9f4ca6 100644
 --- a/crates/runtime-mobile/src/patches/wasm.rs
 +++ b/crates/runtime-mobile/src/patches/wasm.rs
 @@ -335,6 +335,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
@@ -1507,10 +1523,10 @@ index 2a5f21f..e25e379 100644
     if let Place::User(id) = place {
        context.user_id.clone_from(id);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index ebe0854..76bba06 100644
+index dfa912e..bc8ecfc 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1390,8 +1390,16 @@ declare namespace Phoenix {
+@@ -1397,8 +1397,16 @@ declare namespace Phoenix {
      messageId: string;
      /// The message as Phoenix cached it, when it did.
      message?: Message;
@@ -1528,7 +1544,7 @@ index ebe0854..76bba06 100644
    }
  
    type NodeMatch = string | { exact: string } | { prefix: string };
-@@ -1442,8 +1450,18 @@ declare namespace Phoenix {
+@@ -1449,8 +1457,18 @@ declare namespace Phoenix {
      readonly event: string;
      readonly payload: unknown;
      readonly accessibilityId: string | null;
@@ -1548,7 +1564,7 @@ index ebe0854..76bba06 100644
      readonly channelId?: string | null;
      readonly currentUserId?: string | null;
      readonly message?: Message;
-@@ -1502,6 +1520,9 @@ declare namespace Phoenix {
+@@ -1509,6 +1527,9 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;
@@ -1558,7 +1574,7 @@ index ebe0854..76bba06 100644
          view?: MountNode;
        }
      | null
-@@ -1673,10 +1694,12 @@ declare namespace Phoenix {
+@@ -1693,10 +1714,12 @@ declare namespace Phoenix {
      /// after its author's name with `placement: "author"`. It runs once per message and place,
      /// and the result is kept until `update`. With `placement: "reply"` it draws only its icon
      /// after the name in the message's reply preview, its text becoming the accessibility label

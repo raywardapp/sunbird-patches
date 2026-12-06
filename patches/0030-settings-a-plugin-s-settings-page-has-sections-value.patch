@@ -1,18 +1,37 @@
-From caff7b5adb8a977b9c9ac05c44797557254731f8 Mon Sep 17 00:00:00 2001
+From 410056d333ef4a09ab5bd1cc0e5f5ae43a5cb8e0 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:06:47 +0000
-Subject: [PATCH 30/82] settings: a plugin's settings page has sections,
+Subject: [PATCH 030/100] settings: a plugin's settings page has sections,
  values, sub-pages and views
 
-A setting now takes a section. Consecutive switches, buttons, selects, pages and views with the same section draw as one group under it. Text, secret and number fields keep their own groups. A setting with no section keeps its old place.
+A setting now takes a section. Consecutive switches, buttons, selects,
+pages and views with the same section draw as one group under it. Text,
+secret and number fields keep their own groups. A setting with no
+section keeps its old place.
 
-A page setting draws as a row with a value and a chevron. The row opens the settings whose page is its key. The open pages redraw in place when the plugin defines its settings again. An open sub-page closes when its page setting is gone. Pages are one level deep, so a page setting cannot set page.
+A page setting draws as a row with a value and a chevron. The row opens
+the settings whose page is its key. The open pages redraw in place when
+the plugin defines its settings again. An open sub-page closes when its
+page setting is gone. Pages are one level deep, so a page setting cannot
+set page.
 
-A press names its setting by key and kind. A field names its setting by key. A choice names its option by value. Presses, fields and open pages name their plugin by name, so an install or an uninstall of another plugin does not move them.
+A press names its setting by key and kind. A field names its setting by
+key. A choice names its option by value. Presses, fields and open pages
+name their plugin by name, so an install or an uninstall of another
+plugin does not move them.
 
-A plugin can define its settings again between a render and a press. A press or a field that names a plugin or a setting that is gone does nothing. When the plugins change, the runtime drops the unsubmitted text of a field whose plugin no longer defines its setting.
+A plugin can define its settings again between a render and a press. A
+press or a field that names a plugin or a setting that is gone does
+nothing. When the plugins change, the runtime drops the unsubmitted text
+of a field whose plugin no longer defines its setting.
 
-A button can show a value, and a button without onPress is plain text that wraps. A view setting draws a ui.mount tree as a full-width row in the colors that its plugin gave it. On mobile, settings.define throws a TypeError for a prop or a view kind that phoenix does not know. Desktop does not draw page settings, the settings on their pages or view settings. It draws a button without onPress as text. A view setting needs the hooks permission, as phoenix.ui.mount does.
+A button can show a value, and a button without onPress is plain text
+that wraps. A view setting draws a ui.mount tree as a full-width row in
+the colors that its plugin gave it. On mobile, settings.define throws a
+TypeError for a prop or a view kind that phoenix does not know. Desktop
+does not draw page settings, the settings on their pages or view
+settings. It draws a button without onPress as text. A view setting
+needs the hooks permission, as phoenix.ui.mount does.
 ---
  crates/runtime-desktop/src/gpui.rs            |  57 +++-
  crates/runtime-desktop/src/lib.rs             |   6 +
@@ -22,25 +41,25 @@ A button can show a value, and a button without onPress is plain text that wraps
  crates/runtime-mobile/src/settings/batch.rs   |   4 +-
  crates/runtime-mobile/src/settings/code.rs    |  12 +-
  crates/runtime-mobile/src/settings/mod.rs     |  73 +++--
- crates/runtime-mobile/src/settings/pages.rs   |  16 +-
- crates/runtime-mobile/src/settings/plugin.rs  | 260 +++++++++++-------
+ crates/runtime-mobile/src/settings/pages.rs   |  20 +-
+ crates/runtime-mobile/src/settings/plugin.rs  | 262 +++++++++++-------
  crates/runtime-mobile/src/settings/render.rs  | 141 +++++++---
  crates/runtime-mobile/src/settings/rows.rs    |  58 ++--
  crates/runtime-mobile/src/settings/tree.rs    |  30 +-
  crates/runtime/phoenix.d.ts                   |  33 ++-
  crates/runtime/src/js/mod.rs                  |   2 +
  crates/runtime/src/js/settings.rs             | 112 +++++++-
- crates/runtime/src/lib.rs                     |  35 ++-
+ crates/runtime/src/lib.rs                     |  39 ++-
  crates/runtime/src/platform.rs                |   5 +
  crates/runtime/src/remote.rs                  |   6 +-
  crates/runtime/src/wasm/imports.rs            |  13 +-
- 20 files changed, 731 insertions(+), 298 deletions(-)
+ 20 files changed, 737 insertions(+), 302 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 45db0fb..01ef6d6 100644
+index c275ed0..352bf69 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -2580,10 +2580,10 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
+@@ -2837,10 +2837,10 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
        desc.push_str(err);
     }
     let mut controls = b.h_row(8.0, false);
@@ -54,16 +73,16 @@ index 45db0fb..01ef6d6 100644
     };
     if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
        controls = b.push_div(controls, icon);
-@@ -2875,7 +2875,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
-       buttons: actions,
-    });
+@@ -3130,7 +3130,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+ 
+    sections.push(ModalSection::Footer(actions));
  
 -   if plugin.settings.is_empty() {
 +   if !plugin.settings.iter().any(drawn) {
        return Some(PageModalSpec {
           title: plugin.name,
           sections,
-@@ -2891,7 +2891,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+@@ -3146,7 +3146,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
           sections,
        });
     }
@@ -72,7 +91,7 @@ index 45db0fb..01ef6d6 100644
        sections.push(setting_section(&plugin.name, setting));
     }
     Some(PageModalSpec {
-@@ -2900,6 +2900,12 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
+@@ -3155,6 +3155,12 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
     })
  }
  
@@ -85,7 +104,7 @@ index 45db0fb..01ef6d6 100644
  /// One setting on a plugin's modal. Each change shows the page again.
  fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
     let title = |shown: Option<&str>| {
-@@ -2935,13 +2941,11 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
+@@ -3190,13 +3196,11 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
        Control::Multi { options, chosen } => {
           select_section(&plugin, &key, setting, options, Picked::Many(chosen))
        },
@@ -104,7 +123,7 @@ index 45db0fb..01ef6d6 100644
        },
        Control::Text(value) => {
           ModalSection::Field {
-@@ -3110,6 +3114,35 @@ fn select_section(
+@@ -3366,6 +3370,35 @@ fn select_section(
     }
  }
  
@@ -141,10 +160,10 @@ index 45db0fb..01ef6d6 100644
     root = section_title(b, root, "Developer");
     root = b.push_div(root, developer_card(b));
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 5ac3572..258bdfd 100644
+index 894faf2..00111e6 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -101,6 +101,7 @@ use phoenix_runtime::{
+@@ -107,6 +107,7 @@ use phoenix_runtime::{
     ThemeInfo,
     Tweak,
     UiRefusal,
@@ -152,7 +171,7 @@ index 5ac3572..258bdfd 100644
     WasmAction,
     WasmDecorator,
     WasmTab,
-@@ -951,6 +952,11 @@ impl Platform for Desktop {
+@@ -1057,6 +1058,11 @@ impl Platform for Desktop {
        phoenix.set("native", js::native::object(ctx)?)
     }
  
@@ -225,10 +244,10 @@ index 12b699c..b4cb1c3 100644
     ctx: &Ctx<'js>,
     object: &Object<'js>,
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index f2201e7..4f41d99 100644
+index 4498474..4b30651 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -55,6 +55,7 @@ use phoenix_runtime::{
+@@ -56,6 +56,7 @@ use phoenix_runtime::{
     Started,
     Tweak,
     UiRefusal,
@@ -236,7 +255,7 @@ index f2201e7..4f41d99 100644
     WasmAction,
     WasmDecorator,
     WasmTab,
-@@ -166,6 +167,10 @@ impl Platform for Mobile {
+@@ -177,6 +178,10 @@ impl Platform for Mobile {
        Ok(())
     }
  
@@ -457,10 +476,10 @@ index 592e5cb..52e7c30 100644
  }
  
 diff --git a/crates/runtime-mobile/src/settings/batch.rs b/crates/runtime-mobile/src/settings/batch.rs
-index 0bfe851..06cc430 100644
+index 99f8410..55a5ec0 100644
 --- a/crates/runtime-mobile/src/settings/batch.rs
 +++ b/crates/runtime-mobile/src/settings/batch.rs
-@@ -114,8 +114,8 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
+@@ -175,8 +175,8 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
              } else {
                 (*event == Prop::SUBMIT.key()).then_some(Job::Submit(field))
              }
@@ -633,20 +652,26 @@ index be41e80..06ce0a4 100644
              let mut ops = state.run(job);
              if !state.motion.is_empty() {
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 7c765dc..7952465 100644
+index 7461316..5e0544e 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -51,8 +51,7 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -51,13 +51,12 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
     } else {
        plugins
           .iter()
 -         .enumerate()
 -         .map(|(index, plugin)| {
 +         .map(|plugin| {
-             let subtitle = plugin
-                .state
-                .error()
-@@ -63,8 +62,8 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+             if !plugin.state.supported() {
+                return button_row(
+                   &format!("{} (Unsupported)", plugin.name),
+                   ICON_PLUGIN,
+-                  Some(Press::OpenPlugin(index)),
++                  Some(Press::OpenPlugin(plugin.name.clone())),
+                   true,
+                );
+             }
+@@ -71,8 +70,8 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
                 &plugin.name,
                 subtitle.as_deref(),
                 plugin.state.is_on(),
@@ -657,7 +682,7 @@ index 7c765dc..7952465 100644
              )
           })
           .collect()
-@@ -86,9 +85,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -94,9 +93,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
           section("Plugins", rows),
           debug_section(),
           section("About", vec![
@@ -670,7 +695,7 @@ index 7c765dc..7952465 100644
              // iOS hooks nothing inline: it swaps the bridge's vtable slots.
              value_row(
                 "Hook library",
-@@ -97,8 +96,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -105,8 +104,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
                 } else {
                    "ShadowHook"
                 },
@@ -681,11 +706,20 @@ index 7c765dc..7952465 100644
           ]),
        ])
        .collect()
+@@ -197,7 +197,7 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+       .map(|(index, plugin)| {
+          let present = plugins.iter().find(|other| other.name == plugin.name);
+          if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
+-            return value_row(&plugin.title, "Unsupported");
++            return value_row(&plugin.title, "Unsupported", None);
+          }
+          let on = present.is_some_and(|other| other.installed || other.state.is_on());
+          let subtitle = plugin.disclosure.as_ref().map_or_else(
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 10fb821..f05f487 100644
+index 66f8fe0..c02ad51 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
-@@ -4,63 +4,70 @@ use phoenix_runtime::{
+@@ -4,69 +4,76 @@ use phoenix_runtime::{
     Control,
     PluginInfo,
     PluginState,
@@ -739,42 +773,49 @@ index 10fb821..f05f487 100644
 +pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
 +   let name = &plugin.name;
     let (subtitle, status) = match &plugin.state {
+       PluginState::Unsupported { .. } => (None, "Unsupported"),
        PluginState::Failed(error) => (Some(format!("Failed: {error}")), "failed"),
        PluginState::On => (None, "running"),
        PluginState::Off => (None, "off"),
     };
 -   let (rows, fields) = setting_controls(index, plugin);
-    let mut sections = vec![section("", vec![switch_row(
-       Some(ICON_PLUGIN),
-       "Enabled",
-       subtitle.as_deref(),
-       plugin.state.is_on(),
--      Press::Toggle(index),
--      Press::Toggle(index),
-+      Press::Toggle(name.clone()),
-+      Press::Toggle(name.clone()),
-    )])];
+    let switch = if plugin.state.supported() {
+       switch_row(
+          Some(ICON_PLUGIN),
+          "Enabled",
+          subtitle.as_deref(),
+          plugin.state.is_on(),
+-         Press::Toggle(index),
+-         Press::Toggle(index),
++         Press::Toggle(name.clone()),
++         Press::Toggle(name.clone()),
+       )
+    } else {
+-      value_row("Enabled", "Unsupported")
++      value_row("Enabled", "Unsupported", None)
+    };
+    let mut sections = vec![section("", vec![switch])];
 -   if !rows.is_empty() {
 -      sections.push(section("Settings", rows));
 -   }
 -   sections.extend(fields);
 +   sections.extend(setting_sections(plugin, None));
-    let mut actions = vec![
-       button_row(
-          "Edit code",
-          ICON_CONSOLE,
--         Some(Press::EditCode(index)),
-+         Some(Press::EditCode(name.clone())),
-          true,
-       ),
--      button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false),
-+      button_row(
+    let mut actions = vec![button_row(
+       "Edit code",
+       ICON_CONSOLE,
+-      Some(Press::EditCode(index)),
++      Some(Press::EditCode(name.clone())),
+       true,
+    )];
+    if plugin.state.supported() {
+-      actions.push(button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false));
++      actions.push(button_row(
 +         "Reload",
 +         ICON_RELOAD,
 +         Some(Press::Reload(name.clone())),
 +         false,
-+      ),
-    ];
++      ));
+    }
     if plugin.installed {
        let mut uninstall = button_row(
           "Uninstall",
@@ -784,7 +825,7 @@ index 10fb821..f05f487 100644
           false,
        );
        // `root > row > [icon, label]`, both in the danger color.
-@@ -75,23 +82,27 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
+@@ -81,23 +88,27 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
        actions.push(uninstall);
     }
     sections.push(section("", actions));
@@ -817,7 +858,7 @@ index 10fb821..f05f487 100644
           .collect()
     };
     sections.push(section("Permissions", permissions));
-@@ -99,70 +110,133 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
+@@ -105,70 +116,133 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
     sections
  }
  
@@ -1299,7 +1340,7 @@ index f30d6cd..c876fb3 100644
        });
        while self
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 733f31f..9743dbb 100644
+index da0d71e..50cc0de 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
 @@ -11,17 +11,20 @@ use phoenix_ui_mobile::{
@@ -1449,7 +1490,7 @@ index 6a86cd7..05a82c1 100644
           animate.flipped = true;
        }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index c063ff8..a7461d2 100644
+index f377e2d..86c4dec 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -964,6 +964,14 @@ declare namespace Phoenix {
@@ -1498,7 +1539,7 @@ index c063ff8..a7461d2 100644
    } & {
      -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
    };
-@@ -1393,6 +1410,14 @@ declare namespace Phoenix {
+@@ -1400,6 +1417,14 @@ declare namespace Phoenix {
      key?: string;
    }
  
@@ -1514,10 +1555,10 @@ index c063ff8..a7461d2 100644
      before?: "start" | "end" | number;
    }
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index b79307d..d423c4c 100644
+index 3171587..7922a50 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -488,6 +488,8 @@ impl Engine {
+@@ -497,6 +497,8 @@ impl Engine {
                          description: definition.description.clone(),
                          control:     definition.kind.current(picked),
                          multiline:   definition.multiline,
@@ -1745,16 +1786,20 @@ index 073eacb..f27f3e0 100644
     Ok(values)
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 711ec0f..fbbfb33 100644
+index a20815a..4a8b503 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -6,12 +6,15 @@
+@@ -6,13 +6,18 @@
  //! a plugin's hook turns its event on.
  
  use std::{
 +   any::Any,
     collections::BTreeMap,
-+   fmt,
+-   fmt::Write as _,
++   fmt::{
++      self,
++      Write as _,
++   },
     path::{
        Path,
        PathBuf,
@@ -1764,7 +1809,7 @@ index 711ec0f..fbbfb33 100644
        Mutex,
        OnceLock,
        atomic::{
-@@ -303,9 +306,13 @@ pub struct Setting {
+@@ -356,9 +361,13 @@ pub struct Setting {
     pub control:     Control,
     /// A text setting edited over several lines.
     pub multiline:   bool,
@@ -1779,7 +1824,7 @@ index 711ec0f..fbbfb33 100644
  pub enum Control {
     Switch(bool),
     Text(String),
-@@ -321,7 +328,23 @@ pub enum Control {
+@@ -374,7 +383,23 @@ pub enum Control {
        chosen:  Vec<String>,
     },
     Number(f64),
@@ -1804,7 +1849,7 @@ index 711ec0f..fbbfb33 100644
  }
  
  impl Control {
-@@ -344,7 +367,13 @@ impl Control {
+@@ -397,7 +422,13 @@ impl Control {
                 .collect();
              Some(Chosen::List(next))
           },
@@ -1820,7 +1865,7 @@ index 711ec0f..fbbfb33 100644
     }
  }
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 55887b3..9be4a0a 100644
+index 5fac19e..98fabb8 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
 @@ -16,6 +16,7 @@ use rquickjs::{
@@ -1831,7 +1876,7 @@ index 55887b3..9be4a0a 100644
     discord::{
        Authorization,
        DiscordError,
-@@ -463,6 +464,10 @@ pub trait Platform: Sync {
+@@ -520,6 +521,10 @@ pub trait Platform: Sync {
        messages: &Object<'js>,
     ) -> rquickjs::Result<()>;
  
@@ -1843,10 +1888,10 @@ index 55887b3..9be4a0a 100644
     fn console<'js>(&self, _ctx: &Ctx<'js>, _phoenix: &Object<'js>) -> rquickjs::Result<()> {
        Ok(())
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index 6513ec6..9abd1f5 100644
+index 94a354a..83c5e92 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -768,6 +768,8 @@ enum ControlJson<'a> {
+@@ -769,6 +769,8 @@ enum ControlJson<'a> {
        value: f64,
     },
     Button,
@@ -1855,7 +1900,7 @@ index 6513ec6..9abd1f5 100644
  }
  
  #[derive(Serialize)]
-@@ -816,7 +818,9 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
+@@ -817,7 +819,9 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
              }
           },
           Control::Number(value) => ControlJson::Number { value: *value },
@@ -1867,10 +1912,10 @@ index 6513ec6..9abd1f5 100644
        Self {
           key: &setting.key,
 diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
-index 734247f..0bb52ff 100644
+index 31fb475..e9840e8 100644
 --- a/crates/runtime/src/wasm/imports.rs
 +++ b/crates/runtime/src/wasm/imports.rs
-@@ -428,7 +428,12 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
+@@ -435,7 +435,12 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
        },
        (settings::Kind::Number(_), Some(Chosen::Number(number))) => Control::Number(*number),
        (settings::Kind::Number(default), _) => Control::Number(*default),
@@ -1884,7 +1929,7 @@ index 734247f..0bb52ff 100644
     };
     Setting {
        key: spec.key.clone(),
-@@ -436,6 +441,8 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
+@@ -443,6 +448,8 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
        description: spec.description.clone(),
        control,
        multiline: matches!(spec.kind, settings::Kind::Multiline(_)),
@@ -1893,7 +1938,7 @@ index 734247f..0bb52ff 100644
     }
  }
  
-@@ -460,7 +467,9 @@ impl settings::Host for Guest {
+@@ -467,7 +474,9 @@ impl settings::Host for Guest {
           Control::Text(text) | Control::Secret(text) => settings::Value::Text(text),
           Control::Select { chosen, .. } => settings::Value::Text(chosen),
           Control::Number(number) => settings::Value::Number(number),

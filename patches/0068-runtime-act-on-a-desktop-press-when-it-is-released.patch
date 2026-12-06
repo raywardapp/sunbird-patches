@@ -1,31 +1,42 @@
-From 0e702a32bf373fd777ce520f96a9ac99cbf18598 Mon Sep 17 00:00:00 2001
+From 095642075e024fa1b6e36726e4e52cf45243dd2c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 04:15:49 +0000
-Subject: [PATCH 68/82] runtime: act on a desktop press when it is released
+Subject: [PATCH 068/100] runtime: act on a desktop press when it is released
 
-The icon buttons and the plugin filter menu now act on a click, as Discord's controls do. A left press starts the click, and a left release over the same control runs it. A release away from the control ends the press without an action. When controls are nested, the innermost control under the press acts. The click is keyed on the control's action, so a redraw between the press and the release cannot run another control's action.
+The icon buttons and the plugin filter menu now act on a click, as
+Discord's controls do. A left press starts the click, and a left release
+over the same control runs it. A release away from the control ends the
+press without an action. When controls are nested, the innermost control
+under the press acts. The click is keyed on the control's action, so a
+redraw between the press and the release cannot run another control's
+action.
 
-The runtime finds the list of mouse-up listeners of an element from the listeners that GPUI adds for a release outside an element. Where Discord is not an x86-64 build, or the runtime cannot find that list, a left press on these controls runs the action. That press does not go to the parent controls. A press of another mouse button does nothing.
+The runtime finds the list of mouse-up listeners of an element from the
+listeners that GPUI adds for a release outside an element. Where Discord
+is not an x86-64 build, or the runtime cannot find that list, a left
+press on these controls runs the action. That press does not go to the
+parent controls. A press of another mouse button does nothing.
 
 The scrim and the sheet rows still act on the press.
 ---
  crates/runtime-desktop/src/double_click.rs |   2 +-
- crates/runtime-desktop/src/gpui.rs         | 101 ++++---
+ crates/runtime-desktop/src/gpui.rs         |  95 ++++---
  crates/runtime-desktop/src/lib.rs          |   1 +
  crates/runtime-desktop/src/modal.rs        | 314 +++++++++++++++++++--
+ crates/runtime/src/plugin_platform.rs      |   2 +-
  crates/runtime/src/update.rs               |   2 +-
  crates/sigs/src/locate.rs                  |   3 +-
  crates/sigs/src/locate/mouse_up.rs         | 272 ++++++++++++++++++
  crates/sigs/src/locate/scroll.rs           |   4 +-
  crates/sigscan/src/main.rs                 |  34 ++-
- 9 files changed, 659 insertions(+), 74 deletions(-)
+ 10 files changed, 662 insertions(+), 67 deletions(-)
  create mode 100644 crates/sigs/src/locate/mouse_up.rs
 
 diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
-index c529954..cc8c4bf 100644
+index ea55ad8..359025b 100644
 --- a/crates/runtime-desktop/src/double_click.rs
 +++ b/crates/runtime-desktop/src/double_click.rs
-@@ -35,7 +35,7 @@ use crate::{
+@@ -39,7 +39,7 @@ use crate::{
  /// `Navigate` niches.
  const CLICK_COUNT: usize = 0x8;
  const BUTTON: usize = 0x10;
@@ -35,32 +46,19 @@ index c529954..cc8c4bf 100644
  const PRESS_WINDOW: Duration = Duration::from_secs(2);
  
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index e36ee5b..d437423 100644
+index bab8707..963230f 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -286,40 +286,23 @@ pub fn fraction(f: f32) -> u64 {
+@@ -312,32 +312,25 @@ pub fn fraction(f: f32) -> u64 {
  /// `CursorStyle::PointingHand`.
  const CURSOR_POINTING_HAND: u8 = 5;
  
 -/// A press on a plain element made clickable by [`Builder::clickable`]. It is
 -/// zero-sized, so the action's id plus one rides in its data pointer, which
 -/// GPUI never reads or frees.
--static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
--   drop_in_place: noop_drop as *const c_void,
--   size:          0,
--   align:         1,
--   call_once:     element_press as *const c_void,
--   call_mut:      element_press as *const c_void,
--   call:          element_press as *const c_void,
--   extra:         ptr::null(),
--};
-+/// A plain element made clickable by [`Builder::clickable`], keyed on its
-+/// action, because the action ids change when a frame draws other controls.
-+struct ElementClick;
- 
--const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
-+impl crate::modal::Click for ElementClick {
-+   type Key = Action;
+-static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(element_press as *const c_void);
+-
+ pub const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
  
 -/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 -unsafe fn element_press(
@@ -80,6 +78,13 @@ index e36ee5b..d437423 100644
 -         crate::modal::force_redraw();
 -      }
 -   });
++/// A plain element made clickable by [`Builder::clickable`], keyed on its
++/// action, because the action ids change when a frame draws other controls.
++struct ElementClick;
++
++impl crate::modal::Click for ElementClick {
++   type Key = Action;
++
 +   fn key(id: u64) -> Option<Action> {
 +      lookup_action(id)
 +   }
@@ -93,7 +98,7 @@ index e36ee5b..d437423 100644
  type DivNewFn = unsafe extern "C" fn(*mut RawDiv, *const c_void) -> *mut RawDiv;
  type DivMutFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv) -> *mut RawDiv;
  type DivStyleMutFn = unsafe extern "C" fn(*mut RawDiv) -> *mut u8;
-@@ -427,7 +410,7 @@ impl Default for UiState {
+@@ -478,7 +471,7 @@ impl Default for UiState {
  
  static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
  
@@ -102,7 +107,7 @@ index e36ee5b..d437423 100644
  enum Action {
     SetTab(Tab),
     SetFilter(PluginFilter),
-@@ -436,7 +419,7 @@ enum Action {
+@@ -487,7 +480,7 @@ enum Action {
     ToggleCatalogFilterMenu,
     OpenPlugin(String),
     ToggleStaff,
@@ -111,8 +116,8 @@ index e36ee5b..d437423 100644
     ReloadAll,
     OpenDevTools,
     JoinServer,
-@@ -451,6 +434,16 @@ enum Action {
-    InstallCatalog(Listed),
+@@ -504,6 +497,16 @@ enum Action {
+    Choose(Vec<Self>),
  }
  
 +/// A startup setting's setter, which `Action`'s equality compares by address.
@@ -128,7 +133,7 @@ index e36ee5b..d437423 100644
  static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
  
  fn register_action(action: Action) -> u64 {
-@@ -488,7 +481,7 @@ unsafe fn switch_callback(
+@@ -541,7 +544,7 @@ unsafe fn switch_callback(
        };
        match action {
           Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
@@ -137,7 +142,7 @@ index e36ee5b..d437423 100644
              crate::config::update(|config| set(config, on));
              // The login entry is the registry or a file, so it is written off
              // Discord's UI thread.
-@@ -1114,12 +1107,11 @@ impl Builder {
+@@ -1147,12 +1150,11 @@ impl Builder {
        true
     }
  
@@ -152,7 +157,7 @@ index e36ee5b..d437423 100644
        div
     }
  
-@@ -1194,7 +1186,7 @@ impl Builder {
+@@ -1225,7 +1227,7 @@ impl Builder {
     }
  
     /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
@@ -161,7 +166,7 @@ index e36ee5b..d437423 100644
     fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
        let pal = crate::mana_theme::sunbird_palette();
        let color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-@@ -3469,7 +3461,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+@@ -3711,7 +3713,7 @@ fn startup_card(b: &Builder) -> RawDiv {
           "Start Sunbird on login",
           Some("Open Discord with Sunbird when you sign in to your computer."),
           config.auto_start,
@@ -170,7 +175,7 @@ index e36ee5b..d437423 100644
        ),
     );
     #[cfg(windows)]
-@@ -3482,7 +3474,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+@@ -3724,7 +3726,7 @@ fn startup_card(b: &Builder) -> RawDiv {
              "Start minimized on login",
              Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
              config.start_minimized,
@@ -179,7 +184,7 @@ index e36ee5b..d437423 100644
           ),
        );
     }
-@@ -3494,7 +3486,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+@@ -3736,7 +3738,7 @@ fn startup_card(b: &Builder) -> RawDiv {
           "Auto-update Sunbird on launch",
           Some("Download the newest Sunbird loader each time the launcher starts Discord."),
           config.auto_update,
@@ -188,8 +193,8 @@ index e36ee5b..d437423 100644
        ),
     );
     let failed = crate::health::snapshot().feature_failures();
-@@ -3590,6 +3582,33 @@ mod tests {
- 
+@@ -3833,6 +3835,33 @@ mod tests {
+    use super::matches_query;
     use crate::modal::ModalRow;
  
 +   #[test]
@@ -223,10 +228,10 @@ index e36ee5b..d437423 100644
     fn a_held_page_lock_counts_as_open_without_waiting() {
        let _held = super::PLUGIN_PAGE
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index b07aa66..cc044a1 100644
+index 044b760..d7b9436 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -322,6 +322,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -357,6 +357,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     modal::install(&image, &ix);
     feature("modal_dismiss", || modal::install_dismiss(&ix));
     if X86_CODE {
@@ -235,7 +240,7 @@ index b07aa66..cc044a1 100644
        edge_scroll::install(&ix);
     }
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index eed4f46..20b3d48 100644
+index 9eeae36..7734894 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
 @@ -8,8 +8,10 @@
@@ -249,7 +254,7 @@ index eed4f46..20b3d48 100644
     mem::MaybeUninit,
     ops::{
        Deref,
-@@ -56,15 +58,12 @@ use phoenix_runtime::{
+@@ -56,11 +58,7 @@ use phoenix_runtime::{
     },
     js::At,
  };
@@ -262,12 +267,15 @@ index eed4f46..20b3d48 100644
  use phoenix_sigs::{
     layout,
     locate::{
-       fields::FieldLayout,
+@@ -68,6 +66,7 @@ use phoenix_sigs::{
+          FieldLayout,
+          Placeholders,
+       },
 +      gpui_layout::DivLayout,
        modal::{
           Dismiss,
           ModalLayout,
-@@ -525,10 +524,19 @@ struct DismissSymbols {
+@@ -546,10 +545,19 @@ struct DismissSymbols {
     is_hovered:           IsHoveredFn,
     /// `Div` offset of its `Box<Interactivity>`.
     interactivity:        usize,
@@ -287,7 +295,7 @@ index eed4f46..20b3d48 100644
  /// `build(out, name, len, kind, closure)` of a dismiss stack entry's config.
  type DismissBuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u8, *const u8);
  /// `register(config, window, cx)`, which takes the config.
-@@ -616,6 +624,7 @@ fn epoch_ms() -> u64 {
+@@ -618,6 +626,7 @@ static RECHECK: AtomicBool = AtomicBool::new(false);
  static MODAL_SYM: OnceLock<ModalSymbols> = OnceLock::new();
  static FIELD_SYM: OnceLock<TextFieldSymbols> = OnceLock::new();
  static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
@@ -295,7 +303,7 @@ index eed4f46..20b3d48 100644
  static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
  static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
  static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
-@@ -1610,22 +1619,240 @@ unsafe fn push_mouse_down(
+@@ -1549,22 +1558,240 @@ unsafe fn push_mouse_down(
     vtbl: &'static RcFnVtbl,
     data: impl FnOnce() -> Option<*mut u8>,
  ) -> bool {
@@ -544,9 +552,9 @@ index eed4f46..20b3d48 100644
  }
  
  /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
-@@ -2226,15 +2453,16 @@ pub fn sret_wrap(addr: usize) -> Result<usize, &'static str> {
-    }
- }
+@@ -2157,15 +2384,16 @@ pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
+ // Installation (`DllMain` / `crate::prepare`)
+ // ---------------------------------------------------------------------------
  
 -fn set_dismiss(found: &Dismiss, interactivity: usize) {
 +fn set_dismiss(found: &Dismiss, div: &DivLayout) {
@@ -566,7 +574,7 @@ index eed4f46..20b3d48 100644
        }
     });
  }
-@@ -2245,7 +2473,7 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
+@@ -2176,7 +2404,7 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
  fn install_mouse_down_fallback(ix: &LazyIndex<'_>, div: &DivLayout) {
     match crate::located::get("modal::dismiss", || modal::dismiss(ix, div)) {
        Ok(found) => {
@@ -575,7 +583,7 @@ index eed4f46..20b3d48 100644
           log::info!("desktop mouse_down: resolved {found:x?}");
        },
        Err(err) => log::warn!("desktop mouse_down: {err}, rowDoubleTap disabled"),
-@@ -2274,7 +2502,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+@@ -2205,7 +2433,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
           return;
        },
     };
@@ -584,7 +592,7 @@ index eed4f46..20b3d48 100644
  
     let modal_sym = match (|| -> Result<ModalSymbols, &'static str> {
        let modal_new = sret_wrap(found.modal_new)?;
-@@ -4372,6 +4600,52 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+@@ -4334,6 +4562,52 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
  
  #[cfg(test)]
  mod tests {
@@ -637,11 +645,23 @@ index eed4f46..20b3d48 100644
     #[test]
     fn coalesce_folds_whitespace_and_same_colors() {
        let tokens = [
+diff --git a/crates/runtime/src/plugin_platform.rs b/crates/runtime/src/plugin_platform.rs
+index 25c4727..4ab6c12 100644
+--- a/crates/runtime/src/plugin_platform.rs
++++ b/crates/runtime/src/plugin_platform.rs
+@@ -1,6 +1,6 @@
+ //! The host targets declared in a plugin manifest or catalog entry.
+ 
+-#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
++#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+ #[serde(untagged)]
+ pub enum PluginPlatform {
+    /// Older plugins omit the field and can run everywhere.
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 0f1662f..9ef71b6 100644
+index 11e67a6..8cddef6 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
-@@ -79,7 +79,7 @@ impl Update {
+@@ -80,7 +80,7 @@ impl Update {
  }
  
  /// A plugin the site offers, as `index.json` lists it.
@@ -651,10 +671,10 @@ index 0f1662f..9ef71b6 100644
     pub name:        String,
     pub title:       String,
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index d8e4a63..25b5c40 100644
+index ea960af..2b13891 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -37,11 +37,12 @@ pub mod image;
+@@ -43,11 +43,12 @@ pub mod image;
  pub mod macos;
  #[cfg(desktop_locators)]
  pub mod media_viewer;
@@ -666,7 +686,7 @@ index d8e4a63..25b5c40 100644
 -pub mod menu;
 +#[cfg(desktop_locators)] pub mod mouse_up;
  #[cfg(desktop_locators)]
- pub mod rail;
+ pub mod profile_roles;
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
 new file mode 100644
@@ -947,11 +967,11 @@ index 0000000..82fd340
 +   }
 +}
 diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
-index 88b7463..06f8bbc 100644
+index 16d2567..f1724df 100644
 --- a/crates/sigs/src/locate/scroll.rs
 +++ b/crates/sigs/src/locate/scroll.rs
-@@ -39,7 +39,7 @@ const SHORT: usize = 0x100;
- const NEIGHBOURS: usize = 16;
+@@ -37,7 +37,7 @@ const SOURCE: &str = "elements/div.rs";
+ const SHORT: usize = 0x100;
  
  /// Where `Interactivity` keeps its listener `Vec`s.
 -const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
@@ -959,7 +979,7 @@ index 88b7463..06f8bbc 100644
  
  /// A `RefCell` borrow taken this many steps after the load of its `Rc`.
  const BORROW_REACH: usize = 8;
-@@ -96,7 +96,7 @@ fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
+@@ -94,7 +94,7 @@ fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
        .ok_or_else(|| format!("no argument register {index}"))
  }
  
@@ -969,10 +989,10 @@ index 88b7463..06f8bbc 100644
        Ok(())
     } else {
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 40baaa7..d3d6719 100644
+index f9562e5..28cb16a 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -410,18 +410,36 @@ fn check(
+@@ -420,18 +420,36 @@ fn check(
              "icon names",
              locate::menu::icon_names(image).map(|names| format!("{} names", names.len())),
           );

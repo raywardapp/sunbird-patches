@@ -1,0 +1,1095 @@
+From be023b447ac338fa7bc598441cb1dd5db960d2e1 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 17:53:21 +0000
+Subject: [PATCH 083/100] runtime: Tab through desktop plugin text fields and
+ Mana's buttons
+
+A text field on a plugin's page on Desktop Phoenix is now a tab stop.
+This applies to a settings page and to a page that a wasm plugin draws.
+Tab moves focus into the field, where typing goes, and Tab and Shift+Tab
+move out of it to the next or previous stop. A field that is below the
+scroll area scrolls into view.
+
+Before, a Tab in a field went to the first stop of the page. A Shift+Tab
+after a click in a field put focus on the modal itself, where Tab did
+nothing. A page that opens never puts focus in a field, so typing starts
+only after a Tab or a click. Fields on a page under a sheet, or on the
+root page kept off screen, are not stops.
+
+The X in the modal's header and the Close button in its footer are now
+in the Tab order too. The X comes before the first stop of the page, and
+Close comes after its last stop. Tab and Shift+Tab still wrap inside the
+modal. Mana's own buttons inside a page row are not a second stop.
+
+The runtime reads the order from the tab stops that the last frame of
+the modal painted, in the window that painted the page. The footer
+buttons are the last tab stops of the run that is painted right after
+the page. The runtime takes only as many footer buttons as the modal
+adds, and the same rule applies to the header buttons.
+
+When the next frame begins, the runtime forgets the painted stops, so a
+page or data change never moves focus to an old handle. A click ends the
+wait for the first Tab, so Enter and Space press the stop that the user
+clicked. A stop that shows later does not take focus.
+
+Enter and Space still press a stop when the key goes down, so a held key
+repeats the press. After a pointer press in a text field, the first Tab
+or Shift+Tab stays in the field. Mana's focus lock puts focus back where
+the press put it. The next Tab moves on.
+
+The tab-map insert and the focus lock's step come from sigscan locators.
+When a locator does not find them, the modal gets no stops of its own,
+not even for its rows and switches. Tab then moves only through Mana's
+own controls, as before.
+---
+ crates/runtime-desktop/src/focus.rs | 501 ++++++++++++++++++++++++++--
+ crates/runtime-desktop/src/modal.rs |  46 +--
+ crates/sigs/src/locate.rs           |   9 +-
+ crates/sigs/src/locate/focus.rs     | 132 +++++++-
+ 4 files changed, 623 insertions(+), 65 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index 7665e0f..2e4842a 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -1,12 +1,13 @@
+-//! Keyboard focus in the plugin modal: its rows, switches and page buttons
+-//! are GPUI tab stops, Tab and Shift+Tab step through them and wrap inside
+-//! the modal, Enter and Space press the focused one, and a focused stop
+-//! scrolls into view and draws Discord's focus ring
+-//! ([`phoenix_sigs::locate::focus`]).
++//! Keyboard focus in the plugin modal: its rows, switches, page buttons and
++//! text fields are GPUI tab stops. Tab and Shift+Tab step through them and
++//! through Mana's own header and footer buttons, and focus wraps inside the
++//! modal. Enter and Space press the focused stop, and a focused stop scrolls
++//! into view and draws Discord's focus ring ([`phoenix_sigs::locate::focus`]).
+ 
+ use std::{
+    collections::HashMap,
+    ffi::c_void,
++   mem::MaybeUninit,
+    sync::{
+       Arc,
+       LazyLock,
+@@ -50,6 +51,8 @@ type MoveFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+ type TabFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut u8);
+ type KeyFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut c_void) -> bool;
+ type ClampFn = unsafe fn(*mut u8, *const [f32; 4], *const u8, *mut u8, *mut u8) -> (f32, f32);
++type InsertFn = unsafe extern "C" fn(*mut c_void, *const Handle);
++type LockStepFn = unsafe extern "C" fn(bool, *mut c_void, *mut c_void) -> bool;
+ 
+ /// The ring's width, as web's react-focus-rings draws it.
+ const RING: f32 = 4.0;
+@@ -78,13 +81,45 @@ static PREV: OnceLock<MoveFn> = OnceLock::new();
+ static TAB: OnceLock<TabFn> = OnceLock::new();
+ static KEY: OnceLock<KeyFn> = OnceLock::new();
+ static CLAMP: OnceLock<ClampFn> = OnceLock::new();
++static INSERT: OnceLock<InsertFn> = OnceLock::new();
++static LOCK_STEP: OnceLock<LockStepFn> = OnceLock::new();
++/// The tab stops painted since the modal frame began, in paint order, while
++/// a page shows, so they always belong to the stops drawn last.
++static PAINTED: Mutex<Vec<Painted>> = Mutex::new(Vec::new());
++static PAINTING: AtomicBool = AtomicBool::new(false);
+ /// Every hook is in, so the modal may draw stops and Tab may move between them.
+ static READY: AtomicBool = AtomicBool::new(false);
+ 
++/// A focus handle that the tab map's insert took. GPUI can leave padding beside
++/// the `tab_stop` byte unset, so the bytes stay `MaybeUninit` and the id and
++/// flag are read at their own widths.
++#[derive(Clone, Copy)]
++struct Painted {
++   id:       u64,
++   tab_stop: bool,
++   /// The tab map it went into, one per window.
++   map:      usize,
++   handle:   MaybeUninit<Handle>,
++}
++
++impl Painted {
++   const fn ours(handle: Handle, map: usize) -> Self {
++      Self {
++         id: handle[0],
++         tab_stop: true,
++         map,
++         handle: MaybeUninit::new(handle),
++      }
++   }
++}
++
+ /// One tab stop drawn this frame, in Tab order.
+ struct Stop {
+    handle: Handle,
+-   press:  Press,
++   /// What Enter and Space run. A field has none, because it takes the keys
++   /// itself.
++   press:  Option<Press>,
++   wraps:  Wraps,
+    /// The `ScrollHandle` GPUI writes the stop's laid-out bounds into.
+    bounds: usize,
+    /// The scroll handles of the page scrollers drawn around the stop,
+@@ -92,6 +127,17 @@ struct Stop {
+    owners: Vec<usize>,
+ }
+ 
++/// What a stop's div wraps.
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Wraps {
++   /// Nothing focusable, so the stop takes focus itself.
++   Nothing,
++   /// A Mana control with its own tab stop, which the Tab order skips.
++   Control,
++   /// A text field, which takes the stop's focus.
++   Field,
++}
++
+ /// Handles by the id of the control they belong to. A handle whose control
+ /// a frame did not draw, and that is not focused, goes to `spare`, for the
+ /// next new control. `live` holds the handles of the controls the last frame
+@@ -170,6 +216,10 @@ struct State {
+    /// The modal page the stops belong to.
+    page:       Option<u64>,
+    place:      Place,
++   /// How many buttons Mana's modal draws in its header, before the page.
++   header:     usize,
++   /// How many footer buttons Mana's modal draws after the page.
++   footer:     usize,
+    /// A key moved focus, so the ring shows, as `:focus-visible` does.
+    visible:    bool,
+    /// The focused stop moved and should be scrolled into view.
+@@ -188,6 +238,101 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
++fn painted() -> std::sync::MutexGuard<'static, Vec<Painted>> {
++   PAINTED.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++/// The handle painted right after the stop with `id`, the control its div
++/// wraps.
++fn wrapped_control(painted: &[Painted], id: u64) -> Option<Painted> {
++   let at = painted.iter().rposition(|handle| handle.id == id)?;
++   painted.get(at + 1).copied()
++}
++
++impl State {
++   /// The stop that `focused` is, or the field stop whose field `focused` is.
++   fn focused_stop(&self, painted: &[Painted], focused: Option<u64>) -> Option<&Stop> {
++      let focused = focused?;
++      self.stops.iter().find(|stop| {
++         stop.handle[0] == focused
++            || stop.wraps == Wraps::Field
++               && wrapped_control(painted, stop.handle[0])
++                  .is_some_and(|handle| handle.id == focused)
++      })
++   }
++
++   fn in_field(&self, painted: &[Painted], focused: Option<u64>) -> bool {
++      self
++         .focused_stop(painted, focused)
++         .is_some_and(|stop| stop.wraps == Wraps::Field)
++   }
++
++   /// Gives a stop that wraps `wraps` the focus of a page that just opened, and
++   /// returns whether it did. A field does not take it, so a new page never
++   /// starts on a text box.
++   fn claim_entry(&mut self, wraps: Wraps) -> bool {
++      if self.place != Place::Enter || wraps == Wraps::Field {
++         return false;
++      }
++      self.place = Place::Placed;
++      self.visible = false;
++      true
++   }
++
++   /// The Tab order of the stops painted last, in the window that painted
++   /// them. It starts with Mana's header buttons, which are the first tab
++   /// stops of the run painted just before the first stop. Then come the
++   /// stops, with a field stop as its field. Mana's footer buttons, which are
++   /// the last tab stops of the run painted just after the last stop, come at
++   /// the end.
++   fn order(&self, painted: &[Painted]) -> Option<Vec<Painted>> {
++      let (first, last) = (self.stops.first()?, self.stops.last()?);
++      let at = painted
++         .iter()
++         .rposition(|handle| handle.id == last.handle[0])?;
++      let map = painted[at].map;
++      let end = painted[..at]
++         .iter()
++         .filter(|handle| handle.map == map)
++         .count();
++      let painted = painted
++         .iter()
++         .filter(|handle| handle.map == map)
++         .copied()
++         .collect::<Vec<Painted>>();
++      let start = painted[..=end]
++         .iter()
++         .rposition(|handle| handle.id == first.handle[0])?;
++      let run = painted[..start]
++         .iter()
++         .rposition(|handle| !handle.tab_stop)
++         .map_or(0, |at| at + 1);
++      let mut order = painted[run..start]
++         .iter()
++         .take(self.header)
++         .copied()
++         .collect::<Vec<Painted>>();
++      for stop in &self.stops {
++         order.push(match stop.wraps {
++            Wraps::Field => wrapped_control(&painted, stop.handle[0])?,
++            Wraps::Nothing | Wraps::Control => Painted::ours(stop.handle, map),
++         });
++      }
++      let after = &painted[end + 1..];
++      let run = after.iter().take_while(|handle| handle.tab_stop).count();
++      order.extend(&after[run.saturating_sub(self.footer)..run]);
++      Some(order)
++   }
++
++   /// A pointer press hides the ring until the next key and leaves focus
++   /// where it landed. Then Enter and Space press the stop that the user
++   /// clicked, and a stop drawn later does not take focus.
++   const fn pointer(&mut self) {
++      self.visible = false;
++      self.place = Place::Moved;
++   }
++}
++
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let focus = crate::located::get("focus::focus", || phoenix_sigs::locate::focus::focus(ix));
+    let scroll = crate::located::get("scroll::scroll_handle", || {
+@@ -244,6 +389,14 @@ unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook
+          scroll.clamp,
+          clamp as *const () as usize,
+       )?));
++      let _ = INSERT.set(std::mem::transmute::<usize, InsertFn>(hook(
++         focus.insert,
++         on_insert as *const () as usize,
++      )?));
++      let _ = LOCK_STEP.set(std::mem::transmute::<usize, LockStepFn>(hook(
++         focus.lock_step,
++         on_lock_step as *const () as usize,
++      )?));
+    }
+    Ok(())
+ }
+@@ -256,12 +409,14 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
+    state.window = window as usize;
+    state.app = app as usize;
+    let focused = HOOKS.get().and_then(|hooks| focused(hooks, window));
++   let painted = std::mem::take(&mut *painted());
++   PAINTING.store(page.is_some(), Ordering::Relaxed);
+    state
+       .handles
+       .sweep(|&(handle, _)| Some(handle[0]) == focused);
+    state.owners.sweep(|_| false);
+    if state.page == page {
+-      reveal(&mut state);
++      reveal(&mut state, &painted);
+    } else {
+       state.page = page;
+       state.place = if page.is_some() {
+@@ -328,9 +483,8 @@ fn top(state: &State) {
+    }
+ }
+ 
+-/// A pointer press hides the ring until the next key.
+ pub fn pointer() {
+-   lock().visible = false;
++   lock().pointer();
+ }
+ 
+ /// Makes `div`, a page scroller with the div id `key`, one the stops drawn
+@@ -382,7 +536,7 @@ pub fn leave(depth: usize) {
+ /// data build on the value the last one sent.
+ pub fn switch(div: &mut RawDiv, key: &str, checked: bool, set: Arc<dyn Fn(bool) + Send + Sync>) {
+    let owned = key.to_owned();
+-   stop(
++   wrapped(
+       div,
+       key,
+       Arc::new(move || {
+@@ -400,6 +554,30 @@ pub fn switch(div: &mut RawDiv, key: &str, checked: bool, set: Arc<dyn Fn(bool)
+ /// Makes `div` the next tab stop, for the control with the unique id `key`
+ /// on its page, that Enter and Space run `press` on.
+ pub fn stop(div: &mut RawDiv, key: &str, press: Press) {
++   add(div, key, Some(press), Wraps::Nothing);
++}
++
++/// Makes `div`, the wrapper of a Mana control with its own tab stop, a stop
++/// as [`stop`] does.
++pub fn wrapped(div: &mut RawDiv, key: &str, press: Press) {
++   add(div, key, Some(press), Wraps::Control);
++}
++
++/// Makes `div`, the wrapper of a text field, a stop whose Tab focuses the
++/// field.
++pub fn field(div: &mut RawDiv, key: &str) {
++   add(div, key, None, Wraps::Field);
++}
++
++/// Sets how many buttons Mana's modal draws in its header before the page's
++/// stops, and in its footer after them.
++pub fn buttons(header: usize, footer: usize) {
++   let mut state = lock();
++   state.header = header;
++   state.footer = footer;
++}
++
++fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
+    let Some(hooks) = HOOKS.get().filter(|_| READY.load(Ordering::Acquire)) else {
+       return;
+    };
+@@ -455,15 +633,14 @@ pub fn stop(div: &mut RawDiv, key: &str, press: Press) {
+          .add(hooks.scroll.tracked)
+          .cast::<usize>()
+          .write_unaligned(bounds);
+-      if state.place == Place::Enter {
+-         state.place = Place::Placed;
+-         state.visible = false;
++      if state.claim_entry(wraps) {
+          std::mem::transmute::<usize, FocusFn>(f.focus)(window, &raw const handle, app);
+       }
+       let owners = state.chain.clone();
+       state.stops.push(Stop {
+          handle,
+          press,
++         wraps,
+          bounds,
+          owners,
+       });
+@@ -628,7 +805,7 @@ fn press(hooks: &Hooks, window: *mut c_void) {
+       .stops
+       .iter()
+       .find(|stop| Some(stop.handle[0]) == focused)
+-      .map(|stop| Arc::clone(&stop.press))
++      .and_then(|stop| stop.press.clone())
+    else {
+       return;
+    };
+@@ -650,11 +827,10 @@ fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) ->
+       return false;
+    }
+    let focused = focused(hooks, window);
+-   let ids = state
+-      .stops
+-      .iter()
+-      .map(|stop| stop.handle[0])
+-      .collect::<Vec<u64>>();
++   let Some(order) = state.order(&painted()) else {
++      return false;
++   };
++   let ids = order.iter().map(|handle| handle.id).collect::<Vec<u64>>();
+    let Some(at) = target(
+       &ids,
+       focused,
+@@ -665,11 +841,12 @@ fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) ->
+    };
+    state.visible = true;
+    state.reveal = true;
+-   let handle = state.stops[at].handle;
++   let handle = order[at].handle;
+    drop(state);
+-   // SAFETY: GPUI's `Window::focus` with a live handle of ours.
++   // SAFETY: GPUI's `Window::focus` with a live handle that the last frame
++   // painted.
+    unsafe {
+-      std::mem::transmute::<usize, FocusFn>(hooks.focus.focus)(window, &raw const handle, app);
++      std::mem::transmute::<usize, FocusFn>(hooks.focus.focus)(window, handle.as_ptr(), app);
+    }
+    true
+ }
+@@ -705,6 +882,40 @@ unsafe extern "C" fn on_prev(window: *mut c_void, app: *mut c_void) {
+    unsafe { (*PREV.wait())(window, app) }
+ }
+ 
++/// Records each tab stop a modal frame paints, so Tab reaches Mana's own
++/// buttons and fields.
++unsafe extern "C" fn on_insert(map: *mut c_void, handle: *const Handle) {
++   if PAINTING.load(Ordering::Relaxed) {
++      let flag = HOOKS.wait().focus.tab_stop_flag;
++      // SAFETY: GPUI passes the live handle it inserts, its id in the first
++      // word and its `tab_stop` byte at the offset `sigs` decoded.
++      painted().push(unsafe {
++         Painted {
++            id:       handle.cast::<u64>().read(),
++            tab_stop: handle.cast::<u8>().add(flag).read() == 1,
++            map:      map as usize,
++            handle:   handle.cast::<MaybeUninit<Handle>>().read(),
++         }
++      });
++   }
++   // SAFETY: the trampoline runs GPUI's own insert.
++   unsafe { (*INSERT.wait())(map, handle) }
++}
++
++/// Mana's focus lock takes a Tab out of a text field and walks focus onto
++/// its own root, so a Tab out of a field stop steps to the next stop here
++/// and tells the lock focus moved.
++unsafe extern "C" fn on_lock_step(back: bool, window: *mut c_void, app: *mut c_void) -> bool {
++   let hooks = HOOKS.wait();
++   let in_field = lock().in_field(&painted(), focused(hooks, window));
++   if in_field && step(hooks, window, app, !back) {
++      crate::modal::force_redraw();
++      return true;
++   }
++   // SAFETY: the trampoline runs Mana's own step.
++   unsafe { (*LOCK_STEP.wait())(back, window, app) }
++}
++
+ /// Records each scroller other than the stops while a modal shows, so the
+ /// next frame can scroll the focused stop into view inside it.
+ unsafe fn clamp(
+@@ -746,7 +957,7 @@ unsafe fn clamp(
+    out
+ }
+ 
+-fn reveal(state: &mut State) {
++fn reveal(state: &mut State, painted: &[Painted]) {
+    let scrollers = std::mem::take(&mut state.scrollers);
+    if !std::mem::take(&mut state.reveal) || state.card == 0 {
+       return;
+@@ -755,11 +966,7 @@ fn reveal(state: &mut State) {
+       return;
+    };
+    let focused = focused(hooks, state.window as *mut c_void);
+-   let Some(stop) = state
+-      .stops
+-      .iter()
+-      .find(|stop| Some(stop.handle[0]) == focused)
+-   else {
++   let Some(stop) = state.focused_stop(painted, focused) else {
+       return;
+    };
+    let scroll = hooks.scroll;
+@@ -901,20 +1108,258 @@ fn shift(row: [f32; 4], scroller: [f32; 4]) -> f32 {
+ 
+ #[cfg(test)]
+ mod tests {
++   use std::sync::Arc;
++
+    use phoenix_themes::Color;
+ 
+    use super::{
+       Cache,
+       PRIMARY,
++      Painted,
++      Place,
++      State,
++      Stop,
+       WHITE,
++      Wraps,
+       best_focus_color,
++      frame,
+       nest,
+       next,
+       owner,
++      painted,
+       shift,
+       target,
+    };
+ 
++   /// A handle painted in the modal's window.
++   fn handle(id: u64, tab_stop: bool) -> Painted {
++      Painted {
++         tab_stop,
++         ..Painted::ours([id, 0, 0, 0], 1)
++      }
++   }
++
++   fn stop(id: u64, wraps: Wraps) -> Stop {
++      Stop {
++         handle: [id, 0, 0, 0],
++         press: (wraps != Wraps::Field).then(|| Arc::new(|| {}) as _),
++         wraps,
++         bounds: 0,
++         owners: Vec::new(),
++      }
++   }
++
++   /// A page with a switch, a field and a row.
++   fn page() -> State {
++      State {
++         stops: vec![
++            stop(10, Wraps::Control),
++            stop(20, Wraps::Field),
++            stop(30, Wraps::Nothing),
++         ],
++         header: 1,
++         footer: 1,
++         ..State::default()
++      }
++   }
++
++   /// The page as GPUI paints it, with Mana's close button in the header,
++   /// the switch's and the field's own handles, and Mana's footer button.
++   fn paint() -> Vec<Painted> {
++      vec![
++         handle(1, false),
++         handle(2, true),
++         handle(10, true),
++         handle(11, true),
++         handle(20, true),
++         handle(21, true),
++         handle(30, true),
++         handle(3, true),
++      ]
++   }
++
++   fn ids(state: &State, painted: &[Painted]) -> Vec<u64> {
++      state
++         .order(painted)
++         .expect("the stops are painted")
++         .iter()
++         .map(|handle| handle.id)
++         .collect()
++   }
++
++   #[test]
++   fn tab_runs_from_the_header_through_the_stops_to_the_footer() {
++      assert_eq!(ids(&page(), &paint()), [2, 10, 21, 30, 3]);
++   }
++
++   #[test]
++   fn the_header_ends_at_the_first_handle_that_is_no_tab_stop() {
++      let mut painted = paint();
++      painted.insert(0, handle(4, true));
++      assert_eq!(ids(&page(), &painted)[..2], [2, 10]);
++   }
++
++   #[test]
++   fn the_footer_skips_the_control_inside_the_last_stop() {
++      let mut state = page();
++      state.stops.push(stop(40, Wraps::Control));
++      let mut painted = paint();
++      painted.splice(7..7, [handle(40, true), handle(41, true)]);
++      assert_eq!(ids(&state, &painted), [2, 10, 21, 30, 40, 3]);
++   }
++
++   #[test]
++   fn the_footer_takes_only_manas_footer_buttons() {
++      let mut painted = paint();
++      painted.insert(7, handle(5, true));
++      assert_eq!(ids(&page(), &painted), [2, 10, 21, 30, 3]);
++      let state = State {
++         footer: 2,
++         ..page()
++      };
++      assert_eq!(ids(&state, &painted), [2, 10, 21, 30, 5, 3]);
++   }
++
++   #[test]
++   fn a_disabled_button_after_the_last_stop_does_not_take_closes_place() {
++      let state = State {
++         stops: vec![stop(10, Wraps::Control), stop(20, Wraps::Field)],
++         ..page()
++      };
++      let mut painted = paint();
++      painted[6] = handle(5, true);
++      assert_eq!(ids(&state, &painted), [2, 10, 21, 3]);
++   }
++
++   #[test]
++   fn a_tab_stop_painted_after_close_does_not_take_its_place() {
++      let mut painted = paint();
++      painted.extend([handle(4, false), handle(6, true)]);
++      assert_eq!(ids(&page(), &painted), [2, 10, 21, 30, 3]);
++   }
++
++   #[test]
++   fn a_picker_with_no_footer_takes_no_tab_stop_after_its_options() {
++      let state = State {
++         stops: vec![stop(10, Wraps::Nothing), stop(20, Wraps::Nothing)],
++         header: 1,
++         footer: 0,
++         ..State::default()
++      };
++      let painted = [
++         handle(1, false),
++         handle(2, true),
++         handle(10, true),
++         handle(20, true),
++         handle(3, true),
++      ];
++      assert_eq!(ids(&state, &painted), [2, 10, 20]);
++   }
++
++   #[test]
++   fn tab_stays_in_the_window_that_painted_the_stops() {
++      let mut painted = paint();
++      painted.insert(0, Painted {
++         map: 2,
++         ..handle(7, true)
++      });
++      painted.push(Painted {
++         map: 2,
++         ..handle(8, true)
++      });
++      assert_eq!(ids(&page(), &painted), [2, 10, 21, 30, 3]);
++   }
++
++   #[test]
++   fn the_header_takes_only_manas_header_buttons() {
++      let mut painted = paint();
++      painted.insert(2, handle(5, true));
++      assert_eq!(ids(&page(), &painted), [2, 10, 21, 30, 3]);
++   }
++
++   #[test]
++   fn a_page_whose_first_stop_is_a_field_starts_on_the_next_stop() {
++      let mut state = State {
++         stops: vec![stop(20, Wraps::Field), stop(30, Wraps::Nothing)],
++         place: Place::Enter,
++         header: 1,
++         footer: 1,
++         ..State::default()
++      };
++      assert!(!state.claim_entry(Wraps::Field));
++      assert!(state.place == Place::Enter);
++      assert!(state.claim_entry(Wraps::Nothing));
++      assert!(state.place == Place::Placed && !state.claim_entry(Wraps::Control));
++      let painted = [
++         handle(2, true),
++         handle(20, true),
++         handle(21, true),
++         handle(30, true),
++         handle(3, true),
++      ];
++      assert_eq!(ids(&state, &painted), [2, 21, 30, 3]);
++   }
++
++   #[test]
++   fn a_tab_out_of_a_field_steps_from_its_stop() {
++      let (state, painted) = (page(), paint());
++      assert!(state.in_field(&painted, Some(21)));
++      assert!(state.in_field(&painted, Some(20)));
++      assert!(!state.in_field(&painted, Some(11)));
++      assert!(!state.in_field(&painted, Some(30)));
++      assert!(!state.in_field(&painted, None));
++   }
++
++   #[test]
++   fn a_focused_field_scrolls_into_view_as_its_stop() {
++      let (state, painted) = (page(), paint());
++      let held = |focused| {
++         state
++            .focused_stop(&painted, focused)
++            .map(|stop| stop.handle[0])
++      };
++      assert_eq!(held(Some(21)), Some(20));
++      assert_eq!(held(Some(30)), Some(30));
++      assert_eq!(held(Some(11)), None);
++      assert_eq!(held(None), None);
++   }
++
++   #[test]
++   fn tab_is_manas_until_the_stops_are_painted() {
++      assert!(page().order(&[]).is_none());
++      assert!(page().order(&paint()[..5]).is_none());
++   }
++
++   #[test]
++   fn a_new_frame_drops_the_handles_the_last_one_painted() {
++      painted().push(handle(2, true));
++      frame(Some(1), 1, std::ptr::null_mut(), std::ptr::null_mut());
++      assert!(painted().is_empty());
++   }
++
++   #[test]
++   fn a_click_ends_the_wait_for_the_first_tab() {
++      let mut state = State {
++         place: Place::Placed,
++         visible: true,
++         ..State::default()
++      };
++      state.pointer();
++      assert!(state.place == Place::Moved && !state.visible);
++   }
++
++   #[test]
++   fn a_click_on_a_field_only_page_keeps_a_later_stop_from_taking_focus() {
++      let mut state = State {
++         stops: vec![stop(20, Wraps::Field)],
++         place: Place::Enter,
++         ..State::default()
++      };
++      assert!(!state.claim_entry(Wraps::Field));
++      state.pointer();
++      assert!(!state.claim_entry(Wraps::Nothing));
++   }
++
+    #[test]
+    fn distinct_keys_keep_distinct_handles() {
+       let mut cache = Cache::<u32>::default();
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index c728f06..be9c249 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -3967,16 +3967,7 @@ impl Tree<'_> {
+          multiline,
+          on_change: &on_change,
+       };
+-      let mut element = if self.kept {
+-         kept_field(self.window, self.app, &field)
+-      } else {
+-         // SAFETY: called while the overlay renders on the GPUI main thread,
+-         // with that frame's live `window` and `app`.
+-         unsafe { page_field(self.window, self.app, &field) }
+-      }?;
+-      let mut wrap = gpui::raw_div()?;
+-      gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+-      gpui::push_any(&mut wrap, &mut element).then_some(wrap)
++      text_box(self.window, self.app, &field, self.kept)
+    }
+ 
+    fn text(
+@@ -4319,7 +4310,7 @@ fn button_stop(wrap: &mut RawDiv, key: &str, action: u64) {
+    if action == KEPT_ACTION {
+       return;
+    }
+-   crate::focus::stop(
++   crate::focus::wrapped(
+       wrap,
+       key,
+       Arc::new(move || {
+@@ -4410,21 +4401,33 @@ fn field_block(
+ ) -> Option<RawDiv> {
+    let mut block = titled_block(6.0, None, description)?;
+    gpui::style_div(&mut block, |s| s.pad_xy(16.0, 12.0));
+-   let element = if kept {
++   if let Some(wrap) = text_box(window, app, field, kept) {
++      block = gpui::push_div(block, wrap);
++   }
++   Some(block)
++}
++
++/// A page's text box at full width. It is inert on a `kept` page, and live
++/// and a tab stop on other pages.
++fn text_box(
++   window: *mut c_void,
++   app: *mut c_void,
++   field: &PageFieldSpec<'_>,
++   kept: bool,
++) -> Option<RawDiv> {
++   let mut element = if kept {
+       kept_field(window, app, field)
+    } else {
+       // SAFETY: called while the overlay renders on the GPUI main thread, with
+       // that frame's live `window` and `app`.
+       unsafe { page_field(window, app, field) }
+-   };
+-   if let Some(mut element) = element {
+-      let mut wrap = gpui::raw_div()?;
+-      gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+-      if gpui::push_any(&mut wrap, &mut element) {
+-         block = gpui::push_div(block, wrap);
+-      }
++   }?;
++   let mut wrap = gpui::raw_div()?;
++   gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
++   if !kept {
++      crate::focus::field(&mut wrap, field.id);
+    }
+-   Some(block)
++   gpui::push_any(&mut wrap, &mut element).then_some(wrap)
+ }
+ 
+ /// A text box of the field's shape on an entity of its own, holding the text
+@@ -4884,6 +4887,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       },
+    };
+ 
++   // Mana's modal header has one button, its X.
++   let (.., footer) = &parts;
++   crate::focus::buttons(1, footer.len());
+    let mut card = modal_card(
+       msym,
+       parts,
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 40b42ed..6ce6ae5 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -781,7 +781,14 @@ pub const LOCATORS: &[Locator] = &[
+          } else {
+             let found = focus::focus(ix)?;
+             let clamp = scroll::scroll_handle(ix)?.clamp;
+-            for func in [found.next, found.prev, found.tab_listener, clamp] {
++            for func in [
++               found.next,
++               found.prev,
++               found.tab_listener,
++               found.insert,
++               found.lock_step,
++               clamp,
++            ] {
+                hookable(ix, func)?;
+             }
+             padded_hookable(ix.image, found.key_listener)?;
+diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
+index 4f9e11e..b4a2271 100644
+--- a/crates/sigs/src/locate/focus.rs
++++ b/crates/sigs/src/locate/focus.rs
+@@ -70,9 +70,15 @@ pub struct Focus {
+    pub tab_stop_flag: usize,
+    /// `Interactivity::tracked_focus_handle: Option<FocusHandle>`.
+    pub tracked:       usize,
++   /// The tab map's insert, which an element's paint calls with its handle.
++   pub insert:        usize,
+    /// Mana's focus lock Tab listener,
+    /// `fn(&self, &KeyDownEvent, &mut Window, &mut App)`.
+    pub tab_listener:  usize,
++   /// The focus lock's step, `fn(back: bool, &mut Window, &mut App) -> bool`,
++   /// which says whether it moved focus. Mana's text input calls
++   /// `focus_next` or `focus_prev` itself when it did not.
++   pub lock_step:     usize,
+    /// Mana's autoscroll key-down listener, which every key reaches while a
+    /// Mana scroll area holds focus,
+    /// `fn(&self, &KeyDownEvent, &mut Window, &mut App) -> bool`.
+@@ -97,7 +103,7 @@ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+    let (clone, focus, focused) = moves(ix)?;
+    let (tab_stop, tab_stop_flag, lock) = tab_stop(ix)?;
+    let new = new(ix, lock, tab_stop_flag)?;
+-   let tracked = tracked(ix, tab_stop_flag, clone)?;
++   let (tracked, insert) = tracked(ix, tab_stop_flag, clone)?;
+    let (tab_listener, listener, prev) = tab_listener(ix)?;
+    let next = ix
+       .source(TAB_STOP)
+@@ -115,7 +121,9 @@ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+       prev,
+       tab_stop_flag,
+       tracked,
++      insert,
+       tab_listener,
++      lock_step: listener.lock_step,
+       key_listener: key_listener(ix)?,
+       key_ptr: listener.key_ptr,
+       key_len: listener.key_len,
+@@ -286,8 +294,9 @@ fn returns_new_handle(isa: Isa, steps: &[Step], flag: isize) -> bool {
+ /// `Interactivity::tracked_focus_handle`, from the `div.rs` paint step that
+ /// skips the tab-stop insert when the handle is `None`: it compares the
+ /// handle's `tab_stop` byte with the niche, then passes the handle's address
+-/// to the insert, which clones it.
+-fn tracked(ix: &Index<'_>, flag: usize, clone: usize) -> Found<usize> {
++/// to the tab map's insert, which clones it. Returns the field's offset and
++/// the insert.
++fn tracked(ix: &Index<'_>, flag: usize, clone: usize) -> Found<(usize, usize)> {
+    let flag = isize::try_from(flag).map_err(|err| err.to_string())?;
+    let mut found = BTreeSet::new();
+    for func in ix.source(DIV).iter() {
+@@ -307,14 +316,23 @@ fn tracked(ix: &Index<'_>, flag: usize, clone: usize) -> Found<usize> {
+          let takes = after
+             .iter()
+             .any(|next| matches!(next.op, Op::Offset { base: b, offset: o, .. } if b == base && o == field));
+-         let inserts = after.iter().any(|next| {
+-            matches!(next.op, Op::Call(callee) if ix.func(callee).is_ok_and(|insert| insert.calls().contains(&clone)))
++         let inserts = after.iter().find_map(|next| {
++            match next.op {
++               Op::Call(callee)
++                  if ix
++                     .func(callee)
++                     .is_ok_and(|insert| insert.calls().contains(&clone)) =>
++               {
++                  Some(callee)
++               },
++               _ => None,
++            }
+          });
+          if takes
+-            && inserts
++            && let Some(insert) = inserts
+             && let Ok(field) = usize::try_from(field)
+          {
+-            found.insert(field);
++            found.insert((field, insert));
+          }
+       }
+    }
+@@ -331,12 +349,13 @@ struct Listener {
+    modifiers: usize,
+    shift:     usize,
+    propagate: usize,
++   lock_step: usize,
+ }
+ 
+ /// Mana's focus lock key listener, and `focus_prev`, which it calls when
+ /// shift is held: it compares the key's length with 3 for `"tab"`, tests four
+-/// modifier bytes and passes the fifth, shift, on. After the Tab it stops
+-/// propagation.
++/// modifier bytes and passes the fifth, shift, to the lock's step, the call
++/// right after it loads that byte. After the Tab it stops propagation.
+ fn tab_listener(ix: &Index<'_>) -> Found<(usize, Listener, usize)> {
+    let movers = ix
+       .source(TAB_STOP)
+@@ -349,7 +368,9 @@ fn tab_listener(ix: &Index<'_>) -> Found<(usize, Listener, usize)> {
+       .iter()
+       .filter_map(|func| {
+          let steps = func.steps();
+-         let shape = listener_shape(ix.isa, &steps)?;
++         let shape = listener_shape(ix.isa, &steps, |callee| {
++            locks(ix, callee, func.start, &movers)
++         })?;
+          let shift = isize::try_from(shape.shift).ok()?;
+          let test = steps
+             .iter()
+@@ -367,7 +388,40 @@ fn tab_listener(ix: &Index<'_>) -> Found<(usize, Listener, usize)> {
+    )
+ }
+ 
+-fn listener_shape(isa: Isa, steps: &[Step]) -> Option<Listener> {
++/// Whether `callee` is the focus lock's step: Mana's text input, a caller
++/// other than the `listener`, calls `focus_next` or `focus_prev` after it.
++fn locks(ix: &Index<'_>, callee: usize, listener: usize, movers: &BTreeSet<usize>) -> bool {
++   ix.func(callee).is_ok_and(|step| {
++      calls_a_mover_after(
++         step
++            .callers()
++            .iter()
++            .map(|caller| (caller.start, caller.calls())),
++         callee,
++         listener,
++         movers,
++      )
++   })
++}
++
++/// Whether a caller of `callee` other than `listener`, given as its start
++/// and its calls in order, calls one of `movers` after `callee`.
++fn calls_a_mover_after(
++   callers: impl IntoIterator<Item = (usize, Vec<usize>)>,
++   callee: usize,
++   listener: usize,
++   movers: &BTreeSet<usize>,
++) -> bool {
++   callers.into_iter().any(|(start, calls)| {
++      start != listener
++         && calls
++            .iter()
++            .position(|&call| call == callee)
++            .is_some_and(|at| calls[at + 1..].iter().any(|call| movers.contains(call)))
++   })
++}
++
++fn listener_shape(isa: Isa, steps: &[Step], locks: impl Fn(usize) -> bool) -> Option<Listener> {
+    let (event, cx) = (isa.arg(1)?, isa.arg(3)?);
+    let events = holders(isa, steps, event);
+    let cxs = holders(isa, steps, cx);
+@@ -375,6 +429,7 @@ fn listener_shape(isa: Isa, steps: &[Step]) -> Option<Listener> {
+    let mut key_ptr = None;
+    let mut tested = BTreeSet::new();
+    let mut shift = None;
++   let mut lock_step = None;
+    let mut propagate = None;
+    for (index, step) in steps.iter().enumerate() {
+       let on_event = |base: u8| events[index] & 1 << base != 0;
+@@ -411,6 +466,9 @@ fn listener_shape(isa: Isa, steps: &[Step]) -> Option<Listener> {
+          } if tested.len() == 4 && shift.is_none() && on_event(base) => {
+             shift = Some(offset);
+          },
++         Op::Call(callee) if shift.is_some() && lock_step.is_none() => {
++            lock_step = Some(callee);
++         },
+          Op::Store {
+             value: Value::Imm(0),
+             base,
+@@ -433,6 +491,7 @@ fn listener_shape(isa: Isa, steps: &[Step]) -> Option<Listener> {
+       modifiers: usize::try_from(low).ok()?,
+       shift:     usize::try_from(shift).ok()?,
+       propagate: usize::try_from(propagate?).ok()?,
++      lock_step: lock_step.filter(|&callee| locks(callee))?,
+    })
+ }
+ 
+@@ -517,7 +576,10 @@ fn forced_query(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
+ 
+ #[cfg(test)]
+ mod tests {
++   use std::collections::BTreeSet;
++
+    use super::{
++      calls_a_mover_after,
+       listener_shape,
+       passes_app,
+       stores_id,
+@@ -646,7 +708,13 @@ mod tests {
+       assert_eq!(tab_stop_shape(ISA, &tab_stop(RCX)), None);
+    }
+ 
+-   fn listener(skipped: isize) -> Vec<Step> {
++   const LOCK_STEP: usize = 0x1524_26B0;
++   const LISTENER: usize = 0x1502_1690;
++   const CLEANUP: usize = 0x1525_51A0;
++   const TEXT_INPUT: usize = 0x1500_D620;
++   const FOCUS_NEXT: usize = 0x1636_1E40;
++
++   fn listener(skipped: isize, lock_step: bool) -> Vec<Step> {
+       let mut steps = vec![
+          step(
+             Op::CmpMem {
+@@ -694,6 +762,10 @@ mod tests {
+          },
+          1 << RDI,
+       ));
++      if lock_step {
++         steps.push(step(Op::Call(LOCK_STEP), 0));
++      }
++      steps.push(step(Op::Call(CLEANUP), 0));
+       steps.push(step(
+          Op::Store {
+             value:  Value::Imm(0),
+@@ -706,6 +778,28 @@ mod tests {
+       steps
+    }
+ 
++   /// The lock's step check on callers shaped like the real binary's. Mana's
++   /// text input calls `focus_next` after the step. Only the listener calls a
++   /// mover after the post-Tab cleanup, and another caller calls one before it.
++   fn locks(callee: usize) -> bool {
++      let callers = match callee {
++         LOCK_STEP => {
++            vec![
++               (LISTENER, vec![LOCK_STEP, CLEANUP]),
++               (TEXT_INPUT, vec![LOCK_STEP, FOCUS_NEXT]),
++            ]
++         },
++         CLEANUP => {
++            vec![
++               (LISTENER, vec![LOCK_STEP, CLEANUP, FOCUS_NEXT]),
++               (TEXT_INPUT, vec![FOCUS_NEXT, CLEANUP]),
++            ]
++         },
++         _ => Vec::new(),
++      };
++      calls_a_mover_after(callers, callee, LISTENER, &BTreeSet::from([FOCUS_NEXT]))
++   }
++
+    #[test]
+    fn the_key_listener_thunk_passes_its_app_first() {
+       assert!(passes_app(ISA, &[step(
+@@ -720,17 +814,23 @@ mod tests {
+ 
+    #[test]
+    fn the_tab_listener_passes_on_the_one_modifier_it_does_not_test() {
+-      let found = listener_shape(ISA, &listener(0)).expect("listener");
++      let found = listener_shape(ISA, &listener(0, true), locks).expect("listener");
+       assert_eq!(
+          (
+             found.key_ptr,
+             found.key_len,
+             found.modifiers,
+             found.shift,
+-            found.propagate
++            found.propagate,
++            found.lock_step
+          ),
+-         (8, 0x10, 0x30, 0x32, 0x5E0)
++         (8, 0x10, 0x30, 0x32, 0x5E0, LOCK_STEP)
+       );
+-      assert!(listener_shape(ISA, &listener(0x33)).is_none());
++      assert!(listener_shape(ISA, &listener(0x33, true), locks).is_none());
++   }
++
++   #[test]
++   fn the_tab_listener_takes_no_other_call_for_the_lock_step() {
++      assert!(listener_shape(ISA, &listener(0, false), locks).is_none());
+    }
+ }

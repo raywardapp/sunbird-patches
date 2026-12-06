@@ -1,0 +1,841 @@
+From b4b352d2190542ffa64a6cd5332449d6901b0f0d Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 21:54:37 +0000
+Subject: [PATCH 084/100] runtime: press a desktop tab stop on the release of
+ its key
+
+Enter and Space pressed the focused stop on each key-down. X11 sends
+each repeat of a held key as a new key-down. Thus a held key pressed the
+stop many times.
+
+Now the key-down only arms the focused stop. The release of that key
+presses the stop, so a held key presses it one time. A release presses
+nothing after focus moves, after a key-down of a different key or after
+a pointer press. The repeats of the held key do not arm the stop again.
+If the different key is Enter or Space, its own release presses the
+stop.
+
+The page has no key-up listener that the runtime can hook. Thus the
+runtime reads the release and its key in `Window::dispatch_event`, which
+gets each input event of a window. Sigs finds that function by two
+properties: it subtracts the first tag from the event tag, and it sets
+the propagate flag of the `App`. Sigs also finds where the key event
+starts in the event, from the copy of the event that the function makes.
+---
+ crates/runtime-desktop/src/focus.rs | 243 ++++++++++++++---
+ crates/sigs/src/locate.rs           |   1 +
+ crates/sigs/src/locate/focus.rs     | 399 +++++++++++++++++++++++++++-
+ 3 files changed, 607 insertions(+), 36 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index 2e4842a..1d60a25 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -53,6 +53,7 @@ type KeyFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut c_
+ type ClampFn = unsafe fn(*mut u8, *const [f32; 4], *const u8, *mut u8, *mut u8) -> (f32, f32);
+ type InsertFn = unsafe extern "C" fn(*mut c_void, *const Handle);
+ type LockStepFn = unsafe extern "C" fn(bool, *mut c_void, *mut c_void) -> bool;
++type DispatchFn = unsafe fn(*mut c_void, *const u32, *mut c_void) -> (bool, bool);
+ 
+ /// The ring's width, as web's react-focus-rings draws it.
+ const RING: f32 = 4.0;
+@@ -83,6 +84,7 @@ static KEY: OnceLock<KeyFn> = OnceLock::new();
+ static CLAMP: OnceLock<ClampFn> = OnceLock::new();
+ static INSERT: OnceLock<InsertFn> = OnceLock::new();
+ static LOCK_STEP: OnceLock<LockStepFn> = OnceLock::new();
++static DISPATCH: OnceLock<DispatchFn> = OnceLock::new();
+ /// The tab stops painted since the modal frame began, in paint order, while
+ /// a page shows, so they always belong to the stops drawn last.
+ static PAINTED: Mutex<Vec<Painted>> = Mutex::new(Vec::new());
+@@ -198,6 +200,24 @@ enum Place {
+    Moved,
+ }
+ 
++/// What the release of the held Enter or Space key does.
++#[derive(Clone, Copy)]
++enum Armed {
++   /// Presses the stop.
++   Stop(u64, &'static [u8]),
++   /// Presses nothing. The key went down without a stop to press, or another
++   /// key or a pointer press cancelled the press.
++   Held(&'static [u8]),
++}
++
++impl Armed {
++   const fn key(self) -> &'static [u8] {
++      match self {
++         Self::Stop(_, key) | Self::Held(key) => key,
++      }
++   }
++}
++
+ #[derive(Default)]
+ struct State {
+    stops:      Vec<Stop>,
+@@ -222,6 +242,8 @@ struct State {
+    footer:     usize,
+    /// A key moved focus, so the ring shows, as `:focus-visible` does.
+    visible:    bool,
++   /// The held Enter or Space key, and what its release does.
++   armed:      Option<Armed>,
+    /// The focused stop moved and should be scrolled into view.
+    reveal:     bool,
+    /// Every other scroller laid out last frame: its offset cell and bounds.
+@@ -330,6 +352,37 @@ impl State {
+    const fn pointer(&mut self) {
+       self.visible = false;
+       self.place = Place::Moved;
++      self.armed = match self.armed {
++         Some(armed) => Some(Armed::Held(armed.key())),
++         None => None,
++      };
++   }
++
++   /// Arms `stop`, the one Enter and Space would press, for the release of
++   /// `key`. A repeat of the armed key keeps the arm as it is, and the other
++   /// of Enter and Space arms `stop` for itself. Without a stop the key is
++   /// still held, so its repeats arm nothing until its release. Any other key
++   /// cancels the press and keeps the held key.
++   fn arm(&mut self, key: Option<&'static [u8]>, stop: Option<u64>) {
++      self.armed = match (key, self.armed) {
++         (Some(key), Some(armed)) if armed.key() == key => Some(armed),
++         (Some(key), _) => Some(stop.map_or(Armed::Held(key), |stop| Armed::Stop(stop, key))),
++         (None, armed) => armed.map(|armed| Armed::Held(armed.key())),
++      };
++   }
++
++   /// What the release of `key` presses: the armed stop, if `key` armed it
++   /// and `stop` is it. The release of another key keeps the stop armed.
++   fn release(&mut self, key: &[u8], stop: Option<u64>) -> Option<Press> {
++      let Armed::Stop(armed, _) = self.armed.take_if(|armed| armed.key() == key)? else {
++         return None;
++      };
++      self
++         .stops
++         .iter()
++         .find(|each| Some(each.handle[0]) == stop && each.handle[0] == armed)?
++         .press
++         .clone()
+    }
+ }
+ 
+@@ -397,6 +450,10 @@ unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook
+          focus.lock_step,
+          on_lock_step as *const () as usize,
+       )?));
++      let _ = DISPATCH.set(std::mem::transmute::<usize, DispatchFn>(hook(
++         focus.dispatch,
++         on_dispatch as *const () as usize,
++      )?));
+    }
+    Ok(())
+ }
+@@ -728,20 +785,30 @@ fn next(ids: &[u64], focused: Option<u64>, forward: bool) -> Option<usize> {
+ ///
+ /// `event` is the live event GPUI passes a key-down listener.
+ unsafe fn is_key(hooks: &Hooks, event: *const u8, name: &[u8]) -> bool {
++   // SAFETY: as `key_name` asks.
++   name == unsafe { key_name(hooks, event) }
++}
++
++/// The key of a `KeyDownEvent` or `KeyUpEvent`, which both start with
++/// their keystroke.
++///
++/// # Safety
++///
++/// `event` is a live key event. The slice must not outlive `event`.
++const unsafe fn key_name<'a>(hooks: &Hooks, event: *const u8) -> &'a [u8] {
+    // SAFETY: the event's key string, at the offsets `sigs` decoded.
+-   name
+-      == unsafe {
+-         std::slice::from_raw_parts(
+-            event
+-               .add(hooks.focus.key_ptr)
+-               .cast::<*const u8>()
+-               .read_unaligned(),
+-            event
+-               .add(hooks.focus.key_len)
+-               .cast::<usize>()
+-               .read_unaligned(),
+-         )
+-      }
++   unsafe {
++      std::slice::from_raw_parts(
++         event
++            .add(hooks.focus.key_ptr)
++            .cast::<*const u8>()
++            .read_unaligned(),
++         event
++            .add(hooks.focus.key_len)
++            .cast::<usize>()
++            .read_unaligned(),
++      )
++   }
+ }
+ 
+ /// Mana's focus lock moves focus until it lands inside its root, which a
+@@ -770,8 +837,8 @@ unsafe extern "C" fn on_tab(
+    }
+ }
+ 
+-/// Every key while the modal's scroll area holds focus: Enter and Space
+-/// press the focused stop, and Mana's autoscroll still sees the key.
++/// Every key while the modal's scroll area holds focus: Enter and Space arm
++/// the focused stop, and Mana's autoscroll still sees the key.
+ unsafe extern "C" fn on_key(
+    this: *const c_void,
+    event: *const u8,
+@@ -783,36 +850,59 @@ unsafe extern "C" fn on_key(
+    let plain =
+       unsafe { (0..MODIFIERS).all(|at| event.add(hooks.focus.modifiers + at).read() == 0) };
+    // SAFETY: as above.
+-   if plain && unsafe { is_key(hooks, event, b"enter") || is_key(hooks, event, b"space") } {
+-      press(hooks, window);
+-   }
++   let name = unsafe { key_name(hooks, event) };
++   let key = [b"enter".as_slice(), b"space"]
++      .into_iter()
++      .find(|key| *key == name);
++   let mut state = lock();
++   let stop = plain.then(|| pressable(&state, hooks, window)).flatten();
++   state.arm(key, stop);
++   drop(state);
+    // SAFETY: the trampoline runs Mana's listener with its own arguments.
+    unsafe { (*KEY.wait())(this, event, window, app) }
+ }
+ 
+-fn press(hooks: &Hooks, window: *mut c_void) {
++/// Every input event of a window. The release of the key that armed a stop
++/// presses it, so a held key presses once, and X11's key repeats, which
++/// GPUI sends as fresh key-downs, press nothing more.
++unsafe fn on_dispatch(window: *mut c_void, event: *const u32, app: *mut c_void) -> (bool, bool) {
++   let hooks = HOOKS.wait();
++   // SAFETY: GPUI passes the live event, whose tag is its first four bytes.
++   if unsafe { event.read() } == hooks.focus.key_up {
++      let mut state = lock();
++      let press = state
++         .armed
++         .is_some()
++         // SAFETY: the `KeyUpEvent` starts at the offset `sigs` decoded, and
++         // the key is read before GPUI dispatches the event.
++         .then(|| unsafe { key_name(hooks, event.cast::<u8>().add(hooks.focus.key_event)) })
++         .and_then(|key| {
++            let stop = pressable(&state, hooks, window);
++            state.release(key, stop)
++         });
++      drop(state);
++      if let Some(press) = press {
++         press();
++         lock().visible = true;
++         crate::modal::force_redraw();
++      }
++   }
++   // SAFETY: the trampoline runs GPUI's own dispatch with its own arguments.
++   unsafe { (*DISPATCH.wait())(window, event, app) }
++}
++
++/// The focused stop, which Enter and Space press, while the modal shows its
++/// stops in `window` and a key or click moved focus there.
++fn pressable(state: &State, hooks: &Hooks, window: *mut c_void) -> Option<u64> {
+    let live = crate::modal::live_instance();
+-   let state = lock();
+    if window as usize != state.window
+       || state.page.is_none()
+       || state.page != live
+       || state.place == Place::Placed
+    {
+-      return;
++      return None;
+    }
+-   let focused = focused(hooks, window);
+-   let Some(press) = state
+-      .stops
+-      .iter()
+-      .find(|stop| Some(stop.handle[0]) == focused)
+-      .and_then(|stop| stop.press.clone())
+-   else {
+-      return;
+-   };
+-   drop(state);
+-   press();
+-   lock().visible = true;
+-   crate::modal::force_redraw();
++   focused(hooks, window)
+ }
+ 
+ /// Moves focus to the next or previous stop while the modal shows them in
+@@ -1187,6 +1277,91 @@ mod tests {
+          .collect()
+    }
+ 
++   #[test]
++   fn a_held_key_presses_once_on_its_release() {
++      let mut state = page();
++      state.arm(Some(b"space"), Some(30));
++      state.arm(Some(b"space"), Some(30));
++      assert!(state.release(b"space", Some(30)).is_some());
++      assert!(state.release(b"space", Some(30)).is_none());
++   }
++
++   #[test]
++   fn another_key_cancels_the_press_through_the_held_keys_repeats() {
++      let mut state = page();
++      state.arm(Some(b"space"), Some(30));
++      state.arm(None, Some(30));
++      state.arm(Some(b"space"), Some(30));
++      assert!(state.release(b"space", Some(30)).is_none());
++   }
++
++   #[test]
++   fn only_the_release_of_the_arming_key_presses() {
++      let mut state = page();
++      state.arm(Some(b"space"), Some(30));
++      assert!(state.release(b"a", Some(30)).is_none());
++      state.arm(Some(b"enter"), Some(30));
++      assert!(state.release(b"space", Some(30)).is_none());
++      assert!(state.release(b"enter", Some(30)).is_some());
++      state.arm(Some(b"enter"), Some(30));
++      state.arm(Some(b"space"), Some(30));
++      assert!(state.release(b"space", Some(30)).is_some());
++      assert!(state.release(b"enter", Some(30)).is_none());
++   }
++
++   #[test]
++   fn a_modified_key_stays_held_through_a_click_and_its_plain_repeats() {
++      let mut state = page();
++      state.arm(Some(b"space"), None);
++      state.pointer();
++      state.arm(Some(b"space"), Some(30));
++      assert!(state.release(b"space", Some(30)).is_none());
++   }
++
++   #[test]
++   fn a_release_after_focus_moved_presses_nothing() {
++      let mut state = page();
++      state.arm(Some(b"enter"), Some(30));
++      assert!(state.release(b"enter", Some(10)).is_none());
++   }
++
++   #[test]
++   fn a_field_presses_nothing() {
++      let mut state = page();
++      state.arm(Some(b"enter"), Some(20));
++      assert!(state.release(b"enter", Some(20)).is_none());
++   }
++
++   #[test]
++   fn a_pointer_press_disarms_the_stop_through_the_keys_repeats() {
++      let mut state = page();
++      state.arm(Some(b"enter"), Some(30));
++      state.pointer();
++      state.arm(Some(b"enter"), Some(30));
++      assert!(state.release(b"enter", Some(30)).is_none());
++      state.arm(Some(b"enter"), Some(30));
++      assert!(state.release(b"enter", Some(30)).is_some());
++   }
++
++   #[test]
++   fn a_cancelled_hold_stays_cancelled_through_other_keys() {
++      let mut state = page();
++      state.arm(Some(b"space"), Some(30));
++      state.pointer();
++      state.arm(None, Some(30));
++      state.arm(Some(b"space"), Some(30));
++      assert!(state.release(b"space", Some(30)).is_none());
++   }
++
++   #[test]
++   fn the_other_key_arms_after_a_cancelled_hold() {
++      let mut state = page();
++      state.arm(Some(b"space"), Some(30));
++      state.pointer();
++      state.arm(Some(b"enter"), Some(30));
++      assert!(state.release(b"enter", Some(30)).is_some());
++   }
++
+    #[test]
+    fn tab_runs_from_the_header_through_the_stops_to_the_footer() {
+       assert_eq!(ids(&page(), &paint()), [2, 10, 21, 30, 3]);
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 6ce6ae5..c675771 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -787,6 +787,7 @@ pub const LOCATORS: &[Locator] = &[
+                found.tab_listener,
+                found.insert,
+                found.lock_step,
++               found.dispatch,
+                clamp,
+             ] {
+                hookable(ix, func)?;
+diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
+index b4a2271..eb5aca3 100644
+--- a/crates/sigs/src/locate/focus.rs
++++ b/crates/sigs/src/locate/focus.rs
+@@ -12,10 +12,22 @@
+ //! it inserts the handle. Mana's focus lock listens for a three-byte key,
+ //! checks the modifiers and calls `focus_prev` when shift is held. Mana's
+ //! `getBestFocusColor` loads its two colors as immediates, and its callers run
+-//! it only when the forced colors global is absent.
++//! it only when the forced colors global is absent. `Window::dispatch_event`
++//! turns the event's tag into its variant by subtracting the first tag, and
++//! sets `App::propagate_event` before it dispatches.
+ 
+ use std::collections::BTreeSet;
+ 
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Instruction,
++   MemorySize,
++   Mnemonic,
++   OpKind,
++   Register,
++};
++
+ use super::{
+    scroll::x86,
+    selectable::holders,
+@@ -26,6 +38,7 @@ use crate::{
+       Index,
+       Isa,
+       Op,
++      Reg,
+       Step,
+       Value,
+    },
+@@ -96,6 +109,14 @@ pub struct Focus {
+    pub forced_colors: usize,
+    /// The forced ring color in that global, `0xRRGGBBAA`.
+    pub forced_color:  usize,
++   /// `Window::dispatch_event(&mut Window, &PlatformInput, &mut App)`, which
++   /// every input event of a window goes through.
++   pub dispatch:      usize,
++   /// The tag of `PlatformInput::KeyUp`. It is the event's first four bytes,
++   /// which hold a niche of the enum's dataful variant.
++   pub key_up:        u32,
++   /// Where a key event starts in `PlatformInput`, after the tag.
++   pub key_event:     usize,
+ }
+ 
+ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+@@ -111,6 +132,7 @@ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+       .one("Window::focus_next")?
+       .start;
+    let (forced_colors, forced_color) = forced_colors(ix)?;
++   let (dispatch, key_up, key_event) = dispatch(ix, listener.propagate)?;
+    Ok(Focus {
+       new,
+       tab_stop,
+@@ -132,9 +154,172 @@ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+       propagate: listener.propagate,
+       forced_colors,
+       forced_color,
++      dispatch,
++      key_up,
++      key_event,
++   })
++}
++
++/// `Window::dispatch_event`, the tag of `PlatformInput::KeyUp` and where the
++/// key events start in the event. `KeyDown` and `KeyUp` are the enum's first
++/// two variants and take the first two niche values, so the tag of `KeyUp` is
++/// the first tag plus one. This holds while rustc keeps `KeyDown` inside the
++/// niche range.
++fn dispatch(ix: &Index<'_>, propagate: usize) -> Found<(usize, u32, usize)> {
++   let event = ix.isa.arg(1).ok_or("no second argument register")?;
++   let app = ix.isa.arg(2).ok_or("no third argument register")?;
++   let propagate = u64::try_from(propagate).map_err(|err| err.to_string())?;
++   let read = |step: &Step| ix.image.read(step.at, usize::from(step.len));
++   let subtracts_at = |step: &Step| read(step).and_then(subtracts);
++   let found = ix
++      .heads(HEAD, |head| first_tag(ix.isa, head, subtracts_at).is_some())
++      .iter()
++      .filter_map(|func| {
++         let steps = func.steps();
++         let first = first_tag(ix.isa, &steps, subtracts_at)?;
++         let insns = steps
++            .iter()
++            .map(|step| Some(decode(read(step)?)))
++            .collect::<Option<Vec<_>>>()?;
++         let events = holders(ix.isa, &steps, event);
++         let apps = holders(ix.isa, &steps, app);
++         Some((
++            func.start,
++            first + 1,
++            key_event(&insns, propagate, &events, &apps)?,
++         ))
++      })
++      .collect::<BTreeSet<(usize, u32, usize)>>();
++   one(
++      "Window::dispatch_event",
++      &found.into_iter().collect::<Vec<_>>(),
++   )
++}
++
++/// The first tag of the event's own variants: the event's 32-bit tag is
++/// loaded and the next step subtracts this from it.
++fn first_tag(
++   isa: Isa,
++   steps: &[Step],
++   subtracts_at: impl Fn(&Step) -> Option<(Reg, u32)>,
++) -> Option<u32> {
++   let event = isa.arg(1)?;
++   steps.windows(2).find_map(|pair| {
++      match pair[0].op {
++         Op::Load {
++            reg,
++            base,
++            offset: 0,
++            size: 4,
++         } if base == event => {
++            let (dst, first) = subtracts_at(&pair[1])?;
++            (dst == reg).then_some(first)
++         },
++         _ => None,
++      }
+    })
+ }
+ 
++fn decode(code: &[u8]) -> Instruction {
++   Decoder::with_ip(64, code, 0, DecoderOptions::NONE).decode()
++}
++
++/// `(dst, imm)` for `sub r32, imm`.
++#[expect(
++   clippy::cast_possible_truncation,
++   reason = "a 32-bit sub keeps the low 32 bits of its sign-extended immediate"
++)]
++fn subtracts(code: &[u8]) -> Option<(Reg, u32)> {
++   let insn = decode(code);
++   let dst = insn.op0_register();
++   if insn.mnemonic() != Mnemonic::Sub
++      || !dst.is_gpr32()
++      || !matches!(
++         insn.op1_kind(),
++         OpKind::Immediate8to32 | OpKind::Immediate32
++      )
++   {
++      return None;
++   }
++   Some((reg(dst)?, insn.immediate(1) as u32))
++}
++
++fn reg(register: Register) -> Option<Reg> {
++   Reg::try_from(register.full_register().number()).ok()
++}
++
++/// Where the key events start in `PlatformInput`. The function copies the
++/// whole event it takes second to the stack, and the `lea` just before it
++/// sets the propagate flag points at the key event in that copy. `events`
++/// and `apps` give the registers that hold the event and the `App` before
++/// each instruction.
++fn key_event(insns: &[Instruction], propagate: u64, events: &[u32], apps: &[u32]) -> Option<usize> {
++   let on_stack = |insn: &Instruction, op: u32| {
++      insn.op_kind(op) == OpKind::Memory
++         && insn.memory_base() == Register::RSP
++         && insn.memory_index() == Register::None
++   };
++   let mut loaded = Vec::new();
++   let mut copies = BTreeSet::new();
++   let mut points = BTreeSet::new();
++   for (at, insn) in insns.iter().enumerate() {
++      match insn.mnemonic() {
++         Mnemonic::Movups | Mnemonic::Movdqu
++            if insn.op0_register().is_xmm()
++               && insn.op_kind(1) == OpKind::Memory
++               && insn.memory_index() == Register::None
++               && insn.memory_displacement64() == 0
++               && insn.memory_base().is_gpr64()
++               && reg(insn.memory_base()).is_some_and(|base| events[at] & 1 << base != 0) =>
++         {
++            loaded.push(insn.op0_register());
++         },
++         Mnemonic::Movaps | Mnemonic::Movups | Mnemonic::Movdqa | Mnemonic::Movdqu
++            if on_stack(insn, 0) && loaded.contains(&insn.op1_register()) =>
++         {
++            copies.insert(insn.memory_displacement64());
++         },
++         Mnemonic::Lea
++            if on_stack(insn, 1)
++               && insns
++                  .get(at + 1)
++                  .zip(apps.get(at + 1))
++                  .is_some_and(|(next, &apps)| sets_flag(next, propagate, apps)) =>
++         {
++            points.insert(insn.memory_displacement64());
++         },
++         Mnemonic::Call => loaded.clear(),
++         _ if insn.op_kind(0) == OpKind::Register => {
++            loaded.retain(|it| *it != insn.op0_register());
++         },
++         _ => {},
++      }
++   }
++   let found = points
++      .iter()
++      .flat_map(|point| copies.iter().filter_map(|copy| point.checked_sub(*copy)))
++      .filter(|offset| (4..=16).contains(offset))
++      .collect::<Vec<u64>>();
++   match found[..] {
++      [offset] => usize::try_from(offset).ok(),
++      _ => None,
++   }
++}
++
++/// Whether `insn` is `mov byte [app + propagate], 1`, with `app` one of the
++/// registers in `apps`.
++fn sets_flag(insn: &Instruction, propagate: u64, apps: u32) -> bool {
++   insn.mnemonic() == Mnemonic::Mov
++      && insn.op_kind(0) == OpKind::Memory
++      && insn.memory_index() == Register::None
++      && insn.memory_base().is_gpr64()
++      && reg(insn.memory_base()).is_some_and(|base| apps & 1 << base != 0)
++      && insn.memory_size() == MemorySize::UInt8
++      && insn.memory_displacement64() == propagate
++      && insn.op_kind(1) == OpKind::Immediate8
++      && insn.immediate8() == 1
++}
++
+ /// `(clone, focus, focused)` from the calls `focus_next` and `focus_prev`
+ /// make: `Window::focus` is the callee that stores the handle's id in the
+ /// window, and the clone is the call just before it.
+@@ -576,13 +761,28 @@ fn forced_query(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::collections::BTreeSet;
++   use std::{
++      borrow::Cow,
++      collections::BTreeSet,
++   };
++
++   use phoenix_hook::image::{
++      DataHits,
++      Format,
++      Image,
++      Segment,
++   };
+ 
+    use super::{
+       calls_a_mover_after,
++      decode,
++      first_tag,
++      holders,
++      key_event,
+       listener_shape,
+       passes_app,
+       stores_id,
++      subtracts,
+       tab_stop_shape,
+    };
+    use crate::index::{
+@@ -592,6 +792,7 @@ mod tests {
+       Reg,
+       Step,
+       Value,
++      op,
+    };
+ 
+    const ISA: Isa = Isa::X86_64 { win64: false };
+@@ -702,6 +903,200 @@ mod tests {
+       ]
+    }
+ 
++   fn dispatch_event(event: Reg) -> Vec<Step> {
++      vec![
++         step(
++            Op::Load {
++               reg:    RAX,
++               base:   event,
++               offset: 0,
++               size:   4,
++            },
++            1 << RAX,
++         ),
++         Step {
++            at: 2,
++            ..step(Op::Other, 1 << RAX)
++         },
++      ]
++   }
++
++   /// The step at 2 is `sub eax, 7`.
++   fn sub(step: &Step) -> Option<(Reg, u32)> {
++      (step.at == 2).then_some((RAX, 7))
++   }
++
++   #[test]
++   fn the_dispatch_subtracts_the_first_tag_from_the_events_tag() {
++      assert_eq!(first_tag(ISA, &dispatch_event(RSI), sub), Some(7));
++      assert_eq!(first_tag(ISA, &dispatch_event(RDI), sub), None);
++      let other = |step: &Step| sub(step).map(|(_, first)| (RCX, first));
++      assert_eq!(first_tag(ISA, &dispatch_event(RSI), other), None);
++   }
++
++   const SPILL: &[u8] = &[0x48, 0x89, 0xB4, 0x24, 0xB8, 0, 0, 0];
++   const RELOAD: &[u8] = &[0x4C, 0x8B, 0x8C, 0x24, 0xB8, 0, 0, 0];
++   const LEA: &[u8] = &[0x48, 0x8D, 0x6C, 0x24, 0x48];
++   const FLAG: &[u8] = &[0x41, 0xC6, 0x87, 0xE0, 0x05, 0, 0, 1];
++   const LOAD: &[u8] = &[0x41, 0x0F, 0x10, 0x01];
++   const COPY: &[u8] = &[0x0F, 0x29, 0x44, 0x24, 0x40];
++   const CALL: &[u8] = &[0xE8, 0, 0, 0, 0];
++
++   /// `key_event` over the instructions in `parts`, with the event in `event`
++   /// and the `App` in r15 on entry. The parts above are `dispatch_event`'s
++   /// own on 0.1.0.2334: `mov [rsp+0xb8], rsi`, `mov r9, [rsp+0xb8]`,
++   /// `lea rbp, [rsp+0x48]`, `mov byte [r15+0x5e0], 1`, `movups xmm0, [r9]`
++   /// and `movaps [rsp+0x40], xmm0`.
++   fn decodes_on(isa: Isa, parts: &[&[u8]], event: Reg, propagate: u64) -> Option<usize> {
++      let code = parts.concat();
++      let end = 0x1000 + code.len();
++      let image = Image {
++         path:            String::new(),
++         format:          Format::Elf,
++         build_id:        None,
++         segments:        vec![Segment {
++            addr:       0x1000,
++            bytes:      Cow::Owned(code),
++            executable: true,
++            writable:   false,
++         }],
++         eh_frame_hdr:    None,
++         arm_exidx:       None,
++         pdata:           None,
++         pointer_width:   8,
++         function_starts: None,
++         data_hits:       DataHits::default(),
++      };
++      let steps = op::decode(&image, isa, 0x1000, end);
++      let insns = steps
++         .iter()
++         .map(|step| decode(image.read(step.at, usize::from(step.len)).expect("decoded")))
++         .collect::<Vec<_>>();
++      key_event(
++         &insns,
++         propagate,
++         &holders(isa, &steps, event),
++         &holders(isa, &steps, R15),
++      )
++   }
++
++   fn decodes(parts: &[&[u8]], event: Reg, propagate: u64) -> Option<usize> {
++      decodes_on(ISA, parts, event, propagate)
++   }
++
++   #[test]
++   fn the_key_event_starts_where_the_lea_points_into_the_copied_event() {
++      let parts = [SPILL, RELOAD, LEA, FLAG, LOAD, COPY];
++      assert_eq!(decodes(&parts, RSI, 0x5E0), Some(8));
++      let lea = [0x48, 0x8D, 0x6C, 0x24, 0x4C];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, &lea, FLAG, LOAD, COPY], RSI, 0x5E0),
++         Some(12)
++      );
++   }
++
++   #[test]
++   fn a_flag_store_on_another_base_points_nowhere() {
++      let lea = [0x48, 0x8D, 0x44, 0x24, 0x4C];
++      let flag = [0xC6, 0x83, 0xE0, 0x05, 0, 0, 1];
++      let parts = [SPILL, RELOAD, &lea, &flag, LEA, FLAG, LOAD, COPY];
++      assert_eq!(decodes(&parts, RSI, 0x5E0), Some(8));
++   }
++
++   #[test]
++   fn the_key_event_needs_the_events_copy_and_the_flags_store() {
++      let parts = [SPILL, RELOAD, LEA, FLAG, LOAD, COPY];
++      assert_eq!(decodes(&parts, RDI, 0x5E0), None);
++      assert_eq!(decodes(&parts, RSI, 0x5E8), None);
++      let unset = [0x41, 0xC6, 0x87, 0xE0, 0x05, 0, 0, 0];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, LEA, &unset, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++      let indexed = [0x41, 0xC6, 0x84, 0x07, 0xE0, 0x05, 0, 0, 1];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, LEA, &indexed, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++      let addr32_flag = [0x67, 0x41, 0xC6, 0x87, 0xE0, 0x05, 0, 0, 1];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, LEA, &addr32_flag, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++      let addr32_load = [0x67, 0x41, 0x0F, 0x10, 0x01];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, LEA, FLAG, &addr32_load, COPY], RSI, 0x5E0),
++         None
++      );
++      let far = [0x48, 0x8D, 0x6C, 0x24, 0x60];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, &far, FLAG, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++      let r10 = [0x41, 0x0F, 0x10, 0x02];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, LEA, FLAG, &r10, COPY], RSI, 0x5E0),
++         None
++      );
++      let past_the_start = [0x41, 0x0F, 0x10, 0x41, 0x10];
++      let parts = [SPILL, RELOAD, LEA, FLAG, &past_the_start[..], COPY];
++      assert_eq!(decodes(&parts, RSI, 0x5E0), None);
++   }
++
++   #[test]
++   fn a_32_bit_spill_or_reload_holds_no_event() {
++      let esi = [0x89, 0xB4, 0x24, 0xB8, 0, 0, 0];
++      assert_eq!(
++         decodes(&[&esi, RELOAD, LEA, FLAG, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++      let r9d = [0x44, 0x8B, 0x8C, 0x24, 0xB8, 0, 0, 0];
++      assert_eq!(
++         decodes(&[SPILL, &r9d, LEA, FLAG, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++   }
++
++   #[test]
++   fn a_call_clobbers_the_loaded_event_and_its_pointer() {
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, LEA, FLAG, LOAD, CALL, COPY], RSI, 0x5E0),
++         None
++      );
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, LEA, FLAG, CALL, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++   }
++
++   #[test]
++   fn a_win64_event_survives_a_call_in_rsi() {
++      let win64 = Isa::X86_64 { win64: true };
++      let rsi = [0x48, 0x89, 0xD6];
++      let load = [0x0F, 0x10, 0x06];
++      let parts = [&rsi[..], CALL, LEA, FLAG, &load, COPY];
++      assert_eq!(decodes_on(win64, &parts, RDX, 0x5E0), Some(8));
++      assert_eq!(decodes_on(ISA, &parts, RDX, 0x5E0), None);
++   }
++
++   #[test]
++   fn a_lea_into_the_event_register_holds_no_event() {
++      let lea = [0x4C, 0x8D, 0x4C, 0x24, 0x48];
++      assert_eq!(
++         decodes(&[SPILL, RELOAD, &lea, FLAG, LOAD, COPY], RSI, 0x5E0),
++         None
++      );
++   }
++
++   #[test]
++   fn subtracts_reads_a_32_bit_sub_of_an_immediate() {
++      assert_eq!(subtracts(&[0x83, 0xE8, 0x07]), Some((RAX, 7)));
++      assert_eq!(subtracts(&[0x83, 0xE8, 0xFE]), Some((RAX, 0xFFFF_FFFE)));
++      assert_eq!(subtracts(&[0x83, 0xE9, 0x07]), Some((RCX, 7)));
++      assert_eq!(subtracts(&[0x48, 0x83, 0xE8, 0x07]), None);
++      assert_eq!(subtracts(&[0x83, 0xC0, 0x07]), None);
++   }
++
+    #[test]
+    fn tab_stop_stores_its_bool_argument_before_locking_the_map() {
+       assert_eq!(tab_stop_shape(ISA, &tab_stop(RDX)), Some((0x18, 0x10)));

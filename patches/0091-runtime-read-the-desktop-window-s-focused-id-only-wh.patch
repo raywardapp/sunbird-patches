@@ -1,0 +1,229 @@
+From a65d07177d5cfb99bcda4fa6c213c4d2b100eb8b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 09:22:14 +0000
+Subject: [PATCH 091/100] runtime: read the desktop window's focused id only
+ when it has one
+
+The window keeps its focused id as an Option whose empty value is a zero
+half of the id. The locator now finds the half that the window's own
+focus check tests. The runtime reads the id only when that half is not
+zero, in place of reading all eight bytes as an id.
+
+The locator accepts only a 32-bit or 64-bit test of the loaded half. A
+call between the load and the test clobbers the caller-saved registers.
+---
+ crates/runtime-desktop/src/focus.rs |  20 +++--
+ crates/sigs/src/locate/focus.rs     | 126 ++++++++++++++++++++++++++++
+ 2 files changed, 139 insertions(+), 7 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index 49bc6da..ef95a0e 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -845,14 +845,20 @@ fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) -> Optio
+ }
+ 
+ fn focused(hooks: &Hooks, window: *mut c_void) -> Option<u64> {
+-   // SAFETY: the live window's focused id, at the offset `sigs` decoded.
+-   (!window.is_null()).then(|| unsafe {
+-      window
+-         .cast::<u8>()
+-         .add(hooks.focus.focused)
+-         .cast::<u64>()
++   if window.is_null() {
++      return None;
++   }
++   // SAFETY: the live window's `Option<FocusId>`, at the offset `sigs`
++   // decoded. Its `focused_some` half is zero for `None`, and the id is read
++   // only when it is not.
++   unsafe {
++      let id = window.cast::<u8>().add(hooks.focus.focused);
++      (id.add(hooks.focus.focused_some)
++         .cast::<u32>()
+          .read_unaligned()
+-   })
++         != 0)
++         .then(|| id.cast::<u64>().read_unaligned())
++   }
+ }
+ 
+ /// Mana's ring, drawn inside the stop because the card clips its rows.
+diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
+index eb5aca3..16a193a 100644
+--- a/crates/sigs/src/locate/focus.rs
++++ b/crates/sigs/src/locate/focus.rs
+@@ -41,6 +41,7 @@ use crate::{
+       Reg,
+       Step,
+       Value,
++      flow,
+    },
+    one,
+ };
+@@ -79,6 +80,9 @@ pub struct Focus {
+    pub prev:          usize,
+    /// `Window::focus: Option<FocusId>`, the id as the handle's first 8 bytes.
+    pub focused:       usize,
++   /// The half of `focused`, 0 or 4, that is zero when the window has no
++   /// focus, the niche of the `Option`. `Window::focus` tests it first.
++   pub focused_some:  usize,
+    /// `FocusHandle::tab_stop: bool`, the niche of `Option<FocusHandle>`.
+    pub tab_stop_flag: usize,
+    /// `Interactivity::tracked_focus_handle: Option<FocusHandle>`.
+@@ -122,6 +126,7 @@ pub struct Focus {
+ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+    x86(ix)?;
+    let (clone, focus, focused) = moves(ix)?;
++   let focused_some = focused_some(ix, focus, focused)?;
+    let (tab_stop, tab_stop_flag, lock) = tab_stop(ix)?;
+    let new = new(ix, lock, tab_stop_flag)?;
+    let (tracked, insert) = tracked(ix, tab_stop_flag, clone)?;
+@@ -139,6 +144,7 @@ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+       clone,
+       focus,
+       focused,
++      focused_some,
+       next,
+       prev,
+       tab_stop_flag,
+@@ -378,6 +384,69 @@ fn stores_id(isa: Isa, steps: &[Step]) -> Option<usize> {
+       .flatten()
+ }
+ 
++/// The half of the window's focused id at `field` that `Window::focus` loads
++/// and tests against zero, the `Option`'s niche.
++fn focused_some(ix: &Index<'_>, focus: usize, field: usize) -> Found<usize> {
++   let steps = ix.func(focus)?.head(HEAD * 2);
++   tested_half(ix.isa, &steps, field, |step| {
++      tests_itself(ix.image.read(step.at, usize::from(step.len))?)
++   })
++   .ok_or_else(|| "Window::focus tests no half of the focused id".to_owned())
++}
++
++/// The register that `test r32, r32` or `test r64, r64` tests against itself.
++/// A narrower test checks only part of a loaded half.
++fn tests_itself(code: &[u8]) -> Option<Reg> {
++   let insn = decode(code);
++   let register = insn.op0_register();
++   (insn.mnemonic() == Mnemonic::Test
++      && insn.op0_kind() == OpKind::Register
++      && register == insn.op1_register()
++      && (register.is_gpr32() || register.is_gpr64()))
++   .then(|| reg(register))
++   .flatten()
++}
++
++/// The half, 0 or 4, of the dword pair at `field` of the first argument that
++/// `steps` load into a register still holding it when `tests_at` says a step
++/// tests that register against itself. A call clobbers the caller-saved
++/// registers.
++fn tested_half(
++   isa: Isa,
++   steps: &[Step],
++   field: usize,
++   tests_at: impl Fn(&Step) -> Option<Reg>,
++) -> Option<usize> {
++   let windows = holders(isa, steps, isa.arg(0)?);
++   let mut loaded = Vec::<(Reg, usize)>::new();
++   for (index, step) in steps.iter().enumerate() {
++      let clobbered = if flow::calls(step) {
++         isa.caller_saved() | step.writes
++      } else {
++         step.writes
++      };
++      loaded.retain(|&(held, _)| clobbered & 1 << held == 0);
++      if let Op::Load {
++         reg: dst,
++         base,
++         offset,
++         size: 4,
++      } = step.op
++         && windows[index] & 1 << base != 0
++         && let Some(half @ (0 | 4)) = offset.checked_sub_unsigned(field)
++      {
++         loaded.push((dst, half.unsigned_abs()));
++         continue;
++      }
++      if let Some(tested) = tests_at(step)
++         && let Some(&(_, half)) = loaded.iter().find(|&&(held, _)| held == tested)
++      {
++         return Some(half);
++      }
++   }
++   None
++}
++
+ /// `FocusHandle::tab_stop`: it stores its `bool` argument into the handle,
+ /// then write-locks the focus map the handle's `Arc` points to. Returns the
+ /// function, the flag's offset and the lock's offset in the map.
+@@ -784,6 +853,8 @@ mod tests {
+       stores_id,
+       subtracts,
+       tab_stop_shape,
++      tested_half,
++      tests_itself,
+    };
+    use crate::index::{
+       Isa,
+@@ -865,6 +936,61 @@ mod tests {
+       assert_eq!(stores_id(ISA, &window_focus(0x39E8)), None);
+    }
+ 
++   /// `mov eax, [rdi + 0x3dbc]`, then `between`, then `test eax, eax`.
++   fn focus_test(between: Option<Step>) -> Vec<Step> {
++      let mut steps = vec![step(
++         Op::Load {
++            reg:    RAX,
++            base:   RDI,
++            offset: 0x3DBC,
++            size:   4,
++         },
++         1 << RAX,
++      )];
++      steps.extend(between);
++      steps.push(Step {
++         at: 9,
++         ..step(Op::Other, 0)
++      });
++      steps
++   }
++
++   fn tests_rax(step: &Step) -> Option<Reg> {
++      (step.at == 9).then_some(RAX)
++   }
++
++   #[test]
++   fn the_focused_half_is_the_one_loaded_and_tested() {
++      let steps = focus_test(None);
++      assert_eq!(tested_half(ISA, &steps, 0x3DB8, tests_rax), Some(4));
++      assert_eq!(tested_half(ISA, &steps, 0x3DBC, tests_rax), Some(0));
++      assert_eq!(tested_half(ISA, &steps, 0x3DB0, tests_rax), None);
++   }
++
++   #[test]
++   fn a_half_overwritten_before_the_test_is_not_the_focused_half() {
++      let steps = focus_test(Some(step(Op::Move { dst: RAX, src: RCX }, 1 << RAX)));
++      assert_eq!(tested_half(ISA, &steps, 0x3DB8, tests_rax), None);
++   }
++
++   #[test]
++   fn a_call_before_the_test_clobbers_the_loaded_half() {
++      let steps = focus_test(Some(step(Op::Call(0x1000), 0)));
++      assert_eq!(tested_half(ISA, &steps, 0x3DB8, tests_rax), None);
++   }
++
++   #[test]
++   fn only_a_full_width_test_tests_a_half() {
++      // test eax, eax and test rax, rax
++      assert_eq!(tests_itself(&[0x85, 0xC0]), Some(RAX));
++      assert_eq!(tests_itself(&[0x48, 0x85, 0xC0]), Some(RAX));
++      // test al, al and test ax, ax
++      assert_eq!(tests_itself(&[0x84, 0xC0]), None);
++      assert_eq!(tests_itself(&[0x66, 0x85, 0xC0]), None);
++      // test eax, ecx
++      assert_eq!(tests_itself(&[0x85, 0xC8]), None);
++   }
++
+    fn tab_stop(flag_from: Reg) -> Vec<Step> {
+       vec![
+          step(

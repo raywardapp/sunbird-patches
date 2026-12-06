@@ -1,0 +1,102 @@
+From 4860128b04b2f4b0cc8a4daadbe29f2c133b658c Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:14:23 +0000
+Subject: [PATCH 099/100] runtime: give desktop plugins the Discord version
+ Rayward did not check
+
+The Linux launcher sets RAYWARD_UNCHECKED_DISCORD=1 when the AppImage is
+not the build that Rayward checked, for example after Discord updated
+itself. A plugin did not know this, so it could not tell the user why
+some of its features were off.
+
+On desktop, phoenix.uncheckedDiscord is now the version of the running
+Discord, for example "0.1.0.2383", when RAYWARD_UNCHECKED_DISCORD is 1.
+It is absent at all other times, and always on mobile.
+---
+ crates/runtime-desktop/src/discord_version.rs | 34 +++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs             |  9 ++++-
+ crates/runtime/phoenix.d.ts                   |  3 ++
+ 3 files changed, 45 insertions(+), 1 deletion(-)
+
+diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
+index fa90d38..42f2ea1 100644
+--- a/crates/runtime-desktop/src/discord_version.rs
++++ b/crates/runtime-desktop/src/discord_version.rs
+@@ -1,5 +1,20 @@
+ //! The installed Discord's version.
+ 
++use std::ffi::OsStr;
++
++/// The installed version when `RAYWARD_UNCHECKED_DISCORD` is `1`, which the
++/// Linux launcher sets when the `AppImage` is not the build Rayward checked.
++pub fn unchecked(
++   flag: Option<&OsStr>,
++   installed: impl FnOnce() -> Option<String>,
++) -> Option<String> {
++   if flag == Some(OsStr::new("1")) {
++      installed()
++   } else {
++      None
++   }
++}
++
+ /// The `AppImage`'s version, from the desktop entry its runtime mounts at
+ /// `APPDIR`.
+ #[cfg(target_os = "linux")]
+@@ -116,3 +131,22 @@ pub fn installed() -> Option<String> {
+    let bundle: Bundle = serde_json::from_slice(&output.stdout).ok()?;
+    Some(format!("{}.{}", bundle.release, bundle.build))
+ }
++
++#[cfg(test)]
++mod tests {
++   use std::ffi::OsStr;
++
++   use super::unchecked;
++
++   #[test]
++   fn unchecked_needs_the_launcher_flag() {
++      let installed = || Some("0.1.0.2383".to_owned());
++      assert_eq!(
++         unchecked(Some(OsStr::new("1")), installed).as_deref(),
++         Some("0.1.0.2383")
++      );
++      assert_eq!(unchecked(None, installed), None);
++      assert_eq!(unchecked(Some(OsStr::new("0")), installed), None);
++      assert_eq!(unchecked(Some(OsStr::new("")), installed), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 1e09583..49d7d20 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1097,7 +1097,14 @@ impl Platform for Desktop {
+       api: &Object<'js>,
+       messages: &Object<'js>,
+    ) -> rquickjs::Result<()> {
+-      js::ui::desktop_patch_api(ctx, plugin, api, messages)
++      js::ui::desktop_patch_api(ctx, plugin, api, messages)?;
++      if let Some(version) = discord_version::unchecked(
++         std::env::var_os("RAYWARD_UNCHECKED_DISCORD").as_deref(),
++         discord_version::installed,
++      ) {
++         api.set("uncheckedDiscord", version)?;
++      }
++      Ok(())
+    }
+ 
+    fn console<'js>(&self, ctx: &Ctx<'js>, phoenix: &Object<'js>) -> rquickjs::Result<()> {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 466473b..9cd494d 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1125,6 +1125,9 @@ declare namespace Phoenix {
+     readonly spotify?: Spotify;
+     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
+     readonly fonts?: Fonts;
++    /// The running Discord's version, such as `"0.1.0.2383"`, on Desktop Phoenix when the Linux
++    /// launcher started a Discord build that Rayward did not check.
++    readonly uncheckedDiscord?: string;
+     /// Downloads this plugin's new code from an https URL whose file is named like the plugin
+     /// (`rayward.js` for `rayward`), saves it and reloads the plugin. It cannot replace another
+     /// plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that asks for a

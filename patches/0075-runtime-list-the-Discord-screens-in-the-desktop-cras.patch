@@ -1,23 +1,30 @@
-From 5a69e0936658631fcd8dc72069a4cb8c141efe92 Mon Sep 17 00:00:00 2001
+From dce81d86ea08d1d27b80b67e4293f8e996c6a9f2 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 12:13:36 +0000
-Subject: [PATCH 75/82] runtime: list the Discord screens in the desktop crash
- report
+Subject: [PATCH 075/100] runtime: list the Discord screens in the desktop
+ crash report
 
-Desktop's Discord keeps no record of its screens, so the crash report had no Discord screens. On Linux x86-64, a detour on Discord's analytics gate writes a line when the kind of screen changes to a server or a chat. It uses the files and line format of Android's Discord. At start, the runtime moves the last run's file to the previous run's name. The report reads both files with the same code on Android and desktop.
+Desktop's Discord keeps no record of its screens, so the crash report
+had no Discord screens. On Linux x86-64, a detour on Discord's analytics
+gate writes a line when the kind of screen changes to a server or a
+chat. It uses the files and line format of Android's Discord. At start,
+the runtime moves the last run's file to the previous run's name. The
+report reads both files with the same code on Android and desktop.
 
-A launch now takes a lock in the logs folder before it writes there. A second launch on the same profile finds the lock held. It does not move or clear the first run's logs, screens or running mark.
+A launch now takes a lock in the logs folder before it writes there. A
+second launch on the same profile finds the lock held. It does not move
+or clear the first run's logs, screens or running mark.
 ---
  crates/runtime-desktop/src/crash.rs   |  70 +++++++++-
  crates/runtime-desktop/src/lib.rs     |  18 ++-
  crates/runtime-desktop/src/screens.rs | 190 ++++++++++++++++++++++++++
  crates/runtime-mobile/src/crash.rs    |   4 +-
  crates/runtime/src/crash.rs           |   5 +
- crates/sigs/src/locate.rs             |  13 ++
- crates/sigs/src/locate/rail.rs        |  12 +-
+ crates/sigs/src/locate.rs             |  23 ++++
+ crates/sigs/src/locate/rail.rs        |  23 +---
  crates/sigs/src/locate/screens.rs     | 143 +++++++++++++++++++
  crates/sigscan/src/main.rs            |   4 +
- 9 files changed, 441 insertions(+), 18 deletions(-)
+ 9 files changed, 451 insertions(+), 29 deletions(-)
  create mode 100644 crates/runtime-desktop/src/screens.rs
  create mode 100644 crates/sigs/src/locate/screens.rs
 
@@ -128,19 +135,19 @@ index f80b680..36665c1 100644
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index e6829fb..9764f24 100644
+index dd6f307..62c4b84 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -52,6 +52,8 @@ mod recovery;
- #[cfg(windows)]
+@@ -56,6 +56,8 @@ mod recovery;
  mod restart;
+ mod roles;
  mod rows;
 +#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 +mod screens;
  mod selectable;
  mod server_list;
  mod server_tooltip;
-@@ -371,6 +373,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -412,6 +414,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     feature("call_buttons", || call_buttons::install(&image, &ix));
     feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
     feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
@@ -149,7 +156,7 @@ index e6829fb..9764f24 100644
     feature("gpui_font", || gpui_font::install(&image, &ix));
     feature("mana_theme", || mana_theme::install(&image, &ix));
     feature("gpui_theme", || gpui_theme::install(&image, &ix));
-@@ -1048,9 +1052,17 @@ impl Platform for Desktop {
+@@ -1154,9 +1158,17 @@ impl Platform for Desktop {
     }
  
     fn before_plugins(&self, home: &Path) {
@@ -398,10 +405,10 @@ index 1a0cfa8..8be562c 100644
  pub const LOGS: &str = "logs";
  
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 25b5c40..f46b986 100644
+index 2b13891..7dd748a 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -49,6 +49,7 @@ pub mod rail;
+@@ -57,6 +57,7 @@ pub mod rail;
  pub mod reactions;
  #[cfg(desktop_locators)]
  pub mod ready;
@@ -409,7 +416,7 @@ index 25b5c40..f46b986 100644
  #[cfg(desktop_locators)]
  pub mod rows;
  #[cfg(desktop_locators)]
-@@ -1940,6 +1941,18 @@ fn ready_parse<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+@@ -2205,6 +2206,28 @@ fn ready_parse<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
     ready::ready_parse(ix, registry.entry(id).handler)
  }
  
@@ -419,7 +426,17 @@ index 25b5c40..f46b986 100644
 +   let Ok(func) = ix.func(target) else {
 +      return target;
 +   };
-+   match func.head(1).first().map(|step| step.op) {
++   // macOS thunks open `push rbp; mov rbp, rsp; pop rbp` before the jump.
++   let head = func.head(4);
++   let jump = match x86_frame(ix, &head) {
++      0 => head.first(),
++      frame => {
++         head
++            .get(frame + 1)
++            .filter(|_| ix.image.read(head[frame].at, 1) == Some(&[0x5D][..]))
++      },
++   };
++   match jump.map(|step| step.op) {
 +      Some(Op::Jump(tail)) if !(func.start..func.end).contains(&tail) => tail,
 +      _ => target,
 +   }
@@ -429,18 +446,19 @@ index 25b5c40..f46b986 100644
  /// arm64 hooks always displace four.
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/rail.rs b/crates/sigs/src/locate/rail.rs
-index ba85610..75802f9 100644
+index 270c142..85d63f9 100644
 --- a/crates/sigs/src/locate/rail.rs
 +++ b/crates/sigs/src/locate/rail.rs
-@@ -14,6 +14,7 @@ use crate::{
+@@ -14,7 +14,7 @@ use crate::{
        Value,
        flow,
     },
+-   locate::x86_frame,
 +   locate::through_thunk,
     one,
  };
  
-@@ -324,17 +325,6 @@ fn clears(ix: &Index<'_>, steps: &[Step], state: Reg) -> bool {
+@@ -322,27 +322,6 @@ fn clears(ix: &Index<'_>, steps: &[Step], state: Reg) -> bool {
     })
  }
  
@@ -449,7 +467,17 @@ index ba85610..75802f9 100644
 -   let Ok(func) = ix.func(target) else {
 -      return target;
 -   };
--   match func.head(1).first().map(|step| step.op) {
+-   // macOS thunks open `push rbp; mov rbp, rsp; pop rbp` before the jump.
+-   let head = func.head(4);
+-   let jump = match x86_frame(ix, &head) {
+-      0 => head.first(),
+-      frame => {
+-         head
+-            .get(frame + 1)
+-            .filter(|_| ix.image.read(head[frame].at, 1) == Some(&[0x5D][..]))
+-      },
+-   };
+-   match jump.map(|step| step.op) {
 -      Some(Op::Jump(tail)) if !(func.start..func.end).contains(&tail) => tail,
 -      _ => target,
 -   }
@@ -608,10 +636,10 @@ index 0000000..20ad682
 +   }
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index d3d6719..6168725 100644
+index 28cb16a..4714630 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -699,6 +699,10 @@ fn check(
+@@ -715,6 +715,10 @@ fn check(
                 ))
              }),
           );

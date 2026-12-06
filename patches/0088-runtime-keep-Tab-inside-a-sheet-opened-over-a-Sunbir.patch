@@ -1,0 +1,172 @@
+From eb90dc6a75ddd6a1b4b386d8a5e59366e459e625 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 06:26:34 +0000
+Subject: [PATCH 088/100] runtime: keep Tab inside a sheet opened over a
+ Sunbird page
+
+A sheet can open over a plugin page, such as the changelog that a
+plugin's settings page opens. Such a sheet keeps the modal instance of
+the page under it, so it did not count as a new page. Its first stop did
+not take focus, and focus stayed on a stop of the page that the sheet
+hides. Tab then moved focus to Discord's settings behind the sheet.
+
+Now a frame starts a new page when it draws a sheet that the last sheet
+frame did not draw. The sheet puts focus on its first stop when it
+opens. When a sheet closes, the page under it does not start again. When
+a dialog over a sheet closes, the sheet does not start again. When the
+upper of two sheets closes, the lower sheet starts again.
+---
+ crates/runtime-desktop/src/focus.rs | 59 +++++++++++++++++++++++------
+ crates/runtime-desktop/src/modal.rs | 16 ++++++--
+ 2 files changed, 60 insertions(+), 15 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index db7bbac..49bc6da 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -266,6 +266,11 @@ struct State {
+    generation: u64,
+    /// The modal page the stops belong to.
+    page:       Option<u64>,
++   /// The mounted sheet drawn last. A sheet keeps the modal instance of the
++   /// page under it, so a new sheet starts a page of its own. A frame without a
++   /// sheet keeps the last sheet, so the same sheet does not start again after
++   /// a dialog over it closes. Mount ids are never reused.
++   sheet:      Option<u32>,
+    place:      Place,
+    /// How many buttons Mana's modal draws in its header, before the page.
+    header:     usize,
+@@ -322,6 +327,17 @@ impl State {
+          .is_some_and(|stop| stop.wraps == Wraps::Field)
+    }
+ 
++   /// Whether a frame for `page`, or the mounted `sheet` over it, starts a new
++   /// page.
++   fn starts(&mut self, page: Option<u64>, sheet: Option<u32>) -> bool {
++      let new = self.page != page || (sheet.is_some() && sheet != self.sheet);
++      self.page = page;
++      if sheet.is_some() {
++         self.sheet = sheet;
++      }
++      new
++   }
++
+    /// Gives a stop that wraps `wraps` the focus of a page that just opened, and
+    /// returns whether it did. A field does not take it, so a new page never
+    /// starts on a text box.
+@@ -552,10 +568,17 @@ unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook
+    Ok(())
+ }
+ 
+-/// Starts a modal frame for `page`, drawn from its data's `generation`, or
+-/// for no page while no modal shows: scrolls the stop focused last frame
+-/// into view, frees the handles it did not draw and forgets its stops.
+-pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut c_void) {
++/// Starts a modal frame for `page`, or the mounted `sheet` over it, drawn from
++/// its data's `generation`, or for no page while no modal shows: scrolls the
++/// stop focused last frame into view, frees the handles it did not draw and
++/// forgets its stops.
++pub fn frame(
++   page: Option<u64>,
++   sheet: Option<u32>,
++   generation: u64,
++   window: *mut c_void,
++   app: *mut c_void,
++) {
+    let mut state = lock();
+    state.window = window as usize;
+    state.app = app as usize;
+@@ -566,10 +589,8 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
+       .handles
+       .sweep(|&(handle, _)| Some(handle[0]) == focused);
+    state.owners.sweep(|_| false);
+-   if state.page == page {
+-      reveal(&mut state, &painted);
+-   } else {
+-      state.page = page;
++   let turned = state.page != page;
++   if state.starts(page, sheet) {
+       state.place = if page.is_some() {
+          Place::Enter
+       } else {
+@@ -577,7 +598,11 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
+       };
+       state.visible = false;
+       state.reveal = false;
+-      top(&state);
++      if turned {
++         top(&state);
++      }
++   } else {
++      reveal(&mut state, &painted);
+    }
+    if state.generation != generation {
+       state.generation = generation;
+@@ -1789,18 +1814,28 @@ mod tests {
+       assert!(lock().flip("dropped", false));
+    }
+ 
++   #[test]
++   fn a_new_sheet_over_the_page_enters_its_first_stop() {
++      let mut state = State::default();
++      assert!(state.starts(Some(5), None));
++      assert!(state.starts(Some(5), Some(3)));
++      assert!(!state.starts(Some(5), None));
++      assert!(!state.starts(Some(5), Some(3)));
++      assert!(state.starts(Some(5), Some(4)));
++   }
++
+    #[test]
+    fn new_page_data_keeps_a_switch_press_in_flight() {
+       assert!(lock().flip("redrawn", false));
+-      frame(Some(7), 7, std::ptr::null_mut(), std::ptr::null_mut());
+-      frame(Some(7), 8, std::ptr::null_mut(), std::ptr::null_mut());
++      frame(Some(7), None, 7, std::ptr::null_mut(), std::ptr::null_mut());
++      frame(Some(7), None, 8, std::ptr::null_mut(), std::ptr::null_mut());
+       assert!(!lock().flip("redrawn", false));
+    }
+ 
+    #[test]
+    fn a_new_frame_drops_the_handles_the_last_one_painted() {
+       painted().push(handle(2, true));
+-      frame(Some(1), 1, std::ptr::null_mut(), std::ptr::null_mut());
++      frame(Some(1), None, 1, std::ptr::null_mut(), std::ptr::null_mut());
+       assert!(painted().is_empty());
+    }
+ 
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index bf6db05..0344f62 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -3224,7 +3224,7 @@ unsafe extern "C" fn settings_layer_detour(
+          let scrim = if modal {
+             build_overlay(window, app)
+          } else {
+-            crate::focus::frame(None, 0, window, app);
++            crate::focus::frame(None, None, 0, window, app);
+             None
+          };
+          if scrim.is_some() {
+@@ -4641,10 +4641,20 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       root,
+    }) = active_modal().render_frame(Instant::now())
+    else {
+-      crate::focus::frame(None, 0, window, app);
++      crate::focus::frame(None, None, 0, window, app);
+       return None;
+    };
+-   crate::focus::frame(interactive.then_some(instance_id), generation, window, app);
++   let mounted = match &modal_snapshot {
++      Snapshot::Sheet(sheet, _) => Some(sheet.id),
++      _ => None,
++   };
++   crate::focus::frame(
++      interactive.then_some(instance_id),
++      mounted,
++      generation,
++      window,
++      app,
++   );
+    if animating {
+       schedule_next_frame(window, app);
+    }

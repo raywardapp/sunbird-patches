@@ -1,14 +1,37 @@
-From d32a335132fd027358e1361071885b6f7744e631 Mon Sep 17 00:00:00 2001
+From a34e1681c11537e4f71eae4fd880fd7640b7a679 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 21:06:52 +0000
-Subject: [PATCH 46/82] runtime: on desktop, phoenix.stores.sql sees commits
+Subject: [PATCH 046/100] runtime: on desktop, phoenix.stores.sql sees commits
  that are still in the WAL
 
-On Linux and macOS, phoenix.stores.sql opened Phoenix's database as immutable. That open misses every transaction that is still in the WAL. A plugin could then read an empty or old row until the next checkpoint. The query now runs on an in-memory copy of the database with the committed WAL frames laid over it. Windows already reads the WAL through its read-only open and does not change. This patch does not change mobile.
+On Linux and macOS, phoenix.stores.sql opened Phoenix's database as
+immutable. That open misses every transaction that is still in the WAL.
+A plugin could then read an empty or old row until the next checkpoint.
+The query now runs on an in-memory copy of the database with the
+committed WAL frames laid over it. Windows already reads the WAL through
+its read-only open and does not change. This patch does not change
+mobile.
 
-The copy comes from plain reads of the database file and its WAL. It never opens the -shm file, takes no locks and writes nothing. The database file is read through a descriptor that stays open. Closing a descriptor on it would release the POSIX locks that Phoenix's own connection holds. Queries run one at a time on one read-only connection to the copy. That connection allows only reads, so a plugin cannot write a file through it or change a setting for the next query. A query that runs for more than two seconds fails, because the other queries wait for it.
+The copy comes from plain reads of the database file and its WAL. It
+never opens the -shm file, takes no locks and writes nothing. The
+runtime reads the database file through a descriptor that stays open.
+Closing a descriptor on the file releases the POSIX locks of Phoenix's
+own connection.
 
-Each query reads the WAL again. The copy is kept while the last commit is the same and the database file has not changed for a second. The kept copy uses memory of about two times the database size, however many queries run. While a new copy is made, Phoenix briefly holds one more copy and the WAL. On a test account the database was 4.8 MB and the WAL was 0.5 to 1.6 MB. With a 7.5 MB database and a 5.8 MB WAL, a query with no new commit took 1.3 ms. A query after a commit took 4.2 ms, and a full read took 11 ms.
+Queries run one at a time on one read-only connection to the copy. That
+connection allows only reads, so a plugin cannot write a file through it
+or change a setting for the next query. A query that runs for more than
+two seconds fails, because the other queries wait for it.
+
+Each query reads the WAL again. The copy is kept while the last commit
+is the same and the database file has not changed for a second. The kept
+copy uses memory of about two times the database size, however many
+queries run. While the runtime makes a new copy, Phoenix briefly holds
+one more copy and the WAL.
+
+On a test account the database was 4.8 MB and the WAL was 0.5 to 1.6 MB.
+With a 7.5 MB database and a 5.8 MB WAL, a query with no new commit took
+1.3 ms. A query after a commit took 4.2 ms, and a full read took 11 ms.
 ---
  crates/runtime-desktop/Cargo.toml |   2 +-
  crates/runtime-desktop/src/lib.rs |   5 +-
@@ -30,10 +53,10 @@ index e56bb49..d0f17e9 100644
  phoenix-themes     = { workspace = true }
  phoenix-ui-desktop = { workspace = true }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 258bdfd..d5af7bb 100644
+index 00111e6..266657c 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -620,7 +620,10 @@ impl Platform for Desktop {
+@@ -665,7 +665,10 @@ impl Platform for Desktop {
     }
  
     fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
@@ -46,7 +69,7 @@ index 258bdfd..d5af7bb 100644
  
     fn discord(
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
-index 3608685..1785a46 100644
+index e559d02..8ba40c4 100644
 --- a/crates/runtime/Cargo.toml
 +++ b/crates/runtime/Cargo.toml
 @@ -31,7 +31,8 @@ rquickjs = { features = [ "bindgen" ], workspace = true }

@@ -1,13 +1,34 @@
-From 13ed6bdcd5970d1353c51aee825dbfd6b4bc08f7 Mon Sep 17 00:00:00 2001
+From 7039f6c56bcc1815be2f4b9f1aa9b115c2961b53 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 15:03:38 +0000
-Subject: [PATCH 59/82] runtime: draw profile name accessories on desktop
+Subject: [PATCH 059/100] runtime: draw profile name accessories on desktop
 
-On Desktop Phoenix for Linux x86_64, `phoenix.ui.addProfileNameAccessory` now draws its pill after the display name in the user popout and in the DM side panel. Both surfaces build the profile header with the same function, so one hook covers both. The pill is drawn and pressed like a user accessory pill. A left press runs the accessory's `onPress` and does not reach the header.
+On Desktop Phoenix for Linux x86_64,
+`phoenix.ui.addProfileNameAccessory` now draws its pill after the
+display name in the user popout and in the DM side panel. Both surfaces
+build the profile header with the same function, so one hook covers
+both. The pill is drawn and pressed like a user accessory pill. A left
+press runs the accessory's `onPress` and does not reach the header. On
+builds where GPUI's image builder takes the App, the profile name hook
+has no App in scope. Its pills draw without icons.
 
-The locator finds the header function by its `profile-name-text` element id. After the `profile-username-line` id, it finds the `Div::child` call that adds the copy of the display name element to its row. It also checks that the function calls the same `Div::child` at another site. Before the call, the function stores the address of the profile's user id in a frame slot. It computes the address with `lea r, [view+disp]`. The locator accepts the slot only if the function writes it once and reads it back as a pointer after the store. It fails if more than one slot passes. The locator decodes System V code only, and `sigscan check` reports it as "profile name".
+The locator finds the header function by its `profile-name-text` element
+id. After the `profile-username-line` id, it finds the `Div::child` call
+that adds the copy of the display name element to its row. It also
+checks that the function calls the same `Div::child` at another site.
+Before the call, the function computes the address of the profile's user
+id with `lea r, [view+disp]` and stores it in a frame slot. The locator
+accepts the slot only if the function writes it once and reads it back
+as a pointer after the store. It fails if more than one slot passes.
 
-User accessories and profile name accessories are now two kinds. Each kind has its own answers per user, its own hooked flag and its own plugin list. A press runs the accessory of its own kind. In the context that `render` and `onPress` get, `channelId` is null. A desktop build without the profile name hook has no `addProfileNameAccessory`.
+The locator decodes System V code only, and `sigscan check` reports it
+as "profile name".
+
+User accessories and profile name accessories are now two kinds. Each
+kind has its own answers per user, its own hooked flag and its own
+plugin list. A press runs the accessory of its own kind. In the context
+that `render` and `onPress` get, `channelId` is null. A desktop build
+without the profile name hook has no `addProfileNameAccessory`.
 ---
  crates/runtime-desktop/src/js/mod.rs  |  28 ++++--
  crates/runtime-desktop/src/js/ui.rs   |  83 ++++++++++-------
@@ -81,7 +102,7 @@ index 916a3e1..dab1da1 100644
     for place in [Place::Members, Place::Headers, Place::Channels] {
        let mut decorations = registry.decorations(place).borrow_mut();
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 22f6651..d30130f 100644
+index 54b65c3..db9b80a 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -650,13 +650,19 @@ fn ask_pills<'js>(
@@ -250,7 +271,7 @@ index 22f6651..d30130f 100644
           }
        })?,
     )?;
-@@ -2805,14 +2826,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -2880,14 +2901,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        })?,
     )?;
  
@@ -276,18 +297,18 @@ index 22f6651..d30130f 100644
  
     let tab_owner = plugin.to_owned();
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index 894ecee..225e85a 100644
+index ac1c145..e76e886 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -105,6 +105,7 @@ use phoenix_sigs::{
+@@ -109,6 +109,7 @@ use phoenix_sigs::{
        rows::{
           self,
           DmRow,
 +         ProfileName,
        },
-       selectable::{
+       scale_fade::{
           self,
-@@ -251,6 +252,8 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
+@@ -259,6 +260,8 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
        menu::message_context_menu(ix)
     });
  pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
@@ -296,7 +317,7 @@ index 894ecee..225e85a 100644
  #[cfg(target_os = "linux")]
  pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
     Locator::new("locate::linux_primary_display", |ix| {
-@@ -311,6 +314,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -334,6 +337,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &ANIMATION_FRAME,
        &MESSAGE_CONTEXT_MENU,
        &DM_ROW,
@@ -451,7 +472,7 @@ index 0c3a3bf..b7b6304 100644
  }
  
 diff --git a/crates/runtime-desktop/src/users.rs b/crates/runtime-desktop/src/users.rs
-index 53e320a..c3111c7 100644
+index f6a7532..ee881a1 100644
 --- a/crates/runtime-desktop/src/users.rs
 +++ b/crates/runtime-desktop/src/users.rs
 @@ -1,7 +1,9 @@
@@ -468,7 +489,7 @@ index 53e320a..c3111c7 100644
  
  use std::{
     ffi::c_void,
-@@ -36,54 +38,105 @@ use crate::{
+@@ -35,59 +37,110 @@ use crate::{
  };
  
  pub static USERS: PillCache<8192> = PillCache::new("sunbird-users", crate::js::ui::render_users);
@@ -587,16 +608,13 @@ index 53e320a..c3111c7 100644
 -/// A press on a pill, whose `(user_id, accessory)` payload GPUI frees with the
 -/// listener.
 +/// A press on a pill, whose [`Press`] payload GPUI frees with the listener.
- static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-    drop_in_place: ptr::null(),
--   size:          size_of::<(u64, u64)>(),
--   align:         align_of::<(u64, u64)>(),
-+   size:          size_of::<Press>(),
-+   align:         align_of::<Press>(),
-    call_once:     pill_press as *const c_void,
-    call_mut:      pill_press as *const c_void,
-    call:          pill_press as *const c_void,
-@@ -92,7 +145,7 @@ static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+ static PRESS_VTBL: RcFnVtbl = RcFnVtbl::sized(
+    pill_press as *const c_void,
+-   size_of::<(u64, u64)>(),
+-   align_of::<(u64, u64)>(),
++   size_of::<Press>(),
++   align_of::<Press>(),
+ );
  
  /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
  unsafe fn pill_press(
@@ -605,7 +623,7 @@ index 53e320a..c3111c7 100644
     event: *mut u8,
     phase: u8,
     hitbox: *const c_void,
-@@ -111,30 +164,30 @@ unsafe fn pill_press(
+@@ -106,30 +159,30 @@ unsafe fn pill_press(
           return;
        }
        // SAFETY: GPUI passes listeners the live `&mut App`, and `data` is the
@@ -646,10 +664,10 @@ index 53e320a..c3111c7 100644
 +   let _ = worker.send(press);
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 3cf1724..0d96f8b 100644
+index 3d07cc3..b30961b 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1488,8 +1488,8 @@ declare namespace Phoenix {
+@@ -1495,8 +1495,8 @@ declare namespace Phoenix {
    }
  
    interface ProfileContext extends UiContext {
@@ -660,7 +678,7 @@ index 3cf1724..0d96f8b 100644
      userId?: string;
    }
  
-@@ -1764,8 +1764,12 @@ declare namespace Phoenix {
+@@ -1784,8 +1784,12 @@ declare namespace Phoenix {
      /// from before it, and a no-op where the server list could not be hooked. `update` changes the
      /// label (only `label` is read).
      addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
@@ -676,10 +694,10 @@ index 3cf1724..0d96f8b 100644
        priority?: number;
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 9f92c9f..d8e4a63 100644
+index b9195e1..ea960af 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -631,6 +631,18 @@ pub const LOCATORS: &[Locator] = &[
+@@ -736,6 +736,18 @@ pub const LOCATORS: &[Locator] = &[
        run:      |ix| rows::dm_row(ix).map(|row| format!("{row:x?}")),
     },
     #[cfg(desktop_locators)]
@@ -699,7 +717,7 @@ index 9f92c9f..d8e4a63 100644
        name:     "message row",
        families: DESKTOP,
 diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
-index 1d6cb8a..f8c82f8 100644
+index 59101a7..03200f6 100644
 --- a/crates/sigs/src/locate/rows.rs
 +++ b/crates/sigs/src/locate/rows.rs
 @@ -1,4 +1,5 @@
@@ -718,7 +736,7 @@ index 1d6cb8a..f8c82f8 100644
  /// How many steps before a call its arguments are set.
  const NEAR: usize = 12;
  const CALL_REACH: usize = 40;
-@@ -370,6 +373,121 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+@@ -391,6 +394,121 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
     })
  }
  
@@ -838,5 +856,5 @@ index 1d6cb8a..f8c82f8 100644
 +}
 +
  /// Whether `target` can be `Div::child::<AnyElement>`, which on arm64 keeps
- /// `x0` and `x8` and converts the child.
+ /// `x0` and `x8` and converts the child. Windows spills `x0` to the frame.
  fn is_child(ix: &Index<'_>, target: usize) -> bool {

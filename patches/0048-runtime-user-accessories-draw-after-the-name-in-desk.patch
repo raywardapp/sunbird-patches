@@ -1,21 +1,37 @@
-From f4521a2a57fb270785ae8963e8dad3a4fbe17bac Mon Sep 17 00:00:00 2001
+From 85a2e01c4c155bd8cd4146e82d104f4ad9294792 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 01:04:11 +0000
-Subject: [PATCH 48/82] runtime: user accessories draw after the name in
+Subject: [PATCH 048/100] runtime: user accessories draw after the name in
  desktop member and DM lists
 
-On Desktop Phoenix for Linux x86_64, addUserAccessory draws a pill after the name in member list rows and DM rows. The pill shows the icon image, the text and the background. Group DM rows get no pill.
+On Desktop Phoenix for Linux x86_64, addUserAccessory draws a pill after
+the name in member list rows and DM rows. The pill shows the icon image,
+the text and the background. Group DM rows get no pill.
 
-The member and DM name hooks add the pills after the member decorations. The pill and its style move to gpui.rs, where the author pills use them too.
+The member and DM name hooks add the pills after the member decorations.
+The pill and its style move to gpui.rs, where the author pills use them
+too.
 
-The icon is a GPUI image element, drawn through the image builders that Sunbird finds for its own images. If they are not found, the pill has no icon.
+The icon is a GPUI image element, drawn through the image builders that
+Sunbird finds for its own images. If they are not found, the pill has no
+icon. On builds where GPUI's image builder takes the App, the member and
+DM name hooks have no App in scope. Their pills draw without icons.
 
-When Phoenix draws a user that has no cached answer, a worker thread asks each accessory about that user and keeps the answers. After update(userId), it asks again the next time Phoenix draws that user, and the old pill stays until the new answer arrives. update() does the same for every user. The runtime drops an answer that arrives after a newer request, an update or a removal.
+When Phoenix draws a user that has no cached answer, a worker thread
+asks each accessory about that user and keeps the answers. After
+update(userId), it asks again the next time Phoenix draws that user. The
+old pill stays until the new answer arrives. update() does the same for
+every user. The runtime drops an answer that arrives after a newer
+request, an update or a removal.
 
-A render that throws or rejects removes its pill. The context has no open channel, so channelId is null. A press on a pill does nothing. A pill with no text and no icon that can be drawn is not shown. A build with neither the member name hook nor the DM name hook has no addUserAccessory.
+A render that throws or rejects removes its pill. The context has no
+open channel, so channelId is null. A press on a pill does nothing. A
+pill with no text and no icon that can be drawn is not shown. A build
+with neither the member name hook nor the DM name hook has no
+addUserAccessory.
 ---
  crates/runtime-desktop/src/cache.rs      |   9 +
- crates/runtime-desktop/src/gpui.rs       |  90 +++++++
+ crates/runtime-desktop/src/gpui.rs       |  92 +++++++
  crates/runtime-desktop/src/headers.rs    |  31 +--
  crates/runtime-desktop/src/js/mod.rs     |  22 +-
  crates/runtime-desktop/src/js/ui.rs      | 196 +++++++++++++--
@@ -24,7 +40,7 @@ A render that throws or rejects removes its pill. The context has no open channe
  crates/runtime-desktop/src/pill_cache.rs | 291 +++++++++++++++++++++++
  crates/runtime-desktop/src/users.rs      |  52 ++++
  crates/runtime/phoenix.d.ts              |  14 +-
- 10 files changed, 668 insertions(+), 58 deletions(-)
+ 10 files changed, 670 insertions(+), 58 deletions(-)
  create mode 100644 crates/runtime-desktop/src/pill_cache.rs
  create mode 100644 crates/runtime-desktop/src/users.rs
 
@@ -49,10 +65,10 @@ index 1acfc5d..d23d8c5 100644
        self.entries.contains_key(&key)
     }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 65e7e5d..ae7624a 100644
+index 4023bc1..934ecbc 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1898,6 +1898,96 @@ fn svg_icon(
+@@ -2131,6 +2131,98 @@ fn svg_icon(
     }
  }
  
@@ -119,7 +135,9 @@ index 65e7e5d..ae7624a 100644
 +         pill_style(s, pill);
 +         s.float(s.at.flex_shrink, 0.0);
 +      });
-+      if let Some(mut icon) = icon_of(pill).and_then(|url| image_any(url, PILL_ICON, PILL_ICON)) {
++      if let Some(mut icon) =
++         icon_of(pill).and_then(|url| image_any(url, PILL_ICON, PILL_ICON, 0.0))
++      {
 +         b.push_any(&mut wrap, &mut icon);
 +      }
 +      if !pill.text.is_empty()
@@ -150,10 +168,10 @@ index 65e7e5d..ae7624a 100644
  /// they can be drawn, else its text.
  fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index a324bcb..186fbec 100644
+index 1e4fd24..00d5f66 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
-@@ -54,10 +54,12 @@ use crate::{
+@@ -56,10 +56,12 @@ use crate::{
     cache::BoundedCache,
     gpui::{
        self,
@@ -167,7 +185,7 @@ index a324bcb..186fbec 100644
     },
     members::{
        HEADERS,
-@@ -98,10 +100,6 @@ const LEAF_WORDS: usize = 32;
+@@ -100,10 +102,6 @@ const LEAF_WORDS: usize = 32;
  const ICON_SIZE: f32 = 24.0;
  /// One detour per header builder.
  const SITES: usize = header::MAX_HEADER_BUILDERS;
@@ -178,7 +196,7 @@ index a324bcb..186fbec 100644
  /// GPUI's `Display::Flex`.
  const DISPLAY_FLEX: u8 = 1;
  /// GPUI's `AlignItems::Center`.
-@@ -493,17 +491,6 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
+@@ -595,17 +593,6 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
        .collect()
  }
  
@@ -196,7 +214,7 @@ index a324bcb..186fbec 100644
  /// Where a header accessory draws.
  #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
  pub enum Spot {
-@@ -755,17 +742,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -857,17 +844,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           s.set(s.at.display, DISPLAY_FLEX);
           s.set(s.at.align_items, ALIGN_CENTER);
           s.lengths(&s.at.gap, gpui_px(4.0));
@@ -263,7 +281,7 @@ index c0c0550..e5064b3 100644
        let mut decorations = registry.decorations(place).borrow_mut();
        let before = decorations.len();
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 3cd1783..e34984a 100644
+index e123179..e6d77c8 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -68,10 +68,10 @@ use crate::{
@@ -518,7 +536,7 @@ index 3cd1783..e34984a 100644
  }
  
  /// The channel and author of message `message_id`, and whether the current
-@@ -2492,6 +2644,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -2567,6 +2719,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        })?,
     )?;
  
@@ -536,10 +554,10 @@ index 3cd1783..e34984a 100644
     ui.set(
        "addProfileTab",
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index d5af7bb..a06018f 100644
+index 266657c..7b7f4cb 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -42,6 +42,7 @@ mod modal;
+@@ -45,6 +45,7 @@ mod modal;
  mod notices;
  mod onboarding;
  mod os;
@@ -547,14 +565,14 @@ index d5af7bb..a06018f 100644
  mod reactions;
  mod ready;
  mod recovery;
-@@ -60,6 +61,7 @@ mod sticker;
+@@ -64,6 +65,7 @@ mod sticker;
  mod stream;
  mod toolbar;
  mod user_panel;
 +mod users;
  mod views;
+ #[cfg(target_os = "linux")] mod wheel;
  
- use std::{
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
 index 11826f0..0c3a3bf 100644
 --- a/crates/runtime-desktop/src/members.rs
@@ -989,10 +1007,10 @@ index 0000000..37c3b6a
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index d71b2b2..96b280c 100644
+index 549f1cc..35a266e 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1539,8 +1539,8 @@ declare namespace Phoenix {
+@@ -1546,8 +1546,8 @@ declare namespace Phoenix {
    /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
    /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
    /// name accessory, a user accessory or a member decoration, `update(userId)` only that user's.
@@ -1003,7 +1021,7 @@ index d71b2b2..96b280c 100644
    interface Remover {
      (): void;
      update?(id?: string): void;
-@@ -1767,7 +1767,7 @@ declare namespace Phoenix {
+@@ -1787,7 +1787,7 @@ declare namespace Phoenix {
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
        onPress?(ctx: ProfileContext): void;
      }): Remover;
@@ -1012,7 +1030,7 @@ index d71b2b2..96b280c 100644
      /// server's, a DM's, a group DM's and member search), friends in the New Message and New Group
      /// pickers, where it trails the name and username, `@` suggestions in the message box, DMs in
      /// the DM list and rows in Message Requests, once Discord's cache has the DM. Its result is
-@@ -1776,7 +1776,13 @@ declare namespace Phoenix {
+@@ -1796,7 +1796,13 @@ declare namespace Phoenix {
      /// draws only its icon, its text becomes the accessibility label unless `label` is set, and one
      /// without an icon is not drawn. `ctx.userId` is the row's user, or for a DM or a message
      /// request the user it is with, and is absent for a group DM. `ctx.channelId` is the channel

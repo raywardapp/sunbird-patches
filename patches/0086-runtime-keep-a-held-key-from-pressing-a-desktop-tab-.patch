@@ -1,0 +1,318 @@
+From 04365e0a81ab0542e6e4a26c6b3eae9618afb9fc Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 03:45:10 +0000
+Subject: [PATCH 086/100] runtime: keep a held key from pressing a desktop tab
+ stop twice on X11
+
+GPUI on X11 does not turn on detectable key repeat, so X sends each
+repeat of a held key as a release and a key-down. GPUI drops such a
+release when the key-down follows within 20 ms. A release that ends a
+batch of events still reaches the window as a real key-up. Thus a held
+Enter or Space pressed the focused stop on that key-up and again on the
+real release.
+
+Now a key-down of the same key within 40 ms of its release arms nothing,
+so a hold presses once. On X11 the first stray release that reaches the
+window can thus press the stop while the key is still down.
+---
+ crates/runtime-desktop/src/focus.rs | 171 ++++++++++++++++++++--------
+ 1 file changed, 125 insertions(+), 46 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index 476e291..40a6f39 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -19,6 +19,10 @@ use std::{
+          Ordering,
+       },
+    },
++   time::{
++      Duration,
++      Instant,
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+@@ -68,6 +72,10 @@ const POSITION_ABSOLUTE: u8 = 1;
+ /// The `bool`s of GPUI's `Modifiers`, one byte each from `Focus::modifiers`:
+ /// control, alt, shift, platform and function.
+ const MODIFIERS: usize = 5;
++/// How long after the release of a key a key-down of the same key still
++/// belongs to its hold. X sends a repeat's key-down right after its release,
++/// and no real second tap follows that fast.
++const REPEAT_GAP: Duration = Duration::from_millis(40);
+ 
+ struct Hooks {
+    focus:  Focus,
+@@ -205,8 +213,8 @@ enum Place {
+ enum Armed {
+    /// Presses the stop.
+    Stop(u64, &'static [u8]),
+-   /// Presses nothing. The key went down without a stop to press, or another
+-   /// key or a pointer press cancelled the press.
++   /// Presses nothing. The key went down without a stop to press or as a repeat
++   /// after its release, or another key or a pointer press cancelled the press.
+    Held(&'static [u8]),
+ }
+ 
+@@ -266,6 +274,8 @@ struct State {
+    visible:    bool,
+    /// The held Enter or Space key, and what its release does.
+    armed:      Option<Armed>,
++   /// The last armed key to be released, and when.
++   released:   Option<(&'static [u8], Instant)>,
+    /// The focused stop moved and should be scrolled into view.
+    reveal:     bool,
+    /// Every other scroller laid out last frame: its offset cell and bounds.
+@@ -413,11 +423,20 @@ impl State {
+    /// Arms `stop`, the one Enter and Space would press, for the release of
+    /// `key`. A repeat of the armed key keeps the arm as it is, and the other
+    /// of Enter and Space arms `stop` for itself. Without a stop the key is
+-   /// still held, so its repeats arm nothing until its release. Any other key
+-   /// cancels the press and keeps the held key.
+-   fn arm(&mut self, key: Option<&'static [u8]>, stop: Option<u64>) {
++   /// still held, so its repeats arm nothing until its release. A key-down
++   /// within [`REPEAT_GAP`] of the release of the same key is a repeat of its
++   /// hold, so it arms nothing. Any other key cancels the press and keeps the
++   /// held key.
++   fn arm(&mut self, key: Option<&'static [u8]>, stop: Option<u64>, now: Instant) {
+       self.armed = match (key, self.armed) {
+          (Some(key), Some(armed)) if armed.key() == key => Some(armed),
++         (Some(key), _)
++            if self.released.is_some_and(|(last, at)| {
++               last == key && now.saturating_duration_since(at) < REPEAT_GAP
++            }) =>
++         {
++            Some(Armed::Held(key))
++         },
+          (Some(key), _) => Some(stop.map_or(Armed::Held(key), |stop| Armed::Stop(stop, key))),
+          (None, armed) => armed.map(|armed| Armed::Held(armed.key())),
+       };
+@@ -425,8 +444,10 @@ impl State {
+ 
+    /// What the release of `key` presses: the armed stop, if `key` armed it
+    /// and `stop` is it. The release of another key keeps the stop armed.
+-   fn release(&mut self, key: &[u8], stop: Option<u64>) -> Option<Press> {
+-      let Armed::Stop(armed, _) = self.armed.take_if(|armed| armed.key() == key)? else {
++   fn release(&mut self, key: &[u8], stop: Option<u64>, now: Instant) -> Option<Press> {
++      let armed = self.armed.take_if(|armed| armed.key() == key)?;
++      self.released = Some((armed.key(), now));
++      let Armed::Stop(armed, _) = armed else {
+          return None;
+       };
+       self
+@@ -912,7 +933,7 @@ unsafe extern "C" fn on_key(
+       .find(|key| *key == name);
+    let mut state = lock();
+    let stop = plain.then(|| pressable(&state, hooks, window)).flatten();
+-   state.arm(key, stop);
++   state.arm(key, stop, Instant::now());
+    drop(state);
+    // SAFETY: the trampoline runs Mana's listener with its own arguments.
+    unsafe { (*KEY.wait())(this, event, window, app) }
+@@ -934,7 +955,7 @@ unsafe fn on_dispatch(window: *mut c_void, event: *const u32, app: *mut c_void)
+          .then(|| unsafe { key_name(hooks, event.cast::<u8>().add(hooks.focus.key_event)) })
+          .and_then(|key| {
+             let stop = pressable(&state, hooks, window);
+-            state.release(key, stop)
++            state.release(key, stop, Instant::now())
+          });
+       drop(state);
+       if let Some(press) = press {
+@@ -1254,7 +1275,10 @@ fn shift(row: [f32; 4], scroller: [f32; 4]) -> f32 {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::sync::Arc;
++   use std::{
++      sync::Arc,
++      time::Instant,
++   };
+ 
+    use phoenix_themes::Color;
+ 
+@@ -1264,6 +1288,7 @@ mod tests {
+       Painted,
+       Place,
+       PressGuard,
++      REPEAT_GAP,
+       State,
+       Stop,
+       WHITE,
+@@ -1338,86 +1363,140 @@ mod tests {
+    #[test]
+    fn a_held_key_presses_once_on_its_release() {
+       let mut state = page();
+-      state.arm(Some(b"space"), Some(30));
+-      state.arm(Some(b"space"), Some(30));
+-      assert!(state.release(b"space", Some(30)).is_some());
+-      assert!(state.release(b"space", Some(30)).is_none());
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_some());
++      assert!(state.release(b"space", Some(30), now).is_none());
++   }
++
++   #[test]
++   fn a_repeat_right_after_the_release_that_pressed_arms_nothing() {
++      let mut state = page();
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_some());
++      state.arm(Some(b"space"), Some(30), now + REPEAT_GAP / 2);
++      assert!(
++         state
++            .release(b"space", Some(30), now + REPEAT_GAP / 2)
++            .is_none()
++      );
++   }
++
++   #[test]
++   fn a_second_stray_release_keeps_the_hold_inert() {
++      let mut state = page();
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_some());
++      state.arm(Some(b"space"), Some(30), now);
++      let later = now + REPEAT_GAP;
++      assert!(state.release(b"space", Some(30), later).is_none());
++      state.arm(Some(b"space"), Some(30), later);
++      assert!(state.release(b"space", Some(30), later).is_none());
++   }
++
++   #[test]
++   fn a_key_down_after_the_repeat_gap_arms_again() {
++      let mut state = page();
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_some());
++      state.arm(Some(b"space"), Some(30), now + REPEAT_GAP);
++      assert!(
++         state
++            .release(b"space", Some(30), now + REPEAT_GAP)
++            .is_some()
++      );
+    }
+ 
+    #[test]
+    fn another_key_cancels_the_press_through_the_held_keys_repeats() {
+       let mut state = page();
+-      state.arm(Some(b"space"), Some(30));
+-      state.arm(None, Some(30));
+-      state.arm(Some(b"space"), Some(30));
+-      assert!(state.release(b"space", Some(30)).is_none());
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
++      state.arm(None, Some(30), now);
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_none());
+    }
+ 
+    #[test]
+    fn only_the_release_of_the_arming_key_presses() {
+       let mut state = page();
+-      state.arm(Some(b"space"), Some(30));
+-      assert!(state.release(b"a", Some(30)).is_none());
+-      state.arm(Some(b"enter"), Some(30));
+-      assert!(state.release(b"space", Some(30)).is_none());
+-      assert!(state.release(b"enter", Some(30)).is_some());
+-      state.arm(Some(b"enter"), Some(30));
+-      state.arm(Some(b"space"), Some(30));
+-      assert!(state.release(b"space", Some(30)).is_some());
+-      assert!(state.release(b"enter", Some(30)).is_none());
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"a", Some(30), now).is_none());
++      state.arm(Some(b"enter"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_none());
++      assert!(state.release(b"enter", Some(30), now).is_some());
++      state.arm(Some(b"enter"), Some(30), now);
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_some());
++      assert!(state.release(b"enter", Some(30), now).is_none());
+    }
+ 
+    #[test]
+    fn a_modified_key_stays_held_through_a_click_and_its_plain_repeats() {
+       let mut state = page();
+-      state.arm(Some(b"space"), None);
++      let now = Instant::now();
++      state.arm(Some(b"space"), None, now);
+       state.pointer();
+-      state.arm(Some(b"space"), Some(30));
+-      assert!(state.release(b"space", Some(30)).is_none());
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_none());
+    }
+ 
+    #[test]
+    fn a_release_after_focus_moved_presses_nothing() {
+       let mut state = page();
+-      state.arm(Some(b"enter"), Some(30));
+-      assert!(state.release(b"enter", Some(10)).is_none());
++      let now = Instant::now();
++      state.arm(Some(b"enter"), Some(30), now);
++      assert!(state.release(b"enter", Some(10), now).is_none());
+    }
+ 
+    #[test]
+    fn a_field_presses_nothing() {
+       let mut state = page();
+-      state.arm(Some(b"enter"), Some(20));
+-      assert!(state.release(b"enter", Some(20)).is_none());
++      let now = Instant::now();
++      state.arm(Some(b"enter"), Some(20), now);
++      assert!(state.release(b"enter", Some(20), now).is_none());
+    }
+ 
+    #[test]
+    fn a_pointer_press_disarms_the_stop_through_the_keys_repeats() {
+       let mut state = page();
+-      state.arm(Some(b"enter"), Some(30));
++      let now = Instant::now();
++      state.arm(Some(b"enter"), Some(30), now);
+       state.pointer();
+-      state.arm(Some(b"enter"), Some(30));
+-      assert!(state.release(b"enter", Some(30)).is_none());
+-      state.arm(Some(b"enter"), Some(30));
+-      assert!(state.release(b"enter", Some(30)).is_some());
++      state.arm(Some(b"enter"), Some(30), now);
++      assert!(state.release(b"enter", Some(30), now).is_none());
++      state.arm(Some(b"enter"), Some(30), now + REPEAT_GAP);
++      assert!(
++         state
++            .release(b"enter", Some(30), now + REPEAT_GAP)
++            .is_some()
++      );
+    }
+ 
+    #[test]
+    fn a_cancelled_hold_stays_cancelled_through_other_keys() {
+       let mut state = page();
+-      state.arm(Some(b"space"), Some(30));
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
+       state.pointer();
+-      state.arm(None, Some(30));
+-      state.arm(Some(b"space"), Some(30));
+-      assert!(state.release(b"space", Some(30)).is_none());
++      state.arm(None, Some(30), now);
++      state.arm(Some(b"space"), Some(30), now);
++      assert!(state.release(b"space", Some(30), now).is_none());
+    }
+ 
+    #[test]
+    fn the_other_key_arms_after_a_cancelled_hold() {
+       let mut state = page();
+-      state.arm(Some(b"space"), Some(30));
++      let now = Instant::now();
++      state.arm(Some(b"space"), Some(30), now);
+       state.pointer();
+-      state.arm(Some(b"enter"), Some(30));
+-      assert!(state.release(b"enter", Some(30)).is_some());
++      state.arm(Some(b"enter"), Some(30), now);
++      assert!(state.release(b"enter", Some(30), now).is_some());
+    }
+ 
+    #[test]

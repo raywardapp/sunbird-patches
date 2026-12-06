@@ -1,0 +1,840 @@
+From b555ee3d24be04c707aaef60329aa357051e06c4 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 10:06:34 +0000
+Subject: [PATCH 095/100] runtime: act on a desktop scrim or sheet press when
+ it is released
+
+The scrim of a sheet or a modal now acts on a click, as the icon buttons
+do. The pressable nodes of a mounted sheet or banner also act on a
+click. A left press starts the click, and a left release over the same
+element runs it. A release away from the element ends the press without
+an action.
+
+A left release over a different element ends the press without an
+action. This includes the scrim of a modal that opened while the press
+was held, the card of a sheet and a notification. Thus a press that
+starts on the card and ends on the scrim does not close the card. An
+element that something covered during the press does not act. A press
+that starts on a pressable parent and ends over a pressable child does
+not run the parent either.
+
+These elements use the same click listeners as the icon buttons. Where
+the runtime cannot find the mouse-up listeners, a left press runs the
+action, as it does for the icon buttons.
+
+A press on the scrim or on a node still stops at that element, so the
+chat under it does not get the press.
+---
+ crates/runtime-desktop/src/modal.rs   | 383 +++++++++++++++++++++-----
+ crates/runtime-desktop/src/notices.rs |  34 +++
+ crates/runtime-desktop/src/sheet.rs   |  93 ++++---
+ 3 files changed, 405 insertions(+), 105 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 0344f62..97f16a3 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -649,8 +649,6 @@ static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
+ static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
+ static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
+ static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
+-/// Set while one mouse press is dispatched if it landed on the modal card.
+-static PRESS_IN_CARD: AtomicBool = AtomicBool::new(false);
+ static WINDOW_VAL_OFFSET: AtomicUsize = AtomicUsize::new(0);
+ 
+ // Discord's `modal-layer-card` spring parameters (open underdamped, close overdamped).
+@@ -755,6 +753,7 @@ struct RenderFrame {
+    /// Which swap of page data or update of the sheet on screen the snapshot
+    /// shows.
+    generation:  u64,
++   showing:     u64,
+    /// The active modal is a page with no Back row.
+    root_page:   bool,
+    root:        Option<(u64, PageModalSpec)>,
+@@ -775,6 +774,9 @@ struct ModalState {
+    instance_id: u64,
+    /// Counts the swaps of page data and the updates of the sheet on screen.
+    generation:  u64,
++   /// Counts the modals that took the screen, so a press held on the scrim of
++   /// one does not close the one shown after it.
++   showing:     u64,
+    /// The root page while a subpage shows, with its instance, kept rendered
+    /// out of sight so Back shows it at the scroll it had.
+    root:        Option<(u64, PageModalSpec)>,
+@@ -791,6 +793,7 @@ impl ModalState {
+          transition:  None,
+          instance_id: 0,
+          generation:  0,
++         showing:     0,
+          root:        None,
+          sheets:      Vec::new(),
+       }
+@@ -896,6 +899,7 @@ impl ModalState {
+       };
+       self.closing = None;
+       self.active = Some(modal);
++      self.showing = self.showing.wrapping_add(1);
+    }
+ 
+    /// Closes page `id` on screen. Under a dialog, editor or sheet the page is
+@@ -941,6 +945,7 @@ impl ModalState {
+       if let Some(restored) = restored {
+          self.active = Some(restored);
+          self.closing = None;
++         self.showing = self.showing.wrapping_add(1);
+       } else {
+          let (pos, vel) = self.sample_current(now);
+          self.closing = Some(taken);
+@@ -1017,6 +1022,7 @@ impl ModalState {
+             interactive: true,
+             instance_id: self.instance_id,
+             generation: self.generation,
++            showing: self.showing,
+             root: self.root.clone(),
+          });
+       }
+@@ -1038,6 +1044,7 @@ impl ModalState {
+          interactive: false,
+          instance_id: self.instance_id,
+          generation: self.generation,
++         showing: self.showing,
+          root: None,
+       })
+    }
+@@ -1424,8 +1431,8 @@ static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_button_callback as *co
+ // `Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>`
+ // vtables for zero-sized listeners, so the box holds no allocation.
+ static SCRIM_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(scrim_press as *const c_void);
+-static CARD_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(card_press as *const c_void);
+ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_press as *const c_void);
++static SWALLOW_LEFT_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_left_press as *const c_void);
+ 
+ // The same for a `Box<dyn Fn(&ScrollWheelEvent, ..)>` listener.
+ static SWALLOW_SCROLL_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_scroll as *const c_void);
+@@ -1519,13 +1526,12 @@ pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
+    log::info!("desktop modal: modals join mana's dismiss stack (kind {:#x})", found.kind);
+ }
+ 
+-/// GPUI dispatches a press front to back in the capture phase, then back to
+-/// front in the bubble phase, so the card (painted over the scrim) bubbles
+-/// first. A press the card saw is kept; any other press on the scrim closes.
++/// Clears the keyboard focus ring on a press, and ends a press on the scrim
++/// after its listeners ran, so the chat underneath never sees it, as under
++/// Discord's backdrop.
+ ///
+-/// Both press handlers are Rust ABI like the `Fn::call` slot they fill: on
+-/// Linux `extern "C"` would assume the caller widened `phase`, which Rust
+-/// callers do not.
++/// Rust ABI like the `Fn::call` slot it fills: on Linux `extern "C"` would
++/// assume the caller widened `phase`, which Rust callers do not.
+ unsafe fn scrim_press(
+    _data: *const u8,
+    _event: *const c_void,
+@@ -1536,46 +1542,113 @@ unsafe fn scrim_press(
+ ) {
+    let _ = std::panic::catch_unwind(|| {
+       if phase == PHASE_CAPTURE {
+-         PRESS_IN_CARD.store(false, Ordering::Relaxed);
+          crate::focus::pointer();
+-         return;
++      } else if phase == PHASE_BUBBLE && !app.is_null() && hovered(hitbox, window) {
++         // SAFETY: GPUI passes the live `&mut App`.
++         unsafe { stop_propagation(app) };
+       }
+-      let Some(sym) = DISMISS_SYM.get() else {
+-         return;
+-      };
+-      // SAFETY: GPUI passes the live `&Hitbox`, `&Window` and `&mut App`.
+-      if phase != PHASE_BUBBLE || app.is_null() || !unsafe { (sym.is_hovered)(hitbox, window) } {
+-         return;
++   });
++}
++
++/// A click on the scrim of the modal or sheet that took the screen as this
++/// showing closes it.
++struct ScrimClick;
++
++impl Click for ScrimClick {
++   type Key = u64;
++
++   fn key(id: u64) -> Option<u64> {
++      Some(id)
++   }
++
++   fn click(showing: u64, _window: *mut c_void, _app: *mut c_void) {
++      let guard = active_modal();
++      if guard.showing == showing {
++         close_shown(guard);
+       }
+-      // Like Discord's backdrop, swallow the press so the chat underneath never
+-      // sees it.
+-      // SAFETY: GPUI passes the live `&mut App`.
+-      unsafe { stop_propagation(app) };
+-      if !PRESS_IN_CARD.swap(false, Ordering::Relaxed) {
+-         close_active();
++   }
++}
++
++/// A press on the card over the scrim does nothing, but it is the innermost
++/// element under the press, so a release on the scrim does not close.
++struct CardClick;
++
++impl Click for CardClick {
++   type Key = u64;
++
++   fn key(id: u64) -> Option<u64> {
++      Some(id)
++   }
++
++   fn click(_id: u64, _window: *mut c_void, _app: *mut c_void) {}
++}
++
++/// Makes a click on `scrim` close the modal or sheet that took the screen as
++/// `showing`, and a press or a release on `card` keep it open. `card_click`
++/// gives the card a click of its own. The scrim's press listener goes first,
++/// so it ends the press after the click listeners ran.
++fn listen_scrim(scrim: &mut RawDiv, card: &mut RawDiv, card_click: bool, showing: u64) {
++   on_mouse_down(scrim, &SCRIM_PRESS_VTBL);
++   listen_click::<ScrimClick>(scrim, showing);
++   if card_click {
++      listen_click::<CardClick>(card, showing);
++   }
++}
++
++static END_PRESS_VTBL: RcFnVtbl = click_vtbl(end_press as *const c_void);
++
++/// Ends the held press at a left release over `div`, as a release over a
++/// clickable element that the press did not start on does. The listeners of
++/// the elements in `div` run first, and so do the listeners added to `div`
++/// after it.
++pub fn end_press_on_release(div: &mut RawDiv) {
++   if let Some(up) = MOUSE_UP_SYM.get() {
++      // SAFETY: a zero-sized mouse-up listener, whose data GPUI never reads.
++      unsafe {
++         push_listener(div, up.listeners, up.push, &END_PRESS_VTBL, || {
++            Some(ptr::dangling_mut::<u8>())
++         });
+       }
+-   });
++   }
+ }
+ 
+-unsafe fn card_press(
++unsafe fn end_press(
+    _data: *const u8,
+-   _event: *const c_void,
++   event: *const u8,
+    phase: u8,
+    hitbox: *const c_void,
+-   window: *const c_void,
+-   _app: *mut u8,
++   window: *mut c_void,
++   _app: *mut c_void,
+ ) {
+    let _ = std::panic::catch_unwind(|| {
+-      if phase == PHASE_BUBBLE
+-         && let Some(sym) = DISMISS_SYM.get()
+-         // SAFETY: GPUI passes the live `&Hitbox` and `&Window`.
+-         && unsafe { (sym.is_hovered)(hitbox, window) }
+-      {
+-         PRESS_IN_CARD.store(true, Ordering::Relaxed);
++      // SAFETY: GPUI passes a mouse-up listener these.
++      if unsafe { left_release(event, phase, hitbox, window) } {
++         *pressed() = None;
+       }
+    });
+ }
+ 
++/// Whether a mouse-up listener got a left release over its element on the
++/// way up.
++///
++/// # Safety
++///
++/// The arguments are those GPUI passed a mouse-up listener.
++unsafe fn left_release(
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *mut c_void,
++) -> bool {
++   let Some(up) = MOUSE_UP_SYM.get() else {
++      return false;
++   };
++   // SAFETY: GPUI passes the live `MouseUpEvent`.
++   phase == PHASE_BUBBLE
++      && unsafe { event.add(up.button).read() } == crate::double_click::LEFT
++      && hovered(hitbox, window)
++}
++
+ /// Ends a press on the element after its own listeners ran, so what lies
+ /// under it never sees the press.
+ unsafe fn swallow_press(
+@@ -1601,6 +1674,29 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
+    on_mouse_down(div, &SWALLOW_PRESS_VTBL)
+ }
+ 
++/// [`swallow_presses`] for left presses only, so other buttons still reach
++/// what is drawn under `div`.
++pub fn swallow_left_presses(div: &mut RawDiv) -> bool {
++   on_mouse_down(div, &SWALLOW_LEFT_PRESS_VTBL)
++}
++
++unsafe fn swallow_left_press(
++   _data: *const u8,
++   event: *const u8,
++   phase: u8,
++   hitbox: *const c_void,
++   window: *const c_void,
++   app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      // SAFETY: GPUI passes a mouse-down listener these.
++      if unsafe { left_press(event, phase, hitbox, window) } {
++         // SAFETY: GPUI passes the live `&mut App`.
++         unsafe { stop_propagation(app) };
++      }
++   });
++}
++
+ /// Ends a wheel turn over the element after its own listeners ran, so what
+ /// lies under it never scrolls. It asks the same check GPUI's scroll boxes
+ /// ask, which still holds after the user types.
+@@ -1786,8 +1882,11 @@ pub trait Click: 'static {
+    fn click(key: Self::Key, window: *mut c_void, app: *mut c_void);
+ }
+ 
+-/// The key of the element that the last left press started on.
+-static PRESSED: Mutex<Option<Box<dyn Any + Send>>> = Mutex::new(None);
++/// The key of the element that a left press started on, while it is held.
++pub type Pressed = Option<Box<dyn Any + Send>>;
++
++/// The last left press.
++static PRESSED: Mutex<Pressed> = Mutex::new(None);
+ 
+ /// Runs `C::click` when a left press that started on `div` is released over
+ /// it, as a GPUI click does. Of nested elements, the innermost one under the
+@@ -1827,29 +1926,25 @@ const fn click_vtbl(call: *const c_void) -> RcFnVtbl {
+    }
+ }
+ 
+-fn pressed() -> MutexGuard<'static, Option<Box<dyn Any + Send>>> {
++fn pressed() -> MutexGuard<'static, Pressed> {
+    PRESSED.lock().unwrap_or_else(PoisonError::into_inner)
+ }
+ 
+ /// A press of any button, on its way down, ends the last press, so a press
+ /// that misses every clickable element leaves nothing to release.
+-fn press_started(pressed: &mut Option<Box<dyn Any + Send>>) {
++fn press_started(pressed: &mut Pressed) {
+    *pressed = None;
+ }
+ 
+ /// A left press on the element with `key`. The innermost element under it
+ /// bubbles first, so the first key kept wins.
+-pub fn press<K: Any + Send>(pressed: &mut Option<Box<dyn Any + Send>>, key: K) {
++pub fn press<K: Any + Send>(pressed: &mut Pressed, key: K) {
+    pressed.get_or_insert_with(|| Box::new(key));
+ }
+ 
+ /// A left release on the element with `key`. It ends the press that started
+ /// on that element, and clicks it when the release is `over` it.
+-pub fn release<K: PartialEq + Any>(
+-   pressed: &mut Option<Box<dyn Any + Send>>,
+-   key: &K,
+-   over: bool,
+-) -> bool {
++pub fn release<K: PartialEq + Any>(pressed: &mut Pressed, key: &K, over: bool) -> bool {
+    if pressed.as_ref().and_then(|held| held.downcast_ref::<K>()) != Some(key) {
+       return false;
+    }
+@@ -1857,6 +1952,29 @@ pub fn release<K: PartialEq + Any>(
+    over
+ }
+ 
++/// What [`click_down`] does with a press in `phase`: a capture ends the last
++/// press, and a left press `over` the element with `id` starts one.
++pub fn down<C: Click>(pressed: &mut Pressed, phase: u8, over: bool, id: u64) {
++   if phase == PHASE_CAPTURE {
++      press_started(pressed);
++   } else if over && let Some(key) = C::key(id) {
++      press(pressed, (PhantomData::<fn() -> C>, key));
++   }
++}
++
++/// What [`click_up`] does with a left release in the bubble phase: the key of
++/// the element with `id` when the release clicks it. A release `over` the
++/// element ends the press wherever it started, so an element that something
++/// else covered while it was held never clicks.
++pub fn up<C: Click>(pressed: &mut Pressed, id: u64, over: bool) -> Option<C::Key> {
++   let key = (PhantomData::<fn() -> C>, C::key(id)?);
++   let clicked = release(pressed, &key, over);
++   if over {
++      *pressed = None;
++   }
++   clicked.then_some(key.1)
++}
++
+ /// Whether a mouse-down listener got a left press over its element on the
+ /// way up.
+ ///
+@@ -1885,16 +2003,9 @@ unsafe fn click_down<C: Click>(
+    _app: *mut c_void,
+ ) {
+    let _ = std::panic::catch_unwind(|| {
+-      if phase == PHASE_CAPTURE {
+-         press_started(&mut pressed());
+-         return;
+-      }
+       // SAFETY: GPUI passes a mouse-down listener these.
+-      if unsafe { left_press(event, phase, hitbox, window) }
+-         && let Some(key) = C::key((data as u64).wrapping_sub(1))
+-      {
+-         press(&mut pressed(), (PhantomData::<fn() -> C>, key));
+-      }
++      let over = unsafe { left_press(event, phase, hitbox, window) };
++      down::<C>(&mut pressed(), phase, over, (data as u64).wrapping_sub(1));
+    });
+ }
+ 
+@@ -1915,12 +2026,10 @@ unsafe fn click_up<C: Click>(
+       if phase != PHASE_BUBBLE || !left {
+          return;
+       }
+-      let Some(key) = C::key((data as u64).wrapping_sub(1)) else {
+-         return;
+-      };
+-      let key = (PhantomData::<fn() -> C>, key);
+-      if release(&mut pressed(), &key, hovered(hitbox, window)) {
+-         C::click(key.1, window, app);
++      let id = (data as u64).wrapping_sub(1);
++      let clicked = self::up::<C>(&mut pressed(), id, hovered(hitbox, window));
++      if let Some(key) = clicked {
++         C::click(key, window, app);
+       }
+    });
+ }
+@@ -2456,8 +2565,14 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
+ }
+ 
+ fn close_active() {
+-   resolve_pending_choice();
+-   let mut guard = active_modal();
++   close_shown(active_modal());
++}
++
++/// Closes the modal on screen that `guard` holds, cancelling a choice.
++fn close_shown(mut guard: ActiveGuard) {
++   if let Some(ActiveModal::Choice { choice, .. }) = guard.active.as_ref() {
++      choice.pick(-1);
++   }
+    if let Some(ActiveModal::Page { id, .. }) = guard.active.as_ref()
+       && let Some(on_close) = take_on_close(*id)
+    {
+@@ -4637,6 +4752,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+       interactive,
+       instance_id,
+       generation,
++      showing,
+       root_page,
+       root,
+    }) = active_modal().render_frame(Instant::now())
+@@ -4689,8 +4805,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+          }
+          swallow_wheel(&mut sheet_scrim);
+          if interactive {
+-            on_mouse_down(&mut sheet_scrim, &SCRIM_PRESS_VTBL);
+-            on_mouse_down(&mut card, &CARD_PRESS_VTBL);
++            let card_click = crate::sheet::card_needs_click(&sheet);
++            listen_scrim(&mut sheet_scrim, &mut card, card_click, showing);
+          }
+          let overlay = gpui::push_div(sheet_scrim, card);
+          let Some(spec) = under else {
+@@ -4924,8 +5040,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+    let mut scrim = scrim(SCRIM, progress.clamp(0.0, 1.0))?;
+    swallow_wheel(&mut scrim);
+    if interactive {
+-      on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
+-      on_mouse_down(&mut card, &CARD_PRESS_VTBL);
++      listen_scrim(&mut scrim, &mut card, true, showing);
+       crate::focus::card(&mut card);
+    }
+    Some(gpui::push_div(
+@@ -5116,23 +5231,72 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+    Some(scrim)
+ }
+ 
++/// The three releases every kind of click is checked against.
+ #[cfg(test)]
+-mod tests {
+-   use std::{
+-      any::Any,
+-      sync::Arc,
++pub mod clicks {
++   use super::{
++      Click,
++      PHASE_BUBBLE,
++      PHASE_CAPTURE,
++      Pressed,
++      down,
++      up,
+    };
+ 
++   /// How many clicks a left press over the element with `id` and two
++   /// releases over it give.
++   pub fn press_and_release<C: Click>(id: u64) -> usize {
++      let mut pressed: Pressed = None;
++      down::<C>(&mut pressed, PHASE_CAPTURE, false, id);
++      down::<C>(&mut pressed, PHASE_BUBBLE, true, id);
++      (0..2)
++         .filter(|_| up::<C>(&mut pressed, id, true).is_some())
++         .count()
++   }
++
++   /// How many clicks a left press over the element with `id`, a release
++   /// away from it and then a release over it give.
++   pub fn press_and_slide_off<C: Click>(id: u64) -> usize {
++      let mut pressed: Pressed = None;
++      down::<C>(&mut pressed, PHASE_CAPTURE, false, id);
++      down::<C>(&mut pressed, PHASE_BUBBLE, true, id);
++      [false, true]
++         .into_iter()
++         .filter(|&over| up::<C>(&mut pressed, id, over).is_some())
++         .count()
++   }
++
++   /// How many clicks a release over the element with `id` gives, first with
++   /// no press, then after a press that started away from it.
++   pub fn release_only<C: Click>(id: u64) -> usize {
++      let mut pressed: Pressed = None;
++      let first = up::<C>(&mut pressed, id, true).is_some();
++      down::<C>(&mut pressed, PHASE_CAPTURE, false, id);
++      down::<C>(&mut pressed, PHASE_BUBBLE, false, id);
++      usize::from(first) + usize::from(up::<C>(&mut pressed, id, true).is_some())
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use std::sync::Arc;
++
+    use super::{
++      CardClick,
++      PHASE_BUBBLE,
++      PHASE_CAPTURE,
++      Pressed,
+       RowId,
+       RowPress,
++      ScrimClick,
++      clicks,
++      down,
+       press,
+       press_started,
+       release,
++      up,
+    };
+ 
+-   type Pressed = Option<Box<dyn Any + Send>>;
+-
+    fn row(page: u64, at: Option<(usize, usize)>, label: &str) -> RowPress {
+       RowPress {
+          id:       RowId {
+@@ -5203,6 +5367,67 @@ mod tests {
+       assert!(!release(&mut pressed, &1_u64, true));
+    }
+ 
++   #[test]
++   fn a_scrim_press_released_over_the_card_does_not_close() {
++      let mut pressed: Pressed = None;
++      down::<ScrimClick>(&mut pressed, PHASE_CAPTURE, false, 3);
++      down::<ScrimClick>(&mut pressed, PHASE_BUBBLE, true, 3);
++      assert_eq!(up::<CardClick>(&mut pressed, 3, true), None);
++      assert_eq!(up::<ScrimClick>(&mut pressed, 3, true), None);
++   }
++
++   #[test]
++   fn a_release_on_the_scrim_ends_a_press_held_on_what_it_covers() {
++      let mut pressed: Pressed = None;
++      down::<CardClick>(&mut pressed, PHASE_CAPTURE, false, 3);
++      down::<CardClick>(&mut pressed, PHASE_BUBBLE, true, 3);
++      assert_eq!(up::<ScrimClick>(&mut pressed, 3, true), None);
++      assert_eq!(up::<CardClick>(&mut pressed, 3, true), None);
++   }
++
++   #[test]
++   fn a_release_away_from_another_element_keeps_the_press() {
++      let mut pressed: Pressed = None;
++      down::<CardClick>(&mut pressed, PHASE_CAPTURE, false, 3);
++      down::<CardClick>(&mut pressed, PHASE_BUBBLE, true, 3);
++      assert_eq!(up::<ScrimClick>(&mut pressed, 3, false), None);
++      assert_eq!(up::<CardClick>(&mut pressed, 3, true), Some(3));
++   }
++
++   #[test]
++   fn a_scrim_click_closes_once() {
++      assert_eq!(clicks::press_and_release::<ScrimClick>(3), 1);
++   }
++
++   #[test]
++   fn a_scrim_press_released_away_does_not_close() {
++      assert_eq!(clicks::press_and_slide_off::<ScrimClick>(3), 0);
++   }
++
++   #[test]
++   fn a_scrim_release_without_its_press_does_not_close() {
++      assert_eq!(clicks::release_only::<ScrimClick>(3), 0);
++   }
++
++   #[test]
++   fn a_press_on_the_card_released_on_the_scrim_does_not_close() {
++      let mut pressed: Pressed = None;
++      down::<CardClick>(&mut pressed, PHASE_CAPTURE, false, 3);
++      down::<ScrimClick>(&mut pressed, PHASE_CAPTURE, false, 3);
++      down::<CardClick>(&mut pressed, PHASE_BUBBLE, true, 3);
++      down::<ScrimClick>(&mut pressed, PHASE_BUBBLE, true, 3);
++      assert_eq!(up::<CardClick>(&mut pressed, 3, false), None);
++      assert_eq!(up::<ScrimClick>(&mut pressed, 3, true), None);
++   }
++
++   #[test]
++   fn a_scrim_press_does_not_close_a_modal_drawn_after_it() {
++      let mut pressed: Pressed = None;
++      down::<ScrimClick>(&mut pressed, PHASE_CAPTURE, false, 3);
++      down::<ScrimClick>(&mut pressed, PHASE_BUBBLE, true, 3);
++      assert_eq!(up::<ScrimClick>(&mut pressed, 4, true), None);
++   }
++
+    #[test]
+    fn a_new_press_replaces_an_unreleased_one() {
+       let mut pressed: Pressed = None;
+@@ -5437,6 +5662,22 @@ mod tests {
+       assert!(state.page().is_some());
+    }
+ 
++   #[test]
++   fn a_sheet_restored_from_the_queue_takes_the_screen_anew() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open_sheet(sheet(1, None, "{}"), now);
++      state.open_sheet(sheet(2, None, "{}"), now);
++      let held = state.render_frame(now).expect("a sheet is open").showing;
++      let instance = state.instance_id;
++      state.close_sheet(2, now);
++      assert_eq!((shown(&state), state.instance_id), (Some(1), instance));
++      assert_ne!(
++         state.render_frame(now).expect("a sheet is open").showing,
++         held
++      );
++   }
++
+    #[test]
+    fn a_turn_under_a_dialog_keeps_the_dialog_instance_and_no_root() {
+       let now = std::time::Instant::now();
+diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
+index cd19b23..908087a 100644
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -482,6 +482,7 @@ pub fn build() -> Option<RawDiv> {
+       // A press on a notification stays on it: under Settings lies its
+       // backdrop, which would close Settings, and elsewhere the chat.
+       crate::modal::swallow_presses(&mut stack);
++      crate::modal::end_press_on_release(&mut stack);
+       for (id, notice) in up.notifications.iter().rev() {
+          if let Some(card) = notification(*id, notice) {
+             stack = gpui::push_div(stack, card);
+@@ -603,15 +604,48 @@ mod tests {
+    };
+ 
+    use super::{
++      CloseClick,
+       MAX_KEPT,
+       MAX_TOASTS,
+       Notice,
++      NotificationClick,
+       Shown,
+       TOAST_DURATION,
+       admit,
+       drop_expired,
+       pick,
+    };
++   use crate::modal::clicks;
++
++   #[test]
++   fn a_notification_click_presses_once() {
++      assert_eq!(clicks::press_and_release::<NotificationClick>(5), 1);
++   }
++
++   #[test]
++   fn a_notification_press_released_away_does_not_press() {
++      assert_eq!(clicks::press_and_slide_off::<NotificationClick>(5), 0);
++   }
++
++   #[test]
++   fn a_notification_release_without_its_press_does_not_press() {
++      assert_eq!(clicks::release_only::<NotificationClick>(5), 0);
++   }
++
++   #[test]
++   fn a_close_cross_click_closes_once() {
++      assert_eq!(clicks::press_and_release::<CloseClick>(5), 1);
++   }
++
++   #[test]
++   fn a_close_cross_press_released_away_does_not_close() {
++      assert_eq!(clicks::press_and_slide_off::<CloseClick>(5), 0);
++   }
++
++   #[test]
++   fn a_close_cross_release_without_its_press_does_not_close() {
++      assert_eq!(clicks::release_only::<CloseClick>(5), 0);
++   }
+ 
+    fn entry(id: u64, notice: Notice) -> Shown {
+       Shown {
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 998920e..a69fab1 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -26,7 +26,6 @@ use serde::Deserialize;
+ use crate::gpui::{
+    self,
+    RawDiv,
+-   RcFnVtbl,
+    Style,
+    W_FULL,
+    argb_to_hsla,
+@@ -468,46 +467,31 @@ impl Sheet {
+    }
+ }
+ 
+-/// A press on a node with `onPress`. It is zero-sized, so the mount and the
+-/// callback index, packed by [`pack`], ride in its data pointer.
+-static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
++/// A click on a node with `onPress` runs it. The ID packs the mount and the
++/// callback index, see [`pack`].
++struct NodeClick;
++
++impl crate::modal::Click for NodeClick {
++   type Key = (u32, u32);
++
++   fn key(id: u64) -> Option<(u32, u32)> {
++      Some(unpack(id))
++   }
++
++   fn click((mount, index): (u32, u32), _window: *mut c_void, _app: *mut c_void) {
++      crate::js::mount::send(crate::js::mount::Input::Press { mount, index });
++   }
++}
+ 
+-/// Never zero, so it is a valid listener data pointer.
+ fn pack(mount: u32, index: u32) -> u64 {
+-   ((u64::from(mount) << 32) | u64::from(index)) + 1
++   (u64::from(mount) << 32) | u64::from(index)
+ }
+ 
+ #[expect(clippy::cast_possible_truncation, reason = "unpacks the two halves")]
+ const fn unpack(packed: u64) -> (u32, u32) {
+-   let packed = packed - 1;
+    ((packed >> 32) as u32, packed as u32)
+ }
+ 
+-/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`. Ends
+-/// the press, so neither a node under it nor the scrim sees it.
+-unsafe fn press(
+-   data: *const u8,
+-   event: *const u8,
+-   phase: u8,
+-   hitbox: *const c_void,
+-   window: *const c_void,
+-   app: *mut u8,
+-) {
+-   let _ = std::panic::catch_unwind(|| {
+-      if phase != crate::modal::PHASE_BUBBLE
+-         // SAFETY: GPUI passes the live `MouseDownEvent`.
+-         || !unsafe { crate::double_click::left_button(event) }
+-         || !crate::modal::hovered(hitbox, window)
+-      {
+-         return;
+-      }
+-      // SAFETY: GPUI passes listeners the live `&mut App`.
+-      unsafe { crate::modal::stop_propagation(app) };
+-      let (mount, index) = unpack(data as u64);
+-      crate::js::mount::send(crate::js::mount::Input::Press { mount, index });
+-   });
+-}
+-
+ /// The card `sheet` draws as. Its presses reach the plugin only when
+ /// `interactive`.
+ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
+@@ -545,6 +529,13 @@ pub fn card(sheet: &Sheet, interactive: bool) -> Option<RawDiv> {
+    Some(card)
+ }
+ 
++/// Whether the card of `sheet` needs a click of its own so that a press on it
++/// does not close the sheet at a release on the scrim. A root with an
++/// `onPress` has its node's click there, which must stay the only one.
++pub const fn card_needs_click(sheet: &Sheet) -> bool {
++   sheet.root.press.is_none()
++}
++
+ /// The style of the card a `kind` root draws as. The scrim centers it, and its
+ /// own `absolute` does not apply.
+ fn card_style(s: &Style, kind: Kind, props: &Props) {
+@@ -611,6 +602,7 @@ pub fn banner(sheet: &Sheet, slot: usize) -> Option<RawDiv> {
+    }
+    if !props.passthrough {
+       crate::modal::swallow_presses(&mut strip);
++      crate::modal::end_press_on_release(&mut strip);
+    }
+    pressable(
+       &mut strip,
+@@ -805,8 +797,10 @@ fn pressable(
+ ) -> Option<RawDiv> {
+    let index = press.filter(|_| presses != Presses::Off)?;
+    gpui::style_div(div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+-   // SAFETY: `PRESS_VTBL` is zero-sized, so GPUI never reads or frees the data.
+-   unsafe { crate::modal::listen_mouse_down(div, pack(mount, index) as *mut u8, &PRESS_VTBL) };
++   // The node ends a left press, so neither a node under it nor the scrim sees
++   // it.
++   crate::modal::swallow_left_presses(div);
++   crate::modal::listen_click::<NodeClick>(div, pack(mount, index));
+    if presses != Presses::Stop {
+       return None;
+    }
+@@ -1231,6 +1225,37 @@ mod tests {
+       assert_eq!((kid.press, kid.kids[0].press), (Some(5), Some(6)));
+    }
+ 
++   #[test]
++   fn only_a_card_whose_root_has_no_press_gets_its_own_click() {
++      assert!(card_needs_click(&sheet(vec![])));
++      let pressable = Sheet::new(1, node(Kind::Sheet, Some("sheet"), Some(0), vec![])).unwrap();
++      assert!(!card_needs_click(&pressable));
++   }
++
++   #[test]
++   fn a_node_click_presses_once() {
++      assert_eq!(
++         crate::modal::clicks::press_and_release::<NodeClick>(pack(7, 3)),
++         1
++      );
++   }
++
++   #[test]
++   fn a_node_press_released_away_does_not_press() {
++      assert_eq!(
++         crate::modal::clicks::press_and_slide_off::<NodeClick>(pack(7, 3)),
++         0
++      );
++   }
++
++   #[test]
++   fn a_node_release_without_its_press_does_not_press() {
++      assert_eq!(
++         crate::modal::clicks::release_only::<NodeClick>(pack(7, 3)),
++         0
++      );
++   }
++
+    #[test]
+    fn a_press_unpacks_to_its_mount_and_index() {
+       assert_eq!(unpack(pack(7, 3)), (7, 3));

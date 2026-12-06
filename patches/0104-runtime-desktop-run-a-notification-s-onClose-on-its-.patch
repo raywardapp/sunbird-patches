@@ -1,0 +1,156 @@
+From 7c4dcb34f7d45b566e2a5497311ec2619459d845 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 18:28:36 +0000
+Subject: [PATCH] runtime-desktop: run a notification's onClose on its close
+ button
+
+A click on the close button of a plugin notification closed it, but
+the plugin was not told. A plugin could not tell this from a
+notification that is still on screen.
+
+The close button now runs the new onClose option of notify after it
+closes the notification. A call to the function that notify returns
+does not run it. Android has no close button, so onClose is for
+desktop only.
+---
+ crates/runtime-desktop/src/js/mod.rs  |  6 ++++
+ crates/runtime-desktop/src/js/ui.rs   | 43 +++++++++++++++++++--------
+ crates/runtime-desktop/src/notices.rs |  4 ++-
+ crates/runtime/phoenix.d.ts           |  2 ++
+ 4 files changed, 42 insertions(+), 13 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index dab1da1..9957638 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -71,6 +71,8 @@ pub struct Desktop<'js> {
+    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
+    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
+    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
++   /// `phoenix.ui.notify` `onClose` callbacks, keyed by banner ID.
++   pub notice_closes:      RefCell<HashMap<u64, (String, Function<'js>)>>,
+    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
+    /// no picker presses to give them, only the unlock they turn on.
+    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
+@@ -196,6 +198,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+       .notices
+       .borrow_mut()
+       .retain(|_, (plugin, _)| plugin != name);
++   registry
++      .notice_closes
++      .borrow_mut()
++      .retain(|_, (plugin, _)| plugin != name);
+    crate::notices::remove_plugin(name);
+ 
+    let mut pickers = registry.emoji_pickers.borrow_mut();
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index f8d2d79..0d5c87f 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -2679,6 +2679,7 @@ fn notify<'js>(
+       None => Some(notices::DURATION),
+    };
+    let on_press = options.get::<_, Option<Function<'js>>>("onPress")?;
++   let on_close = options.get::<_, Option<Function<'js>>>("onClose")?;
+    let round = options.get::<_, Option<String>>("imageShape")?.as_deref() != Some("square");
+    let picture = options
+       .get::<_, Option<String>>("image")?
+@@ -2713,12 +2714,17 @@ fn notify<'js>(
+       return noop_handle(ctx);
+    };
+    log::info!("[notify] {plugin}: {title}");
+-   if let Some(on_press) = on_press
+-      && let Some(registry) = ctx.userdata::<Desktop<'js>>()
+-   {
+-      let mut presses = registry.notices.borrow_mut();
+-      presses.retain(|shown, _| notices::is_shown(*shown));
+-      presses.insert(id, (plugin.to_owned(), on_press));
++   if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
++      for (callbacks, callback) in [
++         (&registry.notices, on_press),
++         (&registry.notice_closes, on_close),
++      ] {
++         let mut callbacks = callbacks.borrow_mut();
++         callbacks.retain(|shown, _| notices::is_shown(*shown));
++         if let Some(callback) = callback {
++            callbacks.insert(id, (plugin.to_owned(), callback));
++         }
++      }
+    }
+    let dismiss = Function::new(ctx.clone(), move || notices::dismiss(id))?;
+    dismiss.set(
+@@ -2730,20 +2736,33 @@ fn notify<'js>(
+ 
+ /// Closes notification `id`, which was pressed, and runs its `onPress`.
+ pub fn press_notice(id: u64) {
++   end_notice(id, true);
++}
++
++/// Closes notification `id`, whose close button was clicked, and runs its
++/// `onClose`.
++pub fn close_notice(id: u64) {
++   end_notice(id, false);
++}
++
++fn end_notice(id: u64, pressed: bool) {
+    let Some(engine) = phoenix_runtime::engine() else {
+       notices::dismiss(id);
+       return;
+    };
+    engine.with(|ctx| {
+-      let pressed = ctx
+-         .userdata::<Desktop<'_>>()
+-         .and_then(|registry| registry.notices.borrow_mut().remove(&id));
++      let found = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
++         let press = registry.notices.borrow_mut().remove(&id);
++         let close = registry.notice_closes.borrow_mut().remove(&id);
++         if pressed { press } else { close }
++      });
+       notices::dismiss(id);
+-      let Some((plugin, on_press)) = pressed else {
++      let Some((plugin, callback)) = found else {
+          return;
+       };
+-      if let Err(err) = on_press.call::<_, Value<'_>>(()).catch(&ctx) {
+-         log::error!("[{plugin}] notify onPress: {err}");
++      let name = if pressed { "onPress" } else { "onClose" };
++      if let Err(err) = callback.call::<_, Value<'_>>(()).catch(&ctx) {
++         log::error!("[{plugin}] notify {name}: {err}");
+       }
+    });
+ }
+diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
+index 908087a..aa4a2bb 100644
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -317,7 +317,8 @@ impl crate::modal::Click for NotificationClick {
+    }
+ }
+ 
+-/// A click on a notification's close button closes it.
++/// A click on a notification's close button closes it and runs the plugin's
++/// `onClose`.
+ struct CloseClick;
+ 
+ impl crate::modal::Click for CloseClick {
+@@ -329,6 +330,7 @@ impl crate::modal::Click for CloseClick {
+ 
+    fn click(id: u64, _window: *mut c_void, _app: *mut c_void) {
+       dismiss(id);
++      std::thread::spawn(move || crate::js::ui::close_notice(id));
+    }
+ }
+ 
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 9cd494d..fb53c68 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1698,6 +1698,8 @@ declare namespace Phoenix {
+     durationMs?: number;
+     /// Runs when the notification is pressed.
+     onPress?(): void;
++    /// Runs when its close button closes the notification. Desktop only.
++    onClose?(): void;
+     /// An `https` picture on the banner's left, like an avatar or a server icon, from a host the
+     /// plugin may load images from (Discord's CDN, or any with `http`). Desktop only.
+     image?: string;

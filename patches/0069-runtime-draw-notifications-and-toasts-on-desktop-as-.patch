@@ -1,26 +1,45 @@
-From 5ac206943a325680106089c878edf2349e10cec1 Mon Sep 17 00:00:00 2001
+From a0c9941ed9d02cda8bfe111b0f7888e5171593b9 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 23:21:32 +0000
-Subject: [PATCH 69/82] runtime: draw notifications and toasts on desktop as on
- a phone
+Subject: [PATCH 069/100] runtime: draw notifications and toasts on desktop as
+ on a phone
 
-A notification on desktop now uses the dark surface of Discord's in-app notification on a phone, in every theme. It shows the icon that the plugin sets, or the puzzle piece, in a round accent badge. The default accent is now Discord Blurple, as on a phone, in place of the theme accent. The title has one line and the body has two lines, and longer text ends with an ellipsis. A close button is at the end.
+A notification on desktop now uses the dark surface of Discord's in-app
+notification on a phone, in every theme. It shows the icon that the
+plugin sets, or the puzzle piece, in a round accent badge. A
+notification with a picture shows the picture in place of the badge. The
+default accent is now Discord Blurple, as on a phone, in place of the
+theme accent. The title has one line and the body has two lines, and
+longer text ends with an ellipsis. A close button is at the end.
 
-A click on a notification, except on the close button, closes it, as a tap does on a phone. If the notification has an action, the click also runs that action. The close button closes the notification and does not run the action. Both act when the left button is released, where Discord is an x86-64 build. The Open button, the countdown bar and its redraw timer are removed, because the phone has none of them.
+A click on a notification, except on the close button, closes it, as a
+tap does on a phone. If the notification has an action, the click also
+runs that action. The close button closes the notification and does not
+run the action. Both act when the left button is released, where Discord
+is an x86-64 build. The Open button, the countdown bar and its redraw
+timer are removed, because the phone has none of them.
 
-Notifications show at the top centre of the window under the title bar, as a phone shows them under the status bar. The newest notification is at the top, and the count of waiting notifications is under the stack.
+Notifications show at the top center of the window under the title bar,
+as a phone shows them under the status bar. The newest notification is
+at the top, and the count of waiting notifications is under the stack.
 
-Toasts show at the bottom centre as the pill of an Android toast, in the light or dark theme. The pill has a white Clyde glyph on a red disc and at most two lines of text. As on Android, toasts show one at a time, in order, for 2 seconds each. A new toast is dropped while five toasts show or wait. A toast has no close button, presses go through it, and it never hides a notification.
+Toasts show at the bottom center as the pill of an Android toast, in the
+light or dark theme. The pill has a white Clyde glyph on a red disc and
+at most two lines of text. As on Android, toasts show one at a time, in
+order, for 2 seconds each. A new toast is dropped while five toasts show
+or wait. A toast has no close button, presses go through it, and it
+never hides a notification.
 
-Sunbird's own toasts and notifications change in the same way, so the desktop UI crate now tells a toast from a notification.
+Sunbird's own toasts and notifications change in the same way, so the
+desktop UI crate now tells a toast from a notification.
 ---
  crates/runtime-desktop/src/context_menu.rs |  27 +
  crates/runtime-desktop/src/js/ui.rs        |  21 +-
  crates/runtime-desktop/src/lib.rs          |   2 +
- crates/runtime-desktop/src/notices.rs      | 680 ++++++++++++++-------
+ crates/runtime-desktop/src/notices.rs      | 696 ++++++++++++++-------
  crates/runtime/phoenix.d.ts                |  20 +-
  crates/ui-desktop/src/lib.rs               |  30 +-
- 6 files changed, 538 insertions(+), 242 deletions(-)
+ 6 files changed, 541 insertions(+), 255 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/context_menu.rs b/crates/runtime-desktop/src/context_menu.rs
 index dd36541..3cb8698 100644
@@ -65,10 +84,10 @@ index dd36541..3cb8698 100644
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 38968c7..838a521 100644
+index 1b6f5ab..a6bee4d 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -2578,17 +2578,17 @@ fn drop_page_buttons(ctx: &Ctx<'_>, owner: u64) {
+@@ -2637,17 +2637,17 @@ fn drop_page_buttons(ctx: &Ctx<'_>, owner: u64) {
     }
  }
  
@@ -90,7 +109,7 @@ index 38968c7..838a521 100644
  fn notify<'js>(
     ctx: &Ctx<'js>,
     plugin: &str,
-@@ -2598,6 +2598,7 @@ fn notify<'js>(
+@@ -2657,6 +2657,7 @@ fn notify<'js>(
        .get::<_, Option<String>>("title")?
        .unwrap_or_default();
     let body = options.get::<_, Option<String>>("body")?;
@@ -98,7 +117,7 @@ index 38968c7..838a521 100644
     let accent = options.get::<_, Option<f64>>("accent")?.map(to_argb);
     let duration = match options.get::<_, Option<f64>>("durationMs")? {
        Some(ms) if ms <= 0.0 => None,
-@@ -2609,9 +2610,11 @@ fn notify<'js>(
+@@ -2683,10 +2684,12 @@ fn notify<'js>(
        source: plugin.to_owned(),
        title: title.clone(),
        body: body.clone(),
@@ -106,11 +125,12 @@ index 38968c7..838a521 100644
        accent,
        duration,
        pressable: on_press.is_some(),
+       picture,
 +      toast: false,
     }) else {
        phoenix_ui_desktop::notify(&title, body.as_deref());
        return noop_handle(ctx);
-@@ -2632,16 +2635,18 @@ fn notify<'js>(
+@@ -2707,16 +2710,18 @@ fn notify<'js>(
     Ok(dismiss)
  }
  
@@ -134,10 +154,10 @@ index 38968c7..838a521 100644
        };
        if let Err(err) = on_press.call::<_, Value<'_>>(()).catch(&ctx) {
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index cc044a1..0214609 100644
+index d7b9436..58cfd75 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -1059,9 +1059,11 @@ impl Platform for Desktop {
+@@ -1172,6 +1172,7 @@ impl Platform for Desktop {
           source:    plugin.to_owned(),
           title:     title.to_owned(),
           body:      body.map(str::to_owned),
@@ -145,12 +165,16 @@ index cc044a1..0214609 100644
           accent:    None,
           duration:  (!sticky).then_some(notices::DURATION),
           pressable: false,
+@@ -1181,6 +1182,7 @@ impl Platform for Desktop {
+                round: picture.round,
+             }
+          }),
 +         toast:     false,
        });
        if shown.is_none() {
           phoenix_ui_desktop::notify(title, body);
 diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
-index ab9ef09..eb204e9 100644
+index 9a74ddc..b3f71bd 100644
 --- a/crates/runtime-desktop/src/notices.rs
 +++ b/crates/runtime-desktop/src/notices.rs
 @@ -1,5 +1,6 @@
@@ -162,7 +186,7 @@ index ab9ef09..eb204e9 100644
  //!
  //! They replace tray balloons, which are easy to miss and on some Windows
  //! setups never show at all.
-@@ -23,28 +24,63 @@ use std::{
+@@ -23,32 +24,67 @@ use std::{
     },
  };
  
@@ -191,12 +215,17 @@ index ab9ef09..eb204e9 100644
 +const MAX_TOASTS: usize = 5;
 +/// Notifications kept, shown or waiting: past it the oldest goes.
  const MAX_KEPT: usize = 50;
-+
-+// Sizes and offsets, in px.
- const WIDTH: f32 = 400.0;
+-const WIDTH: f32 = 400.0;
 -const MARGIN: f32 = 16.0;
 -/// How often a counting-down banner's bar moves.
 -const TICK: Duration = Duration::from_millis(50);
+ 
+ /// A banner picture's side, and a square one's corner radius.
+ const PICTURE: f32 = 40.0;
+ const PICTURE_RADIUS: f32 = 10.0;
+ 
++// Sizes and offsets, in px.
++const WIDTH: f32 = 400.0;
 +/// 8 px under Discord's 33 px title bar, as a phone shows it under the status
 +/// bar.
 +const TOP: f32 = 41.0;
@@ -223,7 +252,7 @@ index ab9ef09..eb204e9 100644
 +const TOAST_TEXT: [u32; 2] = [0xFF1A_1B20, 0xFFE2_E2E9];
 +/// The red of Desktop Phoenix's own app icon.
 +const APP_ICON: u32 = 0xFFD3_543F;
- 
++
 +// GPUI style values, and the edges `inset` indexes.
 +const TOP_EDGE: usize = 0;
 +const BOTTOM_EDGE: usize = 2;
@@ -234,7 +263,7 @@ index ab9ef09..eb204e9 100644
  /// `CursorStyle::PointingHand`, GPUI's sixth cursor.
  const CURSOR_POINTING_HAND: u8 = 5;
  
-@@ -54,24 +90,42 @@ pub struct Notice {
+@@ -67,26 +103,44 @@ pub struct Notice {
     pub source:    String,
     pub title:     String,
     pub body:      Option<String>,
@@ -249,6 +278,7 @@ index ab9ef09..eb204e9 100644
 -   /// Whether it has an Open button, which runs the plugin's `onPress`.
 +   /// Whether a press on it also runs the plugin's `onPress`.
     pub pressable: bool,
+    pub picture:   Option<Picture>,
 +   /// A toast shows at the bottom, as on a phone, and a notification at the
 +   /// top.
 +   pub toast:     bool,
@@ -267,6 +297,7 @@ index ab9ef09..eb204e9 100644
           accent:    None,
           duration:  Some(DURATION),
           pressable: false,
+          picture:   None,
 +         toast:     false,
 +      }
 +   }
@@ -280,7 +311,7 @@ index ab9ef09..eb204e9 100644
        }
     }
  }
-@@ -79,33 +133,37 @@ impl Notice {
+@@ -94,33 +148,37 @@ impl Notice {
  struct Shown {
     id:     u64,
     notice: Notice,
@@ -324,7 +355,7 @@ index ab9ef09..eb204e9 100644
  /// on this build.
  pub fn show(notice: Notice) -> Option<u64> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-@@ -114,21 +172,38 @@ pub fn show(notice: Notice) -> Option<u64> {
+@@ -129,21 +187,38 @@ pub fn show(notice: Notice) -> Option<u64> {
        return None;
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -374,7 +405,7 @@ index ab9ef09..eb204e9 100644
  /// then.
  #[expect(
     clippy::significant_drop_tightening,
-@@ -138,9 +213,7 @@ fn expire() {
+@@ -153,9 +228,7 @@ fn expire() {
     loop {
        let now = Instant::now();
        let mut shown = shown();
@@ -385,7 +416,7 @@ index ab9ef09..eb204e9 100644
           drop(shown);
           crate::modal::force_redraw();
           continue;
-@@ -148,18 +221,23 @@ fn expire() {
+@@ -163,18 +236,23 @@ fn expire() {
        let next = shown.iter().filter_map(|shown| shown.until).min();
        drop(match next {
           Some(until) => {
@@ -415,7 +446,7 @@ index ab9ef09..eb204e9 100644
  pub fn dismiss(id: u64) {
     shown().retain(|shown| shown.id != id);
     crate::modal::force_redraw();
-@@ -169,7 +247,13 @@ pub fn is_shown(id: u64) -> bool {
+@@ -184,7 +262,13 @@ pub fn is_shown(id: u64) -> bool {
     shown().iter().any(|shown| shown.id == id)
  }
  
@@ -430,7 +461,7 @@ index ab9ef09..eb204e9 100644
  pub fn remove_plugin(plugin: &str) {
     let mut shown = shown();
     let before = shown.len();
-@@ -180,107 +264,70 @@ pub fn remove_plugin(plugin: &str) {
+@@ -195,107 +279,70 @@ pub fn remove_plugin(plugin: &str) {
     }
  }
  
@@ -577,7 +608,7 @@ index ab9ef09..eb204e9 100644
  fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
     let mut div = gpui::raw_div()?;
     gpui::style_div(&mut div, |s| {
-@@ -292,127 +339,330 @@ fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
+@@ -307,28 +354,25 @@ fn text(text: &str, argb: u32, font_px: f32) -> Option<RawDiv> {
     gpui::push_any(&mut div, &mut any).then_some(div)
  }
  
@@ -593,6 +624,9 @@ index ab9ef09..eb204e9 100644
 -
 -   // Mana's own title and subtitle, the only text Discord draws bold.
 -   let mut words = gpui::raw_div()?;
+-   gpui::style_div(&mut words, |s| {
+-      s.length(s.at.min_size[0], gpui_px(0.0));
+-      s.float(s.at.flex_shrink, 1.0);
 +/// Ends `div`'s text with an ellipsis after `lines` lines.
 +fn clamp(div: &mut RawDiv, lines: usize) {
 +   gpui::style_div(div, |s| {
@@ -604,7 +638,13 @@ index ab9ef09..eb204e9 100644
 +            s.ellipsis(field);
 +         }
 +      }
-+   });
+    });
+-   let body = notice.body.as_deref().unwrap_or_default();
+-   words = gpui::push_div(words, gpui::text_block(&notice.title, body)?);
+-   let mut heading = gpui::h_row(8.0, true)?;
+-   gpui::style_div(&mut heading, |s| s.set(s.at.align_items, ALIGN_START));
+-   // The heading spreads its children apart, so a picture goes in a row of its
+-   // own with the words, which keep the left edge.
 +}
 +
 +/// One notification, drawn like Discord's in-app notification on a phone: the
@@ -612,35 +652,30 @@ index ab9ef09..eb204e9 100644
 +/// and a close cross. A click anywhere else closes it and runs the plugin's
 +/// `onPress` if it has one.
 +fn notification(id: u64, notice: &Notice) -> Option<RawDiv> {
-+   let accent = argb_to_hsla(notice.accent.unwrap_or(BLURPLE));
-+   let mut badge = gpui::h_row(0.0, false)?;
-+   gpui::style_div(&mut badge, |s| {
-+      s.lengths(&s.at.size, gpui_px(BADGE));
-+      s.lengths(&s.at.corner_radii, gpui_px(BADGE / 2.0));
-+      s.float(s.at.flex_shrink, 0.0);
-+      s.set(s.at.justify_content, JUSTIFY_CENTER);
-+      s.solid_background(accent);
-+   });
-+   if let Some(path) = crate::context_menu::icon_svg(notice.icon.as_deref())
-+      && let Some(mut icon) = gpui::svg_any(path, gpui_px(BADGE_ICON), argb_to_hsla(WHITE))
-+   {
-+      gpui::push_any(&mut badge, &mut icon);
-+   }
-+
-+   let mut words = gpui::v_stack(2.0)?;
-    gpui::style_div(&mut words, |s| {
-       s.length(s.at.min_size[0], gpui_px(0.0));
-+      s.float(s.at.flex_grow, 1.0);
-       s.float(s.at.flex_shrink, 1.0);
+    let picture = notice.picture.as_ref().and_then(|picture| {
+       let radius = if picture.round {
+          PICTURE / 2.0
+@@ -337,118 +381,314 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
+       };
+       gpui::image_any(&picture.url, PICTURE, PICTURE, radius)
     });
--   let body = notice.body.as_deref().unwrap_or_default();
--   words = gpui::push_div(words, gpui::text_block(&notice.title, body)?);
--   let mut heading = gpui::h_row(8.0, true)?;
--   gpui::style_div(&mut heading, |s| s.set(s.at.align_items, ALIGN_START));
--   heading = gpui::push_div(heading, words);
--   heading = push_close(heading, id)?;
--
--   let mut card = gpui::v_stack(12.0)?;
+-   if let Some(mut picture) = picture {
+-      let mut lead = gpui::h_row(12.0, false)?;
+-      gpui::style_div(&mut lead, |s| {
+-         s.set(s.at.align_items, ALIGN_START);
+-         s.length(s.at.min_size[0], gpui_px(0.0));
+-         s.float(s.at.flex_shrink, 1.0);
+-      });
+-      gpui::push_any(&mut lead, &mut picture);
+-      heading = gpui::push_div(heading, gpui::push_div(lead, words));
+-   } else {
+-      heading = gpui::push_div(heading, words);
++   let mut words = gpui::v_stack(2.0)?;
++   gpui::style_div(&mut words, |s| {
++      s.length(s.at.min_size[0], gpui_px(0.0));
++      s.float(s.at.flex_grow, 1.0);
++      s.float(s.at.flex_shrink, 1.0);
++   });
 +   let mut title = text(&notice.title, TITLE, 15.0)?;
 +   gpui::style_div(&mut title, |s| {
 +      if let Some(field) = s.at.font_weight {
@@ -653,8 +688,10 @@ index ab9ef09..eb204e9 100644
 +      let mut body = text(body, BODY, 13.0)?;
 +      clamp(&mut body, 2);
 +      words = gpui::push_div(words, body);
-+   }
-+
+    }
+-   heading = push_close(heading, id)?;
+ 
+-   let mut card = gpui::v_stack(12.0)?;
 +   let mut card = gpui::h_row(12.0, false)?;
     gpui::style_div(&mut card, |s| {
 -      s.lengths(&s.at.padding, gpui_px(16.0));
@@ -693,10 +730,26 @@ index ab9ef09..eb204e9 100644
 -         s.length(s.at.size[1], gpui_px(3.0));
 -         s.lengths(&s.at.corner_radii, gpui_px(2.0));
 -         s.solid_background(accent_hsla);
--      });
++   if let Some(mut picture) = picture {
++      gpui::push_any(&mut card, &mut picture);
++   } else {
++      let accent = argb_to_hsla(notice.accent.unwrap_or(BLURPLE));
++      let mut badge = gpui::h_row(0.0, false)?;
++      gpui::style_div(&mut badge, |s| {
++         s.lengths(&s.at.size, gpui_px(BADGE));
++         s.lengths(&s.at.corner_radii, gpui_px(BADGE / 2.0));
++         s.float(s.at.flex_shrink, 0.0);
++         s.set(s.at.justify_content, JUSTIFY_CENTER);
++         s.solid_background(accent);
+       });
 -      card = gpui::push_div(card, bar);
--   }
-+   card = gpui::push_div(card, badge);
++      if let Some(path) = crate::context_menu::icon_svg(notice.icon.as_deref())
++         && let Some(mut icon) = gpui::svg_any(path, gpui_px(BADGE_ICON), argb_to_hsla(WHITE))
++      {
++         gpui::push_any(&mut badge, &mut icon);
++      }
++      card = gpui::push_div(card, badge);
+    }
 +   card = gpui::push_div(card, words);
 +   card = push_close(card, id)?;
 +   gpui::style_div(&mut card, |s| {
@@ -760,9 +813,17 @@ index ab9ef09..eb204e9 100644
 -   gpui::style_div(&mut stack, |s| {
 +   let mut layer = gpui::raw_div()?;
 +   gpui::style_div(&mut layer, |s| {
-+      s.set(s.at.position, POSITION_ABSOLUTE);
+       s.set(s.at.position, POSITION_ABSOLUTE);
+-      s.length(s.at.inset[1], gpui_px(MARGIN));
+-      s.length(s.at.inset[2], gpui_px(MARGIN));
+-      s.length(s.at.size[0], gpui_px(WIDTH));
 +      s.lengths(&s.at.inset, gpui_px(0.0));
-+   });
+    });
+-   // A press on a banner stays on it: under Settings lies its backdrop, which
+-   // would close Settings, and elsewhere the chat.
+-   crate::modal::swallow_presses(&mut stack);
+-   if waiting > 0 {
+-      stack = gpui::push_div(stack, waiting_pill(waiting)?);
 +   if !up.notifications.is_empty() {
 +      let mut stack = gpui::v_stack(8.0)?;
 +      gpui::style_div(&mut stack, |s| s.length(s.at.size[0], gpui_px(WIDTH)));
@@ -781,7 +842,10 @@ index ab9ef09..eb204e9 100644
 +   }
 +   if let Some(pill) = up.toast.and_then(|(_, notice)| toast(&notice)) {
 +      layer = gpui::push_div(layer, centred(pill, BOTTOM_EDGE, TOAST_BOTTOM)?);
-+   }
+    }
+-   for (slot, (id, notice, left)) in up.iter().enumerate() {
+-      if let Some(banner) = banner(slot, *id, notice, *left) {
+-         stack = gpui::push_div(stack, banner);
 +   Some(layer)
 +}
 +
@@ -812,7 +876,7 @@ index ab9ef09..eb204e9 100644
 +         // A `durationMs` past what `Instant` holds stays until closed.
 +         entry.until = now.checked_add(duration);
 +         started |= entry.until.is_some();
-+      }
+       }
 +      (entry.id, entry.notice.clone())
 +   };
 +   let notifications = shown
@@ -873,20 +937,12 @@ index ab9ef09..eb204e9 100644
 +fn centred(child: RawDiv, edge: usize, px: f32) -> Option<RawDiv> {
 +   let mut column = gpui::v_stack(0.0)?;
 +   gpui::style_div(&mut column, |s| {
-       s.set(s.at.position, POSITION_ABSOLUTE);
--      s.length(s.at.inset[1], gpui_px(MARGIN));
--      s.length(s.at.inset[2], gpui_px(MARGIN));
--      s.length(s.at.size[0], gpui_px(WIDTH));
++      s.set(s.at.position, POSITION_ABSOLUTE);
 +      s.length(s.at.inset[edge], gpui_px(px));
 +      s.length(s.at.inset[1], gpui_px(0.0));
 +      s.length(s.at.inset[3], gpui_px(0.0));
 +      s.set(s.at.align_items, ALIGN_CENTER);
-    });
--   // A press on a banner stays on it: under Settings lies its backdrop, which
--   // would close Settings, and elsewhere the chat.
--   crate::modal::swallow_presses(&mut stack);
--   if waiting > 0 {
--      stack = gpui::push_div(stack, waiting_pill(waiting)?);
++   });
 +   Some(gpui::push_div(column, child))
 +}
 +
@@ -924,10 +980,7 @@ index ab9ef09..eb204e9 100644
 +
 +   fn toast(id: u64) -> Shown {
 +      entry(id, Notice::toast("p", "t"))
-    }
--   for (slot, (id, notice, left)) in up.iter().enumerate() {
--      if let Some(banner) = banner(slot, *id, notice, *left) {
--         stack = gpui::push_div(stack, banner);
++   }
 +
 +   fn ids(up: &[(u64, Notice)]) -> Vec<u64> {
 +      up.iter().map(|(id, _)| *id).collect()
@@ -966,7 +1019,7 @@ index ab9ef09..eb204e9 100644
 +      let mut shown = vec![sticky(1), toast(2)];
 +      for id in 3..100 {
 +         assert_eq!(admit(&mut shown, toast(id)), id <= 6);
-       }
++      }
 +      let toasts: Vec<_> = shown
 +         .iter()
 +         .filter(|shown| shown.notice.toast)
@@ -992,12 +1045,12 @@ index ab9ef09..eb204e9 100644
 +      assert_eq!(shown[1].until, Some(start + TOAST_DURATION));
 +      assert_eq!(shown[2].until, None);
 +
-+      let before = start + TOAST_DURATION - Duration::from_millis(1);
++      let end = start + TOAST_DURATION;
++      let before = end.checked_sub(Duration::from_millis(1)).unwrap();
 +      assert!(!drop_expired(&mut shown, before));
 +      let (up, _) = pick(&mut shown, before);
 +      assert_eq!(up.toast.map(|(id, _)| id), Some(2));
 +
-+      let end = start + TOAST_DURATION;
 +      assert!(drop_expired(&mut shown, end));
 +      let (up, started) = pick(&mut shown, end);
 +      assert!(started);
@@ -1008,10 +1061,10 @@ index ab9ef09..eb204e9 100644
 -   Some(stack)
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 95e0606..c2bd9a7 100644
+index 0483c08..6a05b4b 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1675,15 +1675,14 @@ declare namespace Phoenix {
+@@ -1685,15 +1685,14 @@ declare namespace Phoenix {
    interface NotifyOptions {
      title: string;
      body?: string;
@@ -1029,9 +1082,9 @@ index 95e0606..c2bd9a7 100644
 -    /// Runs when the notification banner is tapped, or on desktop when its Open button is pressed.
 +    /// Runs when the notification is pressed.
      onPress?(): void;
-   }
- 
-@@ -1956,9 +1955,9 @@ declare namespace Phoenix {
+     /// An `https` picture on the banner's left, like an avatar or a server icon, from a host the
+     /// plugin may load images from (Discord's CDN, or any with `http`). Desktop only.
+@@ -1976,9 +1975,9 @@ declare namespace Phoenix {
      /// image off Discord's CDN draws only for a plugin with `http`. Any other tree draws nothing,
      /// and its remover does nothing.
      mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
@@ -1044,7 +1097,7 @@ index 95e0606..c2bd9a7 100644
      notify(options: NotifyOptions): () => void;
      /// Suppresses haptic feedback across the app (host `Haptics` calls and view haptic props on
      /// mobile; no-op on desktop). Absent on runtimes from before it. Call the returned function
-@@ -1995,8 +1994,9 @@ declare namespace Phoenix {
+@@ -2015,8 +2014,9 @@ declare namespace Phoenix {
      /// Mobile throws for a URL that does not start with `https://`, or if the runtime cannot give
      /// the URL to the system. The system can still fail to open it after that.
      openUrl?(url: string): void;
@@ -1057,10 +1110,10 @@ index 95e0606..c2bd9a7 100644
    }
  
 diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
-index 445ce9c..ed33798 100644
+index 36be55e..fee2d9e 100644
 --- a/crates/ui-desktop/src/lib.rs
 +++ b/crates/ui-desktop/src/lib.rs
-@@ -283,18 +283,27 @@ pub fn open_url(url: &str) -> Result<(), Error> {
+@@ -278,18 +278,27 @@ pub fn open_url(url: &str) -> Result<(), Error> {
     Os::open(url)
  }
  
@@ -1094,7 +1147,7 @@ index 445ce9c..ed33798 100644
  }
  
  /// Shows a native warning box titled `title` and blocks until it is
-@@ -330,7 +339,7 @@ pub fn claim_links() -> Result<(), Error> {
+@@ -318,7 +327,7 @@ pub fn claim_links() -> Result<(), Error> {
  /// Shows a short desktop toast / notification message.
  pub fn toast(message: &str) {
     log::info!("[toast] {message}");
@@ -1103,7 +1156,7 @@ index 445ce9c..ed33798 100644
        Os::notify("Sunbird", message);
     }
  }
-@@ -340,13 +349,16 @@ pub fn notify(title: &str, body: Option<&str>) {
+@@ -328,13 +337,16 @@ pub fn notify(title: &str, body: Option<&str>) {
     match body {
        Some(body) if !body.is_empty() => {
           log::info!("[notify] {title}: {body}");

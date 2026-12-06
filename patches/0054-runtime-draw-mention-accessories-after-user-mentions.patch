@@ -1,29 +1,49 @@
-From 5a983e03c98e1939431881d1651a65a3937c441c Mon Sep 17 00:00:00 2001
+From 8319444a780b2047625f216e1c3550852583c807 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 17:27:18 +0000
-Subject: [PATCH 54/82] runtime: draw mention accessories after user mentions
+Subject: [PATCH 054/100] runtime: draw mention accessories after user mentions
  on desktop
 
-On Desktop Phoenix for Linux x86_64, an accessory with the mention placement draws its icon after each user mention in a message's text, as on a phone. While Phoenix builds a message body, the runtime records the user id and name of each user mention. It then calls each mention accessory with the name, the index of the mention among mentions with that name, and their count. Phoenix draws the icon of the highest-priority accessory that returns one, the same way it draws the icon of a game mention. An icon stays after a mention only while the mention at that place has the same user and name. The user id comes from the mention's id handler. When a plugin updates a message, the runtime asks again the next time Phoenix builds its body.
+On Desktop Phoenix for Linux x86_64, a mention accessory draws its icon
+after each user mention in a message's text, as on a phone. While
+Phoenix builds a message body, the runtime records the user id and name
+of each user mention. It then calls each mention accessory with the
+name, the index of the mention among mentions with that name, and their
+count. Phoenix draws the icon of the highest-priority accessory that
+returns one, the same way it draws the icon of a game mention. An icon
+stays after a mention only while the mention at that place has the same
+user and name. The user id comes from the id handler of the mention.
 
-A message accessory's spot becomes a placement of content, header or mention, and the body tint takes the message id that the mentions also use. The runtime draws the icon only when the locator confirms the item size, the child size and the URL source tag. It also confirms the offsets of the child's URL, id, text offset, icon size and margins. The builder does not write the label of a game mention icon, so the runtime leaves the label unset. The `SharedString` text reader moves from the font hook to `gpui`, so both callers use it.
+When a plugin updates a message, the runtime asks again the next time
+Phoenix builds its body.
+
+A message accessory's spot becomes a placement of content, header or
+mention, and the body tint takes the message id that the mentions also
+use. The runtime draws the icon only when the locator confirms the item
+size, the child size and the URL source tag. It also confirms the
+offsets of the child's URL, id, text offset, icon size and margins. The
+builder does not write the label of a game mention icon, so the runtime
+leaves the label unset. The `SharedString` text reader moves from the
+font hook to `gpui` as `SharedString::text`, for the font hook,
+`shared_str` and the mention reader. The reader no longer refuses text
+over 256 bytes, a limit that only the font hook had.
 ---
  crates/runtime-desktop/src/accessories.rs |  55 +-
- crates/runtime-desktop/src/gpui.rs        |  24 +
+ crates/runtime-desktop/src/gpui.rs        |  40 +-
  crates/runtime-desktop/src/gpui_font.rs   |  28 +-
  crates/runtime-desktop/src/js/mod.rs      |   1 +
  crates/runtime-desktop/src/js/ui.rs       | 163 +++++-
  crates/runtime-desktop/src/lib.rs         |   4 +
  crates/runtime-desktop/src/mentions.rs    | 611 ++++++++++++++++++++++
  crates/runtime/phoenix.d.ts               |   7 +-
- 8 files changed, 823 insertions(+), 70 deletions(-)
+ 8 files changed, 825 insertions(+), 84 deletions(-)
  create mode 100644 crates/runtime-desktop/src/mentions.rs
 
 diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
-index 33e2887..addc092 100644
+index 6092219..80d9bda 100644
 --- a/crates/runtime-desktop/src/accessories.rs
 +++ b/crates/runtime-desktop/src/accessories.rs
-@@ -162,6 +162,12 @@ static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+@@ -182,6 +182,12 @@ fn wraps_rows(row: &phoenix_sigs::locate::message::MessageRow) -> bool {
  /// JS plugins' `addMessageAccessory` registrations.
  static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
  
@@ -36,24 +56,30 @@ index 33e2887..addc092 100644
  /// Whether any plugin draws message accessories.
  pub fn active() -> bool {
     ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
-@@ -565,26 +571,45 @@ unsafe extern "C" fn build_body_detour(
+@@ -593,26 +599,45 @@ unsafe extern "C" fn build_body_detour(
     let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
        return ptr::null_mut();
     };
 -   // SAFETY: these are the body builder's own arguments, forwarded verbatim.
--   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1)) }
+-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
 +   // SAFETY: `msg` is the body builder's own argument.
 +   let message_id = unsafe { body_message_id(msg) };
 +   crate::mentions::drawing(message_id, || {
 +      // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-+      unsafe { tinting_body(message_id, config, || orig(msg, config, a2, a3, s0, s1)) }
++      unsafe { tinting_body(message_id, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
 +   })
-+}
-+
+ }
+ 
+-/// Runs `build` with the body text colors set to the tint of the message
+-/// `msg` views, if it has one.
 +/// The id of the message `msg` views, or 0 without one.
-+///
-+/// # Safety
-+///
+ ///
+ /// # Safety
+ ///
+-/// `msg` and `config` are the live arguments `build` passes to the body
+-/// builder.
+-unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
+-   if !active() || msg.is_null() || config.is_null() {
 +/// `msg` is null or the live `&MessageViewData` the body builder takes.
 +unsafe fn body_message_id(msg: *const c_void) -> u64 {
 +   if msg.is_null() {
@@ -68,19 +94,13 @@ index 33e2887..addc092 100644
 +            .cast::<u64>(),
 +      )
 +   }
- }
- 
--/// Runs `build` with the body text colors set to the tint of the message
--/// `msg` views, if it has one.
++}
++
 +/// Runs `build` with the body text colors set to the tint of message
 +/// `message_id`, if it has one.
- ///
- /// # Safety
- ///
--/// `msg` and `config` are the live arguments `build` passes to the body
--/// builder.
--unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
--   if !active() || msg.is_null() || config.is_null() {
++///
++/// # Safety
++///
 +/// `config` is the live argument `build` passes to the body builder.
 +unsafe fn tinting_body<R>(message_id: u64, config: *mut c_void, build: impl FnOnce() -> R) -> R {
 +   if !active() || config.is_null() {
@@ -92,9 +112,9 @@ index 33e2887..addc092 100644
 -   // decoded from `build_message_body`'s own `message_id` read.
 -   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
     let Some(argb) = (message_id != 0)
-       .then(|| lookup_cached_tint(message_id))
+       .then(|| cached_tint(message_id))
        .flatten()
-@@ -905,7 +930,11 @@ mod arm64 {
+@@ -931,7 +956,11 @@ mod arm64 {
     ) -> Returned {
        let orig = *BODY.get().expect("the detour only runs once BODY is set");
        // SAFETY: these are the body builder's own arguments, forwarded verbatim.
@@ -108,10 +128,18 @@ index 33e2887..addc092 100644
  
     /// The message the row renders, `row.rc -> Rc<Message>`, and its id.
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index f3e6627..c7952a3 100644
+index d70bf5f..1d0536b 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -105,6 +105,30 @@ impl SharedString {
+@@ -14,7 +14,6 @@ use std::{
+    ffi::c_void,
+    mem::MaybeUninit,
+    ptr,
+-   slice,
+    str,
+    sync::{
+       Arc,
+@@ -112,6 +111,30 @@ impl SharedString {
           len:  s.len(),
        }
     }
@@ -142,6 +170,28 @@ index f3e6627..c7952a3 100644
  }
  
  /// Process-lifetime strings for element IDs and badge URLs, which Discord
+@@ -1927,19 +1950,8 @@ pub fn native_select(
+ /// # Safety
+ /// `ss` points to a live `SharedString`.
+ pub unsafe fn shared_str(ss: *const SharedString) -> Option<String> {
+-   // SAFETY: the caller's `SharedString`, whose tag says where its bytes are.
+-   let bytes = unsafe {
+-      let ss = &*ss;
+-      match ss.tag {
+-         SharedString::STATIC => slice::from_raw_parts(ss.ptr, ss.len),
+-         SharedString::ARC => slice::from_raw_parts(ss.ptr.add(16), ss.len),
+-         len @ 0..SharedString::STATIC => {
+-            slice::from_raw_parts(ptr::from_ref(ss).cast::<u8>().add(1), len.into())
+-         },
+-         _ => return None,
+-      }
+-   };
+-   str::from_utf8(bytes).ok().map(str::to_owned)
++   // SAFETY: the caller's live `SharedString`.
++   unsafe { (*ss).text() }.map(str::to_owned)
+ }
+ 
+ /// GPUI's `Img` builders, resolved by [`locate_img`].
 diff --git a/crates/runtime-desktop/src/gpui_font.rs b/crates/runtime-desktop/src/gpui_font.rs
 index 74f766d..da59a64 100644
 --- a/crates/runtime-desktop/src/gpui_font.rs
@@ -201,7 +251,7 @@ index e5064b3..138db33 100644
     }
     drop(list);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 675f37b..40bb882 100644
+index 0057aac..d08efd9 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -87,6 +87,7 @@ use crate::{
@@ -435,10 +485,10 @@ index 675f37b..40bb882 100644
           },
        )?,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 3f6874d..7906793 100644
+index 213ce63..4cbc9ab 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -37,6 +37,7 @@ mod located;
+@@ -40,6 +40,7 @@ mod located;
  mod looks;
  pub mod mana_theme;
  mod members;
@@ -446,10 +496,10 @@ index 3f6874d..7906793 100644
  mod message;
  mod modal;
  mod notices;
-@@ -330,6 +331,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
-    feature("client_commands", || client_commands::install(&image, &ix));
+@@ -366,6 +367,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     let header = X86_CODE.then(|| headers::locate(&image, &ix));
     feature("accessories", || accessories::install(&image, &ix));
+    feature("profile_roles", || roles::install(&ix));
 +   if X86_CODE && accessories::body_hooked() {
 +      feature("mentions", || mentions::install(&image, &ix));
 +   }
@@ -1074,10 +1124,10 @@ index 0000000..8dd70de
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 8b4467a..7fc0d54 100644
+index 0b4be27..ec237d1 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1712,8 +1712,11 @@ declare namespace Phoenix {
+@@ -1732,8 +1732,11 @@ declare namespace Phoenix {
      /// the phone pill, and one with neither draws its text alone. The pill ignores `label` and
      /// `onPress`, and leaves the icon untinted. A reply accessory draws only its icon, untinted,
      /// after the name in the reply preview. It ignores `text`, `label` and `onPress`, so one

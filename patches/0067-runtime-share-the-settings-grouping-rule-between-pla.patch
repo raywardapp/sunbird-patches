@@ -1,10 +1,15 @@
-From 3265d0038fad9d09ee01137e3b197139a668f61d Mon Sep 17 00:00:00 2001
+From 732062ec57027185af888f94d534a94aa159783e Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:58:09 +0000
-Subject: [PATCH 67/82] runtime: share the settings grouping rule between
+Subject: [PATCH 067/100] runtime: share the settings grouping rule between
  platforms
 
-The rule that groups a plugin's settings into sections now lives in the shared runtime, next to the setting type. Mobile and desktop map its groups to their own rows, so both draw the same sections. One test in the shared runtime covers the rule, in place of the desktop copy of that test. A desktop test covers the sections that a field and a select without a section draw.
+The rule that groups a plugin's settings into sections now lives in the
+shared runtime, next to the setting type. Mobile and desktop map its
+groups to their own rows, so both draw the same sections. One test in
+the shared runtime covers the rule, in place of the desktop copy of that
+test. A desktop test covers the sections that a field and a select
+without a section draw.
 ---
  crates/runtime-desktop/src/gpui.rs           | 180 +++++++------------
  crates/runtime-mobile/src/settings/plugin.rs | 102 ++++-------
@@ -12,10 +17,10 @@ The rule that groups a plugin's settings into sections now lives in the shared r
  3 files changed, 250 insertions(+), 184 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index e121e39..e36ee5b 100644
+index 3a3457a..bab8707 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -29,6 +29,7 @@ use std::{
+@@ -30,6 +30,7 @@ use std::{
  use phoenix_runtime::{
     Chosen,
     Control,
@@ -23,7 +28,7 @@ index e121e39..e36ee5b 100644
     update::{
        self,
        Catalog,
-@@ -3170,11 +3171,8 @@ fn settings_page(plugin: &phoenix_runtime::PluginInfo, key: &str) -> Option<Page
+@@ -3414,11 +3415,8 @@ fn settings_page(plugin: &phoenix_runtime::PluginInfo, key: &str) -> Option<Page
     })
  }
  
@@ -37,7 +42,7 @@ index e121e39..e36ee5b 100644
  fn setting_sections<'a>(
     plugin: &str,
     settings: impl Iterator<Item = &'a phoenix_runtime::Setting>,
-@@ -3182,59 +3180,23 @@ fn setting_sections<'a>(
+@@ -3426,59 +3424,23 @@ fn setting_sections<'a>(
     let settings = settings.filter(|setting| {
        !matches!(&setting.control, Control::View(view) if !view.0.is::<crate::sheet::Node>())
     });
@@ -114,7 +119,7 @@ index e121e39..e36ee5b 100644
  }
  
  /// The rows of a setting that is not a field in its card. Each change shows
-@@ -3353,12 +3315,14 @@ fn toggle_choice(plugin: &str, key: &str, value: &str) {
+@@ -3597,12 +3559,14 @@ fn toggle_choice(plugin: &str, key: &str, value: &str) {
     }
  }
  
@@ -134,7 +139,7 @@ index e121e39..e36ee5b 100644
           ModalSection::Field {
              id:          format!("sunbird-set-{plugin}-{key}"),
              label:       setting.title.clone(),
-@@ -3371,6 +3335,7 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
+@@ -3615,6 +3579,7 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
           }
        },
        Control::Number(value) => {
@@ -142,7 +147,7 @@ index e121e39..e36ee5b 100644
           ModalSection::Field {
              id:          format!("sunbird-set-{plugin}-{key}"),
              label:       setting.title.clone(),
-@@ -3391,14 +3356,14 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
+@@ -3635,14 +3600,14 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
        // empty.
        Control::Secret(value) => {
           let shown = if value.is_empty() { "Not set" } else { "Set" };
@@ -162,7 +167,7 @@ index e121e39..e36ee5b 100644
           };
           ModalSection::Group {
              title: None,
-@@ -3414,8 +3379,18 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
+@@ -3658,8 +3623,18 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
              }],
           }
        },
@@ -183,7 +188,7 @@ index e121e39..e36ee5b 100644
  }
  
  /// A muted heading above a card, so a long tab reads as groups.
-@@ -3609,15 +3584,11 @@ mod tests {
+@@ -3851,16 +3826,12 @@ mod tests {
     use std::sync::PoisonError;
  
     use phoenix_runtime::{
@@ -192,6 +197,7 @@ index e121e39..e36ee5b 100644
        Setting,
     };
  
+    use super::matches_query;
 -   use crate::modal::{
 -      ModalRow,
 -      ModalSection,
@@ -200,7 +206,7 @@ index e121e39..e36ee5b 100644
  
     #[test]
     fn a_held_page_lock_counts_as_open_without_waiting() {
-@@ -3666,58 +3637,29 @@ mod tests {
+@@ -3909,58 +3880,29 @@ mod tests {
        ));
     }
  
@@ -275,7 +281,7 @@ index e121e39..e36ee5b 100644
  
     #[test]
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index bfd139d..fb7e414 100644
+index 8ca33e5..ab3f0d0 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
 @@ -5,6 +5,7 @@ use phoenix_runtime::{
@@ -286,7 +292,7 @@ index bfd139d..fb7e414 100644
  };
  use phoenix_ui_mobile::Prop;
  use phoenix_wire::Value;
-@@ -114,75 +115,46 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+@@ -120,75 +121,46 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
     sections
  }
  
@@ -399,10 +405,10 @@ index bfd139d..fb7e414 100644
  
  /// The rows a setting of plugin `name` draws as.
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 2130766..a3babe7 100644
+index ac0fcc9..0c92299 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -348,6 +348,77 @@ pub enum Control {
+@@ -403,6 +403,77 @@ pub enum Control {
     View(View),
  }
  
@@ -480,7 +486,7 @@ index 2130766..a3babe7 100644
  /// A "view" setting's tree, as [`Platform::setting_view`] parsed it.
  #[derive(Clone)]
  pub struct View(pub Arc<dyn Any + Send + Sync>);
-@@ -1113,3 +1184,84 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+@@ -1209,3 +1280,84 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
        }
     }
  }

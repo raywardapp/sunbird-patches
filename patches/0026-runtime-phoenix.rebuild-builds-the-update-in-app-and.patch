@@ -1,27 +1,48 @@
-From 48741936aeb9459dbfe981dea13d64a9adc84ace Mon Sep 17 00:00:00 2001
+From c0edaeb35b6e773298b44fc52d0fc56b889dd419 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:32:14 +0000
-Subject: [PATCH 26/82] runtime: phoenix.rebuild builds the update in-app and
+Subject: [PATCH 026/100] runtime: phoenix.rebuild builds the update in-app and
  opens Android's installer
 
-On Android, a plugin can rebuild the app with the same inputs as the patcher page. Only a plugin with the hooks permission gets phoenix.rebuild. The runtime checks Discord's splits, the runtime files and the plugin against their release pins. It fetches the account's signing key and refuses a key whose certificate did not sign this install. It merges the result under this package, signs it with that key and wipes the decoded key after it signs.
+On Android, a plugin can rebuild the app with the same inputs as the
+patcher page. Only a plugin with the hooks permission gets
+phoenix.rebuild. The runtime checks Discord's splits, the runtime files
+and the plugin against their release pins. It fetches the account's
+signing key and refuses a key whose certificate did not sign this
+install. It merges the result under this package, signs it with that key
+and wipes the decoded key after it signs.
 
-Android's installer opens when the app is in the foreground, and the runtime deletes the APK at the next start. The installer intent clears the installer's earlier task, so the screen of an earlier update does not stay in front. When a plugin unloads, the runtime stops sending its `onProgress` events, and the rebuild continues.
+Android's installer opens when the app is in the foreground, and the
+runtime deletes the APK at the next start. The installer intent clears
+the installer's earlier task, so the screen of an earlier update does
+not stay in front. When a plugin unloads, the runtime stops sending its
+`onProgress` events, and the rebuild continues.
 
-The update bundles every JavaScript plugin that this install bundles, so the plugins picked on the patcher page stay. The plugin that the caller gives replaces the bundled plugin with the same name, or is added.
+The update bundles every JavaScript plugin that this install bundles, so
+the plugins picked on the patcher page stay. The plugin that the caller
+gives replaces the bundled plugin with the same name, or is added.
 
-The runtime keeps each split in a folder in the app's cache, in a file named `<sha256>.apk`. Android can delete these files when it needs space. The next rebuild checks the size and hash of each kept split. If both match the pin, the runtime does not download the split again. `onProgress` gets a `check` event while the runtime hashes a kept split.
+The runtime keeps each split in a folder in the app's cache, in a file
+named `<sha256>.apk`. Android can delete these files when it needs
+space. The next rebuild checks the size and hash of each kept split. If
+both match the pin, the runtime does not download the split again.
+`onProgress` gets a `check` event while the runtime hashes a kept split.
 
-Before the build, the runtime deletes every file in that folder that the release does not pin. When the download of a split fails, the runtime deletes the partial file, and the error does not show the URL of the download. At each start, the runtime also deletes the `phoenix-rebuild` folder under the app's files, where an earlier runtime kept the splits.
+Before the build, the runtime deletes every file in that folder that the
+release does not pin. When the download of a split fails, the runtime
+deletes the partial file, and the error does not show the URL of the
+download. At each start, the runtime also deletes the `phoenix-rebuild`
+folder under the app's files, where an earlier runtime kept the splits.
 
-Before it opens the installer, the runtime asks Android for space for two copies of the APK. Android can delete cached files to make that space. If Android reports that space is missing, the runtime deletes the kept splits and asks again. If space is still missing, the runtime deletes the APK and tells the user how much space to free.
-
-The runtime-mobile crate now uses sha2 0.11. Its digests do not format as hex, so the path of an imported font uses sha256_hex. The file names do not change.
+Before it opens the installer, the runtime asks Android for space for
+two copies of the APK. Android can delete cached files to make that
+space. If Android reports that space is missing, the runtime deletes the
+kept splits and asks again. If space is still missing, the runtime
+deletes the APK and tells the user how much space to free.
 ---
- Cargo.lock                               |   4 +-
+ Cargo.lock                               |   2 +
  crates/runtime-mobile/Cargo.toml         |   8 +-
  crates/runtime-mobile/src/fetch.rs       | 163 +++-
- crates/runtime-mobile/src/fonts.rs       |  11 +-
  crates/runtime-mobile/src/install.rs     | 278 ++++++-
  crates/runtime-mobile/src/js/messages.rs |   4 +
  crates/runtime-mobile/src/js/mod.rs      |   7 +
@@ -31,33 +52,31 @@ The runtime-mobile crate now uses sha2 0.11. Its digests do not format as hex, s
  crates/runtime/src/fetch.rs              |   4 +-
  crates/runtime/src/js/mod.rs             |  56 +-
  crates/runtime/src/lib.rs                |   7 +
- 13 files changed, 1447 insertions(+), 56 deletions(-)
+ 12 files changed, 1442 insertions(+), 48 deletions(-)
  create mode 100644 crates/runtime-mobile/src/rebuild.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 5bf40a8..0d76bf7 100644
+index d4bf0f9..50c548d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1285,6 +1285,7 @@ name = "phoenix-runtime-mobile"
- version = "0.6.1"
+ version = "0.6.9"
  dependencies = [
   "base64",
 + "base64ct",
   "flub",
   "jni-sys",
   "libc",
-@@ -1299,7 +1300,8 @@ dependencies = [
-  "rquickjs",
+@@ -1300,6 +1301,7 @@ dependencies = [
   "serde",
   "serde_json",
-- "sha2 0.10.9",
-+ "sha2 0.11.3",
+  "sha2 0.11.3",
 + "zeroize",
  ]
  
  [[package]]
 diff --git a/crates/runtime-mobile/Cargo.toml b/crates/runtime-mobile/Cargo.toml
-index e6e329a..200f587 100644
+index 1089686..200f587 100644
 --- a/crates/runtime-mobile/Cargo.toml
 +++ b/crates/runtime-mobile/Cargo.toml
 @@ -21,9 +21,11 @@ serde_json        = { workspace = true }
@@ -66,7 +85,7 @@ index e6e329a..200f587 100644
  [target.'cfg(target_os = "android")'.dependencies]
 -jni-sys = { workspace = true }
 -patcher = { workspace = true }
--sha2    = { default-features = false, version = "0.10" }
+-sha2    = { default-features = false, version = "0.11" }
 +base64ct = { features = [ "alloc" ], version = "1.8" }
 +jni-sys  = { workspace = true }
 +patcher  = { workspace = true }
@@ -265,35 +284,6 @@ index 5922d1d..e0b4d84 100644
     }
  }
  
-diff --git a/crates/runtime-mobile/src/fonts.rs b/crates/runtime-mobile/src/fonts.rs
-index 432ef4b..8ead631 100644
---- a/crates/runtime-mobile/src/fonts.rs
-+++ b/crates/runtime-mobile/src/fonts.rs
-@@ -26,10 +26,6 @@ use jni_sys::{
-    jvalue,
- };
- use patcher::FontResolver;
--use sha2::{
--   Digest,
--   Sha256,
--};
- 
- use crate::{
-    host::{
-@@ -69,9 +65,10 @@ fn path(owner: &str) -> Result<PathBuf, String> {
-    let home = &phoenix_runtime::state()
-       .ok_or("Phoenix has not started")?
-       .home;
--   Ok(home
--      .join("fonts")
--      .join(format!("{:x}.ttf", Sha256::digest(owner))))
-+   Ok(home.join("fonts").join(format!(
-+      "{}.ttf",
-+      phoenix_runtime::sha256_hex(owner.as_bytes())
-+   )))
- }
- 
- fn resolver() -> Result<&'static FontResolver, String> {
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
 index 65feb20..2e7d322 100644
 --- a/crates/runtime-mobile/src/install.rs
@@ -678,10 +668,10 @@ index 3a0b2c0..22eb661 100644
        patches::pages::close_page(id);
     }
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 4f74331..f2201e7 100644
+index 43521ea..4498474 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -17,6 +17,7 @@ mod js;
+@@ -18,6 +18,7 @@ mod js;
  #[cfg(target_os = "android")] mod jvm;
  mod patches;
  mod picker;
@@ -689,7 +679,7 @@ index 4f74331..f2201e7 100644
  mod settings;
  mod socket;
  #[cfg(target_os = "android")] mod staff;
-@@ -218,6 +219,8 @@ impl Platform for Mobile {
+@@ -229,6 +230,8 @@ impl Platform for Mobile {
     fn started(&self, _first_run: bool, _plugins: &[String]) {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
@@ -1630,7 +1620,7 @@ index 0000000..cc9eabe
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 12e1f0e..ca70cc3 100644
+index 4e99944..5aec893 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -1021,6 +1021,30 @@ declare namespace Phoenix {
@@ -1696,10 +1686,10 @@ index 9c9625b..f37d93a 100644
  pub const TIMEOUT_MS: i32 = 15_000;
  
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 9f5d2a9..b79307d 100644
+index 0c0f3b7..3171587 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -232,6 +232,15 @@ impl Loaded {
+@@ -241,6 +241,15 @@ impl Loaded {
           self.origin = Origin::Replacing(old);
        }
     }
@@ -1715,7 +1705,7 @@ index 9f5d2a9..b79307d 100644
  }
  
  type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
-@@ -436,12 +445,22 @@ impl Engine {
+@@ -445,12 +454,22 @@ impl Engine {
     /// The bundled copy, whether it runs or an installed one replaced it.
     #[must_use]
     pub fn bundled(&self, name: &str) -> Option<String> {
@@ -1744,7 +1734,7 @@ index 9f5d2a9..b79307d 100644
     }
  
     #[must_use]
-@@ -1258,4 +1277,29 @@ mod tests {
+@@ -1296,4 +1315,29 @@ mod tests {
        assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1-dev")));
        assert!(!bundled_is_newer(&plugin("0.3.2"), "phoenix;\n"));
     }
@@ -1775,10 +1765,10 @@ index 9f5d2a9..b79307d 100644
 +   }
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index e102cdc..711ec0f 100644
+index 1b57df6..a20815a 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -891,6 +891,13 @@ pub fn bundled(name: &str) -> Option<Code> {
+@@ -972,6 +972,13 @@ pub fn bundled(name: &str) -> Option<Code> {
     bundled_source(name).map(Code::Js)
  }
  

@@ -1,29 +1,57 @@
-From 044ea41577e6c1d28fe0930c772e56cedba35504 Mon Sep 17 00:00:00 2001
+From 5a95ddce2103701b10227ca653534b40b84bf068 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 09:14:13 +0000
-Subject: [PATCH 01/82] update: remove the in-app updaters for the loader and
+Subject: [PATCH 001/100] update: remove the in-app updaters for the loader and
  Discord
 
-Rayward ships its own loader, so installing the site's loader would remove the Rayward changes. The Android app no longer downloads Discord builds or installs replacement APKs signed with Sunbird's committed key. The desktop runtime reports failed patches and no longer replaces the loader from the site.
+Rayward ships its own loader, so installing the site's loader would
+remove the Rayward changes. The Android app no longer downloads Discord
+builds or installs replacement APKs signed with Sunbird's committed key.
+The desktop runtime reports failed patches and no longer replaces the
+loader from the site. On Windows, the Updater tab no longer downloads
+Discord builds, and the launcher no longer installs them. When a Discord
+update gets ahead of Sunbird, the next start names the failed patch and
+no longer offers a download.
 
-The update check still offers plugin updates and verifies them before installation. The Check for updates button asks only for plugin updates, and the update texts name plugins, not Sunbird. The desktop card shows no status until a check runs. Builds that use the caller's signing key can still use the Android installer. The runtime no longer stages plugins for a newer loader, so a local edit or an uninstall has no staged copy to discard.
+The update check still offers plugin updates and verifies them before
+installation. The Check for updates button asks only for plugin updates,
+and the update texts name plugins, not Sunbird. The desktop card shows
+no status until a check runs. Builds that use the caller's signing key
+can still use the Android installer. The runtime no longer stages
+plugins for a newer loader, so a local edit or an uninstall has no
+staged copy to discard.
 
-On Android, about.rs reads the system properties and the running Discord build. If it cannot read the build, it returns the reason.
+On Android, about.rs reads the system properties and the running Discord
+build. If it cannot read the build, it returns the reason.
+
+On Android, the plugins that the APK carries stay bundled and are not
+copied into app storage, so a rebuild still brings newer bundled copies.
+The patcher takes no catalog selections, because the runtime would
+download them from Sunbird's site.
 ---
- AGENTS.md                                     |   2 +-
+ AGENTS.md                                     |   4 +-
+ Cargo.lock                                    |  48 --
+ README.md                                     |   2 +-
+ crates/inject/src/discord.rs                  | 163 +----
+ crates/inject/src/main.rs                     |   5 -
+ crates/loader/src/lib.rs                      |  61 +-
+ crates/patcher-web/src/lib.rs                 |  15 +-
  crates/patcher/src/frida.rs                   |   2 -
- crates/runtime-desktop/src/discord_version.rs | 112 +--
- crates/runtime-desktop/src/gpui.rs            |  65 +-
- crates/runtime-desktop/src/lib.rs             | 111 +--
- crates/runtime-desktop/src/recovery.rs        | 479 +------------
+ crates/patcher/src/lib.rs                     |  63 --
+ crates/runtime-desktop/Cargo.toml             |   5 -
+ crates/runtime-desktop/src/discord_update.rs  | 397 -----------
+ crates/runtime-desktop/src/discord_version.rs | 124 +---
+ crates/runtime-desktop/src/gpui.rs            | 157 +----
+ crates/runtime-desktop/src/lib.rs             | 115 +---
+ crates/runtime-desktop/src/recovery.rs        | 486 +------------
  crates/runtime-mobile/src/about.rs            |  27 +
  crates/runtime-mobile/src/debug.rs            |   8 -
- crates/runtime-mobile/src/discord_update.rs   | 651 ------------------
- crates/runtime-mobile/src/lib.rs              |  67 +-
+ crates/runtime-mobile/src/discord_update.rs   | 636 ------------------
+ crates/runtime-mobile/src/lib.rs              |  69 +-
  crates/runtime-mobile/src/loader.rs           | 174 -----
  crates/runtime-mobile/src/patches/banners.rs  |  19 -
  crates/runtime-mobile/src/settings/actions.rs |  25 +-
- crates/runtime-mobile/src/settings/batch.rs   |  22 +-
+ crates/runtime-mobile/src/settings/batch.rs   |  21 +-
  crates/runtime-mobile/src/settings/cards.rs   | 115 +---
  crates/runtime-mobile/src/settings/mod.rs     |  29 +-
  crates/runtime-mobile/src/settings/pages.rs   | 119 +---
@@ -31,18 +59,27 @@ On Android, about.rs reads the system properties and the running Discord build. 
  crates/runtime-mobile/src/settings/updater.rs | 280 --------
  crates/runtime/phoenix.d.ts                   |   4 +-
  crates/runtime/src/fetch.rs                   |   3 +-
- crates/runtime/src/lib.rs                     |   8 +-
+ crates/runtime/src/initial_plugins.rs         | 258 -------
+ crates/runtime/src/js/mod.rs                  |  17 +-
+ crates/runtime/src/lib.rs                     |  34 +-
  crates/runtime/src/platform.rs                |  22 +-
  crates/runtime/src/remote.rs                  |   2 -
- crates/runtime/src/update.rs                  | 465 +------------
- 25 files changed, 123 insertions(+), 2709 deletions(-)
+ crates/runtime/src/update.rs                  | 499 ++------------
+ crates/runtime/src/wasm/mod.rs                |   4 +-
+ crates/ui-desktop/src/lib.rs                  |  12 -
+ crates/ui-desktop/src/linux.rs                |  27 +-
+ crates/ui-desktop/src/macos.rs                |  25 +-
+ crates/ui-desktop/src/windows.rs              |  14 +-
+ 41 files changed, 204 insertions(+), 3907 deletions(-)
+ delete mode 100644 crates/runtime-desktop/src/discord_update.rs
  create mode 100644 crates/runtime-mobile/src/about.rs
  delete mode 100644 crates/runtime-mobile/src/discord_update.rs
  delete mode 100644 crates/runtime-mobile/src/loader.rs
  delete mode 100644 crates/runtime-mobile/src/settings/updater.rs
+ delete mode 100644 crates/runtime/src/initial_plugins.rs
 
 diff --git a/AGENTS.md b/AGENTS.md
-index 8517266..d9b310d 100644
+index 93a115c..f8ffc04 100644
 --- a/AGENTS.md
 +++ b/AGENTS.md
 @@ -33,7 +33,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
@@ -54,6 +91,481 @@ index 8517266..d9b310d 100644
  | `crates/runtime-desktop` | Desktop runtime for `Discord.exe`, Linux `discord-phoenix`, and macOS `Discord`: access gate, HTTP transport hooks, Sunbird pages in User Settings, message accessories, and the tray (`os.rs` holds per-OS code). |
  | `crates/ui-mobile` | Typed codec for mobile UI-op batches (`src/props.in` is Phoenix's prop table, `templates.json` holds captured layouts, `motion.rs` drives native springs, `mirror.rs` keeps a live view tree for host tests). |
  | `crates/ui-desktop` | Desktop UI host primitives (clipboard, URLs, notifications, tray, GPUI surface hooks), one file per OS. |
+@@ -156,7 +156,7 @@ macOS keeps message, reaction, presence, and typing events in a flat table apart
+ `sunbird.exe` (`crates/inject`) starts `Discord.exe` suspended with `CreateProcessW`, queues `LoadLibraryW(phoenix.dll)` as an APC on its main thread, and resumes it, so the loader runs before Discord's own code. Discord resolves its imports from System32 only, so planting a DLL beside it never works. The launcher, `phoenix.dll` and `version.txt` live in `%LOCALAPPDATA%\Sunbird`; plugins, `launcher.conf`, `locators.json` and `debug-shell-token` live in `%LOCALAPPDATA%\DiscordPhoenix\sunbird`, directly under Phoenix's `store/<account>/cache.sqlite`. `--uninstall` removes the shortcuts, the Run entry and `%LOCALAPPDATA%\Sunbird`, and never touches Discord. An empty `LOCALAPPDATA` counts as unset, so nothing is installed relative to the current directory.
+ 
+ **Updates and restarts**
+-Every launch fetches `version.json` through WinHTTP (the system TLS store and proxy, no bundled TLS, a 10 s deadline) and downloads `phoenix.dll` only when its `loader` version differs from `version.txt`, checking that the bytes are `MZ` with the loader's `phoenix-version:` marker. Both downloads are capped (`crates/inject/src/http.rs`), so a wrong site cannot fill the disk or the heap. The launcher rewrites itself the same way against `launcher_crcs["sunbird-windows-<arch>.exe"]`, but downloads itself from the latest GitHub release: Google Safe Browsing flagged the whole site for serving it unsigned, so until it is signed the site workflow uploads it there and leaves it off the site. Discord itself follows `distros["windows-<arch>"]` in `web/discord.json`: the Discord row in Sunbird's Updater tab (`runtime-desktop/src/discord_update.rs`) offers that package when it is newer than the installed Discord and downloads it from Discord's updater CDN only on a press (packages are 200 to 350 MB), in 4 MB ranges with a progress bar, checks its size and SHA-256, and unpacks its `files/` into `%LOCALAPPDATA%\Sunbird\discord\<version>`. Restart Discord then starts the launcher, which moves those files into the app folder while Discord is closed and puts every file back if one move fails (`crates/inject/src/discord.rs`). Only pinned packages are installed and a newer Discord is never downgraded, so pin a build only after `sigscan check` passes on it. Package 2.0.2 renamed build 2498's `Discord.exe` to `DiscordDevelopment.exe` (`Discord Development.app`, Linux `DiscordDevelopment`) and its file version to `2.0.2`. The launcher takes the executable `discord-packaging.json` names, and since every comparison reads that executable's version, a pin's `version` must be what its executable reports. Restart Discord goes through the installed `sunbird.exe`, never a dev `phoenix-inject.exe`, so test an install by starting the dev launcher by hand. A running launcher or mapped DLL is renamed aside to `.old`, never overwritten, and put back when the new file cannot take its place. GPUI's restart script is rewritten in memory (`restart.rs`) to start `SUNBIRD_RESTART_EXE` with `SUNBIRD_RESTART_ARGS` (plus `SUNBIRD_GATE_ONLY` in access-gate-only mode), and `recovery.rs` restarts through `sunbird.exe --wait-pid <pid>`.
++Every launch fetches `version.json` through WinHTTP (the system TLS store and proxy, no bundled TLS, a 10 s deadline) and downloads `phoenix.dll` only when its `loader` version differs from `version.txt`, checking that the bytes are `MZ` with the loader's `phoenix-version:` marker. Both downloads are capped (`crates/inject/src/http.rs`), so a wrong site cannot fill the disk or the heap. The launcher rewrites itself the same way against `launcher_crcs["sunbird-windows-<arch>.exe"]`, but downloads itself from the latest GitHub release: Google Safe Browsing flagged the whole site for serving it unsigned, so until it is signed the site workflow uploads it there and leaves it off the site. Package 2.0.2 renamed build 2498's `Discord.exe` to `DiscordDevelopment.exe` (`Discord Development.app`, Linux `DiscordDevelopment`) and its file version to `2.0.2`. The launcher takes the executable `discord-packaging.json` names. Restart Discord goes through the installed `sunbird.exe`, never a dev `phoenix-inject.exe`, so test an install by starting the dev launcher by hand. A running launcher or mapped DLL is renamed aside to `.old`, never overwritten, and put back when the new file cannot take its place. GPUI's restart script is rewritten in memory (`restart.rs`) to start `SUNBIRD_RESTART_EXE` with `SUNBIRD_RESTART_ARGS` (plus `SUNBIRD_GATE_ONLY` in access-gate-only mode), and `recovery.rs` restarts through `sunbird.exe --wait-pid <pid>`.
+ 
+ **UI and hooks**
+ The tray is a hidden `SunbirdTrayWindow` with `Shell_NotifyIconW` (`crates/ui-desktop/src/windows.rs`). `Ctrl+Shift+X` and plugin shortcuts come from a `WH_GETMESSAGE` hook on Discord's window thread (`webview.rs`), which is why the thread that sets the hook parks instead of exiting: Windows drops a hook when its thread goes away. GPUI redraws are forced with `WM_GPUI_FORCE_UPDATE_WINDOW` to each visible `Zed::Window` (`os.rs`), since `InvalidateRect` alone waits for the next input. `ShellExecuteW`, message boxes and the file picker always run off Discord's UI thread, because they pump window messages and that re-enters GPUI.
+diff --git a/Cargo.lock b/Cargo.lock
+index 33dbb9e..cdb4635 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -26,21 +26,6 @@ dependencies = [
+  "memchr",
+ ]
+ 
+-[[package]]
+-name = "alloc-no-stdlib"
+-version = "2.0.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+-
+-[[package]]
+-name = "alloc-stdlib"
+-version = "0.2.4"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+-dependencies = [
+- "alloc-no-stdlib",
+-]
+-
+ [[package]]
+ name = "allocator-api2"
+ version = "0.2.21"
+@@ -162,16 +147,6 @@ dependencies = [
+  "zeroize",
+ ]
+ 
+-[[package]]
+-name = "brotli-decompressor"
+-version = "5.0.3"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
+-dependencies = [
+- "alloc-no-stdlib",
+- "alloc-stdlib",
+-]
+-
+ [[package]]
+ name = "bumpalo"
+ version = "3.20.4"
+@@ -613,16 +588,6 @@ version = "0.1.9"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+ 
+-[[package]]
+-name = "filetime"
+-version = "0.2.30"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+-dependencies = [
+- "cfg-if",
+- "libc",
+-]
+-
+ [[package]]
+ name = "find-msvc-tools"
+ version = "0.1.15"
+@@ -1217,7 +1182,6 @@ dependencies = [
+ name = "phoenix-runtime-desktop"
+ version = "0.6.9"
+ dependencies = [
+- "brotli-decompressor",
+  "crc32fast",
+  "flub",
+  "libc",
+@@ -1230,8 +1194,6 @@ dependencies = [
+  "rquickjs",
+  "serde",
+  "serde_json",
+- "sha2 0.11.3",
+- "tar",
+ ]
+ 
+ [[package]]
+@@ -1849,16 +1811,6 @@ dependencies = [
+  "lock_api",
+ ]
+ 
+-[[package]]
+-name = "tar"
+-version = "0.4.46"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+-dependencies = [
+- "filetime",
+- "libc",
+-]
+-
+ [[package]]
+ name = "target-lexicon"
+ version = "0.13.6"
+diff --git a/README.md b/README.md
+index d71f275..167303f 100644
+--- a/README.md
++++ b/README.md
+@@ -40,7 +40,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
+ 
+ After installing, open Discord through Sunbird and go to Settings → Sunbird. There you can toggle plugins, change their settings, install plugins from a URL or a file, edit their code, and open the JavaScript console. On desktop, `Ctrl+Shift+I` opens DevTools (`Cmd+Shift+I` on macOS).
+ 
+-Like other client mods, Sunbird hooks client internals, and Phoenix is moving quickly while it is in alpha. If a new Discord build misbehaves, turn plugins off. On Windows and Linux, the no-plugin fallback starts Phoenix without the runtime until Sunbird catches up. When a Discord update gets ahead of Sunbird, the next start names the patch that failed and offers to download the matching build; if no build for that update exists yet, the fallback shortcut keeps Discord usable in the meantime.
++Like other client mods, Sunbird hooks client internals, and Phoenix is moving quickly while it is in alpha. If a new Discord build misbehaves, turn plugins off. On Windows and Linux, the no-plugin fallback starts Phoenix without the runtime until Sunbird catches up. When a Discord update gets ahead of Sunbird, the next start names the patch that failed, and the fallback shortcut keeps Discord usable in the meantime.
+ 
+ Desktop launchers check for a newer loader before they start Discord, and plugin updates are handled in Settings. To remove Sunbird on Windows, run `%LOCALAPPDATA%\Sunbird\sunbird.exe --uninstall`. On Linux or macOS, run the install command for your platform with `sh -s -- --uninstall` at the end. On mobile, remove the Sunbird app as you would any other app.
+ 
+diff --git a/crates/inject/src/discord.rs b/crates/inject/src/discord.rs
+index 7bc27a6..94e96c1 100644
+--- a/crates/inject/src/discord.rs
++++ b/crates/inject/src/discord.rs
+@@ -1,12 +1,8 @@
+-//! Installs the Discord build that Sunbird's Updater tab downloaded and
+-//! unpacked into `%LOCALAPPDATA%\Sunbird\discord\<version>`
+-//! (`crates/runtime-desktop/src/discord_update.rs`), while Discord is closed.
+-//! A newer Discord is never downgraded.
++//! Finds Phoenix's executable in the installed app folder.
+ 
+ use std::{
+    ffi::c_void,
+    fs,
+-   io,
+    os::windows::ffi::OsStrExt as _,
+    path::{
+       Path,
+@@ -47,114 +43,6 @@ fn packaged(app: &Path) -> Option<PathBuf> {
+    (Path::new(name).file_name() == Some(name.as_ref()) && exe.is_file()).then_some(exe)
+ }
+ 
+-/// Moves the newest staged build into `app` when it is newer than the
+-/// installed Discord, which must be closed. A failed move puts every file
+-/// back.
+-pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
+-   let Ok(entries) = fs::read_dir(home.join("discord")) else {
+-      return Ok(());
+-   };
+-   // Unpacking writes `<version>.partial`, which doesn't parse.
+-   let newest = entries
+-      .flatten()
+-      .filter(|entry| entry.path().is_dir())
+-      .filter_map(|entry| Some((parts(entry.file_name().to_str()?)?, entry.path())))
+-      .max_by(|a, b| a.0.cmp(&b.0));
+-   let Some((version, staged)) = newest else {
+-      return Ok(());
+-   };
+-   let old = client(app);
+-   // An unreadable version could be a newer Discord, so it is never replaced.
+-   if old
+-      .as_ref()
+-      .is_none_or(|exe| installed(exe).is_some_and(|installed| installed < version))
+-   {
+-      swap(&staged, app)?;
+-      // A renamed executable leaves the old one, which nothing updates.
+-      if let Some(old) = old
+-         && client(app).is_some_and(|new| new != old)
+-      {
+-         let _ = fs::remove_file(old);
+-      }
+-   }
+-   let _ = fs::remove_dir_all(&staged);
+-   Ok(())
+-}
+-
+-fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
+-   let mut files = Vec::new();
+-   walk(staged, Path::new(""), &mut files)?;
+-   // Each moved file, where it went, and the copy it moved aside.
+-   let mut moved = Vec::<(PathBuf, PathBuf, Option<PathBuf>)>::new();
+-   let result = files.iter().try_for_each(|rel| -> io::Result<()> {
+-      let from = staged.join(rel);
+-      let dest = app.join(rel);
+-      if let Some(parent) = dest.parent() {
+-         fs::create_dir_all(parent)?;
+-      }
+-      let old = if dest.is_file() {
+-         let mut old = dest.clone().into_os_string();
+-         old.push(".sunbird-old");
+-         let old = PathBuf::from(old);
+-         let _ = fs::remove_file(&old);
+-         fs::rename(&dest, &old)?;
+-         Some(old)
+-      } else {
+-         None
+-      };
+-      if let Err(err) = fs::rename(&from, &dest) {
+-         if let Some(old) = &old {
+-            let _ = fs::rename(old, &dest);
+-         }
+-         return Err(err);
+-      }
+-      moved.push((from, dest, old));
+-      Ok(())
+-   });
+-   if let Err(err) = result {
+-      let mut stuck = Vec::new();
+-      for (from, dest, old) in moved.into_iter().rev() {
+-         let restored = fs::rename(&dest, &from)
+-            .and_then(|()| old.map_or(Ok(()), |old| fs::rename(old, &dest)));
+-         if restored.is_err() {
+-            stuck.push(dest.display().to_string());
+-         }
+-      }
+-      if !stuck.is_empty() {
+-         misstep::bail!(
+-            "Sunbird couldn't install the Discord update ({err}) or put these files back, so \
+-             reinstall Discord: {}",
+-            stuck.join(", ")
+-         );
+-      }
+-      misstep::bail!("Sunbird couldn't install the Discord update: {err}");
+-   }
+-   // A helper Discord left running keeps its old copy until it exits.
+-   for old in moved.into_iter().filter_map(|(_, _, old)| old) {
+-      let _ = fs::remove_file(old);
+-   }
+-   Ok(())
+-}
+-
+-/// The files under `dir`, relative to its root.
+-fn walk(dir: &Path, rel: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+-   for entry in fs::read_dir(dir.join(rel))? {
+-      let entry = entry?;
+-      let path = rel.join(entry.file_name());
+-      if entry.file_type()?.is_dir() {
+-         walk(dir, &path, files)?;
+-      } else {
+-         files.push(path);
+-      }
+-   }
+-   Ok(())
+-}
+-
+-/// A dotted version's numbers, `None` when it is not one.
+-fn parts(version: &str) -> Option<Vec<u32>> {
+-   version.split('.').map(|part| part.parse().ok()).collect()
+-}
+-
+ /// `exe`'s file version, from its version resource.
+ fn installed(exe: &Path) -> Option<Vec<u32>> {
+    #[link(name = "version")]
+@@ -215,51 +103,10 @@ mod tests {
+    use super::*;
+ 
+    #[test]
+-   fn orders_versions() {
+-      assert!(parts("0.1.0.2383") < parts("0.1.0.2498"));
+-      assert!(parts("0.1.1.0") > parts("0.1.0.2498"));
+-      assert_eq!(parts("0.1.0.2498.partial"), None);
+-   }
+-
+-   #[test]
+-   fn swaps_in_a_staged_build() {
+-      let root = std::env::temp_dir().join(format!("sunbird-swap-{}", std::process::id()));
+-      let (staged, app) = (root.join("staged"), root.join("app"));
+-      fs::create_dir_all(staged.join("modules")).unwrap();
++   fn finds_the_packaged_client() {
++      let app = std::env::temp_dir().join(format!("sunbird-client-{}", std::process::id()));
+       fs::create_dir_all(&app).unwrap();
+-      fs::write(staged.join("Discord.exe"), "new").unwrap();
+-      fs::write(staged.join("modules").join("a.dll"), "added").unwrap();
+-      fs::write(app.join("Discord.exe"), "old").unwrap();
+-      fs::write(app.join("kept.txt"), "kept").unwrap();
+-      swap(&staged, &app).unwrap();
+-      assert_eq!(client(&app), Some(app.join("Discord.exe")));
+-      assert_eq!(fs::read_to_string(app.join("Discord.exe")).unwrap(), "new");
+-      assert_eq!(
+-         fs::read_to_string(app.join("modules").join("a.dll")).unwrap(),
+-         "added"
+-      );
+-      assert_eq!(fs::read_to_string(app.join("kept.txt")).unwrap(), "kept");
+-      assert!(!app.join("Discord.exe.sunbird-old").exists());
+-      fs::remove_dir_all(root).unwrap();
+-   }
+-
+-   #[test]
+-   fn replaces_a_renamed_client() {
+-      let root = std::env::temp_dir().join(format!("sunbird-rename-{}", std::process::id()));
+-      let (home, app) = (root.join("home"), root.join("app"));
+-      let staged = home.join("discord").join("99.0.0.0");
+-      fs::create_dir_all(&staged).unwrap();
+-      fs::create_dir_all(&app).unwrap();
+-      // kernel32.dll's version resource sits below the staged build's.
+-      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+-         .join("System32")
+-         .join("kernel32.dll");
+-      fs::copy(&stand_in, staged.join("DiscordDevelopment.exe")).unwrap();
+-      fs::copy(&stand_in, app.join("Discord.exe")).unwrap();
+-      apply(&home, &app).unwrap();
+-      assert!(!app.join("Discord.exe").exists());
+-      assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
+-      // A later build names its executable.
++      fs::write(app.join("DiscordDevelopment.exe"), "").unwrap();
+       fs::write(app.join("DiscordPTB.exe"), "").unwrap();
+       fs::write(
+          app.join("discord-packaging.json"),
+@@ -273,6 +120,6 @@ mod tests {
+       )
+       .unwrap();
+       assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
+-      fs::remove_dir_all(root).unwrap();
++      fs::remove_dir_all(app).unwrap();
+    }
+ }
+diff --git a/crates/inject/src/main.rs b/crates/inject/src/main.rs
+index acd3173..dccde61 100644
+--- a/crates/inject/src/main.rs
++++ b/crates/inject/src/main.rs
+@@ -480,11 +480,6 @@ mod windows {
+          }
+       }
+ 
+-      if let Err(err) = crate::discord::apply(&home, &app) {
+-         alert(&format!("{err:#}"));
+-      }
+-      // An update may have renamed the executable.
+-      let exe = crate::discord::client(&app).unwrap_or(exe);
+       set_restart_env(&launcher, explicit.as_ref().map(|_| dll.as_path()), no_runtime);
+       launch(&exe, &app, &dll, &args).context(
+          "Sunbird couldn't start Discord. If an antivirus blocked it, allow Sunbird and open it \
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index f608a66..d20a82a 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -140,19 +140,7 @@ fn desktop() {
+ fn run() {
+    // Unwinding out of a constructor aborts the host, so a bug here costs
+    // plugins, not the app.
+-   match panic::catch_unwind(AssertUnwindSafe(|| {
+-      let home = home();
+-      #[cfg(target_os = "android")]
+-      let plugins = unix::read_bundle(&home).map_err(|err| Error::PluginSetup(err.to_string()))?;
+-      #[cfg(all(unix, not(target_os = "android")))]
+-      let plugins = unix::read_bundle(&home).unwrap_or_else(|err| {
+-         log::error!("plugin bundle: {err}");
+-         Vec::new()
+-      });
+-      #[cfg(not(unix))]
+-      let plugins = Vec::new();
+-      start(home, plugins)
+-   })) {
++   match panic::catch_unwind(AssertUnwindSafe(|| start(home(), bundled()))) {
+       Ok(Ok(started)) => {
+          log::info!(
+             "phoenix started on {} ({}), plugins: {:?}",
+@@ -263,6 +251,30 @@ fn home() -> PathBuf {
+    }
+ }
+ 
++#[cfg_attr(
++   not(unix),
++   allow(
++      clippy::missing_const_for_fn,
++      reason = "only the unix body reads a bundle"
++   )
++)]
++fn bundled() -> Vec<Plugin> {
++   #[cfg(unix)]
++   {
++      match unix::read_bundle() {
++         Ok(plugins) => plugins,
++         Err(err) => {
++            log::error!("plugin bundle: {err}");
++            Vec::new()
++         },
++      }
++   }
++   #[cfg(not(unix))]
++   {
++      Vec::new()
++   }
++}
++
+ #[cfg(unix)]
+ mod unix {
+    use std::{
+@@ -322,9 +334,7 @@ mod unix {
+    /// libraries straight out of the APK, so `dladdr` names
+    /// `<apk>!/lib/<abi>/...` and the bundle is a stored entry in the same
+    /// split.
+-   pub fn read_bundle(home: &Path) -> misstep::Result<Vec<Plugin>> {
+-      #[cfg(not(target_os = "android"))]
+-      let _ = home;
++   pub fn read_bundle() -> misstep::Result<Vec<Plugin>> {
+       let Some(path) = library_path() else {
+          return Ok(Vec::new());
+       };
+@@ -349,14 +359,8 @@ mod unix {
+             Err(err) => return Err(err.into()),
+          }
+       };
+-      #[cfg(target_os = "android")]
+-      if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
+-         let selected = serde_json::from_slice(&bytes)?;
+-         phoenix_runtime::initial_plugins::prepare(home, selected, Vec::new())?;
+-         return Ok(Vec::new());
+-      }
+-      let sources = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+-      let plugins = sources
++      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
++      plugins
+          .into_iter()
+          .map(|(key, text)| {
+             Ok(match key.strip_suffix(WASM_SUFFIX) {
+@@ -374,14 +378,7 @@ mod unix {
+                },
+             })
+          })
+-         .collect::<misstep::Result<Vec<_>>>()?;
+-      #[cfg(target_os = "android")]
+-      {
+-         phoenix_runtime::initial_plugins::prepare(home, Vec::new(), plugins)?;
+-         Ok(Vec::new())
+-      }
+-      #[cfg(not(target_os = "android"))]
+-      Ok(plugins)
++         .collect()
+    }
+ }
+ 
+diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
+index 257eea4..b2cb9c6 100644
+--- a/crates/patcher-web/src/lib.rs
++++ b/crates/patcher-web/src/lib.rs
+@@ -6,10 +6,7 @@
+ use std::{
+    borrow::Cow,
+    cell::RefCell,
+-   collections::{
+-      BTreeMap,
+-      BTreeSet,
+-   },
++   collections::BTreeMap,
+    ops::Range,
+ };
+ 
+@@ -56,7 +53,6 @@ const READ_WINDOW: usize = 1 << 20;
+ pub struct Build {
+    apks:      Vec<Vec<u8>>,
+    blobs:     Vec<Blob>,
+-   selected:  BTreeSet<String>,
+    libraries: Vec<Library>,
+    plugins:   BTreeMap<String, Bundled>,
+    scripts:   Vec<(String, String)>,
+@@ -103,11 +99,6 @@ impl Build {
+       self.plugins.insert(name, Bundled::Wasm(bytes));
+    }
+ 
+-   #[wasm_bindgen(js_name = selectPlugin)]
+-   pub fn select_plugin(&mut self, name: String) {
+-      self.selected.insert(name);
+-   }
+-
+    #[wasm_bindgen(js_name = addFridaScript)]
+    pub fn add_frida_script(&mut self, name: String, code: String) {
+       self.scripts.push((name, code));
+@@ -231,9 +222,7 @@ impl Build {
+          runtime,
+          frida: self.frida.take(),
+       };
+-      let mut prepared = payload.prepare()?;
+-      prepared.select_plugins(&self.selected)?;
+-      Ok((package, prepared))
++      Ok((package, payload.prepare()?))
+    }
+ }
+ 
 diff --git a/crates/patcher/src/frida.rs b/crates/patcher/src/frida.rs
 index 7e693b5..a705d57 100644
 --- a/crates/patcher/src/frida.rs
@@ -67,11 +579,519 @@ index 7e693b5..a705d57 100644
  
  /// The gadget's script, `bootstrap` (frida/bootstrap.js) with `plugins`.
  ///
+diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
+index ab5a1a5..2892473 100644
+--- a/crates/patcher/src/lib.rs
++++ b/crates/patcher/src/lib.rs
+@@ -376,33 +376,6 @@ impl Prepared {
+       }
+       Ok(libraries)
+    }
+-
+-   /// Store the user's official catalog selections, to be installed on the
+-   /// device.
+-   pub fn select_plugins(
+-      &mut self,
+-      names: &std::collections::BTreeSet<String>,
+-   ) -> Result<(), Error> {
+-      if names.is_empty() {
+-         return Ok(());
+-      }
+-      if self.needed != Some(LOADER) || self.bundle.is_some() {
+-         return Err(Error::Input(
+-            "catalog selections require a runtime without embedded plugins".into(),
+-         ));
+-      }
+-      if names.iter().any(|name| {
+-         name.is_empty()
+-            || !name
+-               .bytes()
+-               .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+-      }) {
+-         return Err(Error::Input("invalid catalog plugin name".into()));
+-      }
+-      self.bundle = Some(serde_json::to_vec(names).map_err(|err| Error::Input(err.to_string()))?);
+-      self.plugins = Some(names.iter().cloned().collect());
+-      Ok(())
+-   }
+ }
+ 
+ impl Payload {
+@@ -599,23 +572,10 @@ impl<'a> Apk<'a> {
+ /// Swaps the loader of an APK this patcher made, one merged from the splits,
+ /// for `loader` and signs it again, so the install updates in place.
+ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Error> {
+-   swap(apk, loader, true)
+-}
+-
+-/// The running Android loader has already moved plugin selections and legacy
+-/// bundles into app storage. The update only needs native libraries.
+-pub fn swap_installed_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Error> {
+-   swap(apk, loader, false)
+-}
+-
+-fn swap<'a>(apk: &'a [u8], loader: &'a Library, keep_plugins: bool) -> Result<Apk<'a>, Error> {
+    let mut swapped = false;
+    let mut entries = Vec::new();
+    for record in zip::read(apk)? {
+       let entry = record.entry(apk);
+-      if !keep_plugins && record.name.starts_with("lib/") && record.name.rsplit('/').next() == Some(PLUGIN_BUNDLE) {
+-         continue;
+-      }
+       let is_loader = record
+          .name
+          .strip_suffix(LOADER)
+@@ -1153,26 +1113,3 @@ where
+    }
+    Ok(())
+ }
+-
+-#[cfg(test)]
+-mod plugin_update_tests {
+-   use super::*;
+-
+-   #[test]
+-   fn in_app_loader_update_leaves_bundled_code_out_of_the_signed_apk() {
+-      let mut elf = vec![0; 20];
+-      elf[..5].copy_from_slice(b"\x7fELF\x02");
+-      elf[18] = 183; // ELF EM_AARCH64
+-      let loader = Library::new(LOADER, elf.clone()).unwrap();
+-      let path = format!("lib/arm64-v8a/{LOADER}");
+-      let bundle = format!("lib/arm64-v8a/{PLUGIN_BUNDLE}");
+-      let apk = signed(vec![
+-         Entry::stored(path.clone(), elf).unwrap(),
+-         Entry::stored(bundle.clone(), &b"{}"[..]).unwrap(),
+-      ]).unwrap().into_parts().concat();
+-      let updated = swap_installed_loader(&apk, &loader).unwrap().into_parts().concat();
+-      let records = zip::read(&updated).unwrap();
+-      assert!(records.iter().any(|entry| entry.name == path));
+-      assert!(records.iter().all(|entry| entry.name != bundle));
+-   }
+-}
+diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
+index 14a2ba9..7975c1e 100644
+--- a/crates/runtime-desktop/Cargo.toml
++++ b/crates/runtime-desktop/Cargo.toml
+@@ -18,11 +18,6 @@ rquickjs           = { workspace = true }
+ serde              = { workspace = true }
+ serde_json         = { workspace = true }
+ 
+-[target.'cfg(windows)'.dependencies]
+-brotli-decompressor = "5"
+-sha2                = { default-features = false, version = "0.11" }
+-tar                 = { default-features = false, version = "0.4" }
+-
+ [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ libc = { workspace = true }
+ 
+diff --git a/crates/runtime-desktop/src/discord_update.rs b/crates/runtime-desktop/src/discord_update.rs
+deleted file mode 100644
+index 61f1e7b..0000000
+--- a/crates/runtime-desktop/src/discord_update.rs
++++ /dev/null
+@@ -1,397 +0,0 @@
+-//! The Updater tab's Discord row: downloads the Discord build that
+-//! `web/discord.json` pins for this Windows (`distros`), only when asked and
+-//! with its progress. The package is Discord's own, checked against the
+-//! pinned size and SHA-256 and unpacked into the launcher's home, and the
+-//! launcher moves it into Discord's folder on the next start
+-//! (`crates/inject/src/discord.rs`).
+-
+-use std::{
+-   collections::HashMap,
+-   fmt::Write as _,
+-   fs::{
+-      self,
+-      File,
+-   },
+-   io::{
+-      BufReader,
+-      BufWriter,
+-      Write as _,
+-   },
+-   path::{
+-      Component,
+-      Path,
+-      PathBuf,
+-   },
+-   sync::{
+-      Mutex,
+-      MutexGuard,
+-      PoisonError,
+-      atomic::{
+-         AtomicBool,
+-         Ordering,
+-      },
+-   },
+-   thread,
+-   time::{
+-      Duration,
+-      Instant,
+-   },
+-};
+-
+-use phoenix_runtime::{
+-   fetch,
+-   update::DISCORD_BUILDS,
+-};
+-use sha2::{
+-   Digest as _,
+-   Sha256,
+-};
+-
+-/// This Windows' key in `distros`.
+-const KEY: &str = if cfg!(target_arch = "aarch64") {
+-   "windows-aarch64"
+-} else {
+-   "windows-x86_64"
+-};
+-/// Under [`fetch::LIMIT`], which caps one response.
+-const CHUNK: u64 = 4 << 20;
+-const RETRIES: u32 = 3;
+-const RETRY_WAIT: Duration = Duration::from_secs(2);
+-/// Discord's packages are a few hundred MB, so a wrong `size` can't fill the
+-/// disk.
+-const MAX_SIZE: u64 = 1 << 30;
+-
+-#[derive(serde::Deserialize)]
+-struct Builds {
+-   #[serde(default)]
+-   distros: HashMap<String, Distro>,
+-}
+-
+-/// A package from Discord's updater, and the version its executable reports.
+-#[derive(Clone, serde::Deserialize)]
+-pub struct Distro {
+-   pub version: String,
+-   url:         String,
+-   sha256:      String,
+-   pub size:    u64,
+-}
+-
+-#[derive(Clone, Default)]
+-pub enum State {
+-   #[default]
+-   Unchecked,
+-   Checking,
+-   /// Discord is the pinned build or newer, or nothing is pinned for it.
+-   Current,
+-   Available(Distro),
+-   Downloading {
+-      distro:  Distro,
+-      done:    u64,
+-      started: Instant,
+-   },
+-   Unpacking(Distro),
+-   /// Unpacked and waiting for the launcher.
+-   Ready(String),
+-   Failed(String),
+-}
+-
+-static STATE: Mutex<State> = Mutex::new(State::Unchecked);
+-static CANCEL: AtomicBool = AtomicBool::new(false);
+-
+-fn lock() -> MutexGuard<'static, State> {
+-   STATE.lock().unwrap_or_else(PoisonError::into_inner)
+-}
+-
+-fn set(state: State) {
+-   *lock() = state;
+-   phoenix_runtime::refresh_settings();
+-}
+-
+-#[must_use]
+-pub fn state() -> State {
+-   lock().clone()
+-}
+-
+-/// Reads the pinned build, a few hundred bytes, unless a check or download
+-/// is running.
+-pub fn check() {
+-   {
+-      let mut state = lock();
+-      if matches!(
+-         *state,
+-         State::Checking | State::Downloading { .. } | State::Unpacking(_)
+-      ) {
+-         return;
+-      }
+-      *state = State::Checking;
+-   }
+-   thread::spawn(|| set(pinned().unwrap_or_else(State::Failed)));
+-}
+-
+-fn pinned() -> Result<State, String> {
+-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
+-   let mut builds =
+-      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
+-   let Some(distro) = builds.distros.remove(KEY) else {
+-      return Ok(State::Current);
+-   };
+-   let pinned = parts(&distro.version).ok_or("discord.json has no valid Discord version")?;
+-   let installed = crate::discord_version::installed().and_then(|version| parts(&version));
+-   if installed.is_some_and(|installed| installed >= pinned) {
+-      return Ok(State::Current);
+-   }
+-   if staging()?.join(&distro.version).is_dir() {
+-      return Ok(State::Ready(distro.version));
+-   }
+-   Ok(State::Available(distro))
+-}
+-
+-/// Downloads and unpacks the build the last check found.
+-pub fn download() {
+-   let distro = {
+-      let mut state = lock();
+-      let State::Available(distro) = &*state else {
+-         return;
+-      };
+-      let distro = distro.clone();
+-      *state = State::Downloading {
+-         distro:  distro.clone(),
+-         done:    0,
+-         started: Instant::now(),
+-      };
+-      distro
+-   };
+-   CANCEL.store(false, Ordering::Relaxed);
+-   phoenix_runtime::refresh_settings();
+-   thread::spawn(move || {
+-      let result = stage(&distro);
+-      set(match result {
+-         Ok(()) => State::Ready(distro.version),
+-         Err(_) if CANCEL.load(Ordering::Relaxed) => State::Available(distro),
+-         Err(err) => {
+-            log::warn!("discord update: {err}");
+-            State::Failed(err)
+-         },
+-      });
+-   });
+-}
+-
+-pub fn cancel() {
+-   CANCEL.store(true, Ordering::Relaxed);
+-}
+-
+-/// Restarts Discord through the launcher, which installs the staged build
+-/// while Discord is closed.
+-pub fn restart() {
+-   // An older launcher would start Discord without installing it.
+-   crate::recovery::refresh_launcher();
+-   if let Err(err) = crate::recovery::restart() {
+-      phoenix_ui_desktop::toast(&format!("Couldn't restart Discord: {err}"));
+-   }
+-}
+-
+-/// Where the launcher looks for staged builds.
+-fn staging() -> Result<PathBuf, String> {
+-   std::env::var_os("LOCALAPPDATA")
+-      .filter(|dir| !dir.is_empty())
+-      .map(|dir| PathBuf::from(dir).join("Sunbird").join("discord"))
+-      .ok_or_else(|| "LOCALAPPDATA is unset".to_owned())
+-}
+-
+-fn stage(distro: &Distro) -> Result<(), String> {
+-   if !distro.url.starts_with("https://") || distro.size > MAX_SIZE {
+-      return Err("discord.json lists an unsafe Discord package".to_owned());
+-   }
+-   let dir = staging()?;
+-   fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
+-   let package = dir.join(format!("{}.distro", distro.version));
+-   let partial = dir.join(format!("{}.partial", distro.version));
+-   let ready = dir.join(&distro.version);
+-   // Interrupted runs now, older staged builds only once this one is ready,
+-   // so a canceled download keeps the build staged before it.
+-   let clear = |keep: &dyn Fn(&Path) -> bool| {
+-      for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+-         let path = entry.path();
+-         if !keep(&path) {
+-            let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+-         }
+-      }
+-   };
+-   clear(&|path| path.is_dir() && path.extension().is_none_or(|ext| ext != "partial"));
+-   let staged = (|| {
+-      fetch_package(distro, &package)?;
+-      set(State::Unpacking(distro.clone()));
+-      unpack(&package, &partial)?;
+-      let _ = fs::remove_dir_all(&ready);
+-      fs::rename(&partial, &ready).map_err(|err| err.to_string())
+-   })();
+-   let _ = fs::remove_file(&package);
+-   if staged.is_err() {
+-      let _ = fs::remove_dir_all(&partial);
+-   } else {
+-      clear(&|path| path == ready);
+-   }
+-   staged
+-}
+-
+-/// Downloads the package to `to` in ranges, each within one response's
+-/// limit, and checks it against the pinned hash.
+-fn fetch_package(distro: &Distro, to: &Path) -> Result<(), String> {
+-   let mut file = BufWriter::new(File::create(to).map_err(|err| err.to_string())?);
+-   let mut hash = Sha256::new();
+-   let mut done = 0;
+-   let started = Instant::now();
+-   while done < distro.size {
+-      if CANCEL.load(Ordering::Relaxed) {
+-         return Err("canceled".to_owned());
+-      }
+-      let range = format!("bytes={done}-{}", (done + CHUNK).min(distro.size) - 1);
+-      let mut tries = 1..=RETRIES;
+-      let chunk = loop {
+-         match fetch::get_with(&distro.url, vec![("Range".to_owned(), range.clone())]) {
+-            Err(fetch::FetchError::Platform { message, .. }) if tries.next().is_some() => {
+-               log::warn!("discord update: at {done}: {message}, retrying");
+-               thread::sleep(RETRY_WAIT);
+-            },
+-            result => break result,
+-         }
+-      }
+-      .map_err(|err| format!("Discord's package didn't download: {err}"))?;
+-      let len = chunk.len() as u64;
+-      if len == 0 || done + len > distro.size {
+-         return Err(format!("Discord's server sent {len} bytes at {done}"));
+-      }
+-      hash.update(&chunk);
+-      file.write_all(&chunk).map_err(|err| err.to_string())?;
+-      done += len;
+-      set(State::Downloading {
+-         distro: distro.clone(),
+-         done,
+-         started,
+-      });
+-   }
+-   file.flush().map_err(|err| err.to_string())?;
+-   if !hex(&hash.finalize()).eq_ignore_ascii_case(&distro.sha256) {
+-      return Err("Discord's package doesn't match the one discord.json pins".to_owned());
+-   }
+-   Ok(())
+-}
+-
+-/// Unpacks the `files/` of a package, a brotli-compressed tar, into `to`.
+-fn unpack(package: &Path, to: &Path) -> Result<(), String> {
+-   let file = File::open(package).map_err(|err| err.to_string())?;
+-   let reader = brotli_decompressor::Decompressor::new(BufReader::new(file), 1 << 16);
+-   let mut archive = tar::Archive::new(reader);
+-   let unpacked = (|| -> std::io::Result<()> {
+-      for entry in archive.entries()? {
+-         let mut entry = entry?;
+-         if !entry.header().entry_type().is_file() {
+-            continue;
+-         }
+-         let path = entry.path()?.into_owned();
+-         let Ok(rel) = path.strip_prefix("files") else {
+-            continue;
+-         };
+-         if rel.as_os_str().is_empty()
+-            || !rel
+-               .components()
+-               .all(|part| matches!(part, Component::Normal(_)))
+-         {
+-            continue;
+-         }
+-         let dest = to.join(rel);
+-         if let Some(parent) = dest.parent() {
+-            fs::create_dir_all(parent)?;
+-         }
+-         entry.unpack(&dest)?;
+-      }
+-      Ok(())
+-   })();
+-   unpacked.map_err(|err| format!("unpacking Discord's package: {err}"))
+-}
+-
+-fn hex(bytes: &[u8]) -> String {
+-   bytes.iter().fold(String::new(), |mut out, byte| {
+-      let _ = write!(out, "{byte:02x}");
+-      out
+-   })
+-}
+-
+-fn parts(version: &str) -> Option<Vec<u32>> {
+-   version.split('.').map(|part| part.parse().ok()).collect()
+-}
+-
+-/// The row's line, and the fraction downloaded while it downloads.
+-#[must_use]
+-pub fn describe(state: &State) -> (String, Option<f32>) {
+-   const MB: f64 = 1_048_576.0;
+-   let installed = crate::discord_version::installed().unwrap_or_else(|| "?".to_owned());
+-   #[expect(
+-      clippy::cast_precision_loss,
+-      reason = "a few hundred MB, shown rounded"
+-   )]
+-   let mb = |bytes: u64| bytes as f64 / MB;
+-   match state {
+-      State::Unchecked | State::Checking => {
+-         (
+-            "Checking for the Discord build Sunbird supports...".to_owned(),
+-            None,
+-         )
+-      },
+-      State::Current => (format!("Discord {installed} needs no update."), None),
+-      State::Available(distro) => {
+-         (
+-            format!(
+-               "Discord {} is the build Sunbird supports (this is {installed}). The download is \
+-                {:.0} MB.",
+-               distro.version,
+-               mb(distro.size)
+-            ),
+-            None,
+-         )
+-      },
+-      State::Downloading {
+-         distro,
+-         done,
+-         started,
+-      } => {
+-         let secs = started.elapsed().as_secs_f64().max(0.1);
+-         #[expect(clippy::cast_possible_truncation, reason = "a fraction in 0..=1")]
+-         let fraction = (mb(*done) / mb(distro.size).max(f64::EPSILON)) as f32;
+-         (
+-            format!(
+-               "Downloading Discord {}: {:.1} of {:.1} MB ({:.1} MB/s)",
+-               distro.version,
+-               mb(*done),
+-               mb(distro.size),
+-               mb(*done) / secs
+-            ),
+-            Some(fraction),
+-         )
+-      },
+-      State::Unpacking(distro) => {
+-         (
+-            format!("Checked. Unpacking Discord {}...", distro.version),
+-            Some(1.0),
+-         )
+-      },
+-      State::Ready(version) => {
+-         (
+-            format!("Discord {version} is downloaded. Restart Discord to install it."),
+-            None,
+-         )
+-      },
+-      State::Failed(err) => (format!("Discord update failed: {err}"), None),
+-   }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-   use super::*;
+-
+-   #[test]
+-   fn orders_versions() {
+-      assert!(parts("0.1.0.2383") < parts("0.1.0.2498"));
+-      assert_eq!(parts("0.1.0.2498.partial"), None);
+-   }
+-}
 diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
-index 138f5b1..61e319d 100644
+index ba15e01..fa90d38 100644
 --- a/crates/runtime-desktop/src/discord_version.rs
 +++ b/crates/runtime-desktop/src/discord_version.rs
-@@ -1,101 +1,4 @@
+@@ -1,113 +1,4 @@
 -//! Warns when Discord is not the build `web/discord.json` lists for this OS,
 -//! older or newer, since the locators were checked on that build.
 -
@@ -80,7 +1100,7 @@ index 138f5b1..61e319d 100644
 -   collections::HashMap,
 -};
 -
--use phoenix_runtime::update::ASSETS;
+-use phoenix_runtime::update::DISCORD_BUILDS;
 -
 -use crate::notices::{
 -   self,
@@ -122,7 +1142,16 @@ index 138f5b1..61e319d 100644
 -   };
 -   let (title, advice) = match compare(&installed, &supported) {
 -      Some(Ordering::Equal) => return,
--      Some(Ordering::Less) => ("Discord is older than Sunbird supports", "Update Discord."),
+-      Some(Ordering::Less) => {
+-         (
+-            "Discord is older than Sunbird supports",
+-            if cfg!(windows) {
+-               "Update it from Sunbird's Updater tab in User Settings."
+-            } else {
+-               "Update Discord."
+-            },
+-         )
+-      },
 -      Some(Ordering::Greater) => {
 -         (
 -            "Discord is newer than Sunbird supports",
@@ -137,6 +1166,9 @@ index 138f5b1..61e319d 100644
 -      },
 -   };
 -   log::warn!("discord version: running {installed}, supported {supported}");
+-   if !phoenix_runtime::first_time("discord-build-notice", &supported) {
+-      return;
+-   }
 -   let body = format!("Running {installed}, Sunbird supports {supported}. {advice}");
 -   // Stays until closed: a five second banner at startup goes unread.
 -   let notice = Notice {
@@ -146,6 +1178,7 @@ index 138f5b1..61e319d 100644
 -      accent:    Some(WARNING),
 -      duration:  None,
 -      pressable: false,
+-      picture:   None,
 -   };
 -   if notices::show(notice).is_none() {
 -      phoenix_ui_desktop::notify(title, Some(&body));
@@ -153,8 +1186,7 @@ index 138f5b1..61e319d 100644
 -}
 -
 -fn supported() -> Result<Option<String>, String> {
--   let body = phoenix_runtime::fetch::get(&format!("{ASSETS}discord.json"))
--      .map_err(|err| err.to_string())?;
+-   let body = phoenix_runtime::fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
 -   let mut builds =
 -      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
 -   Ok(builds.desktop.remove(OS))
@@ -174,9 +1206,9 @@ index 138f5b1..61e319d 100644
  
  /// The `AppImage`'s version, from the desktop entry its runtime mounts at
  /// `APPDIR`.
-@@ -194,16 +97,3 @@ pub fn installed() -> Option<String> {
- pub const fn installed() -> Option<String> {
-    None
+@@ -225,16 +116,3 @@ pub fn installed() -> Option<String> {
+    let bundle: Bundle = serde_json::from_slice(&output.stdout).ok()?;
+    Some(format!("{}.{}", bundle.release, bundle.build))
  }
 -
 -#[cfg(test)]
@@ -192,10 +1224,85 @@ index 138f5b1..61e319d 100644
 -   }
 -}
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 36f16f6..09097ae 100644
+index adf2d59..94fac6b 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -2283,10 +2283,7 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
+@@ -465,8 +465,6 @@ enum Action {
+    JoinServer,
+    CheckUpdates,
+    ApplyUpdates,
+-   #[cfg(windows)]
+-   DiscordUpdate(DiscordStep),
+    RefreshCatalog,
+    TogglePlugin(String),
+    EditPluginCode(String),
+@@ -478,16 +476,6 @@ enum Action {
+    Choose(Vec<Self>),
+ }
+ 
+-/// What the Discord row's button does.
+-#[cfg(windows)]
+-#[derive(Clone, Copy)]
+-enum DiscordStep {
+-   Check,
+-   Download,
+-   Cancel,
+-   Restart,
+-}
+-
+ static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+ 
+ fn register_action(action: Action) -> u64 {
+@@ -617,16 +605,6 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+          },
+          Action::CheckUpdates => update::check_now(),
+          Action::ApplyUpdates => update::apply(),
+-         #[cfg(windows)]
+-         Action::DiscordUpdate(step) => {
+-            use crate::discord_update as discord;
+-            match step {
+-               DiscordStep::Check => discord::check(),
+-               DiscordStep::Download => discord::download(),
+-               DiscordStep::Cancel => discord::cancel(),
+-               DiscordStep::Restart => discord::restart(),
+-            }
+-         },
+          Action::RefreshCatalog => update::fetch_catalog(),
+          Action::EditPluginCode(name) => {
+             let Some(source) = phoenix_runtime::source(&name) else {
+@@ -980,31 +958,6 @@ impl Builder {
+       Some(pill)
+    }
+ 
+-   /// A full-width bar in the border color, filled to `done` in the
+-   /// accent color.
+-   #[cfg(windows)]
+-   fn progress_bar(&self, done: f32) -> RawDiv {
+-      const BAR_PX: f32 = 6.0;
+-      let pal = crate::mana_theme::sunbird_palette();
+-      let track = crate::mana_theme::color_to_hsla(pal.border, Some(0.35));
+-      let fill = crate::mana_theme::color_to_hsla(pal.accent, None);
+-      let mut bar = self.raw_div();
+-      self.style_div(&mut bar, |s| {
+-         s.length(s.at.size[0], W_FULL);
+-         s.length(s.at.size[1], gpui_px(BAR_PX));
+-         s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
+-         s.solid_background(track);
+-      });
+-      let mut filled = self.raw_div();
+-      self.style_div(&mut filled, |s| {
+-         s.length(s.at.size[0], fraction(done.clamp(0.0, 1.0)));
+-         s.length(s.at.size[1], gpui_px(BAR_PX));
+-         s.lengths(&s.at.corner_radii, gpui_px(BAR_PX / 2.0));
+-         s.solid_background(fill);
+-      });
+-      self.push_div(bar, filled)
+-   }
+-
+    /// Subtle 1px horizontal divider line between sections or rows.
+    fn divider(&self) -> RawDiv {
+       let border = crate::mana_theme::color_to_hsla(
+@@ -2551,10 +2504,7 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
           chips = b.push_div(chips, chip);
        }
     }
@@ -203,11 +1310,11 @@ index 36f16f6..09097ae 100644
 -      found.loader.is_some() || !found.plugins.is_empty()
 -   });
 -   if waiting
-+   if update::found().is_some_and(|found| !found.plugins.is_empty())
++   if update::found().is_some()
        && let Some(chip) = b.chip("Update available", positive, 0.16)
     {
        chips = b.push_div(chips, chip);
-@@ -3236,7 +3233,7 @@ fn updates_card(b: &Builder) -> RawDiv {
+@@ -3537,7 +3487,7 @@ fn updates_card(b: &Builder) -> RawDiv {
        upd_card,
        b.action_row(
           "sunbird-updates",
@@ -216,7 +1323,63 @@ index 36f16f6..09097ae 100644
           &upd_desc,
           upd_btn,
           upd_var,
-@@ -3273,59 +3270,15 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
+@@ -3545,55 +3495,10 @@ fn updates_card(b: &Builder) -> RawDiv {
+          upd_act,
+       ),
+    );
+-   #[cfg(windows)]
+-   {
+-      upd_card = b.push_div(b.push_div(upd_card, b.divider()), discord_row(b));
+-   }
+    upd_card = b.push_div(b.push_div(upd_card, b.divider()), server_row(b));
+    upd_card
+ }
+ 
+-/// Discord's own update: the pinned build, downloaded only on a press, with
+-/// a bar while it downloads.
+-#[cfg(windows)]
+-fn discord_row(b: &Builder) -> RawDiv {
+-   use crate::discord_update::{
+-      self as discord,
+-      State,
+-   };
+-   let state = discord::state();
+-   if matches!(state, State::Unchecked) {
+-      discord::check();
+-   }
+-   let (line, fraction) = discord::describe(&state);
+-   let (label, variant, step) = match state {
+-      State::Unchecked | State::Checking => {
+-         ("Checking...", BtnVariant::Secondary, DiscordStep::Check)
+-      },
+-      State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
+-      State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
+-      State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
+-      State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),
+-      State::Ready(_) => ("Restart Discord", BtnVariant::Primary, DiscordStep::Restart),
+-      State::Failed(_) => ("Try Again", BtnVariant::Secondary, DiscordStep::Check),
+-   };
+-   let row = b.action_row(
+-      "sunbird-discord-update",
+-      "Discord",
+-      &line,
+-      label,
+-      variant,
+-      BtnSize::Medium,
+-      Action::DiscordUpdate(step),
+-   );
+-   let Some(fraction) = fraction else {
+-      return row;
+-   };
+-   let mut stack = b.v_stack(8.0);
+-   stack = b.push_div(stack, row);
+-   b.push_div(stack, b.progress_bar(fraction))
+-}
+-
+ const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+ 
+ fn server_row(b: &Builder) -> RawDiv {
+@@ -3619,59 +3524,15 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
        );
     }
     if let Some(found) = update::found() {
@@ -284,10 +1447,18 @@ index 36f16f6..09097ae 100644
        BtnVariant::Secondary,
        Action::CheckUpdates,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index d51050b..ad4ff45 100644
+index 70d4605..b145d9f 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -429,8 +429,6 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
+@@ -18,7 +18,6 @@ mod config;
+ mod context_menu;
+ mod counts;
+ mod discord;
+-#[cfg(windows)] mod discord_update;
+ mod discord_version;
+ mod edge_scroll;
+ mod double_click;
+@@ -474,8 +473,6 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
  /// Starts phoenix inside Desktop Phoenix, on what [`prepare`] hooked.
  pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
     mana_theme::load_persisted(&home);
@@ -296,8 +1467,8 @@ index d51050b..ad4ff45 100644
     let prepared = PREPARED
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
-@@ -446,8 +444,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
-       gateway_send::install(&image, &ix);
+@@ -492,8 +489,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+       gateway_send::install_observers(&image, &ix);
        phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
     })();
 -   // Without a runtime `started` never runs, so the offer to update is made
@@ -306,7 +1477,7 @@ index d51050b..ad4ff45 100644
     if started.is_err() && !health::snapshot().critical_failures().is_empty() {
        recovery::start();
     }
-@@ -991,17 +988,13 @@ impl Platform for Desktop {
+@@ -1098,17 +1094,13 @@ impl Platform for Desktop {
           phoenix_ui_desktop::DEVTOOLS_SHORTCUT
        );
        phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
@@ -325,7 +1496,7 @@ index d51050b..ad4ff45 100644
        }
        if !health::snapshot().critical_failures().is_empty() {
           recovery::start();
-@@ -1035,26 +1028,8 @@ impl Platform for Desktop {
+@@ -1155,26 +1147,8 @@ impl Platform for Desktop {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
@@ -354,7 +1525,7 @@ index d51050b..ad4ff45 100644
           },
           Notice::PluginsUpdated(names) if !names.is_empty() => {
              let body = format!("Reloaded: {}", names.join(", "));
-@@ -1064,24 +1039,6 @@ impl Platform for Desktop {
+@@ -1184,24 +1158,6 @@ impl Platform for Desktop {
        }
     }
  
@@ -379,7 +1550,7 @@ index d51050b..ad4ff45 100644
     fn route(&self, request: &remote::Request) -> Option<remote::Reply> {
        let html = || {
           (
-@@ -1498,66 +1455,6 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
+@@ -1618,69 +1574,6 @@ fn dialog(body: &[u8], sheet: bool) -> remote::Reply {
     remote::ok_json(&DialogAnswer { index })
  }
  
@@ -426,10 +1597,13 @@ index d51050b..ad4ff45 100644
 -   use phoenix_runtime::update;
 -
 -   slot.step(format!("Downloading Sunbird {version}..."));
--   recovery::install_loader(version, update)?;
--   *INSTALLED_UPDATE
--      .lock()
--      .unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
+-   if !loader_is_installed(version) {
+-      recovery::install_loader(version, update)?;
+-      *INSTALLED_UPDATE
+-         .lock()
+-         .unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
+-   }
+-
 -   let failed_plugins = update::stage_plugins(version, update);
 -   Ok(if failed_plugins.is_empty() {
 -      format!("Updated to Sunbird {version}. Restart Sunbird to apply.")
@@ -447,7 +1621,7 @@ index d51050b..ad4ff45 100644
  fn command_route(body: &[u8]) -> remote::Reply {
     match client_commands::run(&String::from_utf8_lossy(body)) {
 diff --git a/crates/runtime-desktop/src/recovery.rs b/crates/runtime-desktop/src/recovery.rs
-index 10d2443..706567a 100644
+index 24abc15..f7c6a9e 100644
 --- a/crates/runtime-desktop/src/recovery.rs
 +++ b/crates/runtime-desktop/src/recovery.rs
 @@ -1,43 +1,21 @@
@@ -572,7 +1746,7 @@ index 10d2443..706567a 100644
  }
  
  /// Spawns the launcher to start Discord again once this process exits, then
-@@ -167,382 +89,3 @@ fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
+@@ -169,389 +91,3 @@ fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
        .spawn()
        .map(drop)
  }
@@ -611,8 +1785,10 @@ index 10d2443..706567a 100644
 -   replace_launcher(home, &launcher, expected)
 -}
 -
--#[cfg(windows)]
+-#[cfg(all(windows, target_arch = "x86_64"))]
 -const LAUNCHER: &str = "sunbird-windows-x86_64.exe";
+-#[cfg(all(windows, target_arch = "aarch64"))]
+-const LAUNCHER: &str = "sunbird-windows-aarch64.exe";
 -#[cfg(target_os = "linux")]
 -const LAUNCHER: &str = "sunbird-linux.sh";
 -#[cfg(target_os = "macos")]
@@ -625,7 +1801,7 @@ index 10d2443..706567a 100644
 -   if crc32fast::hash(&have) == expected {
 -      return Ok(false);
 -   }
--   let bytes = update::download_verified(LAUNCHER, b"MZ", expected)?;
+-   let bytes = update::download_released(LAUNCHER, b"MZ", expected)?;
 -   swap(launcher, &bytes)?;
 -   // Held only when a launcher still runs; its next start removes it then.
 -   let _ = std::fs::remove_file(launcher.with_file_name("sunbird.exe.old"));
@@ -775,8 +1951,10 @@ index 10d2443..706567a 100644
 -   *INSTALLS.get_or_init(|| loaded_path().is_ok_and(|path| path.with_file_name(STAMP).is_file()))
 -}
 -
--#[cfg(windows)]
+-#[cfg(all(windows, target_arch = "x86_64"))]
 -const ASSET: &str = "phoenix-windows-x86_64.dll";
+-#[cfg(all(windows, target_arch = "aarch64"))]
+-const ASSET: &str = "phoenix-windows-aarch64.dll";
 -#[cfg(windows)]
 -const MAGIC: &[u8] = b"MZ";
 -/// `crates/inject` keeps the installed loader's version here.
@@ -790,8 +1968,10 @@ index 10d2443..706567a 100644
 -#[cfg(target_os = "linux")]
 -const MAGIC: &[u8] = b"\x7fELF";
 -
--#[cfg(target_os = "macos")]
+-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 -const ASSET: &str = "libphoenix-macos-arm64.dylib";
+-#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+-const ASSET: &str = "libphoenix-macos-x86_64.dylib";
 -/// A 64-bit Mach-O.
 -#[cfg(target_os = "macos")]
 -const MAGIC: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE];
@@ -810,6 +1990,7 @@ index 10d2443..706567a 100644
 -fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
 -   swap_in(dest, bytes, |tmp| {
 -      let signed = std::process::Command::new("/usr/bin/codesign")
+-         .env_remove("DYLD_INSERT_LIBRARIES")
 -         .args(["--force", "--sign", "-"])
 -         .arg(tmp)
 -         .status()
@@ -1016,18 +2197,18 @@ index bb0511d..41781f4 100644
     Some(reply)
 diff --git a/crates/runtime-mobile/src/discord_update.rs b/crates/runtime-mobile/src/discord_update.rs
 deleted file mode 100644
-index ac02398..0000000
+index 6dd3783..0000000
 --- a/crates/runtime-mobile/src/discord_update.rs
 +++ /dev/null
-@@ -1,651 +0,0 @@
+@@ -1,636 +0,0 @@
 -//! Updates Discord itself to a build CI checked against the release the site
 -//! serves (`.github/workflows/discord.yml`), which lists it in
 -//! `web/discord.json` with each split's SHA-256.
 -//!
 -//! The splits this phone needs come from the tracker the file names, each
 -//! checked against its hash, and merge with the site's loader and the
--//! installed APK's plugins into one APK, signed like the site's, under the
--//! installed package and label, so it installs over this one and keeps the
+-//! installed APK's native libraries into one APK, signed like the site's, under
+-//! the installed package and label, so it installs over this one and keeps the
 -//! login.
 -
 -use std::{
@@ -1036,7 +2217,6 @@ index ac02398..0000000
 -      HashSet,
 -   },
 -   ffi::CStr,
--   fmt::Write as _,
 -   sync::{
 -      Mutex,
 -      MutexGuard,
@@ -1047,7 +2227,6 @@ index ac02398..0000000
 -};
 -
 -use patcher::{
--   Bundled,
 -   LOADER,
 -   Library,
 -   PackageName,
@@ -1058,8 +2237,8 @@ index ac02398..0000000
 -   zip,
 -};
 -use phoenix_runtime::{
--   Code,
 -   fetch,
+-   update::DISCORD_BUILDS,
 -};
 -use phoenix_sigs::PLUGIN_BUNDLE;
 -use sha2::{
@@ -1067,10 +2246,6 @@ index ac02398..0000000
 -   Sha256,
 -};
 -
--/// `web/discord.json` on main, where CI publishes the builds that passed, so a
--/// ready build needs no site release. A Cloudflare worker serves it, sparing
--/// phones raw.githubusercontent.com's rate limits.
--const BUILDS: &str = "https://update.sunbird.tools/discord.json";
 -/// Under [`fetch::LIMIT`], which caps one response.
 -const CHUNK: usize = 4 << 20;
 -/// Mobile networks stall for longer than the read timeout mid-split, and a
@@ -1283,7 +2458,15 @@ index ac02398..0000000
 -      Ok(Some(build)) => {
 -         log::info!("discord update: {} is ready", build.version_code);
 -         let name = build.version_name.clone();
+-         let first = phoenix_runtime::first_time(
+-            "discord-build-notice",
+-            &build.version_code.to_string(),
+-         );
 -         set(State::Available(build));
+-         // The Updater page keeps offering it after the banner's one showing.
+-         if !first {
+-            return;
+-         }
 -         // A banner replaces the one showing, so this waits its turn.
 -         for _ in 0..60 {
 -            if !crate::patches::banners::busy() {
@@ -1296,7 +2479,8 @@ index ac02398..0000000
 -            Some(format!("{name}, checked for Sunbird. Tap to update")),
 -            Some("res://ic_mana_puzzle_piece_retry".to_owned()),
 -            Some(crate::ACCENT),
--            8000,
+-            // Stays until tapped, since it shows once per build.
+-            0,
 -            crate::patches::banners::BannerAction::OpenDiscordUpdate,
 -         );
 -      },
@@ -1312,7 +2496,7 @@ index ac02398..0000000
 -   if cfg!(target_arch = "x86_64") {
 -      return Ok(None);
 -   }
--   let body = fetch::get(BUILDS).map_err(|err| err.to_string())?;
+-   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
 -   let builds =
 -      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
 -   let Some(build) = builds.android else {
@@ -1462,23 +2646,11 @@ index ac02398..0000000
 -   progress.at = names.len();
 -   set(State::Running(build.clone(), progress.clone()));
 -   let loader = crate::loader::download()?;
--   // Installed plugins live in the app's files and outlast the update, so only
--   // the bundled ones ride along.
--   let plugins = phoenix_runtime::plugins()
--      .into_iter()
--      .filter_map(|plugin| {
--         let bundled = match phoenix_runtime::bundled(&plugin.name)? {
--            Code::Js(source) => Bundled::Js(source),
--            Code::Wasm(bytes) => Bundled::Wasm(bytes),
--         };
--         Some((plugin.name, bundled))
--      })
--      .collect();
 -   // `wanted` puts the ABI split second.
 -   let mut libraries = carried(&apks[1])?;
 -   libraries.push(loader);
 -   let prepared = Payload {
--      runtime: Some(Runtime { libraries, plugins }),
+-      runtime: Some(Runtime { libraries, plugins: BTreeMap::new() }),
 -      frida:   None,
 -   }
 -   .prepare()
@@ -1656,13 +2828,7 @@ index ac02398..0000000
 -      progress.done += chunk.len();
 -      set(State::Running(build.clone(), progress.clone()));
 -   }
--   let found = hash
--      .finalize()
--      .iter()
--      .fold(String::with_capacity(64), |mut hex, byte| {
--         let _ = write!(hex, "{byte:02x}");
--         hex
--      });
+-   let found = phoenix_runtime::hex(&hash.finalize());
 -   if found != split.sha256 {
 -      return Err(format!(
 -         "{} differs from the build Sunbird checked",
@@ -1672,7 +2838,7 @@ index ac02398..0000000
 -   Ok(bytes)
 -}
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 604ea03..f6291e6 100644
+index de930c2..3ec9ef3 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
 @@ -4,10 +4,10 @@
@@ -1684,10 +2850,10 @@ index 604ea03..f6291e6 100644
  mod debug;
  mod discord;
 -#[cfg(target_os = "android")] mod discord_update;
+ #[cfg(all(target_os = "android", target_arch = "aarch64"))] mod favorite_media;
  #[cfg(target_os = "android")] mod fetch;
  #[cfg(target_os = "android")] mod fonts;
- #[cfg(target_os = "ios")] mod foundation;
-@@ -15,7 +15,6 @@ mod host;
+@@ -16,7 +16,6 @@ mod host;
  #[cfg(target_os = "android")] mod install;
  mod js;
  #[cfg(target_os = "android")] mod jvm;
@@ -1695,7 +2861,7 @@ index 604ea03..f6291e6 100644
  mod patches;
  mod picker;
  mod settings;
-@@ -40,11 +39,6 @@ use std::{
+@@ -41,11 +40,6 @@ use std::{
  };
  
  use phoenix_hook::image::Image;
@@ -1707,7 +2873,7 @@ index 604ea03..f6291e6 100644
  use phoenix_runtime::{
     ButtonSpec,
     ChoiceSpec,
-@@ -212,11 +206,6 @@ impl Platform for Mobile {
+@@ -223,11 +217,6 @@ impl Platform for Mobile {
        patches::remember_original(shown, original);
     }
  
@@ -1719,7 +2885,7 @@ index 604ea03..f6291e6 100644
     #[cfg(target_os = "ios")]
     fn before_plugins(&self, _home: &Path) {
        if let Some(state) = phoenix_runtime::state() {
-@@ -227,10 +216,6 @@ impl Platform for Mobile {
+@@ -238,17 +227,11 @@ impl Platform for Mobile {
     fn started(&self, _first_run: bool, _plugins: &[String]) {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
@@ -1730,7 +2896,14 @@ index 604ea03..f6291e6 100644
        std::thread::spawn(|| {
           if let Err(err) = host::load() {
              log::error!("host names: {err}");
-@@ -355,35 +340,17 @@ impl Platform for Mobile {
+          }
+       });
+-      #[cfg(target_os = "android")]
+-      phoenix_runtime::initial_plugins::start_downloads();
+       settings::start();
+       patches::start();
+       patches::commands::add_command(patches::commands::Command {
+@@ -383,35 +366,17 @@ impl Platform for Mobile {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
@@ -1771,7 +2944,7 @@ index 604ea03..f6291e6 100644
              );
           },
           Notice::PluginsUpdated(names) => {
-@@ -399,21 +366,6 @@ impl Platform for Mobile {
+@@ -427,21 +392,6 @@ impl Platform for Mobile {
        }
     }
  
@@ -1793,7 +2966,7 @@ index 604ea03..f6291e6 100644
     fn route(&self, request: &remote::Request) -> Option<remote::Reply> {
        debug::route(request)
     }
-@@ -425,7 +377,7 @@ impl Platform for Mobile {
+@@ -453,7 +403,7 @@ impl Platform for Mobile {
     fn about(&self) -> Vec<(&'static str, String)> {
        #[cfg(target_os = "android")]
        {
@@ -1802,7 +2975,7 @@ index 604ea03..f6291e6 100644
           vec![
              (
                 "System",
-@@ -444,10 +396,7 @@ impl Platform for Mobile {
+@@ -472,10 +422,7 @@ impl Platform for Mobile {
                    property(c"ro.product.model")
                 ),
              ),
@@ -1816,7 +2989,7 @@ index 604ea03..f6291e6 100644
        #[cfg(not(target_os = "android"))]
 diff --git a/crates/runtime-mobile/src/loader.rs b/crates/runtime-mobile/src/loader.rs
 deleted file mode 100644
-index a77ecfd..0000000
+index c88bc2e..0000000
 --- a/crates/runtime-mobile/src/loader.rs
 +++ /dev/null
 @@ -1,174 +0,0 @@
@@ -1970,7 +3143,7 @@ index a77ecfd..0000000
 -/// Writes `base` with `loader` swapped in and signed to `path`.
 -fn write_update(base: &str, loader: &patcher::Library, path: &Path) -> Result<(), String> {
 -   let map = crate::host::Map::open(base).map_err(|err| format!("{base}: {err}"))?;
--   let apk = patcher::swap_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
+-   let apk = patcher::swap_installed_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
 -   write_apk(&apk, path)
 -}
 -
@@ -2088,18 +3261,10 @@ index 01e3753..aeecab8 100644
  /// uninstalls, and one bundled in the APK, which cannot go, turns on or off.
  fn listed(index: usize) {
 diff --git a/crates/runtime-mobile/src/settings/batch.rs b/crates/runtime-mobile/src/settings/batch.rs
-index 68c51f7..0bfe851 100644
+index 5576ff9..99f8410 100644
 --- a/crates/runtime-mobile/src/settings/batch.rs
 +++ b/crates/runtime-mobile/src/settings/batch.rs
-@@ -15,7 +15,6 @@ use phoenix_ui_mobile::{
-    ViewKind,
-    decode,
-    encode,
--   prop,
- };
- use phoenix_wire::{
-    DispatchEvent,
-@@ -116,19 +115,7 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
+@@ -176,19 +176,7 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
                 (*event == Prop::SUBMIT.key()).then_some(Job::Submit(field))
              }
           } else if let Some(&press) = state.handlers.get(node) {
@@ -2120,7 +3285,7 @@ index 68c51f7..0bfe851 100644
           } else {
              continue;
           };
-@@ -379,15 +366,8 @@ impl Settings {
+@@ -449,15 +437,8 @@ impl Settings {
           return false;
        };
        if screen.stack.is_empty() {
@@ -2137,7 +3302,7 @@ index 68c51f7..0bfe851 100644
        }
        let mut all = ids.clone();
 diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
-index f3fec0a..0739842 100644
+index c695422..0739842 100644
 --- a/crates/runtime-mobile/src/settings/cards.rs
 +++ b/crates/runtime-mobile/src/settings/cards.rs
 @@ -2,16 +2,10 @@
@@ -2257,7 +3422,7 @@ index f3fec0a..0739842 100644
 -      let props = fill_props((prop!("width"), Value::F64(track * fraction)));
 -      let mut fill = node(ViewKind::View, props.clone(), Vec::new());
 -      fill.animate = Some(Animate {
--         worklet: &templates().knob_worklet,
+-         worklet: super::batch::switch_worklets().1,
 -         other:   props,
 -         flipped: false,
 -         spring:  EASE,
@@ -2374,7 +3539,7 @@ index 373cad9..be41e80 100644
  pub fn refresh() {
     if let Some(worker) = WORKER.get() {
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index e078c29..0ab2527 100644
+index a8c6ccf..b9e7bfc 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -21,11 +21,8 @@ use crate::settings::{
@@ -2389,7 +3554,7 @@ index e078c29..0ab2527 100644
        heading,
        label,
        line,
-@@ -107,22 +104,12 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -115,22 +112,12 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
        .collect()
  }
  
@@ -2415,7 +3580,7 @@ index e078c29..0ab2527 100644
  }
  
  fn sunbird_item() -> Option<Tree> {
-@@ -134,59 +121,29 @@ fn sunbird_item() -> Option<Tree> {
+@@ -142,59 +129,29 @@ fn sunbird_item() -> Option<Tree> {
        // color under a neutral heading.
        let status = status?;
        return Some(column(12.0, vec![
@@ -2480,7 +3645,7 @@ index e078c29..0ab2527 100644
     if let Some(status) = phoenix_runtime::update::status().filter(|_| !busy) {
        kids.push(line(&status, Color::Warn.argb()));
     }
-@@ -208,66 +165,6 @@ fn summary(plugins: &[String]) -> Option<String> {
+@@ -216,66 +173,6 @@ fn summary(plugins: &[String]) -> Option<String> {
     }
  }
  
@@ -2882,10 +4047,10 @@ index ba12b29..0000000
 -   )
 -}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index df790b7..ce970c9 100644
+index dde3729..8048f18 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1134,8 +1134,8 @@ declare namespace Phoenix {
+@@ -1136,8 +1136,8 @@ declare namespace Phoenix {
      /// Ships only in dev builds, never on the site or in its updates.
      unlisted?: true;
      /// The oldest Sunbird the plugin runs on, in the loader's dotted form like
@@ -2910,11 +4075,349 @@ index 39eb160..9c9625b 100644
  pub const LIMIT: usize = 64 << 20;
  pub const TIMEOUT_MS: i32 = 15_000;
  
+diff --git a/crates/runtime/src/initial_plugins.rs b/crates/runtime/src/initial_plugins.rs
+deleted file mode 100644
+index 0f744ae..0000000
+--- a/crates/runtime/src/initial_plugins.rs
++++ /dev/null
+@@ -1,258 +0,0 @@
+-//! Android website selections and migration of plugins embedded by older
+-//! patchers. Completion belongs to app data so removing an installed file never
+-//! opts it in again.
+-
+-use std::{
+-   collections::BTreeMap,
+-   fs,
+-   io::ErrorKind,
+-   path::Path,
+-   sync::{
+-      Mutex,
+-      MutexGuard,
+-      PoisonError,
+-   },
+-   thread,
+-};
+-
+-use crate::{
+-   Code,
+-   Error,
+-   Plugin,
+-   atomic_file,
+-   io_error,
+-   update::Site,
+-};
+-
+-const RECORD: &str = "initial-plugins.json";
+-
+-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+-#[serde(rename_all = "lowercase")]
+-enum Status {
+-   Pending,
+-   Complete,
+-}
+-
+-type Record = BTreeMap<String, Status>;
+-
+-/// Serialize the final file operation with manual installs, updates and
+-/// removals. Network access and permission prompts run outside this lock.
+-pub(crate) fn file_lock() -> MutexGuard<'static, ()> {
+-   static FILES: Mutex<()> = Mutex::new(());
+-   FILES.lock().unwrap_or_else(PoisonError::into_inner)
+-}
+-
+-fn record(home: &Path) -> Result<Record, Error> {
+-   let path = home.join(RECORD);
+-   match fs::read(&path) {
+-      Ok(bytes) => {
+-         serde_json::from_slice(&bytes).map_err(|err| Error::PluginSetup(err.to_string()))
+-      },
+-      Err(err) if err.kind() == ErrorKind::NotFound => Ok(Record::new()),
+-      Err(err) => Err(io_error(&path)(err)),
+-   }
+-}
+-
+-fn save(home: &Path, entries: &Record) -> Result<(), Error> {
+-   let path = home.join(RECORD);
+-   let bytes = serde_json::to_vec(entries).map_err(|err| Error::PluginSetup(err.to_string()))?;
+-   atomic_file::write_if_changed(&path, &bytes).map_err(io_error(&path))
+-}
+-
+-fn present(home: &Path, name: &str) -> Result<bool, Error> {
+-   for ext in ["js", "wasm"] {
+-      let path = home.join("plugins").join(format!("{name}.{ext}"));
+-      if path.try_exists().map_err(io_error(&path))? {
+-         return Ok(true);
+-      }
+-   }
+-   Ok(false)
+-}
+-
+-fn catalog_name(name: &str) -> bool {
+-   !name.is_empty()
+-      && name
+-         .bytes()
+-         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+-}
+-
+-/// Called before either engine scans the plugin directory. Existing local
+-/// copies take precedence even when a plugin switched between JS and Wasm.
+-pub fn prepare(home: &Path, selected: Vec<String>, legacy: Vec<Plugin>) -> Result<(), Error> {
+-   if selected.is_empty() && legacy.is_empty() {
+-      return Ok(());
+-   }
+-   let _guard = file_lock();
+-   let mut entries = record(home)?;
+-   for name in selected {
+-      if !catalog_name(&name) {
+-         return Err(Error::PluginSetup("invalid catalog plugin name".into()));
+-      }
+-      let status = entries.entry(name.clone()).or_insert(Status::Pending);
+-      if *status == Status::Pending && present(home, &name)? {
+-         *status = Status::Complete;
+-      }
+-   }
+-   for Plugin { name, code } in legacy {
+-      if name.is_empty() || name.contains(['/', '\\', '\0']) || matches!(name.as_str(), "." | "..")
+-      {
+-         return Err(Error::PluginSetup("invalid embedded plugin name".into()));
+-      }
+-      if entries.get(&name) == Some(&Status::Complete) {
+-         continue;
+-      }
+-      if !present(home, &name)? {
+-         let (ext, bytes) = match code {
+-            Code::Js(source) => ("js", source.into_bytes()),
+-            Code::Wasm(bytes) => ("wasm", bytes),
+-         };
+-         let path = home.join("plugins").join(format!("{name}.{ext}"));
+-         atomic_file::replace(&path, &bytes).map_err(io_error(&path))?;
+-      }
+-      entries.insert(name, Status::Complete);
+-   }
+-   save(home, &entries)
+-}
+-
+-/// A manual removal supersedes an outstanding first-launch download.
+-pub(crate) fn finish_pending(home: &Path, name: &str) -> Result<(), Error> {
+-   let mut entries = record(home)?;
+-   if entries.get(name) == Some(&Status::Pending) {
+-      entries.insert(name.to_owned(), Status::Complete);
+-      save(home, &entries)?;
+-   }
+-   Ok(())
+-}
+-
+-fn finish_download(
+-   home: &Path,
+-   name: &str,
+-   install: impl FnOnce() -> Result<(), Error>,
+-) -> Result<(), Error> {
+-   let _guard = file_lock();
+-   let mut entries = record(home)?;
+-   if entries.get(name) != Some(&Status::Pending) {
+-      return Ok(());
+-   }
+-   if !present(home, name)? {
+-      install()?;
+-      log::info!("installed selected plugin {name}");
+-   }
+-   entries.insert(name.to_owned(), Status::Complete);
+-   save(home, &entries)
+-}
+-
+-fn download_pending(home: &Path) -> Result<(), String> {
+-   let entries = record(home).map_err(|err| err.to_string())?;
+-   let mut pending = entries
+-      .into_iter()
+-      .filter(|(_, status)| *status == Status::Pending)
+-      .peekable();
+-   if pending.peek().is_none() {
+-      return Ok(());
+-   }
+-   let site = Site::fetch()?;
+-   for (name, _) in pending {
+-      if !catalog_name(&name) {
+-         log::warn!("skipping invalid pending catalog plugin name");
+-         continue;
+-      }
+-      let result = site.selected(&name).and_then(|code| {
+-         finish_download(home, &name, || {
+-            match code {
+-               Code::Js(source) => {
+-                  crate::installer::check(&name, &source)?;
+-                  let choices = crate::wasm::choices(&home.join("plugins.json"), &name)
+-                     .map_err(Error::Wasm)?;
+-                  let enabled = choices
+-                     .enabled
+-                     .unwrap_or_else(|| !crate::Header::from(source.as_str()).default_off);
+-                  crate::save_source_locked(&name, source, enabled)
+-               },
+-               Code::Wasm(bytes) => crate::save_wasm_locked(&name, bytes),
+-            }
+-         })
+-         .map_err(|err| err.to_string())
+-      });
+-      match result {
+-         Ok(()) => crate::refresh_settings(),
+-         Err(err) => log::warn!("initial plugin {name}: {err}, will retry on next launch"),
+-      }
+-   }
+-   Ok(())
+-}
+-
+-/// Resume after both engines are ready, including after an offline first
+-/// launch.
+-pub fn start_downloads() {
+-   let Some(state) = crate::state() else { return };
+-   if state.home.join(RECORD).is_file() {
+-      thread::spawn(move || {
+-         if let Err(err) = download_pending(&state.home) {
+-            log::warn!("initial plugins: {err}, will retry on next launch");
+-         }
+-      });
+-   }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-   use super::*;
+-
+-   #[test]
+-   fn selections_survive_offline_start_and_uninstall_wins_over_a_download() {
+-      let home = std::env::temp_dir().join(format!("sunbird-selected-{}", std::process::id()));
+-      let name = "no-haptics";
+-      let setup = || prepare(&home, vec![name.to_owned()], Vec::new()).unwrap();
+-      setup();
+-      assert!(finish_download(&home, name, || Err(Error::NotStarted)).is_err());
+-      setup();
+-      let path = home.join("plugins/no-haptics.wasm");
+-      finish_download(&home, name, || {
+-         atomic_file::replace(&path, b"fixture").map_err(io_error(&path))
+-      })
+-      .unwrap();
+-      fs::remove_file(&path).unwrap();
+-      setup();
+-      finish_download(&home, name, || panic!("restored after uninstall")).unwrap();
+-      assert!(!path.exists());
+-
+-      prepare(&home, vec!["manual".into()], Vec::new()).unwrap();
+-      finish_pending(&home, "manual").unwrap();
+-      finish_download(&home, "manual", || {
+-         panic!("uninstall lost to a pending download")
+-      })
+-      .unwrap();
+-      assert!(prepare(&home, vec!["../bad".into()], Vec::new()).is_err());
+-      fs::remove_dir_all(home).unwrap();
+-   }
+-
+-   #[test]
+-   fn legacy_files_migrate_once_and_preserve_existing_overrides() {
+-      let home = std::env::temp_dir().join(format!("sunbird-legacy-{}", std::process::id()));
+-      let local = home.join("plugins/override.js");
+-      atomic_file::replace(&local, b"local edit").unwrap();
+-      let migrate = || {
+-         let plugin = |name: &str| {
+-            Plugin {
+-               name: name.into(),
+-               code: Code::Wasm(vec![1, 2]),
+-            }
+-         };
+-         prepare(&home, Vec::new(), vec![
+-            plugin("legacy"),
+-            plugin("override"),
+-         ])
+-         .unwrap();
+-      };
+-      migrate();
+-      let saved = home.join("plugins/legacy.wasm");
+-      assert_eq!(fs::read(&saved).unwrap(), [1, 2]);
+-      assert_eq!(fs::read(&local).unwrap(), b"local edit");
+-      assert!(!home.join("plugins/override.wasm").exists());
+-      fs::remove_file(&saved).unwrap();
+-      migrate();
+-      assert!(!saved.exists());
+-      fs::remove_dir_all(home).unwrap();
+-   }
+-}
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 03ba761..22541f3 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -626,19 +626,14 @@ impl Engine {
+    /// New code that throws while starting is dropped and its error returned.
+    /// The version that ran before runs again, and a new plugin is not added.
+    /// Over a version that already failed, the new code stays.
+-   pub fn install(
+-      &mut self,
+-      name: &str,
+-      source: String,
+-      enable_new: bool,
+-   ) -> Result<(), SourceError> {
++   pub fn install(&mut self, name: &str, source: String) -> Result<(), SourceError> {
+       let previous = self.plugins.get(name).cloned();
+       let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
+          loaded.install(source);
+          loaded.state.is_on()
+       } else {
+          let mut loaded = Loaded::new(source, Origin::Installed);
+-         loaded.state = loaded.header.initial_state(enable_new);
++         loaded.state = loaded.header.initial_state(true);
+          let on = loaded.state.is_on();
+          self.plugins.insert(name.to_owned(), loaded);
+          on
+@@ -1202,7 +1197,7 @@ mod tests {
+    fn unsupported_install_and_replacement_never_run() {
+       let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+       let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
+-      engine.install("p", source.to_owned(), true).unwrap();
++      engine.install("p", source.to_owned()).unwrap();
+       assert!(matches!(engine.set_enabled("p", true), Err(crate::ToggleError::Unsupported)));
+       engine.reload("p");
+       let info = engine.plugins().pop().unwrap();
+@@ -1211,10 +1206,10 @@ mod tests {
+       assert!(info.state.error().is_none());
+ 
+       engine.plugins.insert("p".to_owned(), loaded(PluginState::Off));
+-      engine.install("p", source.to_owned(), true).unwrap();
++      engine.install("p", source.to_owned()).unwrap();
+       assert!(!engine.plugins["p"].state.supported());
+       engine
+-         .install("p", "throw new Error('disabled code ran');".into(), true)
++         .install("p", "throw new Error('disabled code ran');".into())
+          .unwrap();
+       assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+    }
+@@ -1226,7 +1221,7 @@ mod tests {
+          .plugins
+          .insert("p".to_owned(), loaded(PluginState::Off));
+       let broken = "throw new Error('boom');";
+-      assert!(engine.install("p", broken.to_owned(), true).is_ok());
++      assert!(engine.install("p", broken.to_owned()).is_ok());
+       assert_eq!(engine.source("p").as_deref(), Some(broken));
+       assert!(matches!(
+          engine.plugins.get("p").map(|loaded| &loaded.state),
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index af27052..1ba5f66 100644
+index 00d62ef..bb9c7c0 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -152,8 +152,6 @@ pub enum Error {
+@@ -47,7 +47,6 @@ pub mod discord;
+ pub mod fetch;
+ pub mod gateway;
+ pub mod highlight;
+-pub mod initial_plugins;
+ pub mod installer;
+ pub mod js;
+ pub mod local;
+@@ -108,8 +107,6 @@ pub enum Error {
+    NoTarget,
+    #[error("the runtime is already running")]
+    AlreadyStarted,
+-   #[error("initial plugins: {0}")]
+-   PluginSetup(String),
+    #[error("the runtime has not started")]
+    NotStarted,
+    #[error("{path}: {source}")]
+@@ -164,8 +161,6 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -2923,7 +4426,28 @@ index af27052..1ba5f66 100644
  }
  
  pub struct State {
-@@ -779,7 +777,7 @@ pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+@@ -820,10 +815,19 @@ fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installe
+    Ok(installer::Installed { name, replaced })
+ }
+ 
++/// Serializes the final file operation of installs, updates and removals.
++/// Network access and permission prompts run outside this lock.
++pub(crate) fn file_lock() -> std::sync::MutexGuard<'static, ()> {
++   static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
++   FILES
++      .lock()
++      .unwrap_or_else(std::sync::PoisonError::into_inner)
++}
++
+ /// Loads a wasm component as plugin `name` and writes it to
+ /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
+ pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+-   let _guard = initial_plugins::file_lock();
++   let _guard = file_lock();
+    save_wasm_locked(name, bytes)
+ }
+ 
+@@ -849,18 +853,18 @@ fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
     if js.exists() {
        std::fs::remove_file(&js).map_err(io_error(&js))?;
     }
@@ -2932,7 +4456,32 @@ index af27052..1ba5f66 100644
  }
  
  /// Loads `source` as the plugin's code, bundled or not, and writes it to
-@@ -817,7 +815,7 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
+ /// `home/plugins/<name>.js` once it started. Code that throws while starting
+ /// is not saved, and the version that ran before runs on.
+ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
+-   let _guard = initial_plugins::file_lock();
+-   save_source_locked(name, source, true)
++   let _guard = file_lock();
++   save_source_locked(name, source)
+ }
+ 
+-fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
++fn save_source_locked(name: &str, source: String) -> Result<(), Error> {
+    let state = STATE.get().ok_or(Error::NotStarted)?;
+    let dir = state.plugins_dir();
+    let file = dir.join(format!("{name}.js"));
+@@ -873,9 +877,7 @@ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<()
+       handle.sync_all()
+    };
+    write().map_err(io_error(&pending))?;
+-   let started = engine().map_or(Ok(()), |mut engine| {
+-      engine.install(name, source, enable_new)
+-   });
++   let started = engine().map_or(Ok(()), |mut engine| engine.install(name, source));
+    if let Err(error) = started {
+       let _ = std::fs::remove_file(&pending);
+       return Err(Error::PluginStart {
+@@ -894,7 +896,7 @@ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<()
           _ => {},
        }
     }
@@ -2941,24 +4490,20 @@ index af27052..1ba5f66 100644
  }
  
  /// A plugin's current code.
-@@ -858,7 +856,6 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
+@@ -930,10 +932,8 @@ pub enum Uninstalled {
+ /// Deletes a plugin installed into `home/plugins` and unloads it, putting
+ /// back the bundled plugin it replaced.
+ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
+-   let _guard = initial_plugins::file_lock();
++   let _guard = file_lock();
+    let state = STATE.get().ok_or(Error::NotStarted)?;
+-   initial_plugins::finish_pending(&state.home, name)?;
+-   update::discard_staged(&state.home, name)?;
+    if let Some(host) = wasm_owner(name) {
        let file = state.plugins_dir().join(format!("{name}.wasm"));
        std::fs::remove_file(&file).map_err(io_error(&file))?;
-       host.unload(name);
--      update::discard_staged(&state.home, name)?;
-       let Some(bundled) = host.bundled(name) else {
-          return Ok(Uninstalled::Removed);
-       };
-@@ -868,7 +865,6 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
-    }
-    let file = state.plugins_dir().join(format!("{name}.js"));
-    std::fs::remove_file(&file).map_err(io_error(&file))?;
--   update::discard_staged(&state.home, name)?;
-    Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
- }
- 
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 4244450..55887b3 100644
+index 06554e9..5fac19e 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
 @@ -31,10 +31,7 @@ use crate::{
@@ -2973,7 +4518,7 @@ index 4244450..55887b3 100644
  };
  
  /// Where a wasm plugin's button goes.
-@@ -420,7 +417,7 @@ pub struct Here {
+@@ -468,7 +465,7 @@ pub struct Here {
  
  /// Something the user should hear about outside the settings page.
  pub enum Notice<'a> {
@@ -2982,9 +4527,9 @@ index 4244450..55887b3 100644
     UpdateAvailable(&'a Update),
     /// Plugins updated in place.
     PluginsUpdated(&'a [String]),
-@@ -504,21 +501,6 @@ pub trait Platform: Sync {
-    /// `sticky`.
-    fn banner(&self, _plugin: &str, _title: &str, _body: Option<&str>, _sticky: bool) {}
+@@ -569,21 +566,6 @@ pub trait Platform: Sync {
+    ) {
+    }
  
 -   /// Whether the site's loader updates this install, so site plugins wait
 -   /// for it.
@@ -3005,10 +4550,10 @@ index 4244450..55887b3 100644
     fn route(&self, _request: &remote::Request) -> Option<remote::Reply> {
        None
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index 347a8e2..3a6d150 100644
+index c580de7..587db89 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -873,7 +873,6 @@ pub enum Done<'a> {
+@@ -875,7 +875,6 @@ pub enum Done<'a> {
  fn update_state() -> Reply {
     #[derive(Serialize)]
     struct Found {
@@ -3016,7 +4561,7 @@ index 347a8e2..3a6d150 100644
        plugins: Vec<String>,
     }
  
-@@ -891,7 +890,6 @@ fn update_state() -> Reply {
+@@ -893,7 +892,6 @@ fn update_state() -> Reply {
        status:  crate::update::status(),
        found:   crate::update::found().map(|found| {
           Found {
@@ -3025,7 +4570,7 @@ index 347a8e2..3a6d150 100644
           }
        }),
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 43c2e75..038e577 100644
+index c7eb637..1b3792d 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -1,23 +1,11 @@
@@ -3054,35 +4599,63 @@ index 43c2e75..038e577 100644
     sync::{
        Mutex,
        MutexGuard,
-@@ -28,7 +16,6 @@ use std::{
- 
+@@ -29,7 +17,6 @@ use std::{
  use crate::{
+    ChoiceSpec,
     Notice,
 -   atomic_file,
     permissions::{
        Permission,
        Permissions,
-@@ -36,7 +23,6 @@ use crate::{
+@@ -37,58 +24,22 @@ use crate::{
  };
  /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
  pub const VERSION: &str = env!("PHOENIX_VERSION");
 -pub const SITE: &str = "https://sunbird.tools/";
  pub const ASSETS: &str = "https://assets.sunbird.tools/";
+-/// The released Windows launchers. Google Safe Browsing flagged the whole site
+-/// for serving them unsigned, so GitHub serves them until they are signed.
+-pub const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download/";
+-/// The worker serves `web/discord.json` from main between site releases.
+-pub const DISCORD_BUILDS: &str = "https://update.sunbird.tools/discord.json";
  
  /// Where `bundle-plugins.ts` reads the version from the loader the site ships.
-@@ -45,31 +31,20 @@ static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
+ #[used]
+ static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
  
  #[derive(serde::Deserialize)]
- struct Site {
+-pub(crate) struct Site {
 -   loader:        String,
 -   #[serde(default)]
 -   loader_crcs:   BTreeMap<String, u32>,
++struct Site {
 +   plugins:      BTreeMap<String, u32>,
     #[serde(default)]
 -   launcher_crcs: BTreeMap<String, u32>,
 -   plugins:       BTreeMap<String, u32>,
 -   #[serde(default)]
 -   wasm_plugins:  BTreeMap<String, u32>,
+-}
+-
+-impl Site {
+-   pub(crate) fn fetch() -> Result<Self, String> {
+-      let body =
+-         crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
+-      serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))
+-   }
+-
+-   pub(crate) fn selected(&self, name: &str) -> Result<crate::Code, String> {
+-      if outdated(&self.loader) {
+-         return Err(format!("update Sunbird to {} first", self.loader));
+-      }
+-      if let Some(&crc) = self.wasm_plugins.get(name) {
+-         download_component(name, Some(crc)).map(crate::Code::Wasm)
+-      } else if let Some(&crc) = self.plugins.get(name) {
+-         download_plugin(name, Some(crc)).map(crate::Code::Js)
+-      } else {
+-         Err(format!("{name} is no longer in the official catalog"))
+-      }
+-   }
 +   wasm_plugins: BTreeMap<String, u32>,
  }
  
@@ -3090,24 +4663,13 @@ index 43c2e75..038e577 100644
  #[derive(Clone)]
  pub struct Update {
 -   /// The site's version, when it is newer than [`VERSION`].
--   pub loader:        Option<String>,
+-   pub loader:      Option<String>,
 -   /// Expected CRC-32 for each loader binary listed in `version.json`.
--   pub loader_crcs:   BTreeMap<String, u32>,
--   /// Expected CRC-32 for each desktop launcher listed in `version.json`.
--   pub launcher_crcs: BTreeMap<String, u32>,
+-   pub loader_crcs: BTreeMap<String, u32>,
     /// Installed plugins whose code differs from the site's.
--   pub plugins:       Vec<String>,
-+   pub plugins:     Vec<String>,
+    pub plugins:     Vec<String>,
     /// Expected CRC-32 for each plugin in [`Self::plugins`].
--   pub plugin_crcs:   BTreeMap<String, u32>,
-+   pub plugin_crcs: BTreeMap<String, u32>,
-    /// The plugins in [`Self::plugins`] the site ships as components.
--   pub wasm:          BTreeSet<String>,
-+   pub wasm:        BTreeSet<String>,
- }
- 
- /// A plugin the site offers, as `plugins/index.json` lists it.
-@@ -103,9 +78,6 @@ pub enum Catalog {
+@@ -130,9 +81,6 @@ pub enum Catalog {
  
  static CATALOG: Mutex<Catalog> = Mutex::new(Catalog::Unfetched);
  static FOUND: Mutex<Option<Update>> = Mutex::new(None);
@@ -3116,8 +4678,8 @@ index 43c2e75..038e577 100644
 -static LAUNCHERS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
  static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
  
- /// What the one update slot is doing. Only a [`Slot`] leaves `Idle`.
-@@ -150,7 +122,7 @@ fn progress() -> MutexGuard<'static, Progress> {
+ /// How far a plugin update got.
+@@ -216,7 +164,7 @@ fn progress() -> MutexGuard<'static, Progress> {
  }
  
  /// Claims the update slot showing `step`. `None` when an update already runs.
@@ -3126,7 +4688,7 @@ index 43c2e75..038e577 100644
     let mut progress = progress();
     if matches!(*progress, Progress::Running(_)) {
        return None;
-@@ -215,12 +187,8 @@ pub fn fetch_catalog() {
+@@ -281,12 +229,8 @@ pub fn fetch_catalog() {
     });
  }
  
@@ -3140,15 +4702,19 @@ index 43c2e75..038e577 100644
     let wasm = matches!(catalog(), Catalog::Loaded(listed) if listed
        .iter()
        .any(|plugin| plugin.name == name && plugin.format == Format::Wasm));
-@@ -241,20 +209,10 @@ fn query() -> Result<Option<Update>, String> {
-    let body = crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
-    let site =
-       serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
+@@ -304,21 +248,13 @@ pub fn outdated(min_sunbird: &str) -> bool {
+ /// Asks the site what this install lacks, and remembers it for [`found`].
+ /// `None` means up to date.
+ fn query() -> Result<Option<Update>, String> {
+-   let site = Site::fetch()?;
 -   let loader = (site.loader.as_str() > VERSION).then_some(site.loader);
 -   let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
 -   // Plugins come along with an in-app loader update, so one tap brings both. Elsewhere the
 -   // site's plugins would run on this older loader, so they wait for the new one.
 -   let plugins_wait = loader.is_some() && !updates_loader;
++   let body = crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
++   let site =
++      serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
     let mut plugins = Vec::new();
     let mut plugin_crcs = BTreeMap::new();
     let mut wasm = BTreeSet::new();
@@ -3162,23 +4728,19 @@ index 43c2e75..038e577 100644
        let component = site.wasm_plugins.get(&plugin.name);
        // A site that lists only the JS build predates the component, so a
        // running component never goes back to it.
-@@ -273,14 +231,7 @@ fn query() -> Result<Option<Update>, String> {
+@@ -337,10 +273,7 @@ fn query() -> Result<Option<Update>, String> {
        plugin_crcs.insert(plugin.name.clone(), crc);
        plugins.push(plugin.name);
     }
--   LAUNCHERS
--      .lock()
--      .unwrap_or_else(PoisonError::into_inner)
--      .clone_from(&site.launcher_crcs);
+-   *LAUNCHERS.lock().unwrap_or_else(PoisonError::into_inner) = site.launcher_crcs;
 -   let update = (loader.is_some() || !plugins.is_empty()).then_some(Update {
 -      loader,
 -      loader_crcs: site.loader_crcs,
--      launcher_crcs: site.launcher_crcs,
 +   let update = (!plugins.is_empty()).then_some(Update {
        plugins,
        plugin_crcs,
        wasm,
-@@ -293,25 +244,10 @@ fn query() -> Result<Option<Update>, String> {
+@@ -353,38 +286,15 @@ fn query() -> Result<Option<Update>, String> {
     Ok(update)
  }
  
@@ -3202,10 +4764,23 @@ index 43c2e75..038e577 100644
  /// version marker (the desktop launchers).
 -pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
 +fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
-    let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
-       .map_err(|err| format!("download {asset}: {err}"))?;
+    let bytes = fetch_asset(asset)?;
     verify_asset(asset, magic, expected_crc, &bytes)?;
-@@ -331,30 +267,12 @@ fn verify_asset(asset: &str, magic: &[u8], expected: u32, bytes: &[u8]) -> Resul
+    Ok(bytes)
+ }
+ 
+-/// [`download_verified`] from the latest GitHub release instead of the site.
+-pub fn download_released(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
+-   let bytes = crate::fetch::get(&format!("{RELEASES}{asset}"))
+-      .map_err(|err| format!("download {asset}: {err}"))?;
+-   verify_asset(asset, magic, expected_crc, &bytes)?;
+-   Ok(bytes)
+-}
+-
+ fn fetch_asset(asset: &str) -> Result<Vec<u8>, String> {
+    crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
+       .map_err(|err| format!("download {asset}: {err}"))
+@@ -407,22 +317,6 @@ fn check_crc(asset: &str, expected: u32, bytes: &[u8]) -> Result<(), String> {
     Ok(())
  }
  
@@ -3217,8 +4792,7 @@ index 43c2e75..038e577 100644
 -   version: &str,
 -   update: &Update,
 -) -> Result<Vec<u8>, String> {
--   let bytes = crate::fetch::get(&format!("{ASSETS}plugins/{asset}"))
--      .map_err(|err| format!("download {asset}: {err}"))?;
+-   let bytes = fetch_asset(asset)?;
 -   if !bytes.starts_with(magic) {
 -      return Err(format!("the downloaded {asset} is not a loader binary"));
 -   }
@@ -3229,18 +4803,10 @@ index 43c2e75..038e577 100644
  /// Asks the site in the background. Failures (offline) are only logged.
  pub fn check() {
     thread::spawn(check_and_notify);
+@@ -440,18 +334,13 @@ fn query_logged() -> Result<Option<Update>, String> {
  }
  
--/// [`check`] on this thread, for callers with more to do once it answers.
--pub fn check_and_notify() {
-+fn check_and_notify() {
-    let update = match query() {
-       Ok(Some(update)) => update,
-       Ok(None) => {
-@@ -377,11 +295,7 @@ pub fn check_and_notify() {
-    let Some(update) = found() else {
-       return;
-    };
+ fn announce(update: &Update) {
 -   log::info!(
 -      "update available: loader {:?}, plugins {:?}",
 -      update.loader,
@@ -3248,33 +4814,28 @@ index 43c2e75..038e577 100644
 -   );
 +   log::info!("plugin updates available: {:?}", update.plugins);
     if let Some(platform) = crate::platform() {
-       platform.notify(Notice::UpdateAvailable(&update));
+       platform.notify(Notice::UpdateAvailable(update));
     }
-@@ -398,11 +312,7 @@ pub fn check_now() {
-    thread::spawn(move || {
-       match query() {
-          Ok(Some(update)) => {
--            log::info!(
--               "update available: loader {:?}, plugins {:?}",
--               update.loader,
--               update.plugins
--            );
-+            log::info!("plugin updates available: {:?}", update.plugins);
-             drop(slot);
-             if let Some(platform) = crate::platform() {
-                platform.notify(Notice::UpdateAvailable(&update));
-@@ -410,8 +320,8 @@ pub fn check_now() {
+ }
+ 
+-/// [`check`] on this thread, for callers with more to do once it answers.
+-pub fn check_and_notify() {
++fn check_and_notify() {
+    let Ok(Some(update)) = query_logged() else {
+       return;
+    };
+@@ -483,8 +372,8 @@ pub fn check_now() {
+             announce(&update);
           },
           Ok(None) => {
-             log::info!("up to date ({VERSION})");
 -            slot.finish(Some(format!("Sunbird {VERSION} is up to date.")));
 -            crate::toast("Sunbird is up to date");
 +            slot.finish(Some("Your plugins are up to date.".to_owned()));
 +            crate::toast("Your plugins are up to date");
           },
           Err(err) => {
-             log::info!("update check: {err}");
-@@ -423,10 +333,7 @@ pub fn check_now() {
+             let msg = format!("Update check failed: {err}");
+@@ -495,10 +384,7 @@ pub fn check_now() {
     });
  }
  
@@ -3286,7 +4847,7 @@ index 43c2e75..038e577 100644
  pub fn apply() {
     let Some(slot) = begin("Checking for updates...") else {
        log::info!("update apply: already running");
-@@ -443,52 +350,30 @@ pub fn apply() {
+@@ -515,56 +401,34 @@ pub fn apply() {
        let Some(update) = update else {
           log::info!("update apply: up to date ({VERSION})");
           drop(slot);
@@ -3313,6 +4874,7 @@ index 43c2e75..038e577 100644
 -      }
        let mut updated_plugins = Vec::new();
        let mut failed = Vec::new();
+       let mut declined = Vec::new();
 -      if !update.plugins.is_empty() {
 -         slot.step(format!(
 -            "Updating {} plugin{}...",
@@ -3320,11 +4882,14 @@ index 43c2e75..038e577 100644
 -            if update.plugins.len() == 1 { "" } else { "s" }
 -         ));
 -         for name in &update.plugins {
--            match download(name, &update).and_then(|fetched| install_update(name, fetched)) {
--               Ok(()) => {
+-            let installed = download(name, &update)
+-               .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
+-            match installed {
+-               Ok(Outcome::Installed) => {
 -                  log::info!("ota updated plugin {name}");
 -                  updated_plugins.push(name.clone());
 -               },
+-               Ok(Outcome::Declined(_)) => declined.push(name.clone()),
 -               Err(err) => {
 -                  log::error!("ota update {name} failed: {err}");
 -                  failed.push(format!("{name}: {err}"));
@@ -3336,11 +4901,14 @@ index 43c2e75..038e577 100644
 +         if update.plugins.len() == 1 { "" } else { "s" }
 +      ));
 +      for name in &update.plugins {
-+         match download(name, &update).and_then(|fetched| install_update(name, fetched)) {
-+            Ok(()) => {
++         let installed = download(name, &update)
++            .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
++         match installed {
++            Ok(Outcome::Installed) => {
 +               log::info!("ota updated plugin {name}");
 +               updated_plugins.push(name.clone());
 +            },
++            Ok(Outcome::Declined(_)) => declined.push(name.clone()),
 +            Err(err) => {
 +               log::error!("ota update {name} failed: {err}");
 +               failed.push(format!("{name}: {err}"));
@@ -3353,10 +4921,10 @@ index 43c2e75..038e577 100644
 -      // A failed plugin used to go unreported whenever the loader update below
 -      // still had to run, since only `update.loader.is_none()` printed it.
 -      // The slot is released either way, and the failure keeps its line.
-       if failed.is_empty() {
-          drop(slot);
-       } else {
-@@ -514,7 +399,7 @@ fn forget_updated(updated: &[String]) {
+       let mut lines = Vec::new();
+       if !failed.is_empty() {
+          let msg = format!("Plugin update failed: {}", failed.join("; "));
+@@ -596,7 +460,7 @@ fn forget_updated(updated: &[String]) {
           .plugin_crcs
           .retain(|name, _| !updated.contains(name));
        pending.wasm.retain(|name| !updated.contains(name));
@@ -3365,7 +4933,7 @@ index 43c2e75..038e577 100644
           *guard = None;
        }
     }
-@@ -523,9 +408,6 @@ fn forget_updated(updated: &[String]) {
+@@ -605,9 +469,6 @@ fn forget_updated(updated: &[String]) {
  /// Copies from before the `@permissions` line load with no permissions, so an
  /// update that declares some installs at launch instead of waiting for a tap.
  fn restore_permissions(update: &Update) -> Vec<String> {
@@ -3375,8 +4943,23 @@ index 43c2e75..038e577 100644
     let declares = |source: &str| {
        source
           .parse::<Permissions>()
-@@ -636,35 +518,6 @@ fn same_reach(name: &str, newer: &Permissions) -> Result<(), String> {
-    ))
+@@ -671,12 +532,12 @@ fn install_update(
+    if !adds.is_empty() && !allow(&adds) {
+       return Ok(Outcome::Declined(adds));
+    }
+-   let _guard = crate::initial_plugins::file_lock();
++   let _guard = crate::file_lock();
+    if crate::reach(name).is_none() {
+       return Err(format!("{name} was uninstalled"));
+    }
+    match fetched {
+-      Fetched::Js(source) => crate::save_source_locked(name, source, true),
++      Fetched::Js(source) => crate::save_source_locked(name, source),
+       Fetched::Wasm(bytes) => crate::save_wasm_locked(name, bytes),
+    }
+    .map_err(|err| err.to_string())?;
+@@ -720,29 +581,6 @@ fn same_reach(name: &str, newer: &Permissions) -> Vec<Permission> {
+    added
  }
  
 -/// Verifies a downloaded loader binary against its exact embedded version
@@ -3399,19 +4982,13 @@ index 43c2e75..038e577 100644
 -      .get(asset)
 -      .copied()
 -      .ok_or_else(|| format!("missing CRC-32 for {asset} in version.json"))?;
--   let actual = crc32fast::hash(bytes);
--   if actual != expected {
--      return Err(format!(
--         "CRC mismatch for {asset} (got {actual:#x}, expected {expected:#x})"
--      ));
--   }
--   Ok(())
+-   check_crc(asset, expected, bytes)
 -}
 -
  /// The site's `plugins/<name>.js`, checked against its CRC-32.
  pub fn download_plugin(name: &str, expected_crc: Option<u32>) -> Result<String, String> {
-    let url = format!("{ASSETS}plugins/{name}.js");
-@@ -687,244 +540,10 @@ fn download_component(name: &str, expected_crc: Option<u32>) -> Result<Vec<u8>,
+    let asset = format!("{name}.js");
+@@ -760,253 +598,10 @@ fn download_component(name: &str, expected_crc: Option<u32>) -> Result<Vec<u8>,
     download_verified(&asset, crate::WASM_MAGIC, expected)
  }
  
@@ -3420,7 +4997,7 @@ index 43c2e75..038e577 100644
 -const STAGED: &str = "plugins.next";
 -const STAGED_FOR: &str = "loader";
 -
--/// Downloads `update`'s plugins into [`STAGED`] for loader `version`, and
+-/// Downloads `update`'s plugins into `STAGED` for loader `version`, and
 -/// returns the ones that failed. A failed one stays as it is, and the next
 -/// check offers it again.
 -#[must_use]
@@ -3442,15 +5019,25 @@ index 43c2e75..038e577 100644
 -   let mut failed = Vec::new();
 -   for name in &update.plugins {
 -      let staged = download(name, update).and_then(|fetched| {
--         vet(name, &fetched)?;
+-         let _guard = crate::initial_plugins::file_lock();
+-         if crate::reach(name).is_none() {
+-            return Err(format!("{name} was uninstalled"));
+-         }
+-         // The user is asked about it at the next Update this loader runs.
+-         let adds = vet(name, &fetched)?;
+-         if !adds.is_empty() {
+-            return Ok(Outcome::Declined(adds));
+-         }
 -         let (file, bytes) = match &fetched {
 -            Fetched::Js(source) => (format!("{name}.js"), source.as_bytes()),
 -            Fetched::Wasm(bytes) => (format!("{name}.wasm"), bytes.as_slice()),
 -         };
--         atomic_file::replace(&dir.join(file), bytes).map_err(|err| err.to_string())
+-         atomic_file::replace(&dir.join(file), bytes).map_err(|err| err.to_string())?;
+-         Ok(Outcome::Installed)
 -      });
 -      match staged {
--         Ok(()) => log::info!("staged plugin {name} for {version}"),
+-         Ok(Outcome::Installed) => log::info!("staged plugin {name} for {version}"),
+-         Ok(Outcome::Declined(adds)) => log::info!("not staging {name}, it asks for {adds:?}"),
 -         Err(err) => {
 -            log::error!("staging {name} failed: {err}");
 -            failed.push(format!("{name}: {err}"));
@@ -3469,13 +5056,16 @@ index 43c2e75..038e577 100644
 -pub fn discard_staged(home: &Path, name: &str) -> Result<(), crate::Error> {
 -   for extension in ["js", "wasm"] {
 -      let path = home.join(STAGED).join(format!("{name}.{extension}"));
--      match fs::remove_file(&path) {
--         Ok(()) => {},
--         Err(err) if err.kind() == ErrorKind::NotFound => {},
--         Err(err) => return Err(crate::io_error(&path)(err)),
--      }
+-      remove_if_exists(&path).map_err(crate::io_error(&path))?;
 -   }
 -   Ok(())
+-}
+-
+-fn remove_if_exists(path: &Path) -> io::Result<()> {
+-   match fs::remove_file(path) {
+-      Err(err) if err.kind() != ErrorKind::NotFound => Err(err),
+-      _ => Ok(()),
+-   }
 -}
 -
 -/// Moves the plugins staged for this loader, or an older one, into `plugins`.
@@ -3534,10 +5124,7 @@ index 43c2e75..038e577 100644
 -         // stay on disk.
 -         if component {
 -            let js = plugins.join(path.with_extension("js").file_name().unwrap_or_default());
--            match fs::remove_file(js) {
--               Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
--               _ => {},
--            }
+-            remove_if_exists(&js)?;
 -         }
 -         Ok(())
 -      });
@@ -3562,15 +5149,14 @@ index 43c2e75..038e577 100644
  
 -   fn update(loader_crcs: &[(&str, u32)]) -> Update {
 -      Update {
--         loader:        None,
--         loader_crcs:   loader_crcs
+-         loader:      None,
+-         loader_crcs: loader_crcs
 -            .iter()
 -            .map(|&(name, crc)| (name.to_owned(), crc))
 -            .collect(),
--         launcher_crcs: BTreeMap::new(),
--         plugins:       Vec::new(),
--         plugin_crcs:   BTreeMap::new(),
--         wasm:          BTreeSet::new(),
+-         plugins:     Vec::new(),
+-         plugin_crcs: BTreeMap::new(),
+-         wasm:        BTreeSet::new(),
 -      }
 -   }
 -
@@ -3656,7 +5242,7 @@ index 43c2e75..038e577 100644
     #[test]
     fn verifies_assets() {
        let script = b"#!/bin/sh\necho hi\n";
-@@ -933,16 +552,4 @@ mod tests {
+@@ -1015,16 +610,4 @@ mod tests {
        assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
        assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
     }
@@ -3673,3 +5259,203 @@ index 43c2e75..038e577 100644
 -      assert!(verify_loader("phoenix-windows-x86_64.dll", "2026.1-abc", dll, &wrong).is_err());
 -   }
  }
+diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
+index 9a3de90..1728fab 100644
+--- a/crates/runtime/src/wasm/mod.rs
++++ b/crates/runtime/src/wasm/mod.rs
+@@ -1057,8 +1057,8 @@ impl Plugin {
+ #[derive(Default)]
+ pub struct Choices {
+    /// `None` when the user never toggled it, so its default applies.
+-   pub(super) enabled: Option<bool>,
+-   chosen:             BTreeMap<String, Chosen>,
++   enabled: Option<bool>,
++   chosen:  BTreeMap<String, Chosen>,
+ }
+ 
+ #[derive(Default, serde::Deserialize)]
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index 32b8937..36be55e 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -168,11 +168,6 @@ trait DesktopHost {
+    /// Shows a native warning box and waits until it is dismissed.
+    fn alert(_title: &str, _body: &str) {}
+ 
+-   /// Asks a native yes or no question and waits for it, true for yes.
+-   fn confirm(_title: &str, _body: &str) -> bool {
+-      false
+-   }
+-
+    /// The installed Sunbird launcher that starts Discord with the loader:
+    /// `sunbird.exe`, the Linux `sunbird` script, or `Sunbird.app`.
+    fn launcher() -> Option<PathBuf> {
+@@ -304,13 +299,6 @@ pub fn alert(title: &str, body: &str) {
+    Os::alert(title, body);
+ }
+ 
+-/// Asks a native yes or no question and blocks for the answer, true for yes
+-/// (false when the OS has no way to ask). Call it off Discord's UI thread.
+-#[must_use]
+-pub fn confirm(title: &str, body: &str) -> bool {
+-   Os::confirm(title, body)
+-}
+-
+ /// The installed Sunbird launcher, when there is one.
+ #[must_use]
+ pub fn launcher() -> Option<PathBuf> {
+diff --git a/crates/ui-desktop/src/linux.rs b/crates/ui-desktop/src/linux.rs
+index 807aa07..5705875 100644
+--- a/crates/ui-desktop/src/linux.rs
++++ b/crates/ui-desktop/src/linux.rs
+@@ -85,16 +85,15 @@ fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
+    Ok(())
+ }
+ 
+-/// Runs a dialog to its end, `None` when the tool isn't installed.
+-fn dialog(program: &str, args: &[&str]) -> Option<bool> {
++/// Runs a dialog to its end, false when the tool isn't installed.
++fn dialog(program: &str, args: &[&str]) -> bool {
+    Command::new(program)
+       .args(args)
+       .stdin(Stdio::null())
+       .stdout(Stdio::null())
+       .stderr(Stdio::null())
+       .status()
+-      .ok()
+-      .map(|status| status.success())
++      .is_ok()
+ }
+ 
+ /// `$XDG_DATA_HOME`, or `~/.local/share`.
+@@ -129,10 +128,9 @@ impl DesktopHost for Host {
+          title,
+          "--text",
+          body,
+-      ])
+-      .or_else(|| dialog("kdialog", &["--title", title, "--sorry", body]));
+-      if shown.is_none() {
+-         let _ = dialog("notify-send", &[
++      ]) || dialog("kdialog", &["--title", title, "--sorry", body]);
++      if !shown {
++         dialog("notify-send", &[
+             "--app-name=Sunbird",
+             "--urgency=critical",
+             "--",
+@@ -142,19 +140,6 @@ impl DesktopHost for Host {
+       }
+    }
+ 
+-   fn confirm(title: &str, body: &str) -> bool {
+-      dialog("zenity", &[
+-         "--question",
+-         "--no-markup",
+-         "--title",
+-         title,
+-         "--text",
+-         body,
+-      ])
+-      .or_else(|| dialog("kdialog", &["--title", title, "--yesno", body]))
+-      .unwrap_or(false)
+-   }
+-
+    fn launcher() -> Option<PathBuf> {
+       let launcher = data_home()?.join("sunbird/sunbird");
+       launcher.is_file().then_some(launcher)
+diff --git a/crates/ui-desktop/src/macos.rs b/crates/ui-desktop/src/macos.rs
+index e1e5cfc..14bb5f2 100644
+--- a/crates/ui-desktop/src/macos.rs
++++ b/crates/ui-desktop/src/macos.rs
+@@ -57,9 +57,8 @@ fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
+ 
+ /// Runs an `AppleScript` that reads its text from `argv`, never from the
+ /// script itself, so a quote in `title` or `body` can't change what runs.
+-/// Returns what it printed, `None` when it failed or was cancelled.
+-fn osascript(line: &str, title: &str, body: &str) -> Option<String> {
+-   let output = Command::new("/usr/bin/osascript")
++fn osascript(line: &str, title: &str, body: &str) {
++   let _ = Command::new("/usr/bin/osascript")
+       .env_remove("DYLD_INSERT_LIBRARIES")
+       .args([
+          "-e",
+@@ -73,13 +72,9 @@ fn osascript(line: &str, title: &str, body: &str) -> Option<String> {
+          body,
+       ])
+       .stdin(Stdio::null())
++      .stdout(Stdio::null())
+       .stderr(Stdio::null())
+-      .output()
+-      .ok()?;
+-   output
+-      .status
+-      .success()
+-      .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
++      .status();
+ }
+ 
+ const AGENT_LABEL: &str = "tools.sunbird.launcher";
+@@ -105,23 +100,13 @@ pub struct Host;
+ 
+ impl DesktopHost for Host {
+    fn alert(title: &str, body: &str) {
+-      let _ = osascript(
++      osascript(
+          "display alert (item 1 of argv) message (item 2 of argv) as warning",
+          title,
+          body,
+       );
+    }
+ 
+-   fn confirm(title: &str, body: &str) -> bool {
+-      osascript(
+-         "return button returned of (display alert (item 1 of argv) message (item 2 of argv) as \
+-          warning buttons {\"No\", \"Yes\"} default button \"Yes\")",
+-         title,
+-         body,
+-      )
+-      .is_some_and(|button| button == "Yes")
+-   }
+-
+    /// `$SUNBIRD`, which `sunbird-macos.sh` sets in the copy's
+    /// `LSEnvironment`, else where it installs `Sunbird.app`.
+    fn launcher() -> Option<PathBuf> {
+diff --git a/crates/ui-desktop/src/windows.rs b/crates/ui-desktop/src/windows.rs
+index 42c98bf..1bf9394 100644
+--- a/crates/ui-desktop/src/windows.rs
++++ b/crates/ui-desktop/src/windows.rs
+@@ -848,10 +848,8 @@ fn pick_js_path() -> Option<PathBuf> {
+ /// shows over Discord instead of behind it.
+ const MB_FRONT: u32 = 0x0001_0000 | 0x0004_0000;
+ const MB_ICONWARNING: u32 = 0x30;
+-const MB_YESNO: u32 = 0x4;
+-const IDYES: i32 = 6;
+ 
+-fn message_box(title: &str, body: &str, kind: u32) -> i32 {
++fn message_box(title: &str, body: &str) {
+    let (title, body) = (wide(title), wide(body));
+    // SAFETY: both strings are NUL-terminated and outlive the call.
+    unsafe {
+@@ -859,8 +857,8 @@ fn message_box(title: &str, body: &str, kind: u32) -> i32 {
+          ptr::null_mut(),
+          body.as_ptr(),
+          title.as_ptr(),
+-         kind | MB_FRONT,
+-      )
++         MB_ICONWARNING | MB_FRONT,
++      );
+    }
+ }
+ 
+@@ -1130,11 +1128,7 @@ pub struct Host;
+ 
+ impl DesktopHost for Host {
+    fn alert(title: &str, body: &str) {
+-      message_box(title, body, MB_ICONWARNING);
+-   }
+-
+-   fn confirm(title: &str, body: &str) -> bool {
+-      message_box(title, body, MB_YESNO | MB_ICONWARNING) == IDYES
++      message_box(title, body);
+    }
+ 
+    fn launcher() -> Option<PathBuf> {

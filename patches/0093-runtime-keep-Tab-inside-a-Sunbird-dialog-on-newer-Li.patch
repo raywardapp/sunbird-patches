@@ -1,0 +1,251 @@
+From 786c8f4d84efbe3b637c8708512ff2bd9aefe14a Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 13:53:04 +0000
+Subject: [PATCH 093/100] runtime: keep Tab inside a Sunbird dialog on newer
+ Linux builds
+
+Newer Linux Desktop Phoenix builds run the focus lock's own Tab method
+for Mana's modal Tab and Shift+Tab actions. Older builds run a different
+function for those actions. The method moves focus until focus is inside
+the focus lock of the topmost modal. A Sunbird dialog's stops are not in
+that lock. Tab in a dialog that opened over another modal moved focus to
+a settings row behind the dialog.
+
+Sigs finds the method through the lock's step. The step calls a walk
+that only the step, the method and thunks call, and the method also
+calls focus_next and focus_prev. The runtime hooks the method, and while
+a Sunbird dialog shows its stops, Tab moves between those stops and the
+method does not run. On a build that has no such method, the locator
+finds nothing, and Tab does not move through any of Sunbird's stops.
+---
+ crates/runtime-desktop/src/focus.rs | 25 +++++++++
+ crates/sigs/src/locate.rs           |  1 +
+ crates/sigs/src/locate/focus.rs     | 86 +++++++++++++++++++++++++++--
+ 3 files changed, 108 insertions(+), 4 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index ef95a0e..d8aea7d 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -58,6 +58,7 @@ type KeyFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut c_
+ type ClampFn = unsafe fn(*mut u8, *const [f32; 4], *const u8, *mut u8, *mut u8) -> (f32, f32);
+ type InsertFn = unsafe extern "C" fn(*mut c_void, *const Handle);
+ type LockStepFn = unsafe extern "C" fn(bool, *mut c_void, *mut c_void) -> bool;
++type LockTabFn = unsafe extern "C" fn(*const c_void, bool, *mut c_void, *mut c_void);
+ type DispatchFn = unsafe fn(*mut c_void, *const u32, *mut c_void) -> (bool, bool);
+ 
+ /// The ring's width, as web's react-focus-rings draws it.
+@@ -93,6 +94,7 @@ static KEY: OnceLock<KeyFn> = OnceLock::new();
+ static CLAMP: OnceLock<ClampFn> = OnceLock::new();
+ static INSERT: OnceLock<InsertFn> = OnceLock::new();
+ static LOCK_STEP: OnceLock<LockStepFn> = OnceLock::new();
++static LOCK_TAB: OnceLock<LockTabFn> = OnceLock::new();
+ static DISPATCH: OnceLock<DispatchFn> = OnceLock::new();
+ /// The tab stops painted since the modal frame began, in paint order, while
+ /// a page shows, so they always belong to the stops drawn last.
+@@ -560,6 +562,10 @@ unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook
+          focus.lock_step,
+          on_lock_step as *const () as usize,
+       )?));
++      let _ = LOCK_TAB.set(std::mem::transmute::<usize, LockTabFn>(hook(
++         focus.lock_tab,
++         on_lock_tab as *const () as usize,
++      )?));
+       let _ = DISPATCH.set(std::mem::transmute::<usize, DispatchFn>(hook(
+          focus.dispatch,
+          on_dispatch as *const () as usize,
+@@ -1150,6 +1156,25 @@ unsafe extern "C" fn on_lock_step(back: bool, window: *mut c_void, app: *mut c_v
+    unsafe { (*LOCK_STEP.wait())(back, window, app) }
+ }
+ 
++/// Once a Mana modal has shown, GPUI runs Mana's modal Tab action before any
++/// key listener, and the focus lock's Tab method moves focus until it lands
++/// inside the topmost modal's lock. A plugin modal's stops are outside that
++/// lock, so a Tab steps to the next stop here and the method does not run.
++unsafe extern "C" fn on_lock_tab(
++   this: *const c_void,
++   back: bool,
++   window: *mut c_void,
++   app: *mut c_void,
++) {
++   let hooks = HOOKS.wait();
++   if step(hooks, window, app, !back) {
++      crate::modal::force_redraw();
++      return;
++   }
++   // SAFETY: the trampoline runs Mana's own Tab method.
++   unsafe { (*LOCK_TAB.wait())(this, back, window, app) }
++}
++
+ /// Records each scroller other than the stops while a modal shows, so the
+ /// next frame can scroll the focused stop into view inside it.
+ unsafe fn clamp(
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index c675771..1cce1fe 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -787,6 +787,7 @@ pub const LOCATORS: &[Locator] = &[
+                found.tab_listener,
+                found.insert,
+                found.lock_step,
++               found.lock_tab,
+                found.dispatch,
+                clamp,
+             ] {
+diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
+index 16a193a..960dcfa 100644
+--- a/crates/sigs/src/locate/focus.rs
++++ b/crates/sigs/src/locate/focus.rs
+@@ -2,8 +2,9 @@
+ //! in the Tab order.
+ //!
+ //! It finds focus handles, the window's focused id, where an `Interactivity`
+-//! keeps its tab stop, Mana's Tab and autoscroll key listeners and its forced
+-//! colors global. x86-64 only, like [`super::scroll`].
++//! keeps its tab stop, Mana's Tab and autoscroll key listeners, its focus lock
++//! Tab method and its forced colors global. x86-64 only, like
++//! [`super::scroll`].
+ //!
+ //! `Window::focus_next` and `focus_prev` are the two `tab_stop.rs` functions
+ //! that clone the next handle and pass it to `Window::focus`, which stores the
+@@ -14,7 +15,9 @@
+ //! `getBestFocusColor` loads its two colors as immediates, and its callers run
+ //! it only when the forced colors global is absent. `Window::dispatch_event`
+ //! turns the event's tag into its variant by subtracting the first tag, and
+-//! sets `App::propagate_event` before it dispatches.
++//! sets `App::propagate_event` before it dispatches. Mana's modal Tab and
++//! Shift+Tab actions run the focus lock's Tab method, which shares a walk with
++//! the lock's step and calls both `focus_next` and `focus_prev`.
+ 
+ use std::collections::BTreeSet;
+ 
+@@ -44,13 +47,14 @@ use crate::{
+       flow,
+    },
+    one,
++   only,
+ };
+ 
+ const TAB_STOP: &str = "src/tab_stop.rs";
+ const DIV: &str = "elements/div.rs";
+ const FOCUS_RING: &str = "components/focus_ring.rs";
+ const AUTOSCROLL: &str = "components/autoscroll.rs";
+-/// A listener thunk only passes its `App` on.
++/// A thunk that only passes its arguments on is no longer than this.
+ const THUNK: usize = 0x10;
+ /// `App::focus_handle` is no longer than this.
+ const FOCUS_HANDLE: usize = 0x200;
+@@ -96,6 +100,10 @@ pub struct Focus {
+    /// which says whether it moved focus. Mana's text input calls
+    /// `focus_next` or `focus_prev` itself when it did not.
+    pub lock_step:     usize,
++   /// The focus lock's Tab method,
++   /// `fn(&self, back: bool, &mut Window, &mut App)`, which Mana's modal Tab
++   /// and Shift+Tab actions run.
++   pub lock_tab:      usize,
+    /// Mana's autoscroll key-down listener, which every key reaches while a
+    /// Mana scroll area holds focus,
+    /// `fn(&self, &KeyDownEvent, &mut Window, &mut App) -> bool`.
+@@ -152,6 +160,7 @@ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+       insert,
+       tab_listener,
+       lock_step: listener.lock_step,
++      lock_tab: lock_tab(ix, listener.lock_step, next, prev)?,
+       key_listener: key_listener(ix)?,
+       key_ptr: listener.key_ptr,
+       key_len: listener.key_len,
+@@ -658,6 +667,56 @@ fn locks(ix: &Index<'_>, callee: usize, listener: usize, movers: &BTreeSet<usize
+    })
+ }
+ 
++/// The focus lock's Tab method. The lock's step calls a walk that only the
++/// step, that method and thunks call, and the method also calls both
++/// `focus_next` and `focus_prev`.
++fn lock_tab(ix: &Index<'_>, lock_step: usize, next: usize, prev: usize) -> Found<usize> {
++   let walks = ix
++      .func(lock_step)?
++      .calls()
++      .into_iter()
++      .filter_map(|callee| ix.func(callee).ok())
++      .map(|walk| {
++         walk
++            .callers()
++            .iter()
++            .map(|caller| (caller.start, caller.size(), caller.calls()))
++            .collect()
++      })
++      .collect::<Vec<_>>();
++   only(
++      tab_methods(walks, lock_step, [next, prev]),
++      "focus lock Tab method",
++   )
++}
++
++/// The Tab methods that `walks` gives. `walks` holds the callers of each
++/// function the lock's step calls, as their start, size and calls. A walk
++/// gives its callers other than the step and thunks when each of them calls
++/// both `movers`.
++fn tab_methods(
++   walks: Vec<Vec<(usize, usize, Vec<usize>)>>,
++   lock_step: usize,
++   movers: [usize; 2],
++) -> Vec<usize> {
++   walks
++      .into_iter()
++      .map(|callers| {
++         callers
++            .into_iter()
++            .filter(|&(start, size, _)| start != lock_step && size > THUNK)
++            .collect::<Vec<_>>()
++      })
++      .filter(|callers| {
++         callers
++            .iter()
++            .all(|(_, _, calls)| movers.iter().all(|mover| calls.contains(mover)))
++      })
++      .flatten()
++      .map(|(start, ..)| start)
++      .collect()
++}
++
+ /// Whether a caller of `callee` other than `listener`, given as its start
+ /// and its calls in order, calls one of `movers` after `callee`.
+ fn calls_a_mover_after(
+@@ -843,6 +902,7 @@ mod tests {
+    };
+ 
+    use super::{
++      THUNK,
+       calls_a_mover_after,
+       decode,
+       first_tag,
+@@ -852,6 +912,7 @@ mod tests {
+       passes_app,
+       stores_id,
+       subtracts,
++      tab_methods,
+       tab_stop_shape,
+       tested_half,
+       tests_itself,
+@@ -1354,4 +1415,21 @@ mod tests {
+    fn the_tab_listener_takes_no_other_call_for_the_lock_step() {
+       assert!(listener_shape(ISA, &listener(0, false), locks).is_none());
+    }
++
++   #[test]
++   fn the_tab_method_is_the_other_caller_of_the_steps_own_walk() {
++      const STEP: usize = 0x100;
++      const MOVERS: [usize; 2] = [0x900, 0x980];
++      let private = vec![
++         (STEP, 0x120, vec![0x500]),
++         (0x200, THUNK, Vec::new()),
++         (0x300, 0x260, vec![0x900, 0x500, 0x980]),
++      ];
++      let shared = vec![
++         (0x400, 0x80, vec![0x900, 0x980]),
++         (0x480, 0x80, vec![0x900]),
++      ];
++      let methods = tab_methods(vec![private, shared], STEP, MOVERS);
++      assert_eq!(methods, vec![0x300]);
++   }
+ }

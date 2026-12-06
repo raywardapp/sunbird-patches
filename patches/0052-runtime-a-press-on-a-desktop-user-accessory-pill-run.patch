@@ -1,14 +1,23 @@
-From b9e462324f68ece396b6756683013fecc2cf2e5c Mon Sep 17 00:00:00 2001
+From faecc776ae5f3b83177b48d8a9b80f28d7407a2b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 09:42:23 +0000
-Subject: [PATCH 52/82] runtime: a press on a desktop user accessory pill runs
- its onPress
+Subject: [PATCH 052/100] runtime: a press on a desktop user accessory pill
+ runs its onPress
 
-A left press on a user accessory pill in a desktop list now runs the accessory's onPress, as a tap does on a phone. The pill takes the press in the capture phase and stops it there, so Discord does not also open the user's popout or select the row. The press goes to a worker thread, which calls the plugin.
+A left press on a user accessory pill in a desktop list now runs the
+accessory's onPress, as a tap does on a phone. The pill takes the press
+in the capture phase and stops it there. Thus Discord does not also open
+the popout of the user or select the row. The press goes to a worker
+thread, which calls the plugin.
 
-While a popout or menu is open, the press only closes it, as a press anywhere else outside it does.
+While a popout or menu is open, the press only closes it, as a press
+anywhere else outside it does.
 
-`modal::listen_mouse_down` is now unsafe, because its vtbl must describe a listener with a zero-sized `self`. The new `modal::listen_mouse_down_with` adds a listener with a payload. It moves the payload into an allocation from Discord's allocator only when it can add the listener, and GPUI frees that allocation with the listener.
+`modal::listen_mouse_down` is now unsafe, because its vtbl must describe
+a listener with a zero-sized `self`. The new
+`modal::listen_mouse_down_with` adds a listener with a payload. It moves
+the payload into an allocation from Discord's allocator only when it can
+add the listener, and GPUI frees that allocation with the listener.
 ---
  crates/runtime-desktop/src/composer.rs     |   5 +-
  crates/runtime-desktop/src/double_click.rs |  20 +++-
@@ -20,15 +29,15 @@ While a popout or menu is open, the press only closes it, as a press anywhere el
  crates/runtime-desktop/src/pill_cache.rs   |   1 +
  crates/runtime-desktop/src/server_list.rs  |   5 +-
  crates/runtime-desktop/src/user_panel.rs   |   5 +-
- crates/runtime-desktop/src/users.rs        | 102 ++++++++++++++++--
+ crates/runtime-desktop/src/users.rs        |  97 +++++++++++++++--
  crates/runtime/phoenix.d.ts                |   8 +-
- 12 files changed, 304 insertions(+), 62 deletions(-)
+ 12 files changed, 299 insertions(+), 62 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/composer.rs b/crates/runtime-desktop/src/composer.rs
-index f2a54f5..f957a35 100644
+index f72ab26..89212f7 100644
 --- a/crates/runtime-desktop/src/composer.rs
 +++ b/crates/runtime-desktop/src/composer.rs
-@@ -409,8 +409,9 @@ pub mod buttons {
+@@ -482,8 +482,9 @@ pub mod buttons {
           push_any(&mut label, &mut text);
           cell = push_div(cell, label);
        }
@@ -41,10 +50,10 @@ index f2a54f5..f957a35 100644
     }
  
 diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
-index dcd33c0..c529954 100644
+index 5feb59c..ea55ad8 100644
 --- a/crates/runtime-desktop/src/double_click.rs
 +++ b/crates/runtime-desktop/src/double_click.rs
-@@ -39,6 +39,17 @@ const LEFT: u8 = 2;
+@@ -43,6 +43,17 @@ const LEFT: u8 = 2;
  const RIGHT: u8 = 3;
  const PRESS_WINDOW: Duration = Duration::from_secs(2);
  
@@ -62,7 +71,7 @@ index dcd33c0..c529954 100644
  static ACTIVE: AtomicBool = AtomicBool::new(false);
  static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
  /// The message whose menu a double click pressed, and when: Discord builds a
-@@ -121,7 +132,8 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
+@@ -125,7 +136,8 @@ pub fn wrap_row(sret: *mut RawAnyElement, message: u64) {
        unsafe { ptr::write(sret, row) };
        return;
     }
@@ -72,7 +81,7 @@ index dcd33c0..c529954 100644
     gpui::write_any(div, sret);
  }
  
-@@ -300,13 +312,13 @@ unsafe fn row_press(
+@@ -304,13 +316,13 @@ unsafe fn row_press(
           return;
        }
        // SAFETY: GPUI passes the live `MouseDownEvent`.
@@ -90,10 +99,10 @@ index dcd33c0..c529954 100644
        }
        let message = data as u64;
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 378480f..f3e6627 100644
+index 40a394a..d70bf5f 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1072,7 +1072,8 @@ impl Builder {
+@@ -1107,7 +1107,8 @@ impl Builder {
     fn clickable(&self, mut div: RawDiv, action: Action) -> RawDiv {
        let id = register_action(action);
        self.style_div(&mut div, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
@@ -103,7 +112,7 @@ index 378480f..f3e6627 100644
        div
     }
  
-@@ -1909,6 +1910,8 @@ pub struct Pill {
+@@ -2142,6 +2143,8 @@ pub struct Pill {
     pub icon:       Option<String>,
     /// Drawn after `text` in a lighter weight, in a pill only.
     pub detail:     Option<String>,
@@ -112,7 +121,7 @@ index 378480f..f3e6627 100644
  }
  
  impl Pill {
-@@ -1960,8 +1963,14 @@ pub fn pill_style(s: &Style, pill: &Pill) {
+@@ -2193,8 +2196,14 @@ pub fn pill_style(s: &Style, pill: &Pill) {
  /// value, `lead` pixels after the child before them, like [`append_pieces`].
  /// Each pill shows its icon, then its text, then its detail, in its color on
  /// its background. A pill with no text, no detail it can show and no icon that
@@ -129,7 +138,7 @@ index 378480f..f3e6627 100644
     let Some(sym) = SYMBOLS.get() else {
        return;
     };
-@@ -2019,6 +2028,13 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
+@@ -2254,6 +2263,13 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
           b.push_any(&mut detail_div, &mut text);
           wrap = b.push_div(wrap, detail_div);
        }
@@ -144,10 +153,10 @@ index 378480f..f3e6627 100644
     }
     let mut any = MaybeUninit::<RawAnyElement>::uninit();
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 510638a..ff32933 100644
+index e2ebea4..0130853 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
-@@ -618,6 +618,7 @@ pub fn set_pill(key: Key, ask: u64, id: u64, priority: i32, pill: Option<Pill>)
+@@ -720,6 +720,7 @@ pub fn set_pill(key: Key, ask: u64, id: u64, priority: i32, pill: Option<Pill>)
                 color:      None,
                 background: None,
                 detail:     None,
@@ -155,7 +164,7 @@ index 510638a..ff32933 100644
              })
           })
        },
-@@ -1216,6 +1217,7 @@ mod tests {
+@@ -1335,6 +1336,7 @@ mod tests {
           background: None,
           icon:       None,
           detail:     None,
@@ -164,7 +173,7 @@ index 510638a..ff32933 100644
     }
  
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 5717809..675f37b 100644
+index 1405066..0057aac 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -140,6 +140,8 @@ pub struct DesktopMember<'js> {
@@ -322,10 +331,10 @@ index 5717809..675f37b 100644
        users::USERS.set_count(list.len());
     }
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 08c5d00..bb0245a 100644
+index ace2d7a..003c397 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -1351,9 +1351,9 @@ unsafe fn scrim_press(
+@@ -1286,9 +1286,9 @@ unsafe fn scrim_press(
           return;
        }
        // Like Discord's backdrop, swallow the press so the chat underneath never
@@ -338,7 +347,7 @@ index 08c5d00..bb0245a 100644
        if !PRESS_IN_CARD.swap(false, Ordering::Relaxed) {
           close_active();
        }
-@@ -1415,18 +1415,9 @@ unsafe fn swallow_press(
+@@ -1350,18 +1350,9 @@ unsafe fn swallow_press(
     app: *mut u8,
  ) {
     let _ = std::panic::catch_unwind(|| {
@@ -360,7 +369,7 @@ index 08c5d00..bb0245a 100644
        }
     });
  }
-@@ -1438,10 +1429,26 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
+@@ -1373,10 +1364,26 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
     on_mouse_down(div, &SWALLOW_PRESS_VTBL)
  }
  
@@ -390,7 +399,7 @@ index 08c5d00..bb0245a 100644
  }
  
  /// Whether the pointer is over `hitbox`, for a mouse-down listener.
-@@ -1466,13 +1473,68 @@ pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
+@@ -1401,13 +1408,68 @@ pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
     (!boxed.is_null()).then_some(boxed)
  }
  
@@ -463,7 +472,7 @@ index 08c5d00..bb0245a 100644
     // SAFETY: `interactivity` is the div's live `Interactivity`, and `push` is
     // Discord's own `Vec<Box<dyn ..>>::push` for its mouse-down listeners.
     unsafe {
-@@ -3190,9 +3252,12 @@ fn build_page_body(
+@@ -3159,9 +3221,12 @@ fn build_page_body(
                 let press = at.map_or(toggle, |at| &options[at].2);
                 let action = register_modal_action(ModalAction::PageButton(Arc::clone(press)));
                 gpui::pointing(&mut div);
@@ -480,10 +489,10 @@ index 08c5d00..bb0245a 100644
                 }
                 div
 diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
-index b068ce6..ab9ef09 100644
+index 670b311..9a74ddc 100644
 --- a/crates/runtime-desktop/src/notices.rs
 +++ b/crates/runtime-desktop/src/notices.rs
-@@ -248,7 +248,8 @@ fn push_close(header: RawDiv, id: u64) -> Option<RawDiv> {
+@@ -263,7 +263,8 @@ fn push_close(header: RawDiv, id: u64) -> Option<RawDiv> {
        s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
        s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
     });
@@ -506,10 +515,10 @@ index eda8825..0b4af06 100644
     }
  
 diff --git a/crates/runtime-desktop/src/server_list.rs b/crates/runtime-desktop/src/server_list.rs
-index d46799b..cb37d90 100644
+index 176f441..29a8bda 100644
 --- a/crates/runtime-desktop/src/server_list.rs
 +++ b/crates/runtime-desktop/src/server_list.rs
-@@ -296,8 +296,9 @@ fn pill(button: &Button) -> Option<RawDiv> {
+@@ -299,8 +299,9 @@ fn pill(button: &Button) -> Option<RawDiv> {
        return None;
     }
     pill = push_div(pill, label);
@@ -522,10 +531,10 @@ index d46799b..cb37d90 100644
  }
  
 diff --git a/crates/runtime-desktop/src/user_panel.rs b/crates/runtime-desktop/src/user_panel.rs
-index e7da76c..24faa11 100644
+index 2a74826..5a2e414 100644
 --- a/crates/runtime-desktop/src/user_panel.rs
 +++ b/crates/runtime-desktop/src/user_panel.rs
-@@ -435,8 +435,9 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
+@@ -475,8 +475,9 @@ fn button_cell(button: &Button, color: [f32; 4]) -> Option<RawDiv> {
        push_any(&mut label, &mut text);
        cell = push_div(cell, label);
     }
@@ -538,10 +547,10 @@ index e7da76c..24faa11 100644
  }
  
 diff --git a/crates/runtime-desktop/src/users.rs b/crates/runtime-desktop/src/users.rs
-index 37c3b6a..53e320a 100644
+index 37c3b6a..f6a7532 100644
 --- a/crates/runtime-desktop/src/users.rs
 +++ b/crates/runtime-desktop/src/users.rs
-@@ -1,12 +1,19 @@
+@@ -1,12 +1,18 @@
  //! User accessories (`phoenix.ui.addUserAccessory`) on Desktop Phoenix: pills
  //! after the name in member list and DM list rows, added by the name hooks in
 -//! [`crate::members`].
@@ -554,7 +563,6 @@ index 37c3b6a..53e320a 100644
 -      AtomicBool,
 -      Ordering,
 +   panic,
-+   ptr,
 +   sync::{
 +      OnceLock,
 +      atomic::{
@@ -565,7 +573,7 @@ index 37c3b6a..53e320a 100644
     },
  };
  
-@@ -16,8 +23,15 @@ use phoenix_hook::{
+@@ -16,8 +22,15 @@ use phoenix_hook::{
  };
  
  use crate::{
@@ -582,7 +590,7 @@ index 37c3b6a..53e320a 100644
     pill_cache::PillCache,
  };
  
-@@ -44,9 +58,83 @@ pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
+@@ -44,9 +57,79 @@ pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
     if !USERS.active() || user_id < MIN_SNOWFLAKE {
        return;
     }
@@ -610,15 +618,11 @@ index 37c3b6a..53e320a 100644
 +
 +/// A press on a pill, whose `(user_id, accessory)` payload GPUI frees with the
 +/// listener.
-+static PRESS_VTBL: RcFnVtbl = RcFnVtbl {
-+   drop_in_place: ptr::null(),
-+   size:          size_of::<(u64, u64)>(),
-+   align:         align_of::<(u64, u64)>(),
-+   call_once:     pill_press as *const c_void,
-+   call_mut:      pill_press as *const c_void,
-+   call:          pill_press as *const c_void,
-+   extra:         ptr::null(),
-+};
++static PRESS_VTBL: RcFnVtbl = RcFnVtbl::sized(
++   pill_press as *const c_void,
++   size_of::<(u64, u64)>(),
++   align_of::<(u64, u64)>(),
++);
 +
 +/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 +unsafe fn pill_press(
@@ -669,10 +673,10 @@ index 37c3b6a..53e320a 100644
 +   let _ = worker.send(pair);
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index f8af960..8b4467a 100644
+index b777732..0b4be27 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1782,9 +1782,11 @@ declare namespace Phoenix {
+@@ -1802,9 +1802,11 @@ declare namespace Phoenix {
      /// so `update(userId)` redraws both lists, and the old pill stays until the new answer arrives.
      /// `ctx.channelId` is null. An accessory with a background or an icon draws its text, `detail`,
      /// icon and background as a pill sized like the phone pill, and one with neither draws its text
