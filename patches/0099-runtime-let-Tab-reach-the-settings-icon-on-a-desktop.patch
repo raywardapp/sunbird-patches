@@ -1,7 +1,7 @@
-From aaef3ffdc3f67e2c430de8441cf68135e08bfc0c Mon Sep 17 00:00:00 2001
+From dff58590eea908297414800ef7218d12ab0e8854 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:46:03 +0000
-Subject: [PATCH 100/100] runtime: let Tab reach the settings icon on a desktop
+Subject: [PATCH 099/128] runtime: let Tab reach the settings icon on a desktop
  plugin card
 
 On desktop, the gear or info icon on each card in Sunbird's plugin
@@ -14,12 +14,14 @@ settings of the plugin. As on a plugin page, the press occurs on the
 release of the key, and only when focus is still on the icon. A click
 continues to open the settings.
 ---
- crates/runtime-desktop/src/focus.rs | 201 ++++++++++++++++++++++++----
- crates/runtime-desktop/src/gpui.rs  |  83 +++++++++++-
- 2 files changed, 252 insertions(+), 32 deletions(-)
+ crates/runtime-desktop/src/focus.rs        | 201 ++++++++++++++++++---
+ crates/runtime-desktop/src/gpui.rs         |  52 +++++-
+ crates/runtime-desktop/src/gpui/page.rs    |  11 +-
+ crates/runtime-desktop/src/gpui/plugins.rs |  17 +-
+ 4 files changed, 249 insertions(+), 32 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
-index d8aea7d..213957d 100644
+index b4ffa61b..62619399 100644
 --- a/crates/runtime-desktop/src/focus.rs
 +++ b/crates/runtime-desktop/src/focus.rs
 @@ -1,9 +1,11 @@
@@ -40,7 +42,7 @@ index d8aea7d..213957d 100644
  
  use std::{
     collections::HashMap,
-@@ -252,6 +254,15 @@ impl Drop for PressGuard {
+@@ -253,6 +255,15 @@ impl Drop for PressGuard {
  #[derive(Default)]
  struct State {
     stops:      Vec<Stop>,
@@ -56,7 +58,7 @@ index d8aea7d..213957d 100644
     /// Each stop's handle and scroll handle by its control's id, so focus
     /// stays on the control wherever the page draws it.
     handles:    Cache<(Handle, usize)>,
-@@ -422,6 +433,7 @@ impl State {
+@@ -423,6 +434,7 @@ impl State {
     /// clicked, and a stop drawn later does not take focus.
     const fn pointer(&mut self) {
        self.visible = false;
@@ -64,7 +66,7 @@ index d8aea7d..213957d 100644
        self.place = Place::Moved;
        self.armed = match self.armed {
           Some(armed) => Some(Armed::Held(armed.key())),
-@@ -492,10 +504,24 @@ impl State {
+@@ -493,10 +505,24 @@ impl State {
        self
           .stops
           .iter()
@@ -89,7 +91,7 @@ index d8aea7d..213957d 100644
  }
  
  pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-@@ -670,6 +696,15 @@ pub fn pointer() {
+@@ -675,6 +701,15 @@ pub fn pointer() {
     lock().pointer();
  }
  
@@ -105,7 +107,7 @@ index d8aea7d..213957d 100644
  /// Forgets the switches with no key press in flight. Runs before the modal
  /// takes the page data a frame draws.
  pub fn forget_finished() {
-@@ -770,6 +805,74 @@ pub fn field(div: &mut RawDiv, key: &str) {
+@@ -775,6 +810,74 @@ pub fn field(div: &mut RawDiv, key: &str) {
     push_ring(div, ring);
  }
  
@@ -180,7 +182,7 @@ index d8aea7d..213957d 100644
  /// Sets how many buttons Mana's modal draws in its header before the page's
  /// stops, and in its footer after them.
  pub fn buttons(header: usize, footer: usize) {
-@@ -983,8 +1086,9 @@ unsafe extern "C" fn on_tab(
+@@ -988,8 +1091,9 @@ unsafe extern "C" fn on_tab(
     }
  }
  
@@ -192,8 +194,8 @@ index d8aea7d..213957d 100644
  unsafe extern "C" fn on_key(
     this: *const c_void,
     event: *const u8,
-@@ -1015,17 +1119,22 @@ unsafe fn on_dispatch(window: *mut c_void, event: *const u32, app: *mut c_void)
-    let hooks = HOOKS.wait();
+@@ -1032,17 +1136,22 @@ pub unsafe fn on_dispatch(window: *mut c_void, event: *const u32) {
+    };
     // SAFETY: GPUI passes the live event, whose tag is its first four bytes.
     if unsafe { event.read() } == hooks.focus.key_up {
 +      // SAFETY: the `KeyUpEvent` starts at the offset `sigs` decoded, and the
@@ -222,7 +224,7 @@ index d8aea7d..213957d 100644
        drop(state);
        if let Some(press) = press {
           press();
-@@ -1038,17 +1147,14 @@ unsafe fn on_dispatch(window: *mut c_void, event: *const u32, app: *mut c_void)
+@@ -1053,17 +1162,14 @@ pub unsafe fn on_dispatch(window: *mut c_void, event: *const u32) {
  }
  
  /// The focused stop, which Enter and Space press, while the modal shows its
@@ -247,7 +249,7 @@ index d8aea7d..213957d 100644
  }
  
  /// Moves focus to the next or previous stop while the modal shows them in
-@@ -1531,6 +1637,51 @@ mod tests {
+@@ -1546,6 +1652,51 @@ mod tests {
        assert!(state.order(&painted).is_none());
     }
  
@@ -300,10 +302,10 @@ index d8aea7d..213957d 100644
     fn a_held_key_presses_once_on_its_release() {
        let mut state = page();
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 9ce59d7..e9d5cfb 100644
+index a065b690..5d92f1e8 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1229,8 +1229,17 @@ impl Builder {
+@@ -1283,8 +1283,17 @@ impl Builder {
     }
  
     /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
@@ -320,10 +322,10 @@ index 9ce59d7..e9d5cfb 100644
 +      window: *mut c_void,
 +      app: *mut c_void,
 +   ) -> Option<RawDiv> {
-       let pal = crate::mana_theme::sunbird_palette();
-       let color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+       let color = self.theme.muted;
        let mut button = chain(self.sym.div_flex, self.raw_div());
-@@ -1244,7 +1253,22 @@ impl Builder {
+       self.style_div(&mut button, |s| {
+@@ -1297,7 +1306,22 @@ impl Builder {
        } else {
           button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
        }
@@ -347,7 +349,7 @@ index 9ce59d7..e9d5cfb 100644
     }
  
     fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
-@@ -2554,6 +2578,27 @@ impl DesktopCompat {
+@@ -2608,6 +2632,27 @@ impl DesktopCompat {
     }
  }
  
@@ -375,72 +377,84 @@ index 9ce59d7..e9d5cfb 100644
  /// Draws the Sunbird page into `sret`. `window` and `app` are the settings
  /// section's, which the search box's `TextInput` is built with.
  pub fn render_sunbird_page(
-@@ -2570,6 +2615,7 @@ pub fn render_sunbird_page(
+@@ -2624,6 +2669,7 @@ pub fn render_sunbird_page(
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
        .clear();
 +   crate::focus::settings_frame(window);
  
-    let ui = UI_STATE
+    let mut ui = UI_STATE
        .lock()
-@@ -2580,6 +2626,15 @@ pub fn render_sunbird_page(
-    let enabled_count = plugins.iter().filter(|p| p.state.is_on()).count();
- 
-    let mut root = b.v_stack(16.0);
+diff --git a/crates/runtime-desktop/src/gpui/page.rs b/crates/runtime-desktop/src/gpui/page.rs
+index 1955b045..45cf34e6 100644
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -49,6 +49,15 @@ pub(super) fn render(
+       s.length(s.at.size[0], W_FULL);
+       s.set(s.at.align_items, ALIGN_CENTER);
+    });
 +   // SAFETY: the vtbl is zero-sized, its call slot takes the arguments of a
 +   // mouse-down listener and its drop slot drops nothing.
 +   unsafe {
 +      crate::modal::listen_mouse_down(
-+         &mut root,
++         &mut page,
 +         std::ptr::dangling_mut::<u8>(),
-+         &SETTINGS_PRESS_VTBL,
++         &super::SETTINGS_PRESS_VTBL,
 +      );
 +   }
- 
-    // Keep page navigation available when the native category cannot be decoded.
-    root = b.push_div(root, render_header(&b, plugins.len(), enabled_count));
-@@ -2609,7 +2664,7 @@ pub fn render_sunbird_page(
-    match ui.tab {
+    let mut column = b.v_stack(14.0);
+    b.style_div(&mut column, |s| {
+       s.length(s.at.size[0], W_FULL);
+@@ -64,7 +73,7 @@ pub(super) fn render(
+    column = match ui.tab {
        Tab::Plugins => {
           let search = crate::modal::search_field(app, window);
--         root = render_plugins_tab(&b, root, &plugins, &ui, search);
-+         root = render_plugins_tab(&b, root, &plugins, &ui, search, window, app);
+-         plugins::render_tab(b, column, all, ui, search)
++         plugins::render_tab(b, column, all, ui, search, window, app)
        },
        Tab::Catalog => {
           let search = crate::modal::search_field(app, window);
-@@ -2948,6 +3003,8 @@ fn render_plugins_tab(
-    plugins: &[phoenix_runtime::PluginInfo],
+diff --git a/crates/runtime-desktop/src/gpui/plugins.rs b/crates/runtime-desktop/src/gpui/plugins.rs
+index 2a311458..b62a6a38 100644
+--- a/crates/runtime-desktop/src/gpui/plugins.rs
++++ b/crates/runtime-desktop/src/gpui/plugins.rs
+@@ -1,6 +1,8 @@
+ //! The Plugins tab: one toolbar for search, install and bulk actions, then an
+ //! equal-height card grid.
+ 
++use std::ffi::c_void;
++
+ use phoenix_runtime::PluginInfo;
+ 
+ use super::{
+@@ -42,6 +44,8 @@ pub(super) fn render_tab(
+    plugins: &[PluginInfo],
     ui: &UiState,
     search: Option<crate::modal::PageField>,
 +   window: *mut c_void,
 +   app: *mut c_void,
  ) -> RawDiv {
-    let mut actions = b.h_row(6.0, false);
-    actions = b.push_button(
-@@ -3002,7 +3059,7 @@ fn render_plugins_tab(
+    const FILTERS: [PluginFilter; 3] = [
+       PluginFilter::All,
+@@ -71,7 +75,7 @@ pub(super) fn render_tab(
           ui.filter.keeps(plugin)
              && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
        })
--      .map(|plugin| plugin_card(b, plugin))
-+      .map(|plugin| plugin_card(b, plugin, window, app))
+-      .map(|plugin| card(b, plugin))
++      .map(|plugin| card(b, plugin, window, app))
        .collect();
     let empty = if plugins.is_empty() {
        "Open Plugin Catalog to install plugins."
-@@ -3014,7 +3071,12 @@ fn render_plugins_tab(
+@@ -140,7 +144,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
  
- /// A plugin's card: its name and description, the gear or info icon, and its
- /// switch.
--fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
-+fn plugin_card(
-+   b: &Builder,
-+   plugin: &phoenix_runtime::PluginInfo,
-+   window: *mut c_void,
-+   app: *mut c_void,
-+) -> RawDiv {
+ /// A plugin's card: its name, description and desktop support on the left,
+ /// the gear or info icon and its switch on the right.
+-fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
++fn card(b: &Builder, plugin: &PluginInfo, window: *mut c_void, app: *mut c_void) -> RawDiv {
     let mut desc = plugin.header.description.clone().unwrap_or_default();
     // The modal shows the whole error; a stack trace would stretch the card.
     if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
-@@ -3030,7 +3092,14 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
+@@ -159,7 +163,14 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
     } else {
        (INFO_SVG, "i")
     };
@@ -455,4 +469,4 @@ index 9ce59d7..e9d5cfb 100644
 +   ) {
        controls = b.push_div(controls, icon);
     }
-    if plugin.state.supported() {
+    // A plugin this platform cannot run has nothing to switch.

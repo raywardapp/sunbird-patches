@@ -1,7 +1,7 @@
-From 813c1bb8e770f9de9813221894fde2e939ea2ff4 Mon Sep 17 00:00:00 2001
+From 50fe9695229a37290e1998ce84de32a26c3b0d72 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:18:33 +0000
-Subject: [PATCH 003/100] runtime: add phoenix.theme with a change event from
+Subject: [PATCH 003/128] runtime: add phoenix.theme with a change event from
  AppState.setTheme
 
 A plugin that draws its own views needs the app theme, so
@@ -24,7 +24,7 @@ cached plugin answer, so the accessories draw again in the new colors.
  create mode 100644 crates/runtime-mobile/src/theme.rs
 
 diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
-index e5250d7..efa1a9e 100644
+index e31b9f5d..98283732 100644
 --- a/crates/runtime-mobile/src/js/mod.rs
 +++ b/crates/runtime-mobile/src/js/mod.rs
 @@ -5,6 +5,7 @@ pub mod bridge;
@@ -35,15 +35,15 @@ index e5250d7..efa1a9e 100644
  pub mod ui;
  pub mod view;
  pub mod wire;
-@@ -36,26 +37,28 @@ use crate::{
+@@ -45,26 +46,28 @@ pub struct Registered<'js> {
  /// next to the core's registry.
  #[derive(Default)]
  pub struct Mobile<'js> {
 -   pub ui:            RefCell<HashMap<ContributionId, Callbacks<'js>>>,
 +   pub ui:             RefCell<HashMap<ContributionId, Callbacks<'js>>>,
-    /// Slash commands by lowercase name, with the plugin that registered each.
--   pub commands:      RefCell<HashMap<String, (String, Function<'js>)>>,
-+   pub commands:       RefCell<HashMap<String, (String, Function<'js>)>>,
+    /// Slash commands by lowercase name.
+-   pub commands:      RefCell<HashMap<String, Registered<'js>>>,
++   pub commands:       RefCell<HashMap<String, Registered<'js>>>,
     /// `phoenix.messages.onEmojiPick` handlers in registration order, by id.
 -   pub pickers:       RefCell<Vec<(u64, String, Function<'js>)>>,
 +   pub pickers:        RefCell<Vec<(u64, String, Function<'js>)>>,
@@ -73,7 +73,7 @@ index e5250d7..efa1a9e 100644
  }
  
  // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
-@@ -92,6 +95,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+@@ -101,6 +104,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
        .node_watchers
        .borrow_mut()
        .retain(|_, (plugin, _)| plugin != name);
@@ -86,7 +86,7 @@ index e5250d7..efa1a9e 100644
     }
 diff --git a/crates/runtime-mobile/src/js/theme.rs b/crates/runtime-mobile/src/js/theme.rs
 new file mode 100644
-index 0000000..af720db
+index 00000000..af720db5
 --- /dev/null
 +++ b/crates/runtime-mobile/src/js/theme.rs
 @@ -0,0 +1,77 @@
@@ -168,10 +168,10 @@ index 0000000..af720db
 +   });
 +}
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 3ec9ef3..5f2b3f4 100644
+index 07dd9ed2..2e61078e 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -22,6 +22,7 @@ mod settings;
+@@ -25,6 +25,7 @@ mod settings;
  mod socket;
  #[cfg(target_os = "android")] mod staff;
  #[cfg(target_os = "android")] mod store;
@@ -179,7 +179,7 @@ index 3ec9ef3..5f2b3f4 100644
  
  pub(crate) use phoenix_runtime::highlight;
  
-@@ -184,6 +185,7 @@ impl Platform for Mobile {
+@@ -141,6 +142,7 @@ impl Platform for Mobile {
        messages: &Object<'js>,
     ) -> rquickjs::Result<()> {
        js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
@@ -188,10 +188,10 @@ index 3ec9ef3..5f2b3f4 100644
           api.set("bridge", js::bridge::bridge_object(ctx)?)?;
        }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 6d444fd..09acdc4 100644
+index 6b06c80e..b53673aa 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -651,6 +651,23 @@ pub fn update_user(id: ContributionId, user: &str) {
+@@ -652,6 +652,23 @@ pub fn update_user(id: ContributionId, user: &str) {
     }
  }
  
@@ -216,7 +216,7 @@ index 6d444fd..09acdc4 100644
  #[derive(Clone, Copy)]
  pub enum TintChange {
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 84cc4b9..8b95f79 100644
+index 764808c4..2449d0c6 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -31,6 +31,7 @@ use crate::{
@@ -236,7 +236,7 @@ index 84cc4b9..8b95f79 100644
     Evaluate(ContributionId, Place),
     Evaluated(ContributionId, Place, Outcome),
     Press(ContributionId, Place),
-@@ -261,6 +264,7 @@ pub fn queue(job: Job) {
+@@ -266,6 +269,7 @@ pub fn queue(job: Job) {
  pub fn run(job: Job) -> Vec<Op> {
     match job {
        Job::Refresh(target) => patches().redraw(target),
@@ -245,7 +245,7 @@ index 84cc4b9..8b95f79 100644
           pager,
           contribution,
 diff --git a/crates/runtime-mobile/src/settings/theme.rs b/crates/runtime-mobile/src/settings/theme.rs
-index 1e0f61e..ca3ef72 100644
+index 1e0f61ed..ca3ef727 100644
 --- a/crates/runtime-mobile/src/settings/theme.rs
 +++ b/crates/runtime-mobile/src/settings/theme.rs
 @@ -66,6 +66,7 @@ pub fn set_theme(frame: &[u8]) {
@@ -258,7 +258,7 @@ index 1e0f61e..ca3ef72 100644
           .and_then(color_value)
 diff --git a/crates/runtime-mobile/src/theme.rs b/crates/runtime-mobile/src/theme.rs
 new file mode 100644
-index 0000000..fa9eb60
+index 00000000..fa9eb60e
 --- /dev/null
 +++ b/crates/runtime-mobile/src/theme.rs
 @@ -0,0 +1,94 @@
@@ -357,10 +357,10 @@ index 0000000..fa9eb60
 +   None
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 8048f18..6120088 100644
+index 49242d2f..f47099af 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1065,6 +1065,15 @@ declare namespace Phoenix {
+@@ -1070,6 +1070,15 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;

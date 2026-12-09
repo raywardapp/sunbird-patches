@@ -1,7 +1,7 @@
-From f2fa6987ff98c9ff4faa440760a5dbfb01c4010c Mon Sep 17 00:00:00 2001
+From 98b35ddc929d7ae6cca5f65a4165866b2e4be0de Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 04:32:41 +0000
-Subject: [PATCH 087/100] runtime: keep Tab inside a desktop sheet and a
+Subject: [PATCH 087/128] runtime: keep Tab inside a desktop sheet and a
  Sunbird dialog
 
 Tab on a mounted sheet, such as a plugin's profile sheet, moved focus to
@@ -26,7 +26,7 @@ each button that Mana draws.
  3 files changed, 230 insertions(+), 64 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
-index 40a6f39..db7bbac 100644
+index 44ed33dd..cff438b7 100644
 --- a/crates/runtime-desktop/src/focus.rs
 +++ b/crates/runtime-desktop/src/focus.rs
 @@ -1,8 +1,9 @@
@@ -44,7 +44,7 @@ index 40a6f39..db7bbac 100644
  
  use std::{
     collections::HashMap,
-@@ -280,7 +281,7 @@ struct State {
+@@ -281,7 +282,7 @@ struct State {
     reveal:     bool,
     /// Every other scroller laid out last frame: its offset cell and bounds.
     scrollers:  Vec<(usize, [f32; 4])>,
@@ -53,7 +53,7 @@ index 40a6f39..db7bbac 100644
     card:       usize,
     window:     usize,
     app:        usize,
-@@ -338,9 +339,29 @@ impl State {
+@@ -339,9 +340,29 @@ impl State {
     /// stops of the run painted just before the first stop. Then come the
     /// stops, with a field stop as its field. Mana's footer buttons, which are
     /// the last tab stops of the run painted just after the last stop, come at
@@ -85,7 +85,7 @@ index 40a6f39..db7bbac 100644
        let at = painted
           .iter()
           .rposition(|handle| handle.id == last.handle[0])?;
-@@ -568,10 +589,13 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
+@@ -573,10 +594,13 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
     state.chain.clear();
     state.scrollers.clear();
     state.stops.clear();
@@ -101,7 +101,7 @@ index 40a6f39..db7bbac 100644
  pub fn card(div: &mut RawDiv) {
     let Some(hooks) = HOOKS.get().filter(|_| READY.load(Ordering::Acquire)) else {
        return;
-@@ -686,21 +710,33 @@ pub fn switch(
+@@ -691,21 +715,33 @@ pub fn switch(
  }
  
  /// Makes `div` the next tab stop, for the control with the unique id `key`
@@ -140,7 +140,7 @@ index 40a6f39..db7bbac 100644
  }
  
  /// Sets how many buttons Mana's modal draws in its header before the page's
-@@ -711,31 +747,23 @@ pub fn buttons(header: usize, footer: usize) {
+@@ -716,31 +752,23 @@ pub fn buttons(header: usize, footer: usize) {
     state.footer = footer;
  }
  
@@ -182,7 +182,7 @@ index 40a6f39..db7bbac 100644
        }
        let ((handle, bounds), _) = state.handles.take(key, || {
           let mut plain = Handle::default();
-@@ -761,12 +789,17 @@ fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
+@@ -766,12 +794,17 @@ fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
           .add(f.tracked)
           .cast::<Handle>()
           .write_unaligned(tracked);
@@ -206,7 +206,7 @@ index 40a6f39..db7bbac 100644
        if state.claim_entry(wraps) {
           std::mem::transmute::<usize, FocusFn>(f.focus)(window, &raw const handle, app);
        }
-@@ -778,11 +811,10 @@ fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
+@@ -783,11 +816,10 @@ fn add(div: &mut RawDiv, key: &str, press: Option<Press>, wraps: Wraps) {
           bounds,
           owners,
        });
@@ -222,7 +222,7 @@ index 40a6f39..db7bbac 100644
        }
     }
  }
-@@ -983,7 +1015,8 @@ fn pressable(state: &State, hooks: &Hooks, window: *mut c_void) -> Option<u64> {
+@@ -998,7 +1030,8 @@ fn pressable(state: &State, hooks: &Hooks, window: *mut c_void) -> Option<u64> {
  }
  
  /// Moves focus to the next or previous stop while the modal shows them in
@@ -232,7 +232,7 @@ index 40a6f39..db7bbac 100644
  fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) -> bool {
     if !READY.load(Ordering::Acquire) {
        return false;
-@@ -997,6 +1030,9 @@ fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) ->
+@@ -1012,6 +1045,9 @@ fn step(hooks: &Hooks, window: *mut c_void, app: *mut c_void, forward: bool) ->
     let Some(order) = state.order(&painted()) else {
        return false;
     };
@@ -242,7 +242,7 @@ index 40a6f39..db7bbac 100644
     let ids = order.iter().map(|handle| handle.id).collect::<Vec<u64>>();
     let Some(at) = target(
        &ids,
-@@ -1243,8 +1279,8 @@ fn write_point(hooks: &Hooks, cell: usize, change: impl FnOnce([f32; 2]) -> [f32
+@@ -1258,8 +1294,8 @@ fn write_point(hooks: &Hooks, cell: usize, change: impl FnOnce([f32; 2]) -> [f32
  }
  
  /// The page scroller that holds `row`: the first scroller laid out inside
@@ -253,7 +253,7 @@ index 40a6f39..db7bbac 100644
  fn owner(row: [f32; 4], card: [f32; 4], scrollers: &[[f32; 4]]) -> Option<usize> {
     let within = |outer: [f32; 4], inner: [f32; 4]| {
        outer[0] <= inner[0] + 0.5 && inner[0] + inner[2] <= outer[0] + outer[2] + 0.5
-@@ -1360,6 +1396,85 @@ mod tests {
+@@ -1375,6 +1411,85 @@ mod tests {
           .collect()
     }
  
@@ -340,10 +340,10 @@ index 40a6f39..db7bbac 100644
     fn a_held_key_presses_once_on_its_release() {
        let mut state = page();
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 10d304c..bf6db05 100644
+index c1e90f98..adce3870 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -752,7 +752,8 @@ struct RenderFrame {
+@@ -759,7 +759,8 @@ struct RenderFrame {
     animating:   bool,
     interactive: bool,
     instance_id: u64,
@@ -353,7 +353,7 @@ index 10d304c..bf6db05 100644
     generation:  u64,
     /// The active modal is a page with no Back row.
     root_page:   bool,
-@@ -772,7 +773,7 @@ struct ModalState {
+@@ -779,7 +780,7 @@ struct ModalState {
     closing:     Option<ActiveModal>,
     transition:  Option<Transition>,
     instance_id: u64,
@@ -362,7 +362,7 @@ index 10d304c..bf6db05 100644
     generation:  u64,
     /// The root page while a subpage shows, with its instance, kept rendered
     /// out of sight so Back shows it at the scroll it had.
-@@ -2371,6 +2372,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+@@ -2435,6 +2436,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
        && shown.id == sheet.id
     {
        *shown = sheet;
@@ -370,7 +370,7 @@ index 10d304c..bf6db05 100644
     }
     drop(guard);
     force_redraw();
-@@ -4264,7 +4266,7 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
+@@ -4406,7 +4408,7 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
     let action = register_modal_action(ModalAction::PageRow(RowPress { id: at, on_press }));
     gpui::style_div(row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
     listen_click::<RowClick>(row, action);
@@ -379,7 +379,7 @@ index 10d304c..bf6db05 100644
        row,
        id,
        Arc::new(move || {
-@@ -4273,6 +4275,7 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
+@@ -4415,6 +4417,7 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
           }
        }),
     );
@@ -388,7 +388,7 @@ index 10d304c..bf6db05 100644
  
  /// A Mana switch that is also a tab stop, which Space and Enter flip.
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
-index 885ba97..998920e 100644
+index 885ba970..998920e5 100644
 --- a/crates/runtime-desktop/src/sheet.rs
 +++ b/crates/runtime-desktop/src/sheet.rs
 @@ -10,6 +10,7 @@ use std::{

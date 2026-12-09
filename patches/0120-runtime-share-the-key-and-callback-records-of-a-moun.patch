@@ -1,0 +1,761 @@
+From a4f72ae13da797db17879e3222192b288e07a948 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 01:56:56 +0000
+Subject: [PATCH 120/128] runtime: share the key and callback records of a
+ mounted tree
+
+Mobile and desktop each had a copy of the records for a tree that a
+plugin mounts: the check that each key is used once, the replace that
+retires the keys and frees the callbacks of the old children, and the
+callbacks by index, which are never used again. The runtime now keeps
+one copy in `js/mounted.rs`. Each platform gives the key, the children
+and the callback indices of its node.
+
+Desktop also refuses a sheet, modal or banner below the root and a tree
+deeper than 64 levels. Its node gives these checks to the shared code,
+so mobile and desktop accept the same trees as before.
+---
+ crates/runtime-desktop/src/js/mount.rs |  58 ++----
+ crates/runtime-desktop/src/sheet.rs    |  89 +++------
+ crates/runtime-mobile/src/js/mod.rs    |   2 +-
+ crates/runtime-mobile/src/js/mount.rs  | 133 +++++---------
+ crates/runtime/src/js/mod.rs           |   1 +
+ crates/runtime/src/js/mounted.rs       | 243 +++++++++++++++++++++++++
+ 6 files changed, 332 insertions(+), 194 deletions(-)
+ create mode 100644 crates/runtime/src/js/mounted.rs
+
+diff --git a/crates/runtime-desktop/src/js/mount.rs b/crates/runtime-desktop/src/js/mount.rs
+index 434ad5d8..914e829d 100644
+--- a/crates/runtime-desktop/src/js/mount.rs
++++ b/crates/runtime-desktop/src/js/mount.rs
+@@ -2,22 +2,22 @@
+ //! by [`crate::sheet`] as a modal, or a `banner` drawn by [`crate::banner`].
+ //! Other trees have no place to mount.
+ 
+-use std::{
+-   collections::HashMap,
+-   sync::{
+-      Arc,
+-      OnceLock,
+-      atomic::{
+-         AtomicU32,
+-         Ordering,
+-      },
+-      mpsc,
++use std::sync::{
++   Arc,
++   OnceLock,
++   atomic::{
++      AtomicU32,
++      Ordering,
+    },
++   mpsc,
+ };
+ 
+ use phoenix_runtime::{
+    View,
+-   js::image_allowed,
++   js::{
++      image_allowed,
++      mounted::Callbacks,
++   },
+ };
+ use phoenix_ui_mobile::ViewKind;
+ use rquickjs::{
+@@ -43,27 +43,13 @@ use crate::{
+    },
+ };
+ 
+-/// A mounted sheet's, modal's or banner's callbacks by index. Indices are never
+-/// reused, so a press on a node that was replaced finds nothing.
++/// A mounted sheet's, modal's or banner's callbacks.
+ pub struct Mounted<'js> {
+    plugin:    String,
+-   callbacks: HashMap<u32, Function<'js>>,
+-   next:      u32,
++   callbacks: Callbacks<Function<'js>>,
+    banner:    bool,
+ }
+ 
+-impl<'js> Mounted<'js> {
+-   #[expect(
+-      clippy::cast_possible_truncation,
+-      reason = "mounted trees have few callbacks"
+-   )]
+-   fn add(&mut self, handlers: Vec<Function<'js>>) {
+-      let count = handlers.len() as u32;
+-      self.callbacks.extend((self.next..).zip(handlers));
+-      self.next += count;
+-   }
+-}
+-
+ /// A press on a mounted tree, or the dismissal of a mounted sheet or modal.
+ pub enum Input {
+    Press { mount: u32, index: u32 },
+@@ -123,13 +109,11 @@ pub fn mount<'js>(
+    let node = sheet_node(ctx, plugin, tree, &mut handlers)?;
+    let sheet = Sheet::new(id, node).map_err(|err| Exception::throw_type(ctx, &err))?;
+    let banner = sheet.is_banner();
+-   let mut mounted = Mounted {
++   let mounted = Mounted {
+       plugin: plugin.to_owned(),
+-      callbacks: HashMap::new(),
+-      next: 0,
++      callbacks: Callbacks::new(handlers),
+       banner,
+    };
+-   mounted.add(handlers);
+    ctx.userdata::<Desktop<'js>>()
+       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+       .mounts
+@@ -185,7 +169,7 @@ fn replace<'js>(
+       return Ok(());
+    };
+    for kid in &mut kids {
+-      kid.offset(mounted.next);
++      kid.offset(mounted.callbacks.next());
+    }
+    let shown = if mounted.banner {
+       banner::get(id)
+@@ -212,10 +196,8 @@ fn replace<'js>(
+    if !updated {
+       return Ok(());
+    }
+-   for index in freed {
+-      mounted.callbacks.remove(&index);
+-   }
+-   mounted.add(added);
++   mounted.callbacks.free(freed);
++   mounted.callbacks.add(added);
+    Ok(())
+ }
+ 
+@@ -391,7 +373,7 @@ fn run(mount: u32, index: u32) {
+          let mounted = mounts.get(&mount)?;
+          Some((
+             mounted.plugin.clone(),
+-            mounted.callbacks.get(&index)?.clone(),
++            mounted.callbacks.get(index)?.clone(),
+          ))
+       }) else {
+          return;
+@@ -415,7 +397,7 @@ fn dismissed(mount: u32, dismiss: Option<u32>) {
+       else {
+          return;
+       };
+-      if let Some(handler) = dismiss.and_then(|index| mounted.callbacks.get(&index))
++      if let Some(handler) = dismiss.and_then(|index| mounted.callbacks.get(index))
+          && let Err(err) = handler.call::<_, Value<'_>>(()).catch(&ctx)
+       {
+          log::error!("[{}] mount onDismiss: {err}", mounted.plugin);
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 4d531f2c..8454fcf9 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -3,10 +3,7 @@
+ //! centered over a scrim like Discord's own modals, and a banner's strip.
+ 
+ use std::{
+-   collections::{
+-      HashMap,
+-      HashSet,
+-   },
++   collections::HashMap,
+    ffi::c_void,
+    num::NonZeroUsize,
+    sync::{
+@@ -21,6 +18,10 @@ use std::{
+    },
+ };
+ 
++use phoenix_runtime::js::mounted::{
++   self,
++   Keyed,
++};
+ use serde::Deserialize;
+ 
+ use crate::gpui::{
+@@ -335,49 +336,32 @@ impl Node {
+          kid.offset(by);
+       }
+    }
++}
+ 
+-   /// The node keyed `key` and its level, this node being at `level`.
+-   fn find(&mut self, key: &str, level: usize) -> Option<(&mut Self, usize)> {
+-      if self.key.as_deref() == Some(key) {
+-         return Some((self, level));
+-      }
+-      self
+-         .kids
+-         .iter_mut()
+-         .find_map(|kid| kid.find(key, level + 1))
++impl Keyed for Node {
++   const MAX_DEPTH: usize = MAX_DEPTH;
++
++   fn key(&self) -> Option<&str> {
++      self.key.as_deref()
+    }
+ 
+-   fn height(&self) -> usize {
+-      1 + self.kids.iter().map(Self::height).max().unwrap_or(0)
++   fn kids(&self) -> &[Self] {
++      &self.kids
+    }
+ 
+-   fn keys(&self, out: &mut HashSet<String>) {
+-      out.extend(self.key.clone());
+-      for kid in &self.kids {
+-         kid.keys(out);
+-      }
++   fn kids_mut(&mut self) -> &mut Vec<Self> {
++      &mut self.kids
+    }
+ 
+-   fn callbacks(&self, out: &mut Vec<u32>) {
+-      out.extend(self.press);
+-      out.extend(self.dismiss);
+-      for kid in &self.kids {
+-         kid.callbacks(out);
+-      }
++   fn callbacks(&self) -> impl Iterator<Item = u32> {
++      self.press.into_iter().chain(self.dismiss)
+    }
+ 
+-   /// Why this subtree cannot be drawn: a key already in `taken` or used
+-   /// twice, or a sheet, modal or banner in it. Adds its keys to `taken`.
+-   fn invalid(&self, taken: &mut HashSet<String>) -> Option<String> {
+-      if self.kind.root_only() {
+-         return Some("a sheet, modal or banner draws only at the root".to_owned());
+-      }
+-      if let Some(key) = &self.key
+-         && !taken.insert(key.clone())
+-      {
+-         return Some(format!("the key {key:?} is used twice in one mount"));
+-      }
+-      self.kids.iter().find_map(|kid| kid.invalid(taken))
++   fn misplaced(&self) -> Option<String> {
++      self
++         .kind
++         .root_only()
++         .then(|| "a sheet, modal or banner draws only at the root".to_owned())
+    }
+ }
+ 
+@@ -392,11 +376,7 @@ impl Sheet {
+    /// Fails when two nodes share a key, or a sheet, modal or banner is below
+    /// the root.
+    pub fn new(id: u32, root: Node) -> Result<Self, String> {
+-      let mut taken = HashSet::new();
+-      taken.extend(root.key.clone());
+-      if let Some(err) = root.kids.iter().find_map(|kid| kid.invalid(&mut taken)) {
+-         return Err(err);
+-      }
++      mounted::check(&root)?;
+       Ok(Self { id, root })
+    }
+ 
+@@ -436,28 +416,7 @@ impl Sheet {
+    /// that key. Fails, changing nothing, when `kids` reuse a key that stays or
+    /// nest past [`MAX_DEPTH`].
+    pub fn replace(&mut self, key: &str, kids: Vec<Node>) -> Result<Option<Vec<u32>>, String> {
+-      let mut taken = HashSet::new();
+-      self.root.keys(&mut taken);
+-      let Some((node, level)) = self.root.find(key, 1) else {
+-         return Ok(None);
+-      };
+-      if level + kids.iter().map(Node::height).max().unwrap_or(0) > MAX_DEPTH {
+-         return Err(format!("a tree nests more than {MAX_DEPTH} levels deep"));
+-      }
+-      let mut retired = HashSet::new();
+-      for kid in &node.kids {
+-         kid.keys(&mut retired);
+-      }
+-      taken.retain(|key| !retired.contains(key));
+-      if let Some(err) = kids.iter().find_map(|kid| kid.invalid(&mut taken)) {
+-         return Err(err);
+-      }
+-      let mut freed = Vec::new();
+-      for kid in &node.kids {
+-         kid.callbacks(&mut freed);
+-      }
+-      node.kids = kids;
+-      Ok(Some(freed))
++      mounted::replace(&mut self.root, key, kids)
+    }
+ }
+ 
+diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
+index f481ff23..8fcb05c9 100644
+--- a/crates/runtime-mobile/src/js/mod.rs
++++ b/crates/runtime-mobile/src/js/mod.rs
+@@ -64,7 +64,7 @@ pub struct Mobile<'js> {
+    pub banners:       RefCell<HashMap<u32, (String, Function<'js>)>>,
+    /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
+    /// by mount id.
+-   pub mounts:        RefCell<HashMap<u32, (String, mount::Callbacks<'js>)>>,
++   pub mounts:        RefCell<HashMap<u32, (String, mount::Mounted<'js>)>>,
+    /// The plugin that started the running `phoenix.rebuild`, and its
+    /// `onProgress`.
+    pub rebuild:       RefCell<Option<(String, Function<'js>)>>,
+diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
+index dfb2aaad..b4713dd4 100644
+--- a/crates/runtime-mobile/src/js/mount.rs
++++ b/crates/runtime-mobile/src/js/mount.rs
+@@ -1,16 +1,17 @@
+ //! `phoenix.ui.mount`, subtrees plugins build and attach to the view tree.
+ 
+-use std::{
+-   collections::{
+-      HashMap,
+-      HashSet,
+-   },
+-   sync::Arc,
+-};
++use std::sync::Arc;
+ 
+ use phoenix_runtime::{
+    View,
+-   js::Engine,
++   js::{
++      Engine,
++      mounted::{
++         self,
++         Callbacks,
++         Keyed,
++      },
++   },
+ };
+ use phoenix_ui_mobile::ViewKind;
+ use rquickjs::{
+@@ -37,8 +38,8 @@ pub fn mount_callback(engine: &Engine, mount: u32, index: u32) {
+    engine.with(|ctx| {
+       let Some((plugin, handler)) = ctx.userdata::<Mobile<'_>>().and_then(|registry| {
+          let mounts = registry.mounts.borrow();
+-         let (plugin, callbacks) = mounts.get(&mount)?;
+-         Some((plugin.clone(), callbacks.by_index.get(&index)?.clone()))
++         let (plugin, mounted) = mounts.get(&mount)?;
++         Some((plugin.clone(), mounted.callbacks.get(index)?.clone()))
+       }) else {
+          return;
+       };
+@@ -57,74 +58,44 @@ pub fn mount_closed(engine: &Engine, mount: u32) {
+    });
+ }
+ 
+-/// A mount's callbacks by index, with the node tree that holds them, so a
++/// A mount's callbacks, with the keys and callback indices of its tree, so a
+ /// replace frees what the replaced children held.
+-pub struct Callbacks<'js> {
+-   by_index: HashMap<u32, Function<'js>>,
+-   next:     u32,
+-   tree:     Holder,
++pub struct Mounted<'js> {
++   callbacks: Callbacks<Function<'js>>,
++   tree:      Holder,
+ }
+ 
+-impl<'js> Callbacks<'js> {
++impl<'js> Mounted<'js> {
+    /// Fails when two nodes of `root` share a key, which the worker would
+-   /// resolve to a different node than [`Holder::find`].
++   /// resolve to a different node than [`mounted::replace`].
+    fn new(handlers: Vec<Function<'js>>, root: &patches::mount::MountNode) -> Result<Self, String> {
+-      if let Some(key) = duplicate_key(root, &mut HashSet::new()) {
+-         return Err(used_twice(&key));
+-      }
+-      #[expect(
+-         clippy::cast_possible_truncation,
+-         reason = "mounted trees have few callbacks"
+-      )]
+-      let next = handlers.len() as u32;
++      let tree = Holder::of(root);
++      mounted::check(&tree)?;
+       Ok(Self {
+-         by_index: (0..).zip(handlers).collect(),
+-         next,
+-         tree: Holder::of(root),
++         callbacks: Callbacks::new(handlers),
++         tree,
+       })
+    }
+ 
+    /// Frees the callbacks under the node keyed `key` and holds `added` for
+-   /// `kids` instead, or returns false when no node has that key. Indices are
+-   /// never reused, so a press on a retired node finds nothing. Fails, changing
+-   /// nothing, when `kids` reuse a key that stays in the mount.
++   /// `kids` instead, or returns false when no node has that key. Fails,
++   /// changing nothing, when `kids` reuse a key that stays in the mount.
+    fn replace(
+       &mut self,
+       key: &str,
+       added: Vec<Function<'js>>,
+       kids: &mut [patches::mount::MountNode],
+    ) -> Result<bool, String> {
+-      let mut taken = HashSet::new();
+-      self.tree.keys(&mut taken);
+-      let Some(node) = self.tree.find(key) else {
+-         return Ok(false);
+-      };
+-      let mut retired = HashSet::new();
+-      for kid in &node.kids {
+-         kid.keys(&mut retired);
+-      }
+-      taken.retain(|key| !retired.contains(key));
+-      if let Some(key) = kids.iter().find_map(|kid| duplicate_key(kid, &mut taken)) {
+-         return Err(used_twice(&key));
+-      }
+-      let mut freed = Vec::new();
+-      for kid in &node.kids {
+-         kid.collect(&mut freed);
+-      }
+-      for index in freed {
+-         self.by_index.remove(&index);
+-      }
+       for kid in kids.iter_mut() {
+-         kid.offset_callbacks(self.next);
++         kid.offset_callbacks(self.callbacks.next());
+       }
+-      node.kids = kids.iter().map(Holder::of).collect();
+-      #[expect(
+-         clippy::cast_possible_truncation,
+-         reason = "mounted trees have few callbacks"
+-      )]
+-      let count = added.len() as u32;
+-      self.by_index.extend((self.next..).zip(added));
+-      self.next += count;
++      let Some(freed) =
++         mounted::replace(&mut self.tree, key, kids.iter().map(Holder::of).collect())?
++      else {
++         return Ok(false);
++      };
++      self.callbacks.free(freed);
++      self.callbacks.add(added);
+       Ok(true)
+    }
+ }
+@@ -144,42 +115,24 @@ impl Holder {
+          kids:      node.kids.iter().map(Self::of).collect(),
+       }
+    }
++}
+ 
+-   fn find(&mut self, key: &str) -> Option<&mut Self> {
+-      if self.key.as_deref() == Some(key) {
+-         return Some(self);
+-      }
+-      self.kids.iter_mut().find_map(|kid| kid.find(key))
++impl Keyed for Holder {
++   fn key(&self) -> Option<&str> {
++      self.key.as_deref()
+    }
+ 
+-   fn collect(&self, out: &mut Vec<u32>) {
+-      out.extend(&self.callbacks);
+-      for kid in &self.kids {
+-         kid.collect(out);
+-      }
++   fn kids(&self) -> &[Self] {
++      &self.kids
+    }
+ 
+-   fn keys(&self, out: &mut HashSet<String>) {
+-      out.extend(self.key.clone());
+-      for kid in &self.kids {
+-         kid.keys(out);
+-      }
++   fn kids_mut(&mut self) -> &mut Vec<Self> {
++      &mut self.kids
+    }
+-}
+ 
+-/// The first key in `node` that is already in `taken` or appears twice,
+-/// adding the rest to `taken`.
+-fn duplicate_key(node: &patches::mount::MountNode, taken: &mut HashSet<String>) -> Option<String> {
+-   if let Some(key) = &node.key
+-      && !taken.insert(key.clone())
+-   {
+-      return Some(key.clone());
++   fn callbacks(&self) -> impl Iterator<Item = u32> {
++      self.callbacks.iter().copied()
+    }
+-   node.kids.iter().find_map(|kid| duplicate_key(kid, taken))
+-}
+-
+-fn used_twice(key: &str) -> String {
+-   format!("the key {key:?} is used twice in one mount")
+ }
+ 
+ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
+@@ -236,8 +189,8 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
+             let mut handlers = Vec::new();
+             let parsed = parse_mount_node(&ctx, &node, &mut handlers)?;
+             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-            let callbacks = Callbacks::new(handlers, &parsed)
+-               .map_err(|err| Exception::throw_type(&ctx, &err))?;
++            let callbacks =
++               Mounted::new(handlers, &parsed).map_err(|err| Exception::throw_type(&ctx, &err))?;
+             ctx.userdata::<Mobile<'js>>()
+                .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
+                .mounts
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 7757d94b..d458dbcc 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -5,6 +5,7 @@ pub mod http;
+ mod intercept;
+ mod lockdown;
+ pub mod messages;
++pub mod mounted;
+ mod settings;
+ mod source_error;
+ mod storage;
+diff --git a/crates/runtime/src/js/mounted.rs b/crates/runtime/src/js/mounted.rs
+new file mode 100644
+index 00000000..991e2d91
+--- /dev/null
++++ b/crates/runtime/src/js/mounted.rs
+@@ -0,0 +1,243 @@
++//! What both platforms keep for a tree a plugin mounted: keys used once, and
++//! callbacks by index that a replace retires.
++
++use std::collections::{
++   HashMap,
++   HashSet,
++};
++
++/// A node of a mounted tree, as far as its keys and callbacks go.
++pub trait Keyed: Sized {
++   /// How many levels the tree may nest, counting its root.
++   const MAX_DEPTH: usize = usize::MAX;
++
++   fn key(&self) -> Option<&str>;
++   fn kids(&self) -> &[Self];
++   fn kids_mut(&mut self) -> &mut Vec<Self>;
++   /// The indices of the callbacks this node holds, not its subtree's.
++   fn callbacks(&self) -> impl Iterator<Item = u32>;
++
++   /// Why this node cannot be drawn below the root, other than its key.
++   fn misplaced(&self) -> Option<String> {
++      None
++   }
++}
++
++/// Fails when two nodes of `root` share a key, or a node below it is
++/// [`Keyed::misplaced`].
++pub fn check<T: Keyed>(root: &T) -> Result<(), String> {
++   let mut taken = HashSet::new();
++   taken.extend(root.key().map(str::to_owned));
++   root
++      .kids()
++      .iter()
++      .find_map(|kid| invalid(kid, &mut taken))
++      .map_or(Ok(()), Err)
++}
++
++/// Puts `kids` in place of the children of the node keyed `key`.
++///
++/// Returns the callback indices those children held, or `None` when no node
++/// has that key. Fails, changing nothing, when `kids` reuse a key that stays,
++/// nest past [`Keyed::MAX_DEPTH`] or hold a [`Keyed::misplaced`] node.
++pub fn replace<T: Keyed>(
++   root: &mut T,
++   key: &str,
++   kids: Vec<T>,
++) -> Result<Option<Vec<u32>>, String> {
++   let mut taken = HashSet::new();
++   keys(root, &mut taken);
++   let Some((node, level)) = find(root, key, 1) else {
++      return Ok(None);
++   };
++   if level + kids.iter().map(height).max().unwrap_or(0) > T::MAX_DEPTH {
++      return Err(format!(
++         "a tree nests more than {} levels deep",
++         T::MAX_DEPTH
++      ));
++   }
++   let mut retired = HashSet::new();
++   for kid in node.kids() {
++      keys(kid, &mut retired);
++   }
++   taken.retain(|key| !retired.contains(key));
++   if let Some(err) = kids.iter().find_map(|kid| invalid(kid, &mut taken)) {
++      return Err(err);
++   }
++   let mut freed = Vec::new();
++   for kid in node.kids() {
++      callbacks(kid, &mut freed);
++   }
++   *node.kids_mut() = kids;
++   Ok(Some(freed))
++}
++
++/// Why `node` cannot be drawn: a key already in `taken` or used twice, or a
++/// misplaced node. Adds its keys to `taken`.
++fn invalid<T: Keyed>(node: &T, taken: &mut HashSet<String>) -> Option<String> {
++   if let Some(err) = node.misplaced() {
++      return Some(err);
++   }
++   if let Some(key) = node.key()
++      && !taken.insert(key.to_owned())
++   {
++      return Some(format!("the key {key:?} is used twice in one mount"));
++   }
++   node.kids().iter().find_map(|kid| invalid(kid, taken))
++}
++
++fn find<'a, T: Keyed>(node: &'a mut T, key: &str, level: usize) -> Option<(&'a mut T, usize)> {
++   if node.key() == Some(key) {
++      return Some((node, level));
++   }
++   node
++      .kids_mut()
++      .iter_mut()
++      .find_map(|kid| find(kid, key, level + 1))
++}
++
++fn height<T: Keyed>(node: &T) -> usize {
++   1 + node.kids().iter().map(height).max().unwrap_or(0)
++}
++
++fn keys<T: Keyed>(node: &T, out: &mut HashSet<String>) {
++   out.extend(node.key().map(str::to_owned));
++   for kid in node.kids() {
++      keys(kid, out);
++   }
++}
++
++fn callbacks<T: Keyed>(node: &T, out: &mut Vec<u32>) {
++   out.extend(node.callbacks());
++   for kid in node.kids() {
++      callbacks(kid, out);
++   }
++}
++
++/// A mount's callbacks by index. Indices are never reused, so a press on a
++/// node that was replaced finds nothing.
++pub struct Callbacks<F> {
++   by_index: HashMap<u32, F>,
++   next:     u32,
++}
++
++impl<F> Callbacks<F> {
++   #[must_use]
++   pub fn new(handlers: Vec<F>) -> Self {
++      let mut callbacks = Self {
++         by_index: HashMap::new(),
++         next:     0,
++      };
++      callbacks.add(handlers);
++      callbacks
++   }
++
++   /// The index the first of the next added callbacks gets.
++   #[must_use]
++   pub const fn next(&self) -> u32 {
++      self.next
++   }
++
++   #[must_use]
++   pub fn get(&self, index: u32) -> Option<&F> {
++      self.by_index.get(&index)
++   }
++
++   #[expect(
++      clippy::cast_possible_truncation,
++      reason = "mounted trees have few callbacks"
++   )]
++   pub fn add(&mut self, handlers: Vec<F>) {
++      let count = handlers.len() as u32;
++      self.by_index.extend((self.next..).zip(handlers));
++      self.next += count;
++   }
++
++   pub fn free(&mut self, indices: Vec<u32>) {
++      for index in indices {
++         self.by_index.remove(&index);
++      }
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   struct Node(Option<&'static str>, Option<u32>, Vec<Self>);
++
++   impl Keyed for Node {
++      fn key(&self) -> Option<&str> {
++         self.0
++      }
++
++      fn kids(&self) -> &[Self] {
++         &self.2
++      }
++
++      fn kids_mut(&mut self) -> &mut Vec<Self> {
++         &mut self.2
++      }
++
++      fn callbacks(&self) -> impl Iterator<Item = u32> {
++         self.1.into_iter()
++      }
++   }
++
++   fn tree() -> Node {
++      Node(Some("root"), None, vec![
++         Node(Some("body"), None, vec![Node(Some("old"), Some(0), vec![
++            Node(None, Some(1), vec![]),
++         ])]),
++         Node(Some("footer"), Some(2), vec![]),
++      ])
++   }
++
++   #[test]
++   fn a_key_is_used_once() {
++      assert_eq!(check(&tree()), Ok(()));
++      let twice = Node(None, None, vec![
++         Node(Some("a"), None, vec![]),
++         Node(Some("a"), None, vec![]),
++      ]);
++      assert_eq!(
++         check(&twice),
++         Err("the key \"a\" is used twice in one mount".to_owned())
++      );
++   }
++
++   #[test]
++   fn a_replace_frees_the_retired_subtree_and_its_keys() {
++      let mut root = tree();
++      let kids = vec![Node(Some("old"), Some(3), vec![])];
++      assert_eq!(replace(&mut root, "body", kids), Ok(Some(vec![0, 1])));
++      let reused = vec![Node(Some("footer"), None, vec![])];
++      assert!(replace(&mut root, "body", reused).is_err());
++      assert_eq!(replace(&mut root, "body", vec![]), Ok(Some(vec![3])));
++      assert_eq!(replace(&mut root, "missing", vec![]), Ok(None));
++   }
++
++   #[test]
++   fn a_tree_without_a_limit_nests_deep() {
++      let chain = (0..200).fold(Node(None, None, vec![]), |kid, _| {
++         Node(None, None, vec![kid])
++      });
++      assert_eq!(
++         replace(&mut tree(), "body", vec![chain]),
++         Ok(Some(vec![0, 1]))
++      );
++   }
++
++   #[test]
++   fn indices_are_never_reused() {
++      let mut callbacks = Callbacks::new(vec!['a', 'b']);
++      callbacks.free(vec![1]);
++      callbacks.add(vec!['c']);
++      assert_eq!(callbacks.next(), 3);
++      assert_eq!([0, 1, 2].map(|index| callbacks.get(index)), [
++         Some(&'a'),
++         None,
++         Some(&'c')
++      ]);
++   }
++}

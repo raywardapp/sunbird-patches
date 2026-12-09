@@ -1,7 +1,7 @@
-From 4edf10f410f0f512111095388cc9fa8026492945 Mon Sep 17 00:00:00 2001
+From 043d0c9eb8d5f7152caa1f7d8caed499a175f7ef Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 07:44:39 +0000
-Subject: [PATCH 082/100] runtime: make the rows of a desktop plugin's settings
+Subject: [PATCH 082/128] runtime: make the rows of a desktop plugin's settings
  page tab stops
 
 The rows, switches and page buttons of a plugin's settings page on
@@ -35,20 +35,20 @@ on every x86-64 build of Desktop Phoenix, on Linux and on Windows. When
 it does not find these functions, or a hook does not go in, the page
 takes no Tab, as before.
 ---
- crates/runtime-desktop/src/focus.rs | 1045 +++++++++++++++++++++++++++
- crates/runtime-desktop/src/gpui.rs  |   81 ++-
- crates/runtime-desktop/src/lib.rs   |    2 +
- crates/runtime-desktop/src/modal.rs |  220 ++++--
- crates/sigs/src/locate.rs           |   56 +-
- crates/sigs/src/locate/focus.rs     |  736 +++++++++++++++++++
- crates/sigs/src/locate/scroll.rs    |   10 +-
+ crates/runtime-desktop/src/focus.rs           | 1045 +++++++++++++++++
+ .../runtime-desktop/src/gpui/plugin_page.rs   |   81 +-
+ crates/runtime-desktop/src/lib.rs             |    2 +
+ crates/runtime-desktop/src/modal.rs           |  220 +++-
+ crates/sigs/src/locate.rs                     |   56 +-
+ crates/sigs/src/locate/focus.rs               |  736 ++++++++++++
+ crates/sigs/src/locate/scroll.rs              |   10 +-
  7 files changed, 2073 insertions(+), 77 deletions(-)
  create mode 100644 crates/runtime-desktop/src/focus.rs
  create mode 100644 crates/sigs/src/locate/focus.rs
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
 new file mode 100644
-index 0000000..7665e0f
+index 00000000..9eeac3f2
 --- /dev/null
 +++ b/crates/runtime-desktop/src/focus.rs
 @@ -0,0 +1,1045 @@
@@ -254,7 +254,7 @@ index 0000000..7665e0f
 +         return;
 +      },
 +   };
-+   if let Err(err) = phoenix_sigs::locate::padded_hookable(ix.image(), focus.key_listener) {
++   if let Err(err) = phoenix_sigs::locate::padded_hookable(image, focus.key_listener) {
 +      log::warn!("keyboard focus: {err}, the plugin modal takes no Tab");
 +      return;
 +   }
@@ -1097,11 +1097,11 @@ index 0000000..7665e0f
 +      assert_eq!(best_focus_color(Color::rgb(0x58, 0x65, 0xF2)), WHITE);
 +   }
 +}
-diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 3fffca1..03b40c4 100644
---- a/crates/runtime-desktop/src/gpui.rs
-+++ b/crates/runtime-desktop/src/gpui.rs
-@@ -3301,6 +3301,7 @@ fn plugin_page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageMo
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index 48ff1368..45c5e2d5 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -181,6 +181,7 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
        }
     } else {
        ModalRow::Item {
@@ -1109,7 +1109,7 @@ index 3fffca1..03b40c4 100644
           label: "Enabled".to_owned(),
           description: None,
           value: Some("Unsupported".to_owned()),
-@@ -3353,6 +3354,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+@@ -231,6 +232,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
     if !phoenix_runtime::runs_wasm(&plugin.name) {
        let owned = plugin.name.clone();
        actions.push(ModalRow::Item {
@@ -1117,7 +1117,7 @@ index 3fffca1..03b40c4 100644
           label:       "Edit code".to_owned(),
           description: None,
           value:       None,
-@@ -3373,6 +3375,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+@@ -251,6 +253,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
     if plugin.state.supported() {
        let owned = plugin.name.clone();
        actions.push(ModalRow::Item {
@@ -1125,7 +1125,7 @@ index 3fffca1..03b40c4 100644
           label:       "Reload".to_owned(),
           description: None,
           value:       None,
-@@ -3389,6 +3392,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+@@ -267,6 +270,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
     if plugin.installed {
        let owned = plugin.name.clone();
        actions.push(ModalRow::Item {
@@ -1133,7 +1133,7 @@ index 3fffca1..03b40c4 100644
           label:       "Uninstall".to_owned(),
           description: None,
           value:       None,
-@@ -3414,6 +3418,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+@@ -292,6 +296,7 @@ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
  fn about_sections(plugin: &phoenix_runtime::PluginInfo) -> [ModalSection; 2] {
     let value = |label: &str, value: &str| {
        ModalRow::Item {
@@ -1141,7 +1141,7 @@ index 3fffca1..03b40c4 100644
           label:       label.to_owned(),
           description: None,
           value:       Some(value.to_owned()),
-@@ -3552,9 +3557,11 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -427,9 +432,11 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
        Control::Select { options, chosen } => {
           options
              .iter()
@@ -1153,9 +1153,9 @@ index 3fffca1..03b40c4 100644
 -               option_row(&option.label, option.value == *chosen, move || {
 +               option_row(id, &option.label, option.value == *chosen, move || {
                    phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(value.clone()));
-                   refresh_plugin_page(&plugin);
+                   refresh(&plugin);
                 })
-@@ -3564,17 +3571,25 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -439,17 +446,25 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
        Control::Multi { options, chosen } => {
           options
              .iter()
@@ -1166,7 +1166,7 @@ index 3fffca1..03b40c4 100644
                 let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
 -               option_row(&option.label, chosen.contains(&option.value), move || {
 -                  toggle_choice(&plugin, &key, &value);
--                  refresh_plugin_page(&plugin);
+-                  refresh(&plugin);
 -               })
 +               option_row(
 +                  id,
@@ -1174,7 +1174,7 @@ index 3fffca1..03b40c4 100644
 +                  chosen.contains(&option.value),
 +                  move || {
 +                     toggle_choice(&plugin, &key, &value);
-+                     refresh_plugin_page(&plugin);
++                     refresh(&plugin);
 +                  },
 +               )
              })
@@ -1186,7 +1186,7 @@ index 3fffca1..03b40c4 100644
              label:       setting.title.clone(),
              description: None,
              value:       value.clone(),
-@@ -3590,6 +3605,7 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -465,6 +480,7 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
        },
        Control::Page(value) => {
           vec![ModalRow::Item {
@@ -1194,7 +1194,7 @@ index 3fffca1..03b40c4 100644
              label:       setting.title.clone(),
              description: None,
              value:       value.clone(),
-@@ -3613,10 +3629,27 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -488,10 +504,27 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
     }
  }
  
@@ -1225,7 +1225,7 @@ index 3fffca1..03b40c4 100644
        label: label.to_owned(),
        description: None,
        value: None,
-@@ -3700,6 +3733,7 @@ fn own_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection
+@@ -575,6 +608,7 @@ fn own_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection
           ModalSection::Group {
              title: None,
              rows:  vec![ModalRow::Item {
@@ -1233,7 +1233,7 @@ index 3fffca1..03b40c4 100644
                 label:       setting.title.clone(),
                 description: setting.description.clone(),
                 value:       Some(shown.to_owned()),
-@@ -4107,4 +4141,31 @@ mod tests {
+@@ -767,4 +801,31 @@ mod tests {
        assert_eq!(labels(PluginState::Off, true), all);
        assert_eq!(labels(PluginState::On, false), all[..2]);
     }
@@ -1266,30 +1266,30 @@ index 3fffca1..03b40c4 100644
 +   }
  }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 4349e16..b86a02d 100644
+index 9f01b7d5..71431586 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -28,6 +28,7 @@ mod emoji;
+@@ -29,6 +29,7 @@ mod emoji;
  mod favorite_media;
  mod fetch;
  mod folder_icons;
 +mod focus;
  mod forward;
+ mod frames;
  mod gateway_send;
- mod gpui;
-@@ -365,6 +366,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -420,6 +421,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
        feature("scroll_wheel", || modal::install_scroll_wheel(&ix));
        selectable::install(&ix);
        edge_scroll::install(&ix);
-+      focus::install(&image, &ix);
++      feature("keyboard_focus", || focus::install(&image, &ix));
     }
     let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
     health::record("notices", health::Kind::Feature, modal.clone());
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index e9f3eac..c728f06 100644
+index acb81875..8d303c65 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -233,8 +233,11 @@ pub enum ModalRow {
+@@ -240,8 +240,11 @@ pub enum ModalRow {
     /// `icon` (a Discord icon path) when set, then `label` over
     /// `description`, with `value` on its right, a checkmark when `checked`
     /// and a chevron when it `opens` a page. `danger` draws the icon and label
@@ -1302,7 +1302,7 @@ index e9f3eac..c728f06 100644
        label:       String,
        description: Option<String>,
        value:       Option<String>,
-@@ -748,6 +751,8 @@ struct RenderFrame {
+@@ -755,6 +758,8 @@ struct RenderFrame {
     animating:   bool,
     interactive: bool,
     instance_id: u64,
@@ -1311,7 +1311,7 @@ index e9f3eac..c728f06 100644
     /// The active modal is a page with no Back row.
     root_page:   bool,
     root:        Option<(u64, PageModalSpec)>,
-@@ -766,6 +771,8 @@ struct ModalState {
+@@ -773,6 +778,8 @@ struct ModalState {
     closing:     Option<ActiveModal>,
     transition:  Option<Transition>,
     instance_id: u64,
@@ -1320,7 +1320,7 @@ index e9f3eac..c728f06 100644
     /// The root page while a subpage shows, with its instance, kept rendered
     /// out of sight so Back shows it at the scroll it had.
     root:        Option<(u64, PageModalSpec)>,
-@@ -781,6 +788,7 @@ impl ModalState {
+@@ -788,6 +795,7 @@ impl ModalState {
           closing:     None,
           transition:  None,
           instance_id: 0,
@@ -1328,7 +1328,7 @@ index e9f3eac..c728f06 100644
           root:        None,
           sheets:      Vec::new(),
        }
-@@ -824,6 +832,7 @@ impl ModalState {
+@@ -831,6 +839,7 @@ impl ModalState {
        };
        let back = spec.back.is_some();
        let left = std::mem::replace(slot, spec);
@@ -1336,7 +1336,7 @@ index e9f3eac..c728f06 100644
        if !turned || covered {
           return true;
        }
-@@ -1005,6 +1014,7 @@ impl ModalState {
+@@ -1012,6 +1021,7 @@ impl ModalState {
              animating,
              interactive: true,
              instance_id: self.instance_id,
@@ -1344,7 +1344,7 @@ index e9f3eac..c728f06 100644
              root: self.root.clone(),
           });
        }
-@@ -1025,6 +1035,7 @@ impl ModalState {
+@@ -1032,6 +1042,7 @@ impl ModalState {
           animating: true,
           interactive: false,
           instance_id: self.instance_id,
@@ -1352,7 +1352,7 @@ index e9f3eac..c728f06 100644
           root: None,
        })
     }
-@@ -1105,6 +1116,12 @@ fn active_modal() -> ActiveGuard {
+@@ -1112,6 +1123,12 @@ fn active_modal() -> ActiveGuard {
     ActiveGuard(ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner))
  }
  
@@ -1365,7 +1365,7 @@ index e9f3eac..c728f06 100644
  /// Has GPUI render the view rendering now again next frame, as its own
  /// animations do, and returns whether it asked. Does nothing where
  /// `animation_frame` was not located.
-@@ -1518,6 +1535,7 @@ unsafe fn scrim_press(
+@@ -1528,6 +1545,7 @@ unsafe fn scrim_press(
     let _ = std::panic::catch_unwind(|| {
        if phase == PHASE_CAPTURE {
           PRESS_IN_CARD.store(false, Ordering::Relaxed);
@@ -1373,7 +1373,7 @@ index e9f3eac..c728f06 100644
           return;
        }
        let Some(sym) = DISMISS_SYM.get() else {
-@@ -3203,6 +3221,7 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3290,6 +3308,7 @@ unsafe extern "C" fn settings_layer_detour(
           let scrim = if modal {
              build_overlay(window, app)
           } else {
@@ -1381,7 +1381,7 @@ index e9f3eac..c728f06 100644
              None
           };
           if scrim.is_some() {
-@@ -3648,8 +3667,10 @@ fn build_page_body(
+@@ -3745,8 +3764,10 @@ fn build_page_body(
              let mut row = gpui::h_row(8.0, false)?;
              gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
              for (btn_idx, b) in buttons.iter().enumerate() {
@@ -1393,7 +1393,7 @@ index e9f3eac..c728f06 100644
                    &b.label,
                    if b.danger {
                       BtnVariant::Critical
-@@ -3659,11 +3680,13 @@ fn build_page_body(
+@@ -3756,11 +3777,13 @@ fn build_page_body(
                       BtnVariant::Secondary
                    },
                    BtnSize::Small,
@@ -1409,7 +1409,7 @@ index e9f3eac..c728f06 100644
              }
              block = gpui::push_div(block, row);
              body = gpui::push_div(body, block);
-@@ -3703,14 +3726,7 @@ fn build_page_body(
+@@ -3839,14 +3862,7 @@ fn build_page_body(
              on_toggle,
           } => {
              let action = page_action(kept, ModalAction::Switch(Arc::clone(on_toggle)));
@@ -1425,7 +1425,7 @@ index e9f3eac..c728f06 100644
                 body = gpui::push_div(body, row);
              }
           },
-@@ -3812,33 +3828,7 @@ impl Tree<'_> {
+@@ -3948,33 +3964,7 @@ impl Tree<'_> {
           PageKind::Scroll {
              max_height,
              columns,
@@ -1460,7 +1460,7 @@ index e9f3eac..c728f06 100644
           PageKind::Text { text, style, color } => self.text(node, text, *style, *color),
           PageKind::Button {
              label,
-@@ -3862,14 +3852,7 @@ impl Tree<'_> {
+@@ -3998,14 +3988,7 @@ impl Tree<'_> {
                    on_event(PageEvent::Toggled(key, on));
                 })),
              );
@@ -1476,7 +1476,7 @@ index e9f3eac..c728f06 100644
           },
           PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
              let path = crate::icons::path(icon)?;
-@@ -3892,6 +3875,42 @@ impl Tree<'_> {
+@@ -4028,6 +4011,42 @@ impl Tree<'_> {
        }
     }
  
@@ -1519,7 +1519,7 @@ index e9f3eac..c728f06 100644
     fn button(
        &self,
        node: &PageNode,
-@@ -3916,13 +3935,16 @@ impl Tree<'_> {
+@@ -4052,13 +4071,16 @@ impl Tree<'_> {
              }
           })),
        );
@@ -1542,7 +1542,7 @@ index e9f3eac..c728f06 100644
     }
  
     fn input(
-@@ -4073,16 +4095,19 @@ fn group_row(
+@@ -4215,16 +4237,19 @@ fn group_row(
              &raw const MODAL_SWITCH_VTBL,
              action,
           )?;
@@ -1564,7 +1564,7 @@ index e9f3eac..c728f06 100644
           label,
           description,
           value,
-@@ -4125,6 +4150,7 @@ fn group_row(
+@@ -4267,6 +4292,7 @@ fn group_row(
                    at: Some((section, row_idx)),
                    label: label.clone(),
                 },
@@ -1572,7 +1572,7 @@ index e9f3eac..c728f06 100644
                 on_press,
              );
           }
-@@ -4225,18 +4251,83 @@ fn back_row(
+@@ -4367,18 +4393,83 @@ fn back_row(
           at: None,
           label: label.to_owned(),
        },
@@ -1660,7 +1660,7 @@ index e9f3eac..c728f06 100644
  }
  
  /// A click on a row from [`pressable_row`].
-@@ -4523,15 +4614,21 @@ unsafe fn field_element(
+@@ -4665,15 +4756,21 @@ unsafe fn field_element(
  fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     let msym = MODAL_SYM.get()?;
  
@@ -1684,7 +1684,7 @@ index e9f3eac..c728f06 100644
     if animating {
        schedule_next_frame(window, app);
     }
-@@ -4800,6 +4897,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4944,6 +5041,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     if interactive {
        on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
        on_mouse_down(&mut card, &CARD_PRESS_VTBL);
@@ -1693,10 +1693,10 @@ index e9f3eac..c728f06 100644
     Some(gpui::push_div(
        with_hidden_root(scrim, root, msym, window, app),
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index a378a2b..40b42ed 100644
+index 85168c08..628ebdf7 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -23,6 +23,7 @@ pub mod counts;
+@@ -25,6 +25,7 @@ pub mod counts;
  pub mod dismiss_stack;
  #[cfg(desktop_locators)]
  pub mod fields;
@@ -1704,7 +1704,7 @@ index a378a2b..40b42ed 100644
  #[cfg(desktop_locators)]
  pub mod favorite_media;
  #[cfg(desktop_locators)]
-@@ -771,6 +772,24 @@ pub const LOCATORS: &[Locator] = &[
+@@ -848,6 +849,24 @@ pub const LOCATORS: &[Locator] = &[
        },
     },
     #[cfg(desktop_locators)]
@@ -1729,7 +1729,7 @@ index a378a2b..40b42ed 100644
     Locator {
        name:     "scroll handle",
        families: DESKTOP,
-@@ -2234,13 +2253,44 @@ pub(crate) fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
+@@ -2461,13 +2480,44 @@ pub(crate) fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
  #[cfg(desktop_locators)]
  pub fn hookable(ix: &Index<'_>, func: usize) -> Found<String> {
     match ix.isa {
@@ -1779,7 +1779,7 @@ index a378a2b..40b42ed 100644
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
 new file mode 100644
-index 0000000..4f9e11e
+index 00000000..4f9e11ea
 --- /dev/null
 +++ b/crates/sigs/src/locate/focus.rs
 @@ -0,0 +1,736 @@
@@ -2520,7 +2520,7 @@ index 0000000..4f9e11e
 +   }
 +}
 diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
-index f1724df..da4c429 100644
+index 402d2c52..ccfad38e 100644
 --- a/crates/sigs/src/locate/scroll.rs
 +++ b/crates/sigs/src/locate/scroll.rs
 @@ -65,6 +65,9 @@ pub struct ScrollHandle {

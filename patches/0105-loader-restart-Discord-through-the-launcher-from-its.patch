@@ -1,0 +1,48 @@
+From bf5db4db2e21015cdc08458d979fe2ab5b1d7b55 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 03:15:14 +0000
+Subject: [PATCH 105/128] loader: restart Discord through the launcher from its
+ own executable
+
+The loader found a restart of Discord by the AppImage path in the last
+argument of the restart script. Discord's Linux packages run without an
+AppImage, so the restart script gets Discord's own executable. The loader
+did not find the restart, and Discord started again without Sunbird.
+
+The loader now finds the restart when the last argument is the path of
+the executable that runs. It gives the restart script the launcher in
+place of that path.
+---
+ crates/loader/src/lib.rs | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index a77ae4e5..0b2e898a 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -551,10 +551,10 @@ mod linux {
+       }
+    }
+ 
+-   /// Discord restarts by spawning `env bash -c <script> <pid> $APPIMAGE`,
+-   /// where the script waits for it to exit and then runs `$APPIMAGE` with
++   /// Discord restarts by spawning `env bash -c <script> <pid> <exe>`, where
++   /// the script waits for it to exit and then runs its own executable with
+    /// the environment [`claim`] took this library out of. This gives the
+-   /// script the launcher in `$SUNBIRD_RESTART_EXE` in place of the `AppImage`.
++   /// script the launcher in `$SUNBIRD_RESTART_EXE` in place of the executable.
+    /// The launcher preloads Sunbird into the new run, and every other child
+    /// stays without it.
+    ///
+@@ -591,8 +591,9 @@ mod linux {
+          let entries = std::slice::from_raw_parts(argv, count);
+          let restart = count > 2
+             && CStr::from_ptr(entries[1]) == c"bash"
+-            && env::var_os("APPIMAGE")
+-               .is_some_and(|app| CStr::from_ptr(entries[count - 1]).to_bytes() == app.as_bytes());
++            && env::current_exe().is_ok_and(|exe| {
++               CStr::from_ptr(entries[count - 1]).to_bytes() == exe.as_os_str().as_bytes()
++            });
+          (entries, restart)
+       };
+       if !restart {

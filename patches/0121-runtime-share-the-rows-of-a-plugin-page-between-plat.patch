@@ -1,0 +1,486 @@
+From e2bb041534725c59cec79d194e75c88833025b1f Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 01:56:56 +0000
+Subject: [PATCH 121/128] runtime: share the rows of a plugin page between
+ platforms
+
+Mobile and desktop each made the rows of a plugin page: the Edit code,
+Reload and Uninstall actions, the Permissions card and the Info card.
+The runtime now makes these rows in `plugin_page.rs`, and each platform
+draws them with its own widgets and icons.
+
+Desktop still hides Edit code for a wasm plugin and adds its Desktop
+row to the Info card.
+---
+ .../runtime-desktop/src/gpui/plugin_page.rs   | 162 ++++++++----------
+ crates/runtime-mobile/src/settings/plugin.rs  | 102 +++++------
+ crates/runtime/src/lib.rs                     |   1 +
+ crates/runtime/src/plugin_page.rs             | 128 ++++++++++++++
+ 4 files changed, 245 insertions(+), 148 deletions(-)
+ create mode 100644 crates/runtime/src/plugin_page.rs
+
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index 45c5e2d5..37d33b9c 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -18,8 +18,11 @@ use std::{
+ use phoenix_runtime::{
+    Chosen,
+    Control,
+-   PluginState,
+    SettingGroup,
++   plugin_page::{
++      self as page,
++      Action as PageAction,
++   },
+ };
+ 
+ use super::{
+@@ -227,69 +230,67 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
+ /// The plugin page's Edit code, Reload and, for an installed plugin,
+ /// Uninstall rows.
+ fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
+-   let mut actions = Vec::new();
+-   // A wasm plugin has no JS source to edit.
+-   if !phoenix_runtime::runs_wasm(&plugin.name) {
+-      let owned = plugin.name.clone();
+-      actions.push(ModalRow::Item {
+-         id:          "sunbird-row-edit-code".to_owned(),
+-         label:       "Edit code".to_owned(),
+-         description: None,
+-         value:       None,
+-         icon:        crate::context_menu::icon_svg(Some("res://ic_mana_angle_brackets")),
+-         checked:     false,
+-         opens:       true,
+-         danger:      false,
+-         on_press:    Some(Arc::new(move || {
+-            // Edit code does not touch the GPUI window or app context.
+-            run(
+-               Action::EditPluginCode(owned.clone()),
+-               ptr::null_mut(),
+-               ptr::null_mut(),
+-            );
+-         })),
+-      });
+-   }
+-   if plugin.state.supported() {
+-      let owned = plugin.name.clone();
+-      actions.push(ModalRow::Item {
+-         id:          "sunbird-row-reload".to_owned(),
+-         label:       "Reload".to_owned(),
+-         description: None,
+-         value:       None,
+-         icon:        crate::context_menu::icon_svg(Some("res://ic_mana_puzzle_piece_retry")),
+-         checked:     false,
+-         opens:       false,
+-         danger:      false,
+-         on_press:    Some(Arc::new(move || {
+-            phoenix_runtime::reload(&owned);
+-            refresh(&owned);
+-         })),
+-      });
+-   }
+-   if plugin.installed {
+-      let owned = plugin.name.clone();
+-      actions.push(ModalRow::Item {
+-         id:          "sunbird-row-uninstall".to_owned(),
+-         label:       "Uninstall".to_owned(),
+-         description: None,
+-         value:       None,
+-         icon:        crate::context_menu::icon_svg(Some("res://ic_mana_puzzle_piece_minus")),
+-         checked:     false,
+-         opens:       false,
+-         danger:      true,
+-         on_press:    Some(Arc::new(move || {
+-            // Uninstalling does not touch the GPUI window or app context.
+-            run(
+-               Action::UninstallPlugin(owned.clone()),
+-               ptr::null_mut(),
+-               ptr::null_mut(),
+-            );
+-            refresh(&owned);
+-         })),
+-      });
+-   }
+-   actions
++   page::actions(plugin)
++      .into_iter()
++      // A wasm plugin has no JS source to edit.
++      .filter(|&action| action != PageAction::EditCode || !phoenix_runtime::runs_wasm(&plugin.name))
++      .map(|action| {
++         let owned = plugin.name.clone();
++         let (id, icon, on_press): (_, _, Arc<dyn Fn() + Send + Sync>) = match action {
++            PageAction::EditCode => {
++               (
++                  "sunbird-row-edit-code",
++                  "res://ic_mana_angle_brackets",
++                  Arc::new(move || {
++                     // Edit code does not touch the GPUI window or app context.
++                     run(
++                        Action::EditPluginCode(owned.clone()),
++                        ptr::null_mut(),
++                        ptr::null_mut(),
++                     );
++                  }),
++               )
++            },
++            PageAction::Reload => {
++               (
++                  "sunbird-row-reload",
++                  "res://ic_mana_puzzle_piece_retry",
++                  Arc::new(move || {
++                     phoenix_runtime::reload(&owned);
++                     refresh(&owned);
++                  }),
++               )
++            },
++            PageAction::Uninstall => {
++               (
++                  "sunbird-row-uninstall",
++                  "res://ic_mana_puzzle_piece_minus",
++                  Arc::new(move || {
++                     // Uninstalling does not touch the GPUI window or app
++                     // context.
++                     run(
++                        Action::UninstallPlugin(owned.clone()),
++                        ptr::null_mut(),
++                        ptr::null_mut(),
++                     );
++                     refresh(&owned);
++                  }),
++               )
++            },
++         };
++         ModalRow::Item {
++            id:          id.to_owned(),
++            label:       action.label().to_owned(),
++            description: None,
++            value:       None,
++            icon:        crate::context_menu::icon_svg(Some(icon)),
++            checked:     false,
++            opens:       action == PageAction::EditCode,
++            danger:      action == PageAction::Uninstall,
++            on_press:    Some(on_press),
++         }
++      })
++      .collect()
+ }
+ 
+ /// The plugin page's Permissions and Info cards.
+@@ -307,31 +308,14 @@ fn about_sections(plugin: &phoenix_runtime::PluginInfo) -> [ModalSection; 2] {
+          on_press:    None,
+       }
+    };
+-   let permissions = if plugin.permissions.is_empty() {
+-      vec![value("Reaches", "its own settings and storage only")]
+-   } else {
+-      plugin
+-         .permissions
+-         .iter()
+-         .map(|permission| value(permission.label(), permission.summary()))
+-         .collect()
+-   };
+-
+-   let mut info = vec![value("Name", &plugin.name)];
+-   for (label, field) in [
+-      ("Version", &plugin.header.version),
+-      ("Author", &plugin.header.author),
+-   ] {
+-      if let Some(field) = field {
+-         info.push(value(label, field));
+-      }
+-   }
+-   info.push(value("Status", match &plugin.state {
+-      PluginState::Unsupported { .. } => "Unsupported",
+-      PluginState::Failed(_) => "failed",
+-      PluginState::On => "running",
+-      PluginState::Off => "off",
+-   }));
++   let permissions = page::permission_rows(plugin)
++      .into_iter()
++      .map(|(label, field)| value(label, field))
++      .collect();
++   let mut info = page::info_rows(plugin)
++      .into_iter()
++      .map(|(label, field)| value(label, field))
++      .collect::<Vec<_>>();
+    let desktop = match DesktopCompat::of(&plugin.name, &plugin.header.platform) {
+       DesktopCompat::Full => None,
+       DesktopCompat::Partial => Some("partial support"),
+diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
+index 531617f8..91d90835 100644
+--- a/crates/runtime-mobile/src/settings/plugin.rs
++++ b/crates/runtime-mobile/src/settings/plugin.rs
+@@ -6,6 +6,10 @@ use phoenix_runtime::{
+    PluginState,
+    Setting,
+    SettingGroup,
++   plugin_page::{
++      self,
++      Action,
++   },
+ };
+ use phoenix_ui_mobile::Prop;
+ use phoenix_wire::Value;
+@@ -42,11 +46,9 @@ use crate::{
+ 
+ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+    let name = &plugin.name;
+-   let (subtitle, status) = match &plugin.state {
+-      PluginState::Unsupported { .. } => (None, "Unsupported"),
+-      PluginState::Failed(error) => (Some(format!("Failed: {error}")), "failed"),
+-      PluginState::On => (None, "running"),
+-      PluginState::Off => (None, "off"),
++   let subtitle = match &plugin.state {
++      PluginState::Failed(error) => Some(format!("Failed: {error}")),
++      PluginState::Unsupported { .. } | PluginState::On | PluginState::Off => None,
+    };
+    let switch = if plugin.state.supported() {
+       switch_row(
+@@ -62,64 +64,46 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+    };
+    let mut sections = vec![section("", vec![switch])];
+    sections.extend(setting_sections(plugin, None));
+-   let mut actions = vec![button_row(
+-      "Edit code",
+-      ICON_CONSOLE,
+-      Some(Press::EditCode(name.clone())),
+-      true,
+-   )];
+-   if plugin.state.supported() {
+-      actions.push(button_row(
+-         "Reload",
+-         ICON_RELOAD,
+-         Some(Press::Reload(name.clone())),
+-         false,
+-      ));
+-   }
+-   if plugin.installed {
+-      let mut uninstall = button_row(
+-         "Uninstall",
+-         ICON_UNINSTALL,
+-         Some(Press::Uninstall(name.clone())),
+-         false,
+-      );
+-      // `root > row > [icon, label]`, both in the danger color.
+-      if let Some(row) = uninstall.kids.first_mut() {
+-         if let Some(icon) = row.kids.get_mut(0) {
+-            icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
+-         }
+-         if let Some(label) = row.kids.get_mut(1) {
+-            label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
++   let actions = plugin_page::actions(plugin)
++      .into_iter()
++      .map(|action| {
++         let (icon, press) = match action {
++            Action::EditCode => (ICON_CONSOLE, Press::EditCode(name.clone())),
++            Action::Reload => (ICON_RELOAD, Press::Reload(name.clone())),
++            Action::Uninstall => (ICON_UNINSTALL, Press::Uninstall(name.clone())),
++         };
++         let mut row = button_row(
++            action.label(),
++            icon,
++            Some(press),
++            action == Action::EditCode,
++         );
++         // `root > row > [icon, label]`, both in the danger color.
++         if action == Action::Uninstall
++            && let Some(row) = row.kids.first_mut()
++         {
++            if let Some(icon) = row.kids.get_mut(0) {
++               icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
++            }
++            if let Some(label) = row.kids.get_mut(1) {
++               label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
++            }
+          }
+-      }
+-      actions.push(uninstall);
+-   }
++         row
++      })
++      .collect();
+    sections.push(section("", actions));
+-   let mut info = vec![value_row("Name", &plugin.name, None)];
+-   for (label, value) in [
+-      ("Version", &plugin.header.version),
+-      ("Author", &plugin.header.author),
+-   ] {
+-      if let Some(value) = value {
+-         info.push(value_row(label, value, None));
+-      }
+-   }
+-   info.push(value_row("Status", status, None));
+-   let permissions = if plugin.permissions.is_empty() {
+-      vec![value_row(
+-         "Reaches",
+-         "its own settings and storage only",
+-         None,
+-      )]
+-   } else {
+-      plugin
+-         .permissions
+-         .iter()
+-         .map(|permission| value_row(permission.label(), permission.summary(), None))
++   let rows = |rows: Vec<(&str, &str)>| -> Vec<Tree> {
++      rows
++         .into_iter()
++         .map(|(label, value)| value_row(label, value, None))
+          .collect()
+    };
+-   sections.push(section("Permissions", permissions));
+-   sections.push(section("Info", info));
++   sections.push(section(
++      "Permissions",
++      rows(plugin_page::permission_rows(plugin)),
++   ));
++   sections.push(section("Info", rows(plugin_page::info_rows(plugin))));
+    sections
+ }
+ 
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 5b30e6cc..38d7fecb 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -54,6 +54,7 @@ pub mod located;
+ pub mod native;
+ pub mod permissions;
+ mod platform;
++pub mod plugin_page;
+ mod plugin_platform;
+ pub mod remote;
+ pub mod store;
+diff --git a/crates/runtime/src/plugin_page.rs b/crates/runtime/src/plugin_page.rs
+new file mode 100644
+index 00000000..bb7d5b8e
+--- /dev/null
++++ b/crates/runtime/src/plugin_page.rs
+@@ -0,0 +1,128 @@
++//! The rows a plugin's page shows on every platform, which each platform draws
++//! in its own widgets.
++
++use crate::{
++   PluginInfo,
++   PluginState,
++};
++
++/// A row of the page's actions card, in the order it shows them.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Action {
++   EditCode,
++   Reload,
++   /// Drawn in the danger color.
++   Uninstall,
++}
++
++impl Action {
++   #[must_use]
++   pub const fn label(self) -> &'static str {
++      match self {
++         Self::EditCode => "Edit code",
++         Self::Reload => "Reload",
++         Self::Uninstall => "Uninstall",
++      }
++   }
++}
++
++/// What the actions card holds for `plugin`.
++#[must_use]
++pub fn actions(plugin: &PluginInfo) -> Vec<Action> {
++   let mut actions = vec![Action::EditCode];
++   if plugin.state.supported() {
++      actions.push(Action::Reload);
++   }
++   if plugin.installed {
++      actions.push(Action::Uninstall);
++   }
++   actions
++}
++
++/// The Permissions card, a label and a value per row.
++#[must_use]
++pub fn permission_rows(plugin: &PluginInfo) -> Vec<(&'static str, &'static str)> {
++   if plugin.permissions.is_empty() {
++      return vec![("Reaches", "its own settings and storage only")];
++   }
++   plugin
++      .permissions
++      .iter()
++      .map(|permission| (permission.label(), permission.summary()))
++      .collect()
++}
++
++/// The Info card, a label and a value per row.
++#[must_use]
++pub fn info_rows(plugin: &PluginInfo) -> Vec<(&'static str, &str)> {
++   let mut info = vec![("Name", plugin.name.as_str())];
++   for (label, value) in [
++      ("Version", &plugin.header.version),
++      ("Author", &plugin.header.author),
++   ] {
++      if let Some(value) = value {
++         info.push((label, value.as_str()));
++      }
++   }
++   info.push(("Status", status(&plugin.state)));
++   info
++}
++
++const fn status(state: &PluginState) -> &'static str {
++   match state {
++      PluginState::Unsupported { .. } => "Unsupported",
++      PluginState::Failed(_) => "failed",
++      PluginState::On => "running",
++      PluginState::Off => "off",
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++   use crate::{
++      Header,
++      permissions::Permission,
++   };
++
++   fn plugin(state: PluginState, installed: bool) -> PluginInfo {
++      PluginInfo {
++         name: "flags".to_owned(),
++         state,
++         installed,
++         header: Header::default(),
++         settings: Vec::new(),
++         permissions: Vec::new(),
++      }
++   }
++
++   #[test]
++   fn an_unsupported_bundled_plugin_only_shows_its_code() {
++      let unsupported = plugin(PluginState::Unsupported { requested: true }, false);
++      assert_eq!(actions(&unsupported), [Action::EditCode]);
++      let failed = plugin(PluginState::Failed("boom".to_owned()), true);
++      assert_eq!(actions(&failed), [
++         Action::EditCode,
++         Action::Reload,
++         Action::Uninstall
++      ]);
++   }
++
++   #[test]
++   fn info_and_permissions_show_what_the_plugin_declares() {
++      let mut flags = plugin(PluginState::Off, true);
++      assert_eq!(permission_rows(&flags), [(
++         "Reaches",
++         "its own settings and storage only"
++      )]);
++      assert_eq!(info_rows(&flags), [("Name", "flags"), ("Status", "off")]);
++      flags.header.author = Some("Rayward".to_owned());
++      flags.permissions = vec![Permission::Http];
++      assert_eq!(permission_rows(&flags), [("Web requests", "any host")]);
++      assert_eq!(info_rows(&flags), [
++         ("Name", "flags"),
++         ("Author", "Rayward"),
++         ("Status", "off")
++      ]);
++   }
++}

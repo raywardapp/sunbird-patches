@@ -1,7 +1,7 @@
-From 5f4f29042becceb4d75ed5a2be5414706a1e59d0 Mon Sep 17 00:00:00 2001
+From bcc470c85aab81bb50be75d0064d637edd620eee Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 17:27:57 +0000
-Subject: [PATCH 020/100] runtime: a mount's replace swaps a keyed node's
+Subject: [PATCH 020/128] runtime: a mount's replace swaps a keyed node's
  children in place
 
 A plugin can give a mounted node a key and later replace the children of
@@ -20,10 +20,10 @@ twice in one mount makes mount and replace throw a TypeError.
  7 files changed, 416 insertions(+), 12 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
-index efa1a9e..3a0b2c0 100644
+index 98283732..fcebe9d1 100644
 --- a/crates/runtime-mobile/src/js/mod.rs
 +++ b/crates/runtime-mobile/src/js/mod.rs
-@@ -58,7 +58,7 @@ pub struct Mobile<'js> {
+@@ -67,7 +67,7 @@ pub struct Mobile<'js> {
     pub banners:        RefCell<HashMap<u32, (String, Function<'js>)>>,
     /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
     /// by mount id.
@@ -33,7 +33,7 @@ index efa1a9e..3a0b2c0 100644
  
  // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
 diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
-index 847cc3d..12b699c 100644
+index 847cc3dd..12b699c1 100644
 --- a/crates/runtime-mobile/src/js/mount.rs
 +++ b/crates/runtime-mobile/src/js/mount.rs
 @@ -1,5 +1,10 @@
@@ -250,10 +250,10 @@ index 847cc3d..12b699c 100644
  }
  
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index bc2d93d..ab05086 100644
+index 47dce728..b20f2daa 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -437,6 +437,9 @@ struct Patches {
+@@ -438,6 +438,9 @@ struct Patches {
     /// id).
     patched_lists:  HashMap<i32, HashSet<u64>>,
     slots:          Vec<Slot>,
@@ -264,7 +264,7 @@ index bc2d93d..ab05086 100644
     handlers:       HashMap<i32, Handler>,
     results:        HashMap<(ContributionId, Place), Outcome>,
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index b888b91..7d21cf0 100644
+index b888b912..7d21cf06 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
 @@ -1,6 +1,9 @@
@@ -548,7 +548,7 @@ index b888b91..7d21cf0 100644
 +   }
 +}
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 9693c5f..cc88348 100644
+index 9693c5fd..cc88348f 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
 @@ -50,10 +50,10 @@ impl Patches {
@@ -567,10 +567,10 @@ index 9693c5f..cc88348 100644
              self.forget_slot(&slot);
              orphans.extend(slot.all);
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 73cdb72..371f2ba 100644
+index fd58ec26..1dd4d0d5 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -233,6 +233,12 @@ pub enum Job {
+@@ -238,6 +238,12 @@ pub enum Job {
     },
     /// Unmount a raw JS-built subtree.
     Unmount(u32),
@@ -583,7 +583,7 @@ index 73cdb72..371f2ba 100644
     /// Run callback `callback` for raw JS mount `mount`.
     MountCallback {
        mount:    u32,
-@@ -273,6 +279,7 @@ pub fn queue(job: Job) {
+@@ -278,6 +284,7 @@ pub fn queue(job: Job) {
  
  /// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
  /// The engine and the patch state are never held together.
@@ -591,7 +591,7 @@ index 73cdb72..371f2ba 100644
  pub fn run(job: Job) -> Vec<Op> {
     match job {
        Job::Refresh(target) => patches().redraw(target),
-@@ -370,6 +377,7 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -376,6 +383,7 @@ pub fn run(job: Job) -> Vec<Op> {
           node,
        } => patches().open_mount(id, parent, before, node),
        Job::Unmount(id) => mount::close(id),
@@ -600,10 +600,10 @@ index 73cdb72..371f2ba 100644
           mount,
           callback: id,
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 1b0199d..1627b58 100644
+index c3336446..cc45b460 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1358,6 +1358,9 @@ declare namespace Phoenix {
+@@ -1399,6 +1399,9 @@ declare namespace Phoenix {
      onPress?(): void;
      /// Dismiss handler for overlays like `"sheet"` (`on: ["dismiss"]` is added automatically).
      onDismiss?(): void;
@@ -613,7 +613,7 @@ index 1b0199d..1627b58 100644
    }
  
    interface MountOptions {
-@@ -1436,6 +1439,13 @@ declare namespace Phoenix {
+@@ -1477,6 +1480,13 @@ declare namespace Phoenix {
      update?(id?: string): void;
    }
  
@@ -627,7 +627,7 @@ index 1b0199d..1627b58 100644
    interface ProfileTabRemover extends Remover {
      /// Mobile only. Opens the tab's page on the profile of `userId`, when that profile is on
      /// screen.
-@@ -1774,7 +1784,7 @@ declare namespace Phoenix {
+@@ -1837,7 +1847,7 @@ declare namespace Phoenix {
      root(): number | null;
      /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
      /// function that unmounts and deletes all created nodes.

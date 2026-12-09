@@ -1,7 +1,7 @@
-From fb9d81c782985e4c2cb07ca3baf0cb5cd7e4b269 Mon Sep 17 00:00:00 2001
+From 0eb183b1c1fb066bffaf17b4647362f0f2b91f0a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 16:06:07 +0000
-Subject: [PATCH 034/100] runtime: a slot goes when a recycled row moves its
+Subject: [PATCH 034/128] runtime: a slot goes when a recycled row moves its
  anchor to another parent
 
 A virtualized list can reuse a node of a row for another part of the
@@ -32,10 +32,10 @@ only when no other Mention slot shows that message.
  3 files changed, 636 insertions(+), 73 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index ac2085c..94c4da8 100644
+index be46fa5a..a67b002b 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -480,8 +480,8 @@ struct Patches {
+@@ -481,8 +481,8 @@ struct Patches {
     /// The user a member or header decoration's place is about, once the
     /// worker read it from Phoenix's cache.
     users:          HashMap<Place, Option<String>>,
@@ -47,7 +47,7 @@ index ac2085c..94c4da8 100644
     late:           Vec<Op>,
     /// Message text color plugins asked for, by message id.
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 8ca015f..4d7934c 100644
+index 341d7aa6..a8e22696 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -42,6 +42,7 @@ use crate::{
@@ -66,7 +66,7 @@ index 8ca015f..4d7934c 100644
           named.extend(renamed_ids);
           self.anchor(
              named,
-@@ -506,6 +508,63 @@ impl Patches {
+@@ -508,6 +510,63 @@ impl Patches {
        }
     }
  
@@ -130,7 +130,7 @@ index 8ca015f..4d7934c 100644
     fn anchor(
        &mut self,
        named: Vec<i32>,
-@@ -669,16 +728,19 @@ impl Patches {
+@@ -671,16 +730,19 @@ impl Patches {
     }
  }
  
@@ -154,7 +154,7 @@ index 8ca015f..4d7934c 100644
              {
                 Some(*id)
              },
-@@ -749,6 +811,7 @@ mod tests {
+@@ -751,6 +813,7 @@ mod tests {
        ViewKind,
        get_prop,
        mirror::Created,
@@ -162,7 +162,7 @@ index 8ca015f..4d7934c 100644
     };
     use phoenix_wire::Value;
  
-@@ -816,12 +879,12 @@ mod tests {
+@@ -818,12 +881,12 @@ mod tests {
        }
     }
  
@@ -177,7 +177,7 @@ index 8ca015f..4d7934c 100644
           label: String::new(),
           icon: None,
           tint: None,
-@@ -830,6 +893,11 @@ mod tests {
+@@ -832,6 +895,11 @@ mod tests {
           conditional: false,
           pressable: false,
        });
@@ -189,7 +189,7 @@ index 8ca015f..4d7934c 100644
        patches.results.insert(
           (id, Place::Message(flagged.to_owned())),
           Outcome::Text(Some(flag(None))),
-@@ -840,6 +908,139 @@ mod tests {
+@@ -842,6 +910,139 @@ mod tests {
        );
     }
  
@@ -329,7 +329,7 @@ index 8ca015f..4d7934c 100644
     #[test]
     fn a_recycled_row_drops_the_old_message_s_pill() {
        let mut patches = Patches {
-@@ -956,6 +1157,319 @@ mod tests {
+@@ -958,6 +1159,319 @@ mod tests {
        );
     }
  
@@ -650,7 +650,7 @@ index 8ca015f..4d7934c 100644
     fn a_row_recycled_to_a_flagged_message_draws_its_pill() {
        let mut patches = Patches {
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 3714244..5c3d1dc 100644
+index 3714244a..5c3d1dca 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
 @@ -48,60 +48,16 @@ impl Patches {

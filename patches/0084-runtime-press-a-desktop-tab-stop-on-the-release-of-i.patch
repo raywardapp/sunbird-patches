@@ -1,7 +1,7 @@
-From b4b352d2190542ffa64a6cd5332449d6901b0f0d Mon Sep 17 00:00:00 2001
+From 33354e31160dfce8337267eeaa23cb954c2f3112 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 21:54:37 +0000
-Subject: [PATCH 084/100] runtime: press a desktop tab stop on the release of
+Subject: [PATCH 084/128] runtime: press a desktop tab stop on the release of
  its key
 
 Enter and Space pressed the focused stop on each key-down. X11 sends
@@ -22,32 +22,27 @@ properties: it subtracts the first tag from the event tag, and it sets
 the propagate flag of the `App`. Sigs also finds where the key event
 starts in the event, from the copy of the event that the function makes.
 ---
- crates/runtime-desktop/src/focus.rs | 243 ++++++++++++++---
- crates/sigs/src/locate.rs           |   1 +
- crates/sigs/src/locate/focus.rs     | 399 +++++++++++++++++++++++++++-
- 3 files changed, 607 insertions(+), 36 deletions(-)
+ crates/runtime-desktop/src/focus.rs          | 258 ++++++++++--
+ crates/runtime-desktop/src/gpui_shortcuts.rs |   5 +
+ crates/sigs/src/locate.rs                    |   1 +
+ crates/sigs/src/locate/focus.rs              | 399 ++++++++++++++++++-
+ 4 files changed, 627 insertions(+), 36 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
-index 2e4842a..1d60a25 100644
+index 479b5680..2267dcc6 100644
 --- a/crates/runtime-desktop/src/focus.rs
 +++ b/crates/runtime-desktop/src/focus.rs
-@@ -53,6 +53,7 @@ type KeyFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut c_
- type ClampFn = unsafe fn(*mut u8, *const [f32; 4], *const u8, *mut u8, *mut u8) -> (f32, f32);
- type InsertFn = unsafe extern "C" fn(*mut c_void, *const Handle);
- type LockStepFn = unsafe extern "C" fn(bool, *mut c_void, *mut c_void) -> bool;
-+type DispatchFn = unsafe fn(*mut c_void, *const u32, *mut c_void) -> (bool, bool);
- 
- /// The ring's width, as web's react-focus-rings draws it.
- const RING: f32 = 4.0;
-@@ -83,6 +84,7 @@ static KEY: OnceLock<KeyFn> = OnceLock::new();
+@@ -83,6 +83,9 @@ static KEY: OnceLock<KeyFn> = OnceLock::new();
  static CLAMP: OnceLock<ClampFn> = OnceLock::new();
  static INSERT: OnceLock<InsertFn> = OnceLock::new();
  static LOCK_STEP: OnceLock<LockStepFn> = OnceLock::new();
-+static DISPATCH: OnceLock<DispatchFn> = OnceLock::new();
++/// GPUI's input dispatch, which [`crate::gpui_shortcuts`] hooks and then
++/// passes each event to [`on_dispatch`].
++static SHORTCUTS_DISPATCH: OnceLock<usize> = OnceLock::new();
  /// The tab stops painted since the modal frame began, in paint order, while
  /// a page shows, so they always belong to the stops drawn last.
  static PAINTED: Mutex<Vec<Painted>> = Mutex::new(Vec::new());
-@@ -198,6 +200,24 @@ enum Place {
+@@ -198,6 +201,24 @@ enum Place {
     Moved,
  }
  
@@ -72,7 +67,7 @@ index 2e4842a..1d60a25 100644
  #[derive(Default)]
  struct State {
     stops:      Vec<Stop>,
-@@ -222,6 +242,8 @@ struct State {
+@@ -222,6 +243,8 @@ struct State {
     footer:     usize,
     /// A key moved focus, so the ring shows, as `:focus-visible` does.
     visible:    bool,
@@ -81,7 +76,7 @@ index 2e4842a..1d60a25 100644
     /// The focused stop moved and should be scrolled into view.
     reveal:     bool,
     /// Every other scroller laid out last frame: its offset cell and bounds.
-@@ -330,6 +352,37 @@ impl State {
+@@ -330,6 +353,37 @@ impl State {
     const fn pointer(&mut self) {
        self.visible = false;
        self.place = Place::Moved;
@@ -119,18 +114,22 @@ index 2e4842a..1d60a25 100644
     }
  }
  
-@@ -397,6 +450,10 @@ unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook
-          focus.lock_step,
-          on_lock_step as *const () as usize,
-       )?));
-+      let _ = DISPATCH.set(std::mem::transmute::<usize, DispatchFn>(hook(
-+         focus.dispatch,
-+         on_dispatch as *const () as usize,
-+      )?));
+@@ -349,6 +403,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       log::warn!("keyboard focus: {err}, the plugin modal takes no Tab");
+       return;
     }
-    Ok(())
- }
-@@ -728,20 +785,30 @@ fn next(ids: &[u64], focused: Option<u64>, forward: bool) -> Option<usize> {
++   if SHORTCUTS_DISPATCH.get() != Some(&focus.dispatch) {
++      log::warn!(
++         "keyboard focus: GPUI's input dispatch {:#x} is not hooked by the shortcuts, the plugin \
++          modal takes no Tab",
++         focus.dispatch
++      );
++      return;
++   }
+    let hooks = Hooks { focus, scroll };
+    // SAFETY: runs before Discord's threads.
+    let hooked = unsafe { hook(image, &hooks) };
+@@ -728,20 +790,30 @@ fn next(ids: &[u64], focused: Option<u64>, forward: bool) -> Option<usize> {
  ///
  /// `event` is the live event GPUI passes a key-down listener.
  unsafe fn is_key(hooks: &Hooks, event: *const u8, name: &[u8]) -> bool {
@@ -174,7 +173,7 @@ index 2e4842a..1d60a25 100644
  }
  
  /// Mana's focus lock moves focus until it lands inside its root, which a
-@@ -770,8 +837,8 @@ unsafe extern "C" fn on_tab(
+@@ -770,8 +842,8 @@ unsafe extern "C" fn on_tab(
     }
  }
  
@@ -185,7 +184,7 @@ index 2e4842a..1d60a25 100644
  unsafe extern "C" fn on_key(
     this: *const c_void,
     event: *const u8,
-@@ -783,36 +850,59 @@ unsafe extern "C" fn on_key(
+@@ -783,36 +855,69 @@ unsafe extern "C" fn on_key(
     let plain =
        unsafe { (0..MODIFIERS).all(|at| event.add(hooks.focus.modifiers + at).read() == 0) };
     // SAFETY: as above.
@@ -205,11 +204,23 @@ index 2e4842a..1d60a25 100644
  }
  
 -fn press(hooks: &Hooks, window: *mut c_void) {
-+/// Every input event of a window. The release of the key that armed a stop
-+/// presses it, so a held key presses once, and X11's key repeats, which
-+/// GPUI sends as fresh key-downs, press nothing more.
-+unsafe fn on_dispatch(window: *mut c_void, event: *const u32, app: *mut c_void) -> (bool, bool) {
-+   let hooks = HOOKS.wait();
++/// Notes that [`crate::gpui_shortcuts`] hooked GPUI's input dispatch at
++/// `dispatch`, which [`install`] needs to be the one its locator found.
++pub fn set_shortcuts_dispatch(dispatch: usize) {
++   let _ = SHORTCUTS_DISPATCH.set(dispatch);
++}
++
++/// Every input event of a window, before GPUI dispatches it. The release of
++/// the key that armed a stop presses it, so a held key presses once, and
++/// X11's key repeats, which GPUI sends as fresh key-downs, press nothing more.
++///
++/// # Safety
++///
++/// `event` is the live event that GPUI's dispatch got for `window`.
++pub unsafe fn on_dispatch(window: *mut c_void, event: *const u32) {
++   let Some(hooks) = HOOKS.get().filter(|_| READY.load(Ordering::Acquire)) else {
++      return;
++   };
 +   // SAFETY: GPUI passes the live event, whose tag is its first four bytes.
 +   if unsafe { event.read() } == hooks.focus.key_up {
 +      let mut state = lock();
@@ -230,8 +241,6 @@ index 2e4842a..1d60a25 100644
 +         crate::modal::force_redraw();
 +      }
 +   }
-+   // SAFETY: the trampoline runs GPUI's own dispatch with its own arguments.
-+   unsafe { (*DISPATCH.wait())(window, event, app) }
 +}
 +
 +/// The focused stop, which Enter and Space press, while the modal shows its
@@ -264,7 +273,7 @@ index 2e4842a..1d60a25 100644
  }
  
  /// Moves focus to the next or previous stop while the modal shows them in
-@@ -1187,6 +1277,91 @@ mod tests {
+@@ -1187,6 +1292,91 @@ mod tests {
           .collect()
     }
  
@@ -356,11 +365,34 @@ index 2e4842a..1d60a25 100644
     #[test]
     fn tab_runs_from_the_header_through_the_stops_to_the_footer() {
        assert_eq!(ids(&page(), &paint()), [2, 10, 21, 30, 3]);
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index 11866999..53910183 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -38,6 +38,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       )
+    } {
+       let _ = ORIGINAL.set(original);
++      crate::focus::set_shortcuts_dispatch(found.dispatch);
+       log::info!("gpui shortcuts: installed translated dispatch");
+    }
+ }
+@@ -94,6 +95,10 @@ fn alt_gr() -> bool {
+ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
+    let original = *ORIGINAL.wait();
+    let layout = KEY_DOWN.wait();
++   if !event.is_null() {
++      // SAFETY: GPUI's live event for `window`, before it dispatches it.
++      unsafe { crate::focus::on_dispatch(window, event.cast()) };
++   }
+    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
+    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
+       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 6ce6ae5..c675771 100644
+index f5f84586..2028d099 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -787,6 +787,7 @@ pub const LOCATORS: &[Locator] = &[
+@@ -864,6 +864,7 @@ pub const LOCATORS: &[Locator] = &[
                 found.tab_listener,
                 found.insert,
                 found.lock_step,
@@ -369,7 +401,7 @@ index 6ce6ae5..c675771 100644
              ] {
                 hookable(ix, func)?;
 diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
-index b4a2271..eb5aca3 100644
+index b4a2271c..eb5aca37 100644
 --- a/crates/sigs/src/locate/focus.rs
 +++ b/crates/sigs/src/locate/focus.rs
 @@ -12,10 +12,22 @@

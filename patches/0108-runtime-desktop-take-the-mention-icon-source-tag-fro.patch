@@ -1,0 +1,377 @@
+From 4f4ac64bca08e3b8aa4c7bcc54c2823cc884ca7b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 07:10:13 +0000
+Subject: [PATCH 108/128] runtime-desktop: take the mention icon source tag
+ from the locator
+
+Desktop Phoenix 0.1.0.2498 tags an image source that has a URL with 6,
+not 7, and tags a bundled icon with 5. The mentions locator now gives
+the tag of the path that stores a URL in the game mention icon, and
+ignores the path that stores a static string. The runtime writes that
+tag in each icon it adds, and does not compare the tags with a constant.
+---
+ crates/runtime-desktop/src/mentions.rs |  27 ++--
+ crates/sigs/src/locate/message.rs      | 164 ++++++++++++++++++++-----
+ 2 files changed, 144 insertions(+), 47 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/mentions.rs b/crates/runtime-desktop/src/mentions.rs
+index 8fc78fa5..79b6b756 100644
+--- a/crates/runtime-desktop/src/mentions.rs
++++ b/crates/runtime-desktop/src/mentions.rs
+@@ -54,10 +54,10 @@ const ITEM_BYTES: usize = 0xA8;
+ /// An inline child is `0x98` bytes, laid out as Discord's game mention icon:
+ /// the image source tag and its URL, an unset label and id, the text offset
+ /// the child follows, an unset tint, the size and the margins. The locator
+-/// checks the child's size, source tag and the offsets of its URL, id, text
+-/// offset, icon size and margins against the game mention's own child.
++/// checks the child's size and the offsets of its URL, id, text offset, icon
++/// size and margins against the game mention's own child, and gives its URL
++/// source tag.
+ const CHILD_BYTES: usize = 0x98;
+-const CHILD_URI: u64 = 7;
+ const CHILD_URL: usize = 8;
+ const CHILD_LABEL: usize = 0x38;
+ const CHILD_ID: usize = 0x50;
+@@ -93,6 +93,7 @@ struct Symbols {
+    handler:   usize,
+    vtable:    usize,
+    press:     usize,
++   source:    u64,
+ }
+ 
+ /// The user mentions of a message in the order its text shows them, and the
+@@ -156,7 +157,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       child_id,
+       child_margin,
+       child_bytes,
+-      child_tags,
++      child_source,
+       child_url,
+       child_text_at,
+       child_icon_size,
+@@ -165,16 +166,15 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       || child_id != CHILD_ID
+       || child_margin != CHILD_MARGIN
+       || child_bytes != CHILD_BYTES
+-      || !child_tags.contains(&CHILD_URI)
+       || child_url != CHILD_URL
+       || child_text_at != CHILD_TEXT_AT
+       || child_icon_size != CHILD_ICON_SIZE
+    {
+       log::warn!(
+          "desktop mentions: items of {item_bytes:#x} bytes and children of {child_bytes:#x} bytes \
+-          with the tags {child_tags:?}, the URL at {child_url:#x}, the id at {child_id:#x}, the \
+-          text offset at {child_text_at:#x}, the icon size at {child_icon_size:#x} and the \
+-          margins at {child_margin:#x} are not the layout drawn here, skipping"
++          with the URL at {child_url:#x}, the id at {child_id:#x}, the text offset at \
++          {child_text_at:#x}, the icon size at {child_icon_size:#x} and the margins at \
++          {child_margin:#x} are not the layout drawn here, skipping"
+       );
+       return;
+    }
+@@ -199,6 +199,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          handler,
+          vtable,
+          press,
++         source: child_source,
+       }
+    };
+    let _ = SYMBOLS.set(symbols);
+@@ -483,12 +484,12 @@ unsafe fn mention_text(symbols: &Symbols, item: *const u8) -> Option<(DrawnMenti
+    }
+ }
+ 
+-/// An image child drawing `url` after the first `after` bytes of an item's
+-/// text.
+-fn icon_child(url: &str, after: usize) -> Child {
++/// An image child drawing `url`, with the URL source tag `source`, after
++/// the first `after` bytes of an item's text.
++fn icon_child(source: u64, url: &str, after: usize) -> Child {
+    let mut child = Child([0; CHILD_BYTES]);
+    let mut put = |at: usize, bytes: &[u8]| child.0[at..at + bytes.len()].copy_from_slice(bytes);
+-   put(0, &CHILD_URI.to_le_bytes());
++   put(0, &source.to_le_bytes());
+    put(CHILD_LABEL, &[UNSET]);
+    put(CHILD_ID, &[UNSET]);
+    put(CHILD_TEXT_AT, &after.to_le_bytes());
+@@ -526,7 +527,7 @@ unsafe extern "C" fn push_detour(items: *mut c_void, item: *mut c_void) {
+       unsafe { (symbols.push)(items, item) };
+       return;
+    };
+-   let child = icon_child(&icon, len);
++   let child = icon_child(symbols.source, &icon, len);
+    let mut out = Item([0; ITEM_BYTES]);
+    // SAFETY: `add_child` moves the item into `out`, an item's size checked at
+    // install, with the child added, and the push moves `out` in its place.
+diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
+index 1861c245..5ca9cd9a 100644
+--- a/crates/sigs/src/locate/message.rs
++++ b/crates/sigs/src/locate/message.rs
+@@ -652,9 +652,10 @@ pub struct MessageMentions {
+    pub child_margin:    usize,
+    /// An inline child's size, the bytes `add_child` copies from its child.
+    pub child_bytes:     usize,
+-   /// The source tags of the game mention icon's child: the values the builder
+-   /// stores in its first word, which tag the icon's image source, sorted.
+-   pub child_tags:      Vec<u64>,
++   /// The source tag of an icon URL, the value the builder stores in the game
++   /// mention icon's first word on the path that gives it a URL. The other
++   /// path gives it a static string, a bundled icon.
++   pub child_source:    u64,
+    /// `child + child_url` holds the icon's URL, a `SharedString`. Its tag
+    /// byte is the one byte the builder stores in the child's second word.
+    pub child_url:       usize,
+@@ -763,7 +764,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+       item_bytes,
+       child_id,
+       child_margin,
+-      child_tags,
++      child_source,
+       child_url,
+       child_icon_size,
+    } = item_layout(ix, steps, add_child, &icon, child_bytes)?;
+@@ -779,7 +780,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+       child_id,
+       child_margin,
+       child_bytes,
+-      child_tags,
++      child_source,
+       child_url,
+       child_text_at,
+       child_icon_size,
+@@ -1102,7 +1103,7 @@ fn item_layout(
+          margins.len()
+       ));
+    };
+-   let (child_tags, child_url, child_icon_size) = icon_fields(
++   let (child_source, child_url, child_icon_size) = icon_fields(
+       ix,
+       steps,
+       start..add.index,
+@@ -1114,7 +1115,7 @@ fn item_layout(
+       item_bytes,
+       child_id,
+       child_margin,
+-      child_tags,
++      child_source,
+       child_url,
+       child_icon_size,
+    })
+@@ -1127,11 +1128,11 @@ fn within(at: isize, len: usize, child_bytes: usize) -> Option<usize> {
+       .filter(|at| at + len <= child_bytes)
+ }
+ 
+-/// The source tags of the game mention icon's `child`, and the offsets of
++/// The URL source tag of the game mention icon's `child`, and the offsets of
+ /// its URL and icon size, from the vector moves in `built`. The child's
+-/// first 16 bytes are copied through an `xmm` from a stack slot. The tags are
+-/// the 8-byte values stored in that slot before the load, and the URL's tag
+-/// is the one byte stored in its second word.
++/// first 16 bytes are copied through an `xmm` from a stack slot. The source
++/// tags are the 8-byte values stored in that slot before the load, and the
++/// URL's tag is the one byte stored in its second word.
+ fn icon_fields(
+    ix: &Index<'_>,
+    steps: &[Step],
+@@ -1139,7 +1140,7 @@ fn icon_fields(
+    child: isize,
+    child_margin: usize,
+    child_bytes: usize,
+-) -> Found<(Vec<u64>, usize, usize)> {
++) -> Found<(u64, usize, usize)> {
+    let sp = ix.isa.sp();
+    let regs = super::regs_of(ix, steps);
+    let vectors = built
+@@ -1166,26 +1167,7 @@ fn icon_fields(
+             .to_owned(),
+       );
+    }
+-   let mut child_tags = steps[..load.index]
+-      .iter()
+-      .zip(&regs)
+-      .filter_map(|(step, regs)| {
+-         match step.op {
+-            Op::Store {
+-               value: Value::Imm(tag),
+-               base,
+-               offset,
+-               size: 8,
+-            } if slot(regs, sp, base, offset) == Some(load.offset) => Some(tag),
+-            _ => None,
+-         }
+-      })
+-      .collect::<Vec<_>>();
+-   if child_tags.is_empty() {
+-      return Err("no source tag is stored for the game mention icon's child".to_owned());
+-   }
+-   child_tags.sort_unstable();
+-   child_tags.dedup();
++   let child_source = url_source(sp, &steps[..load.index], &regs, load.offset)?;
+    let mut urls = steps[..load.index]
+       .iter()
+       .zip(&regs)
+@@ -1225,7 +1207,7 @@ fn icon_fields(
+          sizes.len()
+       ));
+    };
+-   Ok((child_tags, child_url, child_icon_size))
++   Ok((child_source, child_url, child_icon_size))
+ }
+ 
+ /// A move at step `index` between an `xmm` register and `[rsp + offset]`,
+@@ -1299,7 +1281,7 @@ struct ItemLayout {
+    item_bytes:      usize,
+    child_id:        usize,
+    child_margin:    usize,
+-   child_tags:      Vec<u64>,
++   child_source:    u64,
+    child_url:       usize,
+    child_icon_size: usize,
+ }
+@@ -1407,6 +1389,53 @@ fn icon_load(steps: &[Step], icon: &[usize]) -> Option<usize> {
+ }
+ 
+ /// The stack slot that `base + offset` addresses, as an offset from `sp`.
++/// The source tag that `steps` store at the stack slot `at` on the branch
++/// that gives the child a URL. A branch, the steps up to a jump, gives it a
++/// static string when it also stores a `SharedString` tag in the byte at
++/// `at + 8`. One tag must remain.
++fn url_source(sp: Reg, steps: &[Step], regs: &[Regs], at: isize) -> Found<u64> {
++   let mut sources = Vec::new();
++   let mut tags = Vec::new();
++   let mut static_url = false;
++   for (step, regs) in steps.iter().zip(regs) {
++      match step.op {
++         Op::Store {
++            value: Value::Imm(value),
++            base,
++            offset,
++            size,
++         } => {
++            let to = slot(regs, sp, base, offset);
++            if size == 1 && to == Some(at + 8) {
++               static_url |= SHARED_STRING_TAGS.contains(&value);
++            } else if size == 8 && to == Some(at) {
++               tags.push(value);
++            }
++         },
++         Op::Jump(_) | Op::Branch(_) => {
++            if !static_url {
++               sources.append(&mut tags);
++            }
++            tags.clear();
++            static_url = false;
++         },
++         _ => {},
++      }
++   }
++   if !static_url {
++      sources.append(&mut tags);
++   }
++   sources.sort_unstable();
++   sources.dedup();
++   let [source] = sources[..] else {
++      return Err(format!(
++         "{} URL source tags for the game mention icon's child",
++         sources.len()
++      ));
++   };
++   Ok(source)
++}
++
+ fn slot(regs: &Regs, sp: Reg, base: Reg, offset: isize) -> Option<isize> {
+    match (regs[usize::from(base)], regs[usize::from(sp)]) {
+       (Val::Stack(at), Val::Stack(top)) => Some(at - top + offset),
+@@ -1487,6 +1516,7 @@ mod tests {
+       Call,
+       calls_of,
+       same_item,
++      url_source,
+    };
+    use crate::index::{
+       Isa,
+@@ -1494,6 +1524,7 @@ mod tests {
+       Op,
+       Reg,
+       Step,
++      Value,
+       flow,
+    };
+ 
+@@ -1538,6 +1569,27 @@ mod tests {
+       step(at, Op::Call(target), 0)
+    }
+ 
++   /// `mov [rsp + offset], value`, `size` bytes.
++   fn store(at: usize, offset: isize, value: u64, size: u8) -> Step {
++      step(
++         at,
++         Op::Store {
++            value: Value::Imm(value),
++            base: RSP,
++            offset,
++            size,
++         },
++         0,
++      )
++   }
++
++   /// The URL source tag `steps` store in the child at `rsp + 0x30`.
++   fn source(steps: &[Step]) -> Result<u64, String> {
++      let mut regs = Vec::new();
++      flow::walk(ISA, steps, |_, _, before| regs.push(*before));
++      url_source(RSP, steps, &regs, 0x30)
++   }
++
+    fn calls(steps: &[Step]) -> Vec<Call> {
+       let mut regs = Vec::new();
+       flow::walk(ISA, steps, |_, _, before| regs.push(*before));
+@@ -1606,4 +1658,48 @@ mod tests {
+       let calls = calls(&[lea(0, RDX, 0x60), load, call(2, 0x100)]);
+       assert!(!matches!(calls[0].child, Arg::Slot(_)));
+    }
++
++   #[test]
++   fn the_url_source_skips_the_branch_that_stores_a_static_string() {
++      let url = [store(0, 0x30, 6, 8), step(1, Op::Jump(0x100), 0)];
++      let bundled = [store(2, 0x38, 0x18, 1), store(3, 0x30, 5, 8)];
++      assert_eq!(source(&[url.as_slice(), &bundled].concat()), Ok(6));
++   }
++
++   #[test]
++   fn the_url_source_holds_when_the_static_branch_comes_first() {
++      let url = [store(0, 0x30, 6, 8), step(1, Op::Jump(0x100), 0)];
++      let bundled = [
++         store(2, 0x30, 5, 8),
++         store(3, 0x38, 0x18, 1),
++         step(4, Op::Jump(0x100), 0),
++      ];
++      assert_eq!(source(&[bundled.as_slice(), &url].concat()), Ok(6));
++   }
++
++   #[test]
++   fn two_url_sources_are_no_url_source() {
++      assert!(
++         source(&[
++            store(0, 0x30, 6, 8),
++            step(1, Op::Jump(0x100), 0),
++            store(2, 0x30, 7, 8),
++         ])
++         .is_err()
++      );
++   }
++
++   #[test]
++   fn a_static_string_split_by_a_branch_is_no_url_source() {
++      assert!(
++         source(&[
++            store(0, 0x30, 6, 8),
++            step(1, Op::Jump(0x100), 0),
++            store(2, 0x30, 5, 8),
++            step(3, Op::Branch(0x100), 0),
++            store(4, 0x38, 0x18, 1),
++         ])
++         .is_err()
++      );
++   }
+ }

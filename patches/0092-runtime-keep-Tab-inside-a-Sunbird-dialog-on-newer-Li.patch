@@ -1,7 +1,7 @@
-From 786c8f4d84efbe3b637c8708512ff2bd9aefe14a Mon Sep 17 00:00:00 2001
+From ff2afe123945d35cc531965816832c97e477e452 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 13:53:04 +0000
-Subject: [PATCH 093/100] runtime: keep Tab inside a Sunbird dialog on newer
+Subject: [PATCH 092/128] runtime: keep Tab inside a Sunbird dialog on newer
  Linux builds
 
 Newer Linux Desktop Phoenix builds run the focus lock's own Tab method
@@ -24,7 +24,7 @@ finds nothing, and Tab does not move through any of Sunbird's stops.
  3 files changed, 108 insertions(+), 4 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
-index ef95a0e..d8aea7d 100644
+index 443be6b5..b4ffa61b 100644
 --- a/crates/runtime-desktop/src/focus.rs
 +++ b/crates/runtime-desktop/src/focus.rs
 @@ -58,6 +58,7 @@ type KeyFn = unsafe extern "C" fn(*const c_void, *const u8, *mut c_void, *mut c_
@@ -32,18 +32,18 @@ index ef95a0e..d8aea7d 100644
  type InsertFn = unsafe extern "C" fn(*mut c_void, *const Handle);
  type LockStepFn = unsafe extern "C" fn(bool, *mut c_void, *mut c_void) -> bool;
 +type LockTabFn = unsafe extern "C" fn(*const c_void, bool, *mut c_void, *mut c_void);
- type DispatchFn = unsafe fn(*mut c_void, *const u32, *mut c_void) -> (bool, bool);
  
  /// The ring's width, as web's react-focus-rings draws it.
-@@ -93,6 +94,7 @@ static KEY: OnceLock<KeyFn> = OnceLock::new();
+ const RING: f32 = 4.0;
+@@ -92,6 +93,7 @@ static KEY: OnceLock<KeyFn> = OnceLock::new();
  static CLAMP: OnceLock<ClampFn> = OnceLock::new();
  static INSERT: OnceLock<InsertFn> = OnceLock::new();
  static LOCK_STEP: OnceLock<LockStepFn> = OnceLock::new();
 +static LOCK_TAB: OnceLock<LockTabFn> = OnceLock::new();
- static DISPATCH: OnceLock<DispatchFn> = OnceLock::new();
- /// The tab stops painted since the modal frame began, in paint order, while
- /// a page shows, so they always belong to the stops drawn last.
-@@ -560,6 +562,10 @@ unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook
+ /// GPUI's input dispatch, which [`crate::gpui_shortcuts`] hooks and then
+ /// passes each event to [`on_dispatch`].
+ static SHORTCUTS_DISPATCH: OnceLock<usize> = OnceLock::new();
+@@ -569,6 +571,10 @@ unsafe fn hook(image: &Image<'static>, hooks: &Hooks) -> Result<(), phoenix_hook
           focus.lock_step,
           on_lock_step as *const () as usize,
        )?));
@@ -51,10 +51,10 @@ index ef95a0e..d8aea7d 100644
 +         focus.lock_tab,
 +         on_lock_tab as *const () as usize,
 +      )?));
-       let _ = DISPATCH.set(std::mem::transmute::<usize, DispatchFn>(hook(
-          focus.dispatch,
-          on_dispatch as *const () as usize,
-@@ -1150,6 +1156,25 @@ unsafe extern "C" fn on_lock_step(back: bool, window: *mut c_void, app: *mut c_v
+    }
+    Ok(())
+ }
+@@ -1165,6 +1171,25 @@ unsafe extern "C" fn on_lock_step(back: bool, window: *mut c_void, app: *mut c_v
     unsafe { (*LOCK_STEP.wait())(back, window, app) }
  }
  
@@ -81,10 +81,10 @@ index ef95a0e..d8aea7d 100644
  /// next frame can scroll the focused stop into view inside it.
  unsafe fn clamp(
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index c675771..1cce1fe 100644
+index 2028d099..30553567 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -787,6 +787,7 @@ pub const LOCATORS: &[Locator] = &[
+@@ -864,6 +864,7 @@ pub const LOCATORS: &[Locator] = &[
                 found.tab_listener,
                 found.insert,
                 found.lock_step,
@@ -93,7 +93,7 @@ index c675771..1cce1fe 100644
                 clamp,
              ] {
 diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
-index 16a193a..960dcfa 100644
+index 16a193ac..960dcfad 100644
 --- a/crates/sigs/src/locate/focus.rs
 +++ b/crates/sigs/src/locate/focus.rs
 @@ -2,8 +2,9 @@

@@ -1,7 +1,7 @@
-From 811e014184590759543a9bd1ed1c1fee9c705b99 Mon Sep 17 00:00:00 2001
+From 5aedf8485c611cbd7a4f0d01716163ae82008a5f Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:15:14 +0000
-Subject: [PATCH 007/100] runtime: add phoenix.installFromUrl for a plugin that
+Subject: [PATCH 007/128] runtime: add phoenix.installFromUrl for a plugin that
  updates itself
 
 A plugin can download a new version of its own code from an https URL.
@@ -22,16 +22,16 @@ and the old copy loads again.
 ---
  crates/runtime/phoenix.d.ts         |  9 ++++
  crates/runtime/src/js/background.rs |  6 ++-
- crates/runtime/src/js/mod.rs        | 29 +++++++++++-
+ crates/runtime/src/js/mod.rs        | 40 ++++++++++++++++-
  crates/runtime/src/lib.rs           | 70 +++++++++++++++++++++++++++++
  crates/runtime/src/update.rs        |  6 +--
- 5 files changed, 114 insertions(+), 6 deletions(-)
+ 5 files changed, 125 insertions(+), 6 deletions(-)
 
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index a78b9b2..38bd843 100644
+index 0c76cd8e..92afd534 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1065,6 +1065,15 @@ declare namespace Phoenix {
+@@ -1070,6 +1070,15 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;
@@ -48,7 +48,7 @@ index a78b9b2..38bd843 100644
      readonly theme?: Theme;
    }
 diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
-index bd6bf6b..0fb66ef 100644
+index bd6bf6be..0fb66ef1 100644
 --- a/crates/runtime/src/js/background.rs
 +++ b/crates/runtime/src/js/background.rs
 @@ -66,7 +66,10 @@ impl Engine {
@@ -72,10 +72,10 @@ index bd6bf6b..0fb66ef 100644
  
  /// Runs `work` on its own thread and returns a promise it settles. The
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 22541f3..9e4574e 100644
+index af3bad43..c2526255 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -520,7 +520,7 @@ impl Engine {
+@@ -536,7 +536,7 @@ impl Engine {
              let permissions = Arc::new(permissions);
              self.with(|ctx| {
                 let run = || -> rquickjs::Result<()> {
@@ -84,7 +84,7 @@ index 22541f3..9e4574e 100644
                    compile(&ctx, source)?.call((phoenix,))
                 };
                 run()
-@@ -767,7 +767,7 @@ impl Engine {
+@@ -793,7 +793,7 @@ impl Engine {
        let result = self.console.with(|ctx| {
           let run = || -> rquickjs::Result<String> {
              if !ctx.globals().contains_key("phoenix")? {
@@ -93,7 +93,43 @@ index 22541f3..9e4574e 100644
                 if let Some(platform) = crate::platform() {
                    platform.console(&ctx, &phoenix)?;
                 }
-@@ -941,6 +941,7 @@ fn camel_case(name: &str) -> String {
+@@ -962,11 +962,43 @@ fn camel_case(name: &str) -> String {
+       .collect()
+ }
+ 
++/// `phoenix.installFromUrl`, which installs a newer copy of `plugin` from a
++/// URL that `permissions` lets it fetch.
++fn install_from_url<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   source: &str,
++   permissions: &Arc<Permissions>,
++) -> rquickjs::Result<Function<'js>> {
++   let granted = Arc::clone(permissions);
++   let owner = plugin.to_owned();
++   let requested = source.to_owned();
++   Function::new(
++      ctx.clone(),
++      move |ctx: Ctx<'js>, url: String, sha256: String| {
++         if !granted.fetch(&url) {
++            return Err(Exception::throw_message(
++               &ctx,
++               &format!(
++                  "{}: add http to the plugin's // @permissions line",
++                  url_host(&url).as_deref().unwrap_or("installFromUrl")
++               ),
++            ));
++         }
++         let (name, requested) = (owner.clone(), requested.clone());
++         background::in_background(&ctx, &owner, move || {
++            background::Settlement::Done(crate::install_named(&url, &name, &sha256, &requested))
++         })
++      },
++   )
++}
++
+ /// The `phoenix` object one plugin receives, holding only what `permissions`
+ /// grants.
  fn api<'js>(
     ctx: &Ctx<'js>,
     plugin: &str,
@@ -101,45 +137,25 @@ index 22541f3..9e4574e 100644
     permissions: &Arc<Permissions>,
  ) -> rquickjs::Result<Object<'js>> {
     ctx.userdata::<Registry<'js>>()
-@@ -984,6 +985,30 @@ fn api<'js>(
+@@ -1018,6 +1050,10 @@ fn api<'js>(
+       api.set("stores", stores_object(ctx, plugin)?)?;
+    }
     api.set("discord", discord_object(ctx, plugin, permissions)?)?;
-    let granted = Arc::clone(permissions);
-    let owner = plugin.to_owned();
-+   let requested = source.to_owned();
 +   api.set(
 +      "installFromUrl",
-+      Function::new(
-+         ctx.clone(),
-+         move |ctx: Ctx<'js>, url: String, sha256: String| {
-+            if !granted.fetch(&url) {
-+               return Err(Exception::throw_message(
-+                  &ctx,
-+                  &format!(
-+                     "{}: add http to the plugin's // @permissions line",
-+                     url_host(&url).as_deref().unwrap_or("installFromUrl")
-+                  ),
-+               ));
-+            }
-+            let (name, requested) = (owner.clone(), requested.clone());
-+            background::in_background(&ctx, &owner, move || {
-+               background::Settlement::Done(crate::install_named(&url, &name, &sha256, &requested))
-+            })
-+         },
-+      )?,
++      install_from_url(ctx, plugin, source, permissions)?,
 +   )?;
-+   let granted = Arc::clone(permissions);
-+   let owner = plugin.to_owned();
+    let granted = Arc::clone(permissions);
+    let owner = plugin.to_owned();
     api.set(
-       "fetch",
-       Function::new(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index bb9c7c0..57b0fe5 100644
+index 13068058..ffd0193b 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -161,6 +161,12 @@ pub enum Error {
-    NotUtf8 { url: String },
-    #[error(transparent)]
-    Fetch(#[from] fetch::FetchError),
+@@ -180,6 +180,12 @@ pub enum Error {
+       expected: String,
+       actual:   String,
+    },
 +   #[error("{url}: the download's sha256 is {actual}, not {expected}")]
 +   Checksum {
 +      url:      String,
@@ -149,8 +165,8 @@ index bb9c7c0..57b0fe5 100644
  }
  
  pub struct State {
-@@ -778,6 +784,70 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
-    add(name, bytes, &download)
+@@ -863,6 +869,70 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+    add(name, bytes, &download, None)
  }
  
 +/// [`install`] for a plugin updating itself.
@@ -221,10 +237,10 @@ index bb9c7c0..57b0fe5 100644
  pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, Error> {
     let name = installer::name_of(file, &[file], None).map_err(|err| {
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 1b3792d..31333ea 100644
+index fb8a2779..28ab36e9 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
-@@ -84,7 +84,7 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
+@@ -104,7 +104,7 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
  static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
  
  /// How far a plugin update got.
@@ -233,7 +249,7 @@ index 1b3792d..31333ea 100644
     Installed,
     /// The user kept the running copy over an update that adds these.
     Declined(Vec<Permission>),
-@@ -501,7 +501,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -545,7 +545,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
  }
  
  /// A plugin as the site ships it.
@@ -242,7 +258,7 @@ index 1b3792d..31333ea 100644
     Js(String),
     Wasm(Vec<u8>),
  }
-@@ -517,7 +517,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
+@@ -570,7 +570,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
  
  /// Installs `fetched` as plugin `name`, asking `allow` first when it reaches
  /// past what the user agreed to.

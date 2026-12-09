@@ -1,7 +1,7 @@
-From 04365e0a81ab0542e6e4a26c6b3eae9618afb9fc Mon Sep 17 00:00:00 2001
+From f9b94977f95fb6e6ebdb2d5aec94d9d6c73c897f Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 03:45:10 +0000
-Subject: [PATCH 086/100] runtime: keep a held key from pressing a desktop tab
+Subject: [PATCH 086/128] runtime: keep a held key from pressing a desktop tab
  stop twice on X11
 
 GPUI on X11 does not turn on detectable key repeat, so X sends each
@@ -19,7 +19,7 @@ window can thus press the stop while the key is still down.
  1 file changed, 125 insertions(+), 46 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
-index 476e291..40a6f39 100644
+index c8f5267f..44ed33dd 100644
 --- a/crates/runtime-desktop/src/focus.rs
 +++ b/crates/runtime-desktop/src/focus.rs
 @@ -19,6 +19,10 @@ use std::{
@@ -33,7 +33,7 @@ index 476e291..40a6f39 100644
  };
  
  use phoenix_hook::image::Image;
-@@ -68,6 +72,10 @@ const POSITION_ABSOLUTE: u8 = 1;
+@@ -67,6 +71,10 @@ const POSITION_ABSOLUTE: u8 = 1;
  /// The `bool`s of GPUI's `Modifiers`, one byte each from `Focus::modifiers`:
  /// control, alt, shift, platform and function.
  const MODIFIERS: usize = 5;
@@ -44,7 +44,7 @@ index 476e291..40a6f39 100644
  
  struct Hooks {
     focus:  Focus,
-@@ -205,8 +213,8 @@ enum Place {
+@@ -206,8 +214,8 @@ enum Place {
  enum Armed {
     /// Presses the stop.
     Stop(u64, &'static [u8]),
@@ -55,7 +55,7 @@ index 476e291..40a6f39 100644
     Held(&'static [u8]),
  }
  
-@@ -266,6 +274,8 @@ struct State {
+@@ -267,6 +275,8 @@ struct State {
     visible:    bool,
     /// The held Enter or Space key, and what its release does.
     armed:      Option<Armed>,
@@ -64,7 +64,7 @@ index 476e291..40a6f39 100644
     /// The focused stop moved and should be scrolled into view.
     reveal:     bool,
     /// Every other scroller laid out last frame: its offset cell and bounds.
-@@ -413,11 +423,20 @@ impl State {
+@@ -414,11 +424,20 @@ impl State {
     /// Arms `stop`, the one Enter and Space would press, for the release of
     /// `key`. A repeat of the armed key keeps the arm as it is, and the other
     /// of Enter and Space arms `stop` for itself. Without a stop the key is
@@ -88,7 +88,7 @@ index 476e291..40a6f39 100644
           (Some(key), _) => Some(stop.map_or(Armed::Held(key), |stop| Armed::Stop(stop, key))),
           (None, armed) => armed.map(|armed| Armed::Held(armed.key())),
        };
-@@ -425,8 +444,10 @@ impl State {
+@@ -426,8 +445,10 @@ impl State {
  
     /// What the release of `key` presses: the armed stop, if `key` armed it
     /// and `stop` is it. The release of another key keeps the stop armed.
@@ -101,7 +101,7 @@ index 476e291..40a6f39 100644
           return None;
        };
        self
-@@ -912,7 +933,7 @@ unsafe extern "C" fn on_key(
+@@ -917,7 +938,7 @@ unsafe extern "C" fn on_key(
        .find(|key| *key == name);
     let mut state = lock();
     let stop = plain.then(|| pressable(&state, hooks, window)).flatten();
@@ -110,7 +110,7 @@ index 476e291..40a6f39 100644
     drop(state);
     // SAFETY: the trampoline runs Mana's listener with its own arguments.
     unsafe { (*KEY.wait())(this, event, window, app) }
-@@ -934,7 +955,7 @@ unsafe fn on_dispatch(window: *mut c_void, event: *const u32, app: *mut c_void)
+@@ -951,7 +972,7 @@ pub unsafe fn on_dispatch(window: *mut c_void, event: *const u32) {
           .then(|| unsafe { key_name(hooks, event.cast::<u8>().add(hooks.focus.key_event)) })
           .and_then(|key| {
              let stop = pressable(&state, hooks, window);
@@ -119,7 +119,7 @@ index 476e291..40a6f39 100644
           });
        drop(state);
        if let Some(press) = press {
-@@ -1254,7 +1275,10 @@ fn shift(row: [f32; 4], scroller: [f32; 4]) -> f32 {
+@@ -1269,7 +1290,10 @@ fn shift(row: [f32; 4], scroller: [f32; 4]) -> f32 {
  
  #[cfg(test)]
  mod tests {
@@ -131,7 +131,7 @@ index 476e291..40a6f39 100644
  
     use phoenix_themes::Color;
  
-@@ -1264,6 +1288,7 @@ mod tests {
+@@ -1279,6 +1303,7 @@ mod tests {
        Painted,
        Place,
        PressGuard,
@@ -139,7 +139,7 @@ index 476e291..40a6f39 100644
        State,
        Stop,
        WHITE,
-@@ -1338,86 +1363,140 @@ mod tests {
+@@ -1353,86 +1378,140 @@ mod tests {
     #[test]
     fn a_held_key_presses_once_on_its_release() {
        let mut state = page();

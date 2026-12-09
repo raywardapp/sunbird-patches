@@ -1,0 +1,145 @@
+From 9e038a26deb2864e05380ee3df5100a8952ae71f Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 14:20:27 +0000
+Subject: [PATCH 115/128] runtime-desktop: draw pill icons, round sheet images
+ and size sheets to their content
+
+The pill hooks render without a `&mut App`. On builds where `img` takes
+one, the runtime drew no image there, so pills showed no status icon.
+GPUI keeps one `App` for the process. Thus the runtime now keeps the
+last `App` that a render detour got, and the pill hooks use it.
+
+A sheet image ignored `radius`, so a round avatar drew square. The
+image now applies `radius` to its corners.
+
+A sheet was 90% of the window tall when `expanded`. Phones size a
+sheet to its content and scroll only past the maximum height. The
+sheet now has the height of its content, and at most 90% of the
+window. The `expanded` prop is removed.
+
+A user mention icon had no gap after the name. The icon child now
+has a 4px margin before the icon, as on phones.
+---
+ crates/runtime-desktop/src/gpui.rs     | 23 ++++++++---------------
+ crates/runtime-desktop/src/mentions.rs |  3 +++
+ crates/runtime-desktop/src/sheet.rs    | 12 +++---------
+ crates/runtime/phoenix.d.ts            |  2 +-
+ 4 files changed, 15 insertions(+), 25 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 5d92f1e8..802f0711 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2052,26 +2052,19 @@ enum ImgNew {
+ static IMG: OnceLock<ImgSymbols> = OnceLock::new();
+ 
+ thread_local! {
+-   /// The `&mut gpui::App` the active render detour on this thread was handed,
+-   /// which `img` takes on builds where [`ImgNew::WithCx`].
++   /// The `&mut gpui::App` a render detour on this thread was last handed,
++   /// which `img` takes on builds where [`ImgNew::WithCx`]. GPUI keeps one
++   /// `App` for the whole process, and that `img` only reads a global through
++   /// it, so renders that are handed none, such as the pill hooks, use it.
+    static APP: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+ }
+ 
+-/// Keeps `app` on this thread while `build` runs, restoring any outer render's
+-/// `App` on return or unwind, so [`image_any`] passes a live `&mut App` to
+-/// `img` on builds that take one.
++/// Keeps `app` on this thread for `build` and the renders after it, so
++/// [`image_any`] passes a live `&mut App` to `img` on builds that take one.
+ pub fn with_app<T>(app: *mut c_void, build: impl FnOnce() -> T) -> T {
+-   struct Guard(*mut c_void);
+-   impl Drop for Guard {
+-      fn drop(&mut self) {
+-         APP.set(self.0);
+-      }
++   if !app.is_null() {
++      APP.set(app);
+    }
+-   let _guard = Guard(if app.is_null() {
+-      APP.get()
+-   } else {
+-      APP.replace(app)
+-   });
+    build()
+ }
+ 
+diff --git a/crates/runtime-desktop/src/mentions.rs b/crates/runtime-desktop/src/mentions.rs
+index 79b6b756..adfdf45a 100644
+--- a/crates/runtime-desktop/src/mentions.rs
++++ b/crates/runtime-desktop/src/mentions.rs
+@@ -68,6 +68,8 @@ const CHILD_MARGIN: usize = 0x88;
+ const UNSET: u8 = 0xFF;
+ const ICON_SIZE: f32 = 16.0;
+ const ICON_MARGIN: f32 = 3.0;
++/// The gap before the icon, after the mention's name, as on phones.
++const ICON_GAP: f32 = 4.0;
+ const MAX_MESSAGES: usize = 4096;
+ 
+ /// A user mention Phoenix drew: its user id, its name without its `@`, and
+@@ -495,6 +497,7 @@ fn icon_child(source: u64, url: &str, after: usize) -> Child {
+    put(CHILD_TEXT_AT, &after.to_le_bytes());
+    put(CHILD_ICON_SIZE, &ICON_SIZE.to_le_bytes());
+    put(CHILD_MARGIN, &ICON_MARGIN.to_le_bytes());
++   put(CHILD_MARGIN + 4, &ICON_GAP.to_le_bytes());
+    // SAFETY: the URL's 24 bytes fit at `CHILD_URL`, and the child, moved into
+    // the item, hands the `Arc` to Discord, which frees it.
+    unsafe {
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 2ea1f2fa..4d531f2c 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -249,10 +249,6 @@ impl Shrink {
+ 
+ /// The props a mounted tree draws, with colors in 32-bit ARGB.
+ #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+-#[expect(
+-   clippy::struct_excessive_bools,
+-   reason = "each is a flag prop that plugins pass"
+-)]
+ #[serde(rename_all = "camelCase")]
+ pub struct Props {
+    direction:        Option<Direction>,
+@@ -290,8 +286,6 @@ pub struct Props {
+    ellipsize:        Option<Ellipsize>,
+    pub uri:          Option<String>,
+    dismissible:      Option<bool>,
+-   #[serde(default)]
+-   expanded:         bool,
+    scrim:            Option<bool>,
+    scrim_color:      Option<u32>,
+    scrim_opacity:    Option<f32>,
+@@ -549,9 +543,6 @@ fn card_style(s: &Style, kind: Kind, props: &Props) {
+    s.float(s.at.flex_shrink, 1.0);
+    s.length(s.at.min_size[0], gpui_px(0.0));
+    s.length(s.at.max_size[1], fraction(MAX_SHARE));
+-   if props.expanded {
+-      s.length(s.at.size[1], fraction(MAX_SHARE));
+-   }
+    // A modal has no screen edge, so its bottom corners match the top ones.
+    if let Some(radius) = props.radius_top_right {
+       s.length(s.at.corner_radii[2], gpui_px(radius));
+@@ -646,6 +637,9 @@ fn node(
+                      s.length(*field, length.gpui());
+                   }
+                }
++               if let Some(radius) = props.radius {
++                  s.lengths(&s.at.corner_radii, gpui_px(radius));
++               }
+                s.float(s.at.flex_shrink, 0.0);
+             })
+          {
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index bd8ed393..c1ffd41c 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -2031,7 +2031,7 @@ declare namespace Phoenix {
+     /// On desktop, a `"sheet"`, `"modal"` or `"banner"` mounted at `"root"` draws. A sheet draws as
+     /// a modal centered over a scrim that `scrimColor` and `scrimOpacity` color. A press on the
+     /// scrim or Escape closes it and runs its `onDismiss`, unless `dismissible` is `false`. It is
+-    /// 480px wide, at most 90% of the window on each axis, and that tall when `expanded`. Its
++    /// 480px wide, as tall as its content, and at most 90% of the window on each axis. Its
+     /// `radiusTopLeft` and `radiusTopRight` round the bottom corners too. The newest sheet shows,
+     /// and closing it shows the one under it. It also shows over an open page, which stays on
+     /// screen without input until the last sheet closes. A sheet mounted while a dialog or an

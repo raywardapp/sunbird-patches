@@ -1,7 +1,7 @@
-From e8f6ae4e23d8520b38cbf500633a63894fd23c65 Mon Sep 17 00:00:00 2001
+From 7988114e39fb80b574610cfab3ded78ddc8b419f Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 01:36:25 +0000
-Subject: [PATCH 094/100] runtime: draw desktop pills again after an account
+Subject: [PATCH 093/128] runtime: draw desktop pills again after an account
  switch
 
 Desktop keeps every signed-in account syncing. Thus a switch to another
@@ -22,37 +22,37 @@ started before the switch. Message actions read the stored account too,
 so their own message flag and currentUserId can be up to one second
 behind a switch.
 ---
- crates/runtime-desktop/src/js/ui.rs   |  65 ++++++---------
+ crates/runtime-desktop/src/js/ui.rs   |  70 +++++++---------
  crates/runtime-desktop/src/lib.rs     |   2 +
  crates/runtime-desktop/src/members.rs | 101 +++++++++++++++++++----
  crates/runtime-desktop/src/viewer.rs  | 112 ++++++++++++++++++++++++++
  crates/runtime/src/discord.rs         |  31 +++++--
- 5 files changed, 247 insertions(+), 64 deletions(-)
+ 5 files changed, 248 insertions(+), 68 deletions(-)
  create mode 100644 crates/runtime-desktop/src/viewer.rs
 
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 16e568e..5aed73f 100644
+index 04c4967f..510fcf0b 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -711,7 +711,7 @@ fn user_context<'js>(
+@@ -721,7 +721,7 @@ fn user_context<'js>(
  /// Runs the `onPress` of the `kind` accessory `accessory` for a press on its
  /// pill of `user_id`.
  pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u64) {
--   let viewer = current_user_id();
+-   let viewer = me_id();
 +   let viewer = phoenix_runtime::discord::viewer();
     engine.with(|ctx| {
        let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
           return;
-@@ -752,7 +752,7 @@ pub fn render_profile_names(engine: &Engine, user_id: u64) {
+@@ -762,7 +762,7 @@ pub fn render_profile_names(engine: &Engine, user_id: u64) {
  fn render_user_pills(engine: &Engine, kind: users::Kind, user_id: u64) {
     engine.with(|ctx| {
        if let Some(ask) = kind.cache().claim(user_id) {
--         evaluate_users_in_ctx(&ctx, kind, user_id, ask, current_user_id());
+-         evaluate_users_in_ctx(&ctx, kind, user_id, ask, me_id());
 +         evaluate_users_in_ctx(&ctx, kind, user_id, ask, phoenix_runtime::discord::viewer());
        }
     });
  }
-@@ -974,15 +974,19 @@ fn add_decoration<'js>(
+@@ -984,15 +984,19 @@ fn add_decoration<'js>(
     })?;
     remove.set(
        "update",
@@ -62,7 +62,7 @@ index 16e568e..5aed73f 100644
 -            decorations.set_rendered(uid, items);
 -         } else {
 -            decorations.clear_cache();
--            accessories::invalidate_discord_windows();
+-            place.redraw();
 -         }
 -      })?,
 +      Function::new(
@@ -74,14 +74,14 @@ index 16e568e..5aed73f 100644
 +               decorations.set_rendered(uid, items, generation);
 +            } else {
 +               decorations.clear_cache();
-+               accessories::invalidate_discord_windows();
++               place.redraw();
 +            }
 +         },
 +      )?,
     )?;
     Ok(remove)
  }
-@@ -1127,18 +1131,13 @@ fn add_message_accessory<'js>(
+@@ -1137,33 +1141,13 @@ fn add_message_accessory<'js>(
  
  /// The author of `message_id` in Phoenix's message store.
  pub fn cached_author(message_id: u64) -> Option<u64> {
@@ -91,6 +91,21 @@ index 16e568e..5aed73f 100644
     message.get("author")?.get("id")?.as_str()?.parse().ok()
  }
  
+-fn me_id_in(db: &std::path::Path) -> Option<String> {
+-   let raw = store::meta(db, "me").ok().flatten()?;
+-   serde_json::from_str::<serde_json::Value>(&raw)
+-      .ok()?
+-      .get("id")
+-      .and_then(serde_json::Value::as_str)
+-      .map(str::to_owned)
+-}
+-
+-fn me_id() -> Option<String> {
+-   let state = phoenix_runtime::state()?;
+-   let db = store::database(&state.files_dir()).ok()?;
+-   me_id_in(&db)
+-}
+-
 -fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, Option<String>) {
 -   let Some(state) = phoenix_runtime::state() else {
 -      return (None, None);
@@ -103,7 +118,7 @@ index 16e568e..5aed73f 100644
     // Phoenix keys messages `<channel>:<message>`, each zero-padded to 20
     // digits.
     let rows = if channel_id != 0 {
-@@ -1150,22 +1149,9 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
+@@ -1175,10 +1159,9 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
           format!("%:{message_id:020}"),
        ])
     };
@@ -111,24 +126,12 @@ index 16e568e..5aed73f 100644
 +   rows
        .ok()
 -      .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
--   (msg_json, me_in(&db))
--}
--
--/// The signed-in user's id in Phoenix's store at `db`.
--fn me_in(db: &std::path::Path) -> Option<String> {
--   let raw = store::meta(db, "me").ok().flatten()?;
--   let me = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
--   me.get("id")?.as_str().map(str::to_owned)
--}
--
--/// The signed-in user's id, when Phoenix's store has it.
--fn current_user_id() -> Option<String> {
--   me_in(&store::database(&phoenix_runtime::state()?.files_dir()).ok()?)
+-   (msg_json, me_id_in(&db))
 +      .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned))
  }
  
  /// The channel and author of message `message_id`, and whether the current
-@@ -1180,15 +1166,14 @@ pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
+@@ -1193,15 +1176,14 @@ pub fn message_origin(message_id: u64) -> Option<(u64, u64, bool)> {
        channel_id: String,
        author:     Author,
     }
@@ -146,7 +149,7 @@ index 16e568e..5aed73f 100644
     ))
  }
  fn build_message_context<'js>(
-@@ -1209,8 +1194,10 @@ fn build_message_context<'js>(
+@@ -1222,8 +1204,10 @@ fn build_message_context<'js>(
     let (msg_json, me_id) = if include_message {
        let memory = context_menu::menu_message(message_id)
           .or_else(|| crate::rows::json(message_id).map(|json| json.to_string()));
@@ -159,19 +162,28 @@ index 16e568e..5aed73f 100644
     } else {
        (None, None)
     };
+@@ -1334,7 +1318,7 @@ fn build_menu_context<'js>(
+    arg.set("target", kind)?;
+    arg.set("id", id.to_string())?;
+    arg.set(named, id.to_string())?;
+-   match me_id() {
++   match phoenix_runtime::discord::viewer() {
+       Some(me) => arg.set("currentUserId", me.as_str())?,
+       None => arg.set("currentUserId", Value::new_null(ctx.clone()))?,
+    }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 1dc9f3e..0546cbc 100644
+index c9272da4..905085cb 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -73,6 +73,7 @@ mod stream;
- mod toolbar;
- mod user_panel;
- mod users;
+@@ -90,6 +90,7 @@ mod users;
+ #[cfg(windows)]
+ #[path = "../../inject/src/version_info.rs"]
+ mod version_info;
 +mod viewer;
  mod views;
- #[cfg(target_os = "linux")] mod wheel;
+ #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
  
-@@ -1176,6 +1177,7 @@ impl Platform for Desktop {
+@@ -1313,6 +1314,7 @@ impl Platform for Desktop {
        }
        // The desktop loader installs no panic hook, unlike Android's.
        std::panic::set_hook(Box::new(|info| log::error!("{info}")));
@@ -180,7 +192,7 @@ index 1dc9f3e..0546cbc 100644
  
     fn toast(&self, message: &str) {
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
-index b7b6304..aa2e0cb 100644
+index b9c3a5f8..dd430ce5 100644
 --- a/crates/runtime-desktop/src/members.rs
 +++ b/crates/runtime-desktop/src/members.rs
 @@ -16,6 +16,7 @@ use std::{
@@ -191,7 +203,7 @@ index b7b6304..aa2e0cb 100644
           AtomicUsize,
           Ordering,
        },
-@@ -112,12 +113,14 @@ impl Place {
+@@ -130,12 +131,14 @@ impl Place {
  /// What a [`Place`]'s decorations drew per user, filled on a worker thread so
  /// Discord's render never waits on plugins.
  pub struct Decorations {
@@ -211,7 +223,7 @@ index b7b6304..aa2e0cb 100644
  }
  
  pub static MEMBERS: Decorations = Decorations::new(Place::Members);
-@@ -132,6 +135,7 @@ impl Decorations {
+@@ -150,6 +153,7 @@ impl Decorations {
           cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
           worker: OnceLock::new(),
           slow: AtomicBool::new(false),
@@ -219,7 +231,7 @@ index b7b6304..aa2e0cb 100644
        }
     }
  
-@@ -154,9 +158,11 @@ impl Decorations {
+@@ -172,9 +176,11 @@ impl Decorations {
           self.ensure_worker();
        }
        if let Ok(mut map) = self.cache.write() {
@@ -233,8 +245,8 @@ index b7b6304..aa2e0cb 100644
 +            map.clear();
           }
        }
-       self.redraw();
-@@ -172,22 +178,40 @@ impl Decorations {
+       self.place.redraw();
+@@ -190,22 +196,40 @@ impl Decorations {
     pub fn clear_cache(&self) {
        self.slow.store(false, Ordering::Relaxed);
        if let Ok(mut map) = self.cache.write() {
@@ -260,7 +272,7 @@ index b7b6304..aa2e0cb 100644
 +      generation: u64,
 +   ) {
 +      if self.store_js(user_id, items, generation) == Some(true) {
-          self.redraw();
+          self.place.redraw();
        }
     }
  
@@ -280,7 +292,7 @@ index b7b6304..aa2e0cb 100644
        items.sort_by_key(|a| a.priority);
        let wasm_after = self.wasm_active();
        let entry = if wasm_after {
-@@ -195,10 +219,13 @@ impl Decorations {
+@@ -213,10 +237,13 @@ impl Decorations {
        } else {
           CacheEntry::Ready(items)
        };
@@ -296,7 +308,7 @@ index b7b6304..aa2e0cb 100644
        });
        if wasm_after {
           let _ = self.ensure_worker().send(user_id);
-@@ -302,6 +329,7 @@ impl Decorations {
+@@ -310,6 +337,7 @@ impl Decorations {
        if !queue {
           return None;
        }
@@ -304,7 +316,7 @@ index b7b6304..aa2e0cb 100644
        let Some(mut items) = render_now(&self.slow, |engine| {
           crate::js::ui::render_decorations(engine, self.place, user_id)
        }) else {
-@@ -309,8 +337,8 @@ impl Decorations {
+@@ -317,8 +345,8 @@ impl Decorations {
           return None;
        };
        items.sort_by_key(|a| a.priority);
@@ -315,7 +327,7 @@ index b7b6304..aa2e0cb 100644
     }
  }
  
-@@ -796,3 +824,42 @@ mod arm64 {
+@@ -1206,3 +1234,42 @@ mod arm64 {
        row
     }
  }
@@ -360,7 +372,7 @@ index b7b6304..aa2e0cb 100644
 +}
 diff --git a/crates/runtime-desktop/src/viewer.rs b/crates/runtime-desktop/src/viewer.rs
 new file mode 100644
-index 0000000..afb4261
+index 00000000..afb4261d
 --- /dev/null
 +++ b/crates/runtime-desktop/src/viewer.rs
 @@ -0,0 +1,112 @@
@@ -477,10 +489,10 @@ index 0000000..afb4261
 +   }
 +}
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index ecfa0ab..fc741df 100644
+index 82f3aace..1ba63f99 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
-@@ -792,7 +792,7 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+@@ -837,7 +837,7 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
        .authorize(request)
  }
  
@@ -489,7 +501,7 @@ index ecfa0ab..fc741df 100644
  static VIEWER: Mutex<Option<String>> = Mutex::new(None);
  
  pub fn viewer() -> Option<String> {
-@@ -802,7 +802,8 @@ pub fn viewer() -> Option<String> {
+@@ -847,7 +847,8 @@ pub fn viewer() -> Option<String> {
        .clone()
  }
  
@@ -499,7 +511,7 @@ index ecfa0ab..fc741df 100644
  /// already remembered.
  pub fn set_viewer(viewer: String) -> bool {
     let mut current = VIEWER.lock().unwrap_or_else(PoisonError::into_inner);
-@@ -813,13 +814,14 @@ pub fn set_viewer(viewer: String) -> bool {
+@@ -858,13 +859,14 @@ pub fn set_viewer(viewer: String) -> bool {
     true
  }
  
@@ -520,7 +532,7 @@ index ecfa0ab..fc741df 100644
  pub fn signed_in_account(files: &Path) -> Result<Option<String>, StoreError> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-@@ -909,8 +911,21 @@ mod tests {
+@@ -954,8 +956,21 @@ mod tests {
        assert!(!filter.matches("GET", "/users/@me/profile"));
     }
  

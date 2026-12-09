@@ -1,7 +1,7 @@
-From 85a2e01c4c155bd8cd4146e82d104f4ad9294792 Mon Sep 17 00:00:00 2001
+From a8f466aa4a0ae19028d2ae422bc72a0cda7dc398 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 01:04:11 +0000
-Subject: [PATCH 048/100] runtime: user accessories draw after the name in
+Subject: [PATCH 048/128] runtime: user accessories draw after the name in
  desktop member and DM lists
 
 On Desktop Phoenix for Linux x86_64, addUserAccessory draws a pill after
@@ -34,18 +34,18 @@ addUserAccessory.
  crates/runtime-desktop/src/gpui.rs       |  92 +++++++
  crates/runtime-desktop/src/headers.rs    |  31 +--
  crates/runtime-desktop/src/js/mod.rs     |  22 +-
- crates/runtime-desktop/src/js/ui.rs      | 196 +++++++++++++--
+ crates/runtime-desktop/src/js/ui.rs      | 173 +++++++++++++-
  crates/runtime-desktop/src/lib.rs        |   2 +
  crates/runtime-desktop/src/members.rs    |  19 +-
  crates/runtime-desktop/src/pill_cache.rs | 291 +++++++++++++++++++++++
  crates/runtime-desktop/src/users.rs      |  52 ++++
  crates/runtime/phoenix.d.ts              |  14 +-
- 10 files changed, 670 insertions(+), 58 deletions(-)
+ 10 files changed, 657 insertions(+), 48 deletions(-)
  create mode 100644 crates/runtime-desktop/src/pill_cache.rs
  create mode 100644 crates/runtime-desktop/src/users.rs
 
 diff --git a/crates/runtime-desktop/src/cache.rs b/crates/runtime-desktop/src/cache.rs
-index 1acfc5d..d23d8c5 100644
+index 1acfc5d6..d23d8c57 100644
 --- a/crates/runtime-desktop/src/cache.rs
 +++ b/crates/runtime-desktop/src/cache.rs
 @@ -31,6 +31,15 @@ impl<V> BoundedCache<V> {
@@ -65,10 +65,10 @@ index 1acfc5d..d23d8c5 100644
        self.entries.contains_key(&key)
     }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 4023bc1..934ecbc 100644
+index 83a81720..65a6ea6b 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -2131,6 +2131,98 @@ fn svg_icon(
+@@ -2191,6 +2191,98 @@ fn svg_icon(
     }
  }
  
@@ -121,7 +121,7 @@ index 4023bc1..934ecbc 100644
 +   if div.is_null() || pills.peek().is_none() {
 +      return;
 +   }
-+   let b = Builder { sym };
++   let b = Builder::new(sym);
 +   let mut row = b.h_row(4.0, false);
 +   b.style_div(&mut row, |s| {
 +      s.float(s.at.flex_shrink, 0.0);
@@ -168,7 +168,7 @@ index 4023bc1..934ecbc 100644
  /// they can be drawn, else its text.
  fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 1e4fd24..00d5f66 100644
+index 2b3cf979..1d9b98a7 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -56,10 +56,12 @@ use crate::{
@@ -234,7 +234,7 @@ index 1e4fd24..00d5f66 100644
        if let Some(icon) = &pill.icon {
           wrap = push_icon(nodes, wrap, icon);
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index c0c0550..e5064b3 100644
+index 8cabf7b7..d0b5cf5a 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
 @@ -55,6 +55,8 @@ pub struct Desktop<'js> {
@@ -281,10 +281,10 @@ index c0c0550..e5064b3 100644
        let mut decorations = registry.decorations(place).borrow_mut();
        let before = decorations.len();
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index e123179..e6d77c8 100644
+index ea97ff51..e71437ff 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -68,10 +68,10 @@ use crate::{
+@@ -72,10 +72,10 @@ use crate::{
     double_click,
     emoji,
     forward,
@@ -296,7 +296,7 @@ index e123179..e6d77c8 100644
        Spot,
     },
     holds::{
-@@ -108,6 +108,7 @@ use crate::{
+@@ -112,6 +112,7 @@ use crate::{
     },
     sticker,
     toolbar,
@@ -304,7 +304,7 @@ index e123179..e6d77c8 100644
  };
  
  #[derive(Clone)]
-@@ -383,9 +384,9 @@ pub fn render_accessories(
+@@ -393,9 +394,9 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -317,7 +317,7 @@ index e123179..e6d77c8 100644
     if let Some(text) = value.as_string() {
        let text = text.to_string().ok()?;
        return (!text.is_empty()).then_some(Pill {
-@@ -410,7 +411,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
+@@ -420,7 +421,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
           let allowed = image_allowed(ctx, plugin, uri);
           if !allowed {
              log::error!(
@@ -326,7 +326,7 @@ index e123179..e6d77c8 100644
                 url_host(uri).as_deref().unwrap_or("icon")
              );
           }
-@@ -456,7 +457,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -466,7 +467,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
              };
              let plugin = acc.plugin.clone();
              let resolved = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -341,7 +341,7 @@ index e123179..e6d77c8 100644
              });
              let plugin = acc.plugin.clone();
              let rejected = Function::new(ctx.clone(), move |err: Value<'js>| {
-@@ -470,7 +477,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -480,7 +487,13 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
              }
           },
           Ok(val) => {
@@ -356,7 +356,7 @@ index e123179..e6d77c8 100644
           },
           Err(err) => {
              log::error!("[{}] addMessageAccessory render: {err}", acc.plugin);
-@@ -486,6 +499,90 @@ pub fn render_spot(engine: &Engine, key: Key, ask: u64) {
+@@ -496,6 +509,90 @@ pub fn render_spot(engine: &Engine, key: Key, ask: u64) {
     engine.with(|ctx| evaluate_spot_in_ctx(&ctx, key, ask));
  }
  
@@ -439,7 +439,7 @@ index e123179..e6d77c8 100644
 +pub fn render_users(engine: &Engine, user_id: u64) {
 +   engine.with(|ctx| {
 +      if let Some(ask) = users::USERS.claim(user_id) {
-+         evaluate_users_in_ctx(&ctx, user_id, ask, current_user_id());
++         evaluate_users_in_ctx(&ctx, user_id, ask, me_id());
 +      }
 +   });
 +}
@@ -447,7 +447,7 @@ index e123179..e6d77c8 100644
  /// The plugin API name registering `place`'s decorations.
  const fn api_name(place: Place) -> &'static str {
     match place {
-@@ -714,6 +811,58 @@ fn add_decoration<'js>(
+@@ -724,6 +821,58 @@ fn add_decoration<'js>(
     Ok(remove)
  }
  
@@ -506,37 +506,7 @@ index e123179..e6d77c8 100644
  #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-@@ -821,16 +970,19 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
-    let msg_json = rows
-       .ok()
-       .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
--   let me_id = store::meta(&db, "me")
--      .ok()
--      .flatten()
--      .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
--      .and_then(|val| {
--         val.get("id")
--            .and_then(serde_json::Value::as_str)
--            .map(str::to_owned)
--      });
--   (msg_json, me_id)
-+   (msg_json, me_in(&db))
-+}
-+
-+/// The signed-in user's id in Phoenix's store at `db`.
-+fn me_in(db: &std::path::Path) -> Option<String> {
-+   let raw = store::meta(db, "me").ok().flatten()?;
-+   let me = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
-+   me.get("id")?.as_str().map(str::to_owned)
-+}
-+
-+/// The signed-in user's id, when Phoenix's store has it.
-+fn current_user_id() -> Option<String> {
-+   me_in(&store::database(&phoenix_runtime::state()?.files_dir()).ok()?)
- }
- 
- /// The channel and author of message `message_id`, and whether the current
-@@ -2567,6 +2719,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -2756,6 +2905,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        })?,
     )?;
  
@@ -554,30 +524,30 @@ index e123179..e6d77c8 100644
     ui.set(
        "addProfileTab",
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 266657c..7b7f4cb 100644
+index d7b75c15..f9989719 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -45,6 +45,7 @@ mod modal;
- mod notices;
+@@ -54,6 +54,7 @@ mod notices;
+ mod observers;
  mod onboarding;
  mod os;
 +mod pill_cache;
  mod reactions;
  mod ready;
  mod recovery;
-@@ -64,6 +65,7 @@ mod sticker;
- mod stream;
+@@ -78,6 +79,7 @@ mod stream;
  mod toolbar;
+ mod user_link;
  mod user_panel;
 +mod users;
- mod views;
- #[cfg(target_os = "linux")] mod wheel;
- 
+ #[cfg(windows)]
+ #[path = "../../inject/src/version_info.rs"]
+ mod version_info;
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
-index 11826f0..0c3a3bf 100644
+index 865226e2..3bc2af72 100644
 --- a/crates/runtime-desktop/src/members.rs
 +++ b/crates/runtime-desktop/src/members.rs
-@@ -45,6 +45,7 @@ use crate::{
+@@ -50,6 +50,7 @@ use crate::{
        batch,
     },
     gpui,
@@ -585,7 +555,7 @@ index 11826f0..0c3a3bf 100644
  };
  
  /// `Div::child` by value, as the name row adds the name: `(sret, div, &name)`.
-@@ -396,7 +397,10 @@ fn install_dm(image: &Image<'static>, site: usize, frame: Frame, some: usize, us
+@@ -496,7 +497,10 @@ fn install_dm(
     let island = frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
     // SAFETY: as in `install_name`.
     match unsafe { image.hook_call(site, &island, dm_child_detour as *const () as usize) } {
@@ -597,16 +567,16 @@ index 11826f0..0c3a3bf 100644
        Err(err) => log::warn!("desktop members: DM name hook failed: {err}"),
     }
  }
-@@ -412,7 +416,7 @@ unsafe extern "C" fn dm_child_detour(
-    };
-    // SAFETY: forwards `Div::child`'s own arguments.
-    let row = unsafe { orig(out, div, child) };
+@@ -523,7 +527,7 @@ unsafe extern "C" fn dm_child_detour(
+          redraw::capture(Target::Dms, window);
+       }
+    }
 -   if !MEMBERS.active() || row.is_null() || frame.is_null() {
 +   if !(MEMBERS.active() || users::USERS.active()) || row.is_null() || frame.is_null() {
        return row;
     }
     // SAFETY: `frame` is what the DM row's decoded slots are addressed from,
-@@ -430,6 +434,7 @@ unsafe extern "C" fn dm_child_detour(
+@@ -541,6 +545,7 @@ unsafe extern "C" fn dm_child_detour(
        slot(&DM_USER)
     };
     decorate(row, user_id, DM_LEAD);
@@ -614,7 +584,7 @@ index 11826f0..0c3a3bf 100644
     row
  }
  
-@@ -463,7 +468,10 @@ fn install_name(
+@@ -574,7 +579,10 @@ fn install_name(
        // only sets the fourth argument register, which the three-argument
        // `Div::child` does not read.
        match unsafe { image.hook_call(site, &island, name_child_detour as *const () as usize) } {
@@ -626,7 +596,7 @@ index 11826f0..0c3a3bf 100644
           Err(err) => log::warn!("desktop members: member name hook failed: {err}"),
        }
     }
-@@ -480,7 +488,7 @@ unsafe extern "C" fn name_child_detour(
+@@ -717,7 +725,7 @@ unsafe extern "C" fn name_child_detour(
     };
     // SAFETY: forwards `Div::child`'s own arguments.
     let row = unsafe { orig(out, div, child) };
@@ -635,7 +605,7 @@ index 11826f0..0c3a3bf 100644
        return row;
     }
     // SAFETY: `frame` is the closure's environment, or what its decoded slot
-@@ -504,13 +512,14 @@ unsafe extern "C" fn name_child_detour(
+@@ -741,13 +749,14 @@ unsafe extern "C" fn name_child_detour(
        id.read_unaligned()
     };
     decorate(row, user_id, 0.0);
@@ -653,7 +623,7 @@ index 11826f0..0c3a3bf 100644
     if let Some(lines) = lines_for(user_id) {
 diff --git a/crates/runtime-desktop/src/pill_cache.rs b/crates/runtime-desktop/src/pill_cache.rs
 new file mode 100644
-index 0000000..338eea6
+index 00000000..338eea62
 --- /dev/null
 +++ b/crates/runtime-desktop/src/pill_cache.rs
 @@ -0,0 +1,291 @@
@@ -950,7 +920,7 @@ index 0000000..338eea6
 +}
 diff --git a/crates/runtime-desktop/src/users.rs b/crates/runtime-desktop/src/users.rs
 new file mode 100644
-index 0000000..37c3b6a
+index 00000000..37c3b6aa
 --- /dev/null
 +++ b/crates/runtime-desktop/src/users.rs
 @@ -0,0 +1,52 @@
@@ -1007,10 +977,10 @@ index 0000000..37c3b6a
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 549f1cc..35a266e 100644
+index d8ec5674..d73bcd9d 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1546,8 +1546,8 @@ declare namespace Phoenix {
+@@ -1589,8 +1589,8 @@ declare namespace Phoenix {
    /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
    /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
    /// name accessory, a user accessory or a member decoration, `update(userId)` only that user's.
@@ -1021,7 +991,7 @@ index 549f1cc..35a266e 100644
    interface Remover {
      (): void;
      update?(id?: string): void;
-@@ -1787,7 +1787,7 @@ declare namespace Phoenix {
+@@ -1830,7 +1830,7 @@ declare namespace Phoenix {
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
        onPress?(ctx: ProfileContext): void;
      }): Remover;
@@ -1030,7 +1000,7 @@ index 549f1cc..35a266e 100644
      /// server's, a DM's, a group DM's and member search), friends in the New Message and New Group
      /// pickers, where it trails the name and username, `@` suggestions in the message box, DMs in
      /// the DM list and rows in Message Requests, once Discord's cache has the DM. Its result is
-@@ -1796,7 +1796,13 @@ declare namespace Phoenix {
+@@ -1839,7 +1839,13 @@ declare namespace Phoenix {
      /// draws only its icon, its text becomes the accessibility label unless `label` is set, and one
      /// without an icon is not drawn. `ctx.userId` is the row's user, or for a DM or a message
      /// request the user it is with, and is absent for a group DM. `ctx.channelId` is the channel

@@ -1,7 +1,7 @@
-From 17c4943c3860e9ffcb17fec684acbfa19feebb9d Mon Sep 17 00:00:00 2001
+From b08d9249d7e04db06bde63ea863f387d809cbb36 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 14:11:15 +0000
-Subject: [PATCH 027/100] runtime: add message accessories to reply preview
+Subject: [PATCH 027/128] runtime: add message accessories to reply preview
  names and mentions
 
 The reply placement draws the accessory icon after the name in the reply
@@ -14,7 +14,7 @@ each name, the runtime draws the icon of the highest-priority
 contribution that gives one.
 ---
  crates/runtime-mobile/src/js/ui.rs            |   7 +
- crates/runtime-mobile/src/patches/mentions.rs | 356 ++++++++++++++++++
+ .../src/patches/mention_icons.rs              | 356 ++++++++++++++++++
  crates/runtime-mobile/src/patches/mod.rs      |  46 ++-
  crates/runtime-mobile/src/patches/sink.rs     |  95 ++++-
  crates/runtime-mobile/src/patches/slots.rs    | 119 +++++-
@@ -23,10 +23,10 @@ contribution that gives one.
  crates/runtime-mobile/src/patches/worker.rs   |  30 +-
  crates/runtime/phoenix.d.ts                   |  11 +-
  9 files changed, 697 insertions(+), 58 deletions(-)
- create mode 100644 crates/runtime-mobile/src/patches/mentions.rs
+ create mode 100644 crates/runtime-mobile/src/patches/mention_icons.rs
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index e1d76ce..9693085 100644
+index e1d76ce5..96930851 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -204,6 +204,9 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
@@ -57,11 +57,11 @@ index e1d76ce..9693085 100644
        | Target::ProfileName
        | Target::UserName => (evaluate.is_some(), "render"),
        Target::Profile | Target::Tab | Target::TabPage => {
-diff --git a/crates/runtime-mobile/src/patches/mentions.rs b/crates/runtime-mobile/src/patches/mentions.rs
+diff --git a/crates/runtime-mobile/src/patches/mention_icons.rs b/crates/runtime-mobile/src/patches/mention_icons.rs
 new file mode 100644
-index 0000000..5831630
+index 00000000..58316306
 --- /dev/null
-+++ b/crates/runtime-mobile/src/patches/mentions.rs
++++ b/crates/runtime-mobile/src/patches/mention_icons.rs
 @@ -0,0 +1,356 @@
 +//! Plugin images after the user mentions in message text.
 +
@@ -420,18 +420,18 @@ index 0000000..5831630
 +   }
 +}
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 74dd837..566e9cf 100644
+index 6afba196..c78a036e 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
 @@ -17,6 +17,7 @@ pub mod commands;
  mod emoji;
  pub mod events;
  pub mod hidden;
-+mod mentions;
++mod mention_icons;
  pub mod menu;
+ pub mod mentions;
  pub mod mount;
- pub mod nodes;
-@@ -150,9 +151,24 @@ pub enum Place {
+@@ -151,9 +152,24 @@ pub enum Place {
     User(Option<String>),
     /// A DM, for the user it is with, whom member decorations are about.
     Channel(String),
@@ -457,7 +457,7 @@ index 74dd837..566e9cf 100644
  pub struct Rendered {
     pub text:       String,
     pub color:      Option<i64>,
-@@ -280,6 +296,8 @@ pub struct UiContext {
+@@ -281,6 +297,8 @@ pub struct UiContext {
     pub current_user_id: Option<String>,
     /// The message as Phoenix cached it, JSON.
     pub message:         Option<String>,
@@ -466,7 +466,7 @@ index 74dd837..566e9cf 100644
  }
  
  #[derive(Clone)]
-@@ -462,6 +480,12 @@ struct Patches {
+@@ -463,6 +481,12 @@ struct Patches {
     late:           Vec<Op>,
     /// Message text color plugins asked for, by message id.
     tints:          HashMap<String, i64>,
@@ -479,7 +479,7 @@ index 74dd837..566e9cf 100644
     /// Phoenix's author and content text nodes: their message and props as
     /// Phoenix set them.
     texts:          HashMap<i32, (String, Props)>,
-@@ -617,12 +641,30 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+@@ -618,12 +642,30 @@ pub fn update(id: ContributionId, place: Option<Place>) {
     else {
        return;
     };
@@ -512,7 +512,7 @@ index 74dd837..566e9cf 100644
        }) {
           state.pending.insert(key.clone());
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index c77e57d..6200a6c 100644
+index c77e57d9..7d5ddbf9 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -53,7 +53,6 @@ use crate::{
@@ -562,7 +562,7 @@ index c77e57d..6200a6c 100644
 +         .filter_map(|op| {
 +            match op {
 +               Op::Update { id, props }
-+                  if props.iter().any(|(key, _)| *key == super::mentions::SPANS) =>
++                  if props.iter().any(|(key, _)| *key == super::mention_icons::SPANS) =>
 +               {
 +                  self.texts.get(id).map(|(message, _)| message.clone())
 +               },
@@ -659,7 +659,7 @@ index c77e57d..6200a6c 100644
 +
 +   use crate::patches::{
 +      Patches,
-+      mentions::SPANS,
++      mention_icons::SPANS,
 +   };
 +
 +   #[test]
@@ -681,7 +681,7 @@ index c77e57d..6200a6c 100644
 +   }
 +}
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 7aee2ca..055adf6 100644
+index 7aee2ca5..055adf65 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
 @@ -1,6 +1,9 @@
@@ -873,7 +873,7 @@ index 7aee2ca..055adf6 100644
        if !visible && !was.as_ref().is_some_and(shows) {
           return Vec::new();
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index 9d1d661..cd2c0bc 100644
+index 9d1d661c..cd2c0bc4 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
 @@ -49,6 +49,10 @@ pub enum Target {
@@ -1015,14 +1015,14 @@ index 9d1d661..cd2c0bc 100644
           | Target::UserName => {
              contributions
 diff --git a/crates/runtime-mobile/src/patches/tints.rs b/crates/runtime-mobile/src/patches/tints.rs
-index 32b76f6..cbaa53e 100644
+index 32b76f69..66cb3e27 100644
 --- a/crates/runtime-mobile/src/patches/tints.rs
 +++ b/crates/runtime-mobile/src/patches/tints.rs
 @@ -14,6 +14,10 @@ use crate::patches::{
        MessagePart,
        message_part,
     },
-+   mentions::{
++   mention_icons::{
 +      SPANS,
 +      hidden,
 +   },
@@ -1079,10 +1079,10 @@ index 32b76f6..cbaa53e 100644
              continue;
           };
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 7ff9c1c..b020bac 100644
+index 79f9d20f..dc171954 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -428,16 +428,29 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -434,16 +434,29 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
     {
        return Vec::new();
     }
@@ -1117,7 +1117,7 @@ index 7ff9c1c..b020bac 100644
     let owned = match &place {
        _ if target == Some(Target::Action) => {
           wasm::visible(contribution, context.message.as_deref())
-@@ -463,7 +476,7 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -469,7 +482,7 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
           Place::User(user) => user.clone(),
           Place::Message(message) => message_author(message),
           Place::Channel(channel) => dm_recipient(channel),
@@ -1126,7 +1126,7 @@ index 7ff9c1c..b020bac 100644
        };
        let mut state = patches();
        if state.users.len() >= RESULTS_CAP {
-@@ -714,10 +727,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
+@@ -720,10 +733,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
        (context.channel_id, context.message) = message(&id);
        context.message_id = Some(id);
     }
@@ -1142,10 +1142,10 @@ index 7ff9c1c..b020bac 100644
        context.user_id.clone_from(id);
     }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 5aec893..f377e2d 100644
+index de3e1938..d6a07efb 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1367,6 +1367,8 @@ declare namespace Phoenix {
+@@ -1396,6 +1396,8 @@ declare namespace Phoenix {
      messageId: string;
      /// The message as Phoenix cached it, when it did.
      message?: Message;
@@ -1153,8 +1153,8 @@ index 5aec893..f377e2d 100644
 +    mention?: string;
    }
  
-   type NodeMatch = string | { exact: string } | { prefix: string };
-@@ -1642,9 +1644,14 @@ declare namespace Phoenix {
+   /// What an `addMenuAction` row's menu was opened on. The id is under `id`
+@@ -1685,9 +1687,14 @@ declare namespace Phoenix {
      addAccountButton(options: ButtonOptions): ButtonRemover;
      /// A line under each message's content, after its timestamp with `placement: "header"`, or
      /// after its author's name with `placement: "author"`. It runs once per message and place,

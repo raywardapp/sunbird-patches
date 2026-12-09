@@ -1,7 +1,7 @@
-From 15eeb4cede57a3d076959ec1087cdcc747111f3b Mon Sep 17 00:00:00 2001
+From 988e8e9393d74274cf4b0fffcefc6dd6be240b1a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:54:18 +0000
-Subject: [PATCH 024/100] runtime: add a name accessory to member, friend,
+Subject: [PATCH 024/128] runtime: add a name accessory to member, friend,
  suggestion and DM rows
 
 phoenix.ui.addUserAccessory draws text or a pill after the name in
@@ -21,7 +21,7 @@ cannot replace a new one.
  7 files changed, 197 insertions(+), 19 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 7ece0f2..e1d76ce 100644
+index 7ece0f25..e1d76ce5 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -345,7 +345,7 @@ pub fn remover<'js>(
@@ -52,7 +52,7 @@ index 7ece0f2..e1d76ce 100644
           (label.is_some() && evaluate.is_some(), "title and render")
        },
 diff --git a/crates/runtime-mobile/src/patches/aids.rs b/crates/runtime-mobile/src/patches/aids.rs
-index 732c9c4..3aeea38 100644
+index 732c9c4a..3aeea38e 100644
 --- a/crates/runtime-mobile/src/patches/aids.rs
 +++ b/crates/runtime-mobile/src/patches/aids.rs
 @@ -14,6 +14,35 @@ pub const PROFILE_SCROLL: &str = "profile-scroll";
@@ -92,10 +92,10 @@ index 732c9c4..3aeea38 100644
  #[derive(Clone, Copy, PartialEq, Eq)]
  pub enum MessagePart {
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index ab05086..74dd837 100644
+index b20f2daa..6afba196 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -148,7 +148,7 @@ pub enum Place {
+@@ -149,7 +149,7 @@ pub enum Place {
        offset: i32,
     },
     User(Option<String>),
@@ -104,7 +104,7 @@ index ab05086..74dd837 100644
     Channel(String),
  }
  
-@@ -444,6 +444,9 @@ struct Patches {
+@@ -445,6 +445,9 @@ struct Patches {
     handlers:       HashMap<i32, Handler>,
     results:        HashMap<(ContributionId, Place), Outcome>,
     pending:        HashSet<(ContributionId, Place)>,
@@ -114,7 +114,7 @@ index ab05086..74dd837 100644
     next_id:        i32,
     /// The channel last seen open.
     channel:        Option<String>,
-@@ -602,15 +605,10 @@ pub fn remove(id: ContributionId) {
+@@ -603,15 +606,10 @@ pub fn remove(id: ContributionId) {
  }
  
  /// Draws `id` again, asking its plugin anew: everywhere, or only at `place`,
@@ -132,7 +132,7 @@ index ab05086..74dd837 100644
     let Some(target) = state
        .contributions
        .iter()
-@@ -619,9 +617,31 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+@@ -620,9 +618,31 @@ pub fn update(id: ContributionId, place: Option<Place>) {
     else {
        return;
     };
@@ -164,7 +164,7 @@ index ab05086..74dd837 100644
     drop(state);
     queue(Job::Refresh(target));
  }
-@@ -687,6 +707,7 @@ fn forget_results(state: &mut Patches) -> Vec<Target> {
+@@ -688,6 +708,7 @@ fn forget_results(state: &mut Patches) -> Vec<Target> {
     GENERATION.fetch_add(1, Ordering::Relaxed);
     state.results.clear();
     state.pending.clear();
@@ -173,7 +173,7 @@ index ab05086..74dd837 100644
     for contribution in &state.contributions {
        if !targets.contains(&contribution.target) {
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index cc88348..7aee2ca 100644
+index cc88348f..7aee2ca5 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
 @@ -21,6 +21,7 @@ use crate::patches::{
@@ -232,7 +232,7 @@ index cc88348..7aee2ca 100644
           self.results.clear();
        }
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index befcd2c..9d1d661 100644
+index befcd2c1..9d1d661c 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
 @@ -24,7 +24,9 @@ use crate::patches::{
@@ -362,10 +362,10 @@ index befcd2c..9d1d661 100644
                       }
                       node
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 371f2ba..7ff9c1c 100644
+index 1dd4d0d5..79f9d20f 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -428,7 +428,16 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -434,7 +434,16 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
     {
        return Vec::new();
     }
@@ -383,7 +383,7 @@ index 371f2ba..7ff9c1c 100644
     let owned = match &place {
        _ if target == Some(Target::Action) => {
           wasm::visible(contribution, context.message.as_deref())
-@@ -607,15 +616,48 @@ fn viewer_cache(files: &Path, viewer: Option<&str>) -> Option<PathBuf> {
+@@ -613,15 +622,48 @@ fn viewer_cache(files: &Path, viewer: Option<&str>) -> Option<PathBuf> {
     })
  }
  
@@ -432,7 +432,7 @@ index 371f2ba..7ff9c1c 100644
     let viewer = phoenix_runtime::discord::viewer();
     let database = phoenix_runtime::state()
        .and_then(|state| viewer_cache(&state.files_dir(), viewer.as_deref()));
-@@ -679,6 +721,13 @@ pub fn press_context(place: &Place) -> UiContext {
+@@ -685,6 +727,13 @@ pub fn press_context(place: &Place) -> UiContext {
     if let Place::User(id) = place {
        context.user_id.clone_from(id);
     }
@@ -446,7 +446,7 @@ index 371f2ba..7ff9c1c 100644
     let meta = |key: &str| {
        let database = database.as_ref()?;
        store::meta(database, key)
-@@ -699,7 +748,7 @@ pub fn press_context(place: &Place) -> UiContext {
+@@ -705,7 +754,7 @@ pub fn press_context(place: &Place) -> UiContext {
     if context.channel_id.is_some() {
        patches().channel.clone_from(&context.channel_id);
     }
@@ -456,10 +456,10 @@ index 371f2ba..7ff9c1c 100644
  
  impl Patches {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 1151fe6..4e99944 100644
+index 331b0dad..87886d45 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1435,7 +1435,8 @@ declare namespace Phoenix {
+@@ -1476,7 +1476,8 @@ declare namespace Phoenix {
  
    /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
    /// accessory, `update(messageId)` redraws only that message, and for a profile tab, a profile
@@ -469,7 +469,7 @@ index 1151fe6..4e99944 100644
    interface Remover {
      (): void;
      update?(id?: string): void;
-@@ -1663,6 +1664,20 @@ declare namespace Phoenix {
+@@ -1704,6 +1705,20 @@ declare namespace Phoenix {
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
        onPress?(ctx: ProfileContext): void;
      }): Remover;

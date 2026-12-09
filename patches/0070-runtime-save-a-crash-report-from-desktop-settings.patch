@@ -1,7 +1,7 @@
-From 586ae289abfe31f5e7b03015aa43bb4d237d4e81 Mon Sep 17 00:00:00 2001
+From fb3a9cdf51afcc5715e0648ad77e097e10efd1cd Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:33:27 +0000
-Subject: [PATCH 070/100] runtime: save a crash report from desktop settings
+Subject: [PATCH 070/128] runtime: save a crash report from desktop settings
 
 The Sunbird page on desktop now has a Share Crash Report row. Its button
 saves the crash report in the Sunbird folder and opens that folder,
@@ -19,7 +19,8 @@ Unix, only the user can read the new log and report files.
 ---
  crates/runtime-desktop/src/crash.rs           |  69 +++++++++
  crates/runtime-desktop/src/discord_version.rs |   3 -
- crates/runtime-desktop/src/gpui.rs            |  18 ++-
+ crates/runtime-desktop/src/gpui.rs            |   2 +
+ crates/runtime-desktop/src/gpui/general.rs    |  16 +-
  crates/runtime-desktop/src/lib.rs             |   7 +
  crates/runtime-desktop/src/os.rs              |   3 +-
  crates/runtime-mobile/src/crash.rs            | 101 ++-----------
@@ -27,12 +28,12 @@ Unix, only the user can read the new log and report files.
  crates/runtime/src/atomic_file.rs             |   2 +-
  crates/runtime/src/console.rs                 |   9 +-
  crates/runtime/src/crash.rs                   | 142 +++++++++++++++++-
- 10 files changed, 249 insertions(+), 107 deletions(-)
+ 11 files changed, 249 insertions(+), 107 deletions(-)
  create mode 100644 crates/runtime-desktop/src/crash.rs
 
 diff --git a/crates/runtime-desktop/src/crash.rs b/crates/runtime-desktop/src/crash.rs
 new file mode 100644
-index 0000000..deac44c
+index 00000000..deac44cd
 --- /dev/null
 +++ b/crates/runtime-desktop/src/crash.rs
 @@ -0,0 +1,69 @@
@@ -106,7 +107,7 @@ index 0000000..deac44c
 +   Ok(())
 +}
 diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
-index 43fdd3b..fa90d38 100644
+index 4a9b308b..ba5ab1ef 100644
 --- a/crates/runtime-desktop/src/discord_version.rs
 +++ b/crates/runtime-desktop/src/discord_version.rs
 @@ -3,7 +3,6 @@
@@ -119,62 +120,61 @@ index 43fdd3b..fa90d38 100644
     std::fs::read_dir(dir)
 @@ -24,7 +23,6 @@ pub fn installed() -> Option<String> {
  
- /// The exe's file version, from its version resource.
+ /// The exe's version, from its version resource's `FileVersion` string.
  #[cfg(windows)]
 -#[expect(dead_code, reason = "the desktop crash report reads it")]
  pub fn installed() -> Option<String> {
-    use std::{
-       ffi::c_void,
-@@ -96,7 +94,6 @@ pub fn installed() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    crate::version_info::of(&exe).map(|version| crate::version_info::display(&version))
+@@ -32,7 +30,6 @@ pub fn installed() -> Option<String> {
  
- /// Phoenix stores the release and build number separately in its app bundle.
+ /// Phoenix stores the release and build number in its app bundle.
  #[cfg(target_os = "macos")]
 -#[expect(dead_code, reason = "the desktop crash report reads it")]
  pub fn installed() -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Bundle {
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 963230f..fec429d 100644
+index 921d8da5..94e2b194 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -482,6 +482,7 @@ enum Action {
-    ToggleStaff,
+@@ -509,6 +509,7 @@ enum Action {
     SetStartupSetting(Setter),
     ReloadAll,
+    SetAllPlugins(bool),
 +   SaveCrashReport,
     OpenDevTools,
     JoinServer,
     CheckUpdates,
-@@ -628,6 +629,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
-          },
-          Action::OpenPlugin(name) => open_plugin_page(&name, window, app),
+@@ -665,6 +666,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
           Action::ReloadAll => phoenix_runtime::reload_all(),
+          Action::SetAllPlugins(on) => set_all_plugins(on),
 +         Action::SaveCrashReport => crate::crash::save_in_background(),
           Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
           Action::JoinServer => {
-             if let Err(err) = phoenix_ui_desktop::open_url(SERVER_INVITE) {
-@@ -3657,7 +3659,7 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
+             if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 197db71b..708b9622 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -29,7 +29,7 @@ fn heading(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
     root
  }
  
--/// Discord's staff switches and the two runtime controls.
-+/// Discord's staff switches, the two runtime controls and Share Crash Report.
+-/// Discord's staff switches and the runtime controls.
++/// Discord's staff switches, the runtime controls and Share Crash Report.
  fn developer_card(b: &Builder) -> RawDiv {
     let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
     dev_card = b.push_div(
-@@ -3699,7 +3701,7 @@ fn developer_card(b: &Builder) -> RawDiv {
-          Action::ReloadAll,
+@@ -85,7 +85,19 @@ fn developer_card(b: &Builder) -> RawDiv {
+          action,
        ),
     );
 -   dev_card
 +   b.push_div(b.push_div(dev_card, b.divider()), crash_report_row(b))
- }
- 
- /// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
-@@ -3783,6 +3785,18 @@ fn updates_card(b: &Builder) -> RawDiv {
-    upd_card
- }
- 
++}
++
 +fn crash_report_row(b: &Builder) -> RawDiv {
 +   b.action_row(
 +      "sunbird-crash-report",
@@ -185,16 +185,14 @@ index 963230f..fec429d 100644
 +      BtnSize::Medium,
 +      Action::SaveCrashReport,
 +   )
-+}
-+
- const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+ }
  
- fn server_row(b: &Builder) -> RawDiv {
+ /// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 58cfd75..df96f2f 100644
+index 32733dbf..9ecba381 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -17,6 +17,7 @@ mod composer;
+@@ -18,6 +18,7 @@ mod composer;
  mod config;
  mod context_menu;
  mod counts;
@@ -202,8 +200,8 @@ index 58cfd75..df96f2f 100644
  mod discord;
  mod discord_version;
  mod edge_scroll;
-@@ -1156,6 +1157,12 @@ impl Platform for Desktop {
-       modal::force_redraw();
+@@ -1294,6 +1295,12 @@ impl Platform for Desktop {
+       settings::refresh();
     }
  
 +   fn before_plugins(&self, home: &Path) {
@@ -216,10 +214,10 @@ index 58cfd75..df96f2f 100644
        phoenix_ui_desktop::toast(message);
     }
 diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index b001672..b60f636 100644
+index 8d2fcb0b..30d58d60 100644
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
-@@ -30,8 +30,7 @@ pub trait DesktopOs {
+@@ -47,8 +47,7 @@ pub trait DesktopOs {
     /// start of them. Unmapped memory gives `None` instead of a fault.
     fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>>;
  
@@ -230,7 +228,7 @@ index b001672..b60f636 100644
  
     /// Whether the primary mouse button is down right now, where the OS says.
 diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
-index b48b2d4..a3b346a 100644
+index b48b2d47..a3b346ac 100644
 --- a/crates/runtime-mobile/src/crash.rs
 +++ b/crates/runtime-mobile/src/crash.rs
 @@ -5,17 +5,8 @@
@@ -378,10 +376,10 @@ index b48b2d4..a3b346a 100644
  /// `ActivityManager.getHistoricalProcessExitReasons`, or `None` before
  /// Android 11.
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index f23c063..403778f 100644
+index e96060ec..e1284ec0 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -233,7 +233,7 @@ impl Platform for Mobile {
+@@ -190,7 +190,7 @@ impl Platform for Mobile {
  
     #[cfg(target_os = "android")]
     fn before_plugins(&self, home: &Path) {
@@ -391,7 +389,7 @@ index f23c063..403778f 100644
  
     #[cfg(target_os = "ios")]
 diff --git a/crates/runtime/src/atomic_file.rs b/crates/runtime/src/atomic_file.rs
-index 95f18f9..a9c8154 100644
+index 95f18f98..a9c81546 100644
 --- a/crates/runtime/src/atomic_file.rs
 +++ b/crates/runtime/src/atomic_file.rs
 @@ -1,4 +1,4 @@
@@ -401,7 +399,7 @@ index 95f18f9..a9c8154 100644
  use std::{
     fs::{
 diff --git a/crates/runtime/src/console.rs b/crates/runtime/src/console.rs
-index 5fc650a..dd1f96a 100644
+index 5fc650a9..dd1f96a7 100644
 --- a/crates/runtime/src/console.rs
 +++ b/crates/runtime/src/console.rs
 @@ -72,7 +72,14 @@ static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
@@ -421,7 +419,7 @@ index 5fc650a..dd1f96a 100644
     };
     let mut slot = FILE.lock().unwrap_or_else(PoisonError::into_inner);
 diff --git a/crates/runtime/src/crash.rs b/crates/runtime/src/crash.rs
-index 901efd1..2713961 100644
+index 901efd17..27139617 100644
 --- a/crates/runtime/src/crash.rs
 +++ b/crates/runtime/src/crash.rs
 @@ -4,8 +4,27 @@

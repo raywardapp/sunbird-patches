@@ -1,0 +1,285 @@
+From 7436420992aeb5b0948b24714e5d6cd2a9415bbf Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 13:08:26 +0000
+Subject: [PATCH 113/128] ui-mobile: count nested word lists when word patches
+ resolve
+
+Discord's view decoder adds each word list to the words table of the
+batch in the order it reads them. This includes a list inside an
+array, an object or a map, and a list in a scroll target. Sunbird
+counted only the lists that are direct prop values of create and
+update ops. When a batch had a nested list, a later word patch pointed
+past Sunbird's shorter table and did not resolve. The patch sink then
+passed the batch without giving it to the view mirror. If that batch
+was the first tree after a cold start, the mirror never got the root,
+so menus, sheets, banners and presses failed with "Phoenix's view tree
+is not up yet" until Discord sent the tree again.
+
+The resolver and the check for rewritten batches now read each value
+in the same order as Discord's decoder.
+---
+ crates/ui-mobile/src/lib.rs | 223 ++++++++++++++++++++++++------------
+ 1 file changed, 148 insertions(+), 75 deletions(-)
+
+diff --git a/crates/ui-mobile/src/lib.rs b/crates/ui-mobile/src/lib.rs
+index 981da7a4..f05cde99 100644
+--- a/crates/ui-mobile/src/lib.rs
++++ b/crates/ui-mobile/src/lib.rs
+@@ -668,40 +668,55 @@ pub fn strip_haptic_props(ops: &mut [Op]) -> bool {
+ /// Turns each [`Value::WPatch`] in `ops` into the [`Value::Words`] it stands
+ /// for, so ops can be added, dropped or reordered without breaking them.
+ ///
+-/// A patch copies a list by its place in the batch's words table, every
+-/// top-level prop list in op order, so a rewrite that adds or drops one points
+-/// every later patch at another list and Discord rejects the batch ("word N
+-/// past its list"). Stops at a patch that does not resolve, leaving it and the
+-/// rest as they came, and returns whether all resolved.
++/// A patch copies a list by its place in the batch's words table, which
++/// Discord fills with every list it decodes, nested ones and scroll values
++/// included, so a rewrite that adds or drops one points every later patch at
++/// another list and Discord rejects the batch ("word N past its list"). Stops
++/// at a patch that does not resolve, leaving it and the rest as they came, and
++/// returns whether all resolved.
+ pub fn resolve_word_patches(ops: &mut [Op]) -> bool {
+    let mut table: Vec<Vec<i32>> = Vec::new();
+-   for op in ops {
+-      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
+-         continue;
+-      };
+-      for (_, value) in props {
+-         match value {
+-            Value::Words(words) => table.push(words.clone()),
+-            Value::WPatch { list, set } => {
+-               let Some(mut words) = usize::try_from(*list)
+-                  .ok()
+-                  .and_then(|list| table.get(list))
+-                  .cloned()
+-               else {
+-                  return false;
+-               };
+-               for &(index, word) in set.iter() {
+-                  let Some(slot) = words.get_mut(usize::from(index)) else {
+-                     return false;
+-                  };
+-                  *slot = word;
+-               }
+-               table.push(words.clone());
+-               *value = Value::Words(words);
+-            },
+-            _ => {},
+-         }
++   ops.iter_mut().all(|op| {
++      match op {
++         Op::Create { props, .. } | Op::Update { props, .. } => {
++            props
++               .iter_mut()
++               .all(|(_, value)| resolve_words(value, &mut table))
++         },
++         Op::ScrollTo { value, .. } => resolve_words(value, &mut table),
++         _ => true,
+       }
++   })
++}
++
++fn resolve_words(value: &mut Value, table: &mut Vec<Vec<i32>>) -> bool {
++   match value {
++      Value::Words(words) => table.push(words.clone()),
++      Value::WPatch { list, set } => {
++         let Some(mut words) = usize::try_from(*list)
++            .ok()
++            .and_then(|list| table.get(list))
++            .cloned()
++         else {
++            return false;
++         };
++         for &(index, word) in set.iter() {
++            let Some(slot) = words.get_mut(usize::from(index)) else {
++               return false;
++            };
++            *slot = word;
++         }
++         table.push(words.clone());
++         *value = Value::Words(words);
++      },
++      Value::Arr(items) => return items.iter_mut().all(|item| resolve_words(item, table)),
++      Value::Obj(entries) => {
++         return entries
++            .iter_mut()
++            .all(|(_, item)| resolve_words(item, table));
++      },
++      Value::Map(pairs) => return pairs.iter_mut().all(|(_, item)| resolve_words(item, table)),
++      _ => {},
+    }
+    true
+ }
+@@ -710,33 +725,43 @@ pub fn resolve_word_patches(ops: &mut [Op]) -> bool {
+ /// `None`. For batches Sunbird rewrote, before they reach Discord.
+ #[must_use]
+ pub fn rejected(ops: &[Op]) -> Option<&'static str> {
+-   const PAST: &str = "a word patch points past its list";
+    // Only list lengths matter: a patch's copy is as long as its source.
+    let mut lengths = Vec::new();
+-   for op in ops {
+-      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
+-         continue;
+-      };
+-      for (_, value) in props {
+-         match value {
+-            Value::Words(words) => lengths.push(words.len()),
+-            Value::WPatch { list, set } => {
+-               let Some(&len) = usize::try_from(*list)
+-                  .ok()
+-                  .and_then(|list| lengths.get(list))
+-               else {
+-                  return Some(PAST);
+-               };
+-               if set.iter().any(|&(index, _)| usize::from(index) >= len) {
+-                  return Some(PAST);
+-               }
+-               lengths.push(len);
+-            },
+-            _ => {},
+-         }
++   let valid = ops.iter().all(|op| {
++      match op {
++         Op::Create { props, .. } | Op::Update { props, .. } => {
++            props
++               .iter()
++               .all(|(_, value)| word_lengths(value, &mut lengths))
++         },
++         Op::ScrollTo { value, .. } => word_lengths(value, &mut lengths),
++         _ => true,
+       }
++   });
++   (!valid).then_some("a word patch points past its list")
++}
++
++fn word_lengths(value: &Value, lengths: &mut Vec<usize>) -> bool {
++   match value {
++      Value::Words(words) => lengths.push(words.len()),
++      Value::WPatch { list, set } => {
++         let Some(&len) = usize::try_from(*list)
++            .ok()
++            .and_then(|list| lengths.get(list))
++         else {
++            return false;
++         };
++         if set.iter().any(|&(index, _)| usize::from(index) >= len) {
++            return false;
++         }
++         lengths.push(len);
++      },
++      Value::Arr(items) => return items.iter().all(|item| word_lengths(item, lengths)),
++      Value::Obj(entries) => return entries.iter().all(|(_, item)| word_lengths(item, lengths)),
++      Value::Map(pairs) => return pairs.iter().all(|(_, item)| word_lengths(item, lengths)),
++      _ => {},
+    }
+-   None
++   true
+ }
+ 
+ pub fn templates() -> &'static Templates {
+@@ -806,6 +831,56 @@ mod word_patches {
+       assert_eq!(lists[4], Value::Words(vec![5, 2, 9]));
+    }
+ 
++   #[test]
++   fn a_patch_counts_the_lists_nested_in_values_and_scroll_targets() {
++      let mut ops = vec![
++         update(
++            1,
++            Value::Obj(vec![(
++               Key::new(0),
++               Value::Arr(vec![Value::Words(vec![4, 4]), Value::WPatch {
++                  list: 0,
++                  set:  vec![(1, 8)],
++               }]),
++            )]),
++         ),
++         Op::ScrollTo {
++            id:    2,
++            value: Value::Map(vec![("to".into(), Value::Words(vec![6]))]),
++         },
++         update(3, Value::Words(vec![1, 2, 3])),
++         update(4, Value::WPatch {
++            list: 1,
++            set:  vec![(0, 9)],
++         }),
++         update(5, Value::WPatch {
++            list: 3,
++            set:  vec![(2, 9)],
++         }),
++      ];
++      assert_eq!(rejected(&ops), None);
++      assert!(resolve_word_patches(&mut ops));
++      let nested = Value::Obj(vec![(
++         Key::new(0),
++         Value::Arr(vec![Value::Words(vec![4, 4]), Value::Words(vec![4, 8])]),
++      )]);
++      assert!(matches!(&ops[0], Op::Update { props, .. } if props[0].1 == nested));
++      assert!(
++         matches!(&ops[3], Op::Update { props, .. } if props[0].1 == Value::Words(vec![9, 8]))
++      );
++      assert!(
++         matches!(&ops[4], Op::Update { props, .. } if props[0].1 == Value::Words(vec![1, 2, 9]))
++      );
++      let past = vec![update(
++         1,
++         Value::Arr(vec![Value::Words(vec![1]), Value::WPatch {
++            list: 0,
++            set:  vec![(3, 1)],
++         }]),
++      )];
++      assert!(rejected(&past).is_some());
++   }
++
+    #[test]
+    fn a_patch_past_its_list_stays() {
+       let patch = Value::WPatch {
+@@ -852,27 +927,25 @@ mod tests {
+       assert!(strip_haptic_props(&mut ops));
+ 
+       let decoded = decode(&encode(&ops)).expect("re-encoded batch decodes");
+-      assert_eq!(
+-         decoded,
+-         vec![
+-            Op::Create {
+-               id:    1,
+-               kind:  ViewKind::View,
+-               props: vec![
+-                  (Prop::TEXT, Value::Str("hi".into())),
+-                  (prop!("haptics"), Value::Bool(false)),
+-               ],
+-            },
+-            Op::Update {
+-               id:    2,
+-               props: vec![
+-                  (prop!("startHaptic"), Value::Bool(false)),
+-                  (prop!("dropHaptic"), Value::Bool(false)),
+-               ],
+-            },
+-         ]
+-      );
+-      // second pass is a no-op so batches without active haptics are not re-encoded
++      assert_eq!(decoded, vec![
++         Op::Create {
++            id:    1,
++            kind:  ViewKind::View,
++            props: vec![
++               (Prop::TEXT, Value::Str("hi".into())),
++               (prop!("haptics"), Value::Bool(false)),
++            ],
++         },
++         Op::Update {
++            id:    2,
++            props: vec![
++               (prop!("startHaptic"), Value::Bool(false)),
++               (prop!("dropHaptic"), Value::Bool(false)),
++            ],
++         },
++      ]);
++      // second pass is a no-op so batches without active haptics are not
++      // re-encoded
+       assert!(!strip_haptic_props(&mut ops));
+    }
+ }

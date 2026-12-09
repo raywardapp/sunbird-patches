@@ -1,7 +1,7 @@
-From ec3ed32ca9c7fdb51e2879d82952ee7cf9b3031b Mon Sep 17 00:00:00 2001
+From eb3b6eab26138d3492e3894e0692aa75af0f2276 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 01:34:27 +0000
-Subject: [PATCH 016/100] runtime: plugins can open their profile tab and read
+Subject: [PATCH 016/128] runtime: plugins can open their profile tab and read
  the runtime version
 
 A plugin can open its tab from another place on the profile, such as a
@@ -20,7 +20,7 @@ that it needs.
  7 files changed, 52 insertions(+), 2 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 3b76c82..b1af468 100644
+index 3b76c824..b1af468e 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -293,7 +293,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
@@ -46,10 +46,10 @@ index 3b76c82..b1af468 100644
     Ok(function)
  }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 00c0f90..bc2d93d 100644
+index 8fc9f914..47dce728 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -671,6 +671,14 @@ pub fn update_user(id: ContributionId, user: &str) {
+@@ -672,6 +672,14 @@ pub fn update_user(id: ContributionId, user: &str) {
     }
  }
  
@@ -65,7 +65,7 @@ index 00c0f90..bc2d93d 100644
  fn forget_results(state: &mut Patches) -> Vec<Target> {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 diff --git a/crates/runtime-mobile/src/patches/profile.rs b/crates/runtime-mobile/src/patches/profile.rs
-index afdd252..3ca302e 100644
+index afdd2528..3ca302eb 100644
 --- a/crates/runtime-mobile/src/patches/profile.rs
 +++ b/crates/runtime-mobile/src/patches/profile.rs
 @@ -169,6 +169,21 @@ impl Patches {
@@ -91,10 +91,10 @@ index afdd252..3ca302e 100644
     /// unless Rust does that itself.
     pub fn leave_tab(&mut self, pager: i32, index: Option<i32>) -> Vec<Op> {
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 9708928..73cdb72 100644
+index fde1f89d..fd58ec26 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -102,6 +102,11 @@ pub enum Job {
+@@ -107,6 +107,11 @@ pub enum Job {
        pager:        i32,
        contribution: ContributionId,
     },
@@ -106,7 +106,7 @@ index 9708928..73cdb72 100644
     /// Open Phoenix's tab `index` on `pager`.
     Leave {
        pager: i32,
-@@ -276,6 +281,7 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -281,6 +286,7 @@ pub fn run(job: Job) -> Vec<Op> {
           pager,
           contribution,
        } => patches().select_tab(pager, contribution),
@@ -115,10 +115,10 @@ index 9708928..73cdb72 100644
        Job::PageHeight {
           pager,
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index a52a218..49222c9 100644
+index d4374d10..e72d34b0 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1022,6 +1022,8 @@ declare namespace Phoenix {
+@@ -1025,6 +1025,8 @@ declare namespace Phoenix {
    }
  
    interface Api {
@@ -127,7 +127,7 @@ index a52a218..49222c9 100644
      /// Holds every hook point with `gateway`, and none without.
      readonly gateway: Gateway;
      /// Observes a hook point after the client handled it.
-@@ -1434,6 +1436,12 @@ declare namespace Phoenix {
+@@ -1475,6 +1477,12 @@ declare namespace Phoenix {
      update?(id?: string): void;
    }
  
@@ -140,7 +140,7 @@ index a52a218..49222c9 100644
    /// A pressable piece of text, or plain text without `onPress`. `color` (32-bit ARGB) wins over
    /// `danger`.
    interface ProfileAction {
-@@ -1668,7 +1676,7 @@ declare namespace Phoenix {
+@@ -1731,7 +1739,7 @@ declare namespace Phoenix {
        title: string;
        priority?: number;
        render(ctx: ProfileContext): ProfileBlock[] | Promise<ProfileBlock[]>;
@@ -150,19 +150,19 @@ index a52a218..49222c9 100644
      /// dialog until that menu has been opened once). An option's `icon` is a drawable, or the
      /// accessibility id of a message menu row to borrow its icon, like `"message.actions.delete"`.
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 9e4574e..07cb831 100644
+index c2526255..63adab81 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -983,6 +983,7 @@ fn api<'js>(
+@@ -1050,6 +1050,7 @@ fn api<'js>(
        api.set("stores", stores_object(ctx, plugin)?)?;
     }
     api.set("discord", discord_object(ctx, plugin, permissions)?)?;
 +   api.set("runtimeVersion", crate::update::NUMBER)?;
-    let granted = Arc::clone(permissions);
-    let owner = plugin.to_owned();
-    let requested = source.to_owned();
+    api.set(
+       "installFromUrl",
+       install_from_url(ctx, plugin, source, permissions)?,
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 1d2072e..c07b799 100644
+index 7e0941b8..244e2e00 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -26,6 +26,12 @@ use crate::{
@@ -177,4 +177,4 @@ index 1d2072e..c07b799 100644
 +};
  /// The upstream Sunbird release these patches apply to, which a plugin's
  /// `@min-sunbird` is compared with.
- pub const BASE: &str = "2026.12.04.2002-49ae9ed";
+ pub const BASE: &str = "2026.12.07.1821-8cc24e8";

@@ -1,0 +1,845 @@
+From 606f7f7627ee3902a331bc1ed73091558949b7b3 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 06:47:38 +0000
+Subject: [PATCH 107/128] sigs: find five desktop locators on Desktop Phoenix
+ 0.1.0.2498
+
+Desktop Phoenix 0.1.0.2498 (gd033504) changed five places that the
+desktop locators read:
+
+- It keeps several identical copies of the listener Vec push. The
+  mouse-up and scroll-wheel locators now count identical copies as one
+  push.
+- The header style accessor makes the node and its style unique through
+  a call, then returns a field of the result. The locator accepts a push
+  of any register and an offset from a copy of the result.
+- The text builder builds a game mention in a function of its own, and
+  three calls after the setter take the setter's output. The mentions
+  locator finds the game mention in that function, reads stack stores
+  through any register that holds a stack address, and does not take a
+  call that gets the setter's output as an item push.
+- The focus lock Tab listener keeps shift in a register, passes it to the
+  lock's step after other calls and tests the register. It also calls the
+  lock step's walk, so the Tab method search ignores the listener, and a
+  thunk that adds constants counts as a thunk.
+---
+ crates/sigs/src/locate/focus.rs        | 156 ++++++++++++++++++++---
+ crates/sigs/src/locate/header.rs       | 163 +++++++++++++++++++++++--
+ crates/sigs/src/locate/message.rs      | 161 +++++++++++++++++++-----
+ crates/sigs/src/locate/mouse_up.rs     |  25 +++-
+ crates/sigs/src/locate/rows.rs         |   2 +-
+ crates/sigs/src/locate/scroll_wheel.rs |   7 ++
+ 6 files changed, 451 insertions(+), 63 deletions(-)
+
+diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
+index 960dcfad..8c1e9fc4 100644
+--- a/crates/sigs/src/locate/focus.rs
++++ b/crates/sigs/src/locate/focus.rs
+@@ -54,8 +54,9 @@ const TAB_STOP: &str = "src/tab_stop.rs";
+ const DIV: &str = "elements/div.rs";
+ const FOCUS_RING: &str = "components/focus_ring.rs";
+ const AUTOSCROLL: &str = "components/autoscroll.rs";
+-/// A thunk that only passes its arguments on is no longer than this.
+-const THUNK: usize = 0x10;
++/// A thunk that only passes its arguments on, with constants, is no longer
++/// than this.
++const THUNK: usize = 0x20;
+ /// `App::focus_handle` is no longer than this.
+ const FOCUS_HANDLE: usize = 0x200;
+ /// `getBestFocusColor`'s `var(--focus-primary)` and `rgba(255,255,255,0.7)`.
+@@ -160,7 +161,7 @@ pub fn focus(ix: &Index<'_>) -> Found<Focus> {
+       insert,
+       tab_listener,
+       lock_step: listener.lock_step,
+-      lock_tab: lock_tab(ix, listener.lock_step, next, prev)?,
++      lock_tab: lock_tab(ix, listener.lock_step, tab_listener, next, prev)?,
+       key_listener: key_listener(ix)?,
+       key_ptr: listener.key_ptr,
+       key_len: listener.key_len,
+@@ -611,14 +612,18 @@ struct Listener {
+    key_len:   usize,
+    modifiers: usize,
+    shift:     usize,
++   /// The register the listener loads shift into, and the index of the load.
++   held:      Reg,
++   loaded:    usize,
+    propagate: usize,
+    lock_step: usize,
+ }
+ 
+ /// Mana's focus lock key listener, and `focus_prev`, which it calls when
+ /// shift is held: it compares the key's length with 3 for `"tab"`, tests four
+-/// modifier bytes and passes the fifth, shift, to the lock's step, the call
+-/// right after it loads that byte. After the Tab it stops propagation.
++/// modifier bytes and passes the fifth, shift, to the lock's step, the first
++/// call that takes that byte as an argument. It tests shift in memory or in
++/// the register it loaded it into. After the Tab it stops propagation.
+ fn tab_listener(ix: &Index<'_>) -> Found<(usize, Listener, usize)> {
+    let movers = ix
+       .source(TAB_STOP)
+@@ -635,12 +640,18 @@ fn tab_listener(ix: &Index<'_>) -> Found<(usize, Listener, usize)> {
+             locks(ix, callee, func.start, &movers)
+          })?;
+          let shift = isize::try_from(shape.shift).ok()?;
+-         let test = steps
+-            .iter()
+-            .rposition(|step| matches!(step.op, Op::CmpMem { offset, size: 1, value: 0, .. } if offset == shift))?;
+-         let prev = steps[test..].iter().find_map(|step| match step.op {
+-            Op::Call(callee) if movers.contains(&callee) => Some(callee),
+-            _ => None,
++         let live = holders(ix.isa, &steps[shape.loaded + 1..], shape.held);
++         let test = steps.iter().enumerate().rposition(|(index, step)| {
++            matches!(step.op, Op::CmpMem { offset, size: 1, value: 0, .. } if offset == shift)
++               || index > shape.loaded
++                  && zero_test(ix, step)
++                     .is_some_and(|reg| live[index - shape.loaded - 1] & 1 << reg != 0)
++         })?;
++         let prev = steps[test..].iter().find_map(|step| {
++            match step.op {
++               Op::Call(callee) if movers.contains(&callee) => Some(callee),
++               _ => None,
++            }
+          })?;
+          Some((func.start, shape, prev))
+       })
+@@ -651,6 +662,17 @@ fn tab_listener(ix: &Index<'_>) -> Found<(usize, Listener, usize)> {
+    )
+ }
+ 
++/// The register that `step` tests for zero with `test reg, reg`.
++fn zero_test(ix: &Index<'_>, step: &Step) -> Option<Reg> {
++   let insn = decode(ix.image.read(step.at, usize::from(step.len))?);
++   (insn.mnemonic() == Mnemonic::Test
++      && insn.op0_kind() == OpKind::Register
++      && insn.op1_kind() == OpKind::Register
++      && insn.op0_register() == insn.op1_register())
++   .then(|| reg(insn.op0_register()))
++   .flatten()
++}
++
+ /// Whether `callee` is the focus lock's step: Mana's text input, a caller
+ /// other than the `listener`, calls `focus_next` or `focus_prev` after it.
+ fn locks(ix: &Index<'_>, callee: usize, listener: usize, movers: &BTreeSet<usize>) -> bool {
+@@ -668,9 +690,15 @@ fn locks(ix: &Index<'_>, callee: usize, listener: usize, movers: &BTreeSet<usize
+ }
+ 
+ /// The focus lock's Tab method. The lock's step calls a walk that only the
+-/// step, that method and thunks call, and the method also calls both
+-/// `focus_next` and `focus_prev`.
+-fn lock_tab(ix: &Index<'_>, lock_step: usize, next: usize, prev: usize) -> Found<usize> {
++/// step, that method, thunks and the Tab `listener` call, and the method also
++/// calls both `focus_next` and `focus_prev`.
++fn lock_tab(
++   ix: &Index<'_>,
++   lock_step: usize,
++   listener: usize,
++   next: usize,
++   prev: usize,
++) -> Found<usize> {
+    let walks = ix
+       .func(lock_step)?
+       .calls()
+@@ -680,6 +708,7 @@ fn lock_tab(ix: &Index<'_>, lock_step: usize, next: usize, prev: usize) -> Found
+          walk
+             .callers()
+             .iter()
++            .filter(|caller| caller.start != listener)
+             .map(|caller| (caller.start, caller.size(), caller.calls()))
+             .collect()
+       })
+@@ -742,7 +771,7 @@ fn listener_shape(isa: Isa, steps: &[Step], locks: impl Fn(usize) -> bool) -> Op
+    let mut key_ptr = None;
+    let mut tested = BTreeSet::new();
+    let mut shift = None;
+-   let mut lock_step = None;
++   let mut held = None;
+    let mut propagate = None;
+    for (index, step) in steps.iter().enumerate() {
+       let on_event = |base: u8| events[index] & 1 << base != 0;
+@@ -772,15 +801,13 @@ fn listener_shape(isa: Isa, steps: &[Step], locks: impl Fn(usize) -> bool) -> Op
+             tested.insert(offset);
+          },
+          Op::Load {
++            reg,
+             base,
+             offset,
+             size: 1,
+-            ..
+          } if tested.len() == 4 && shift.is_none() && on_event(base) => {
+             shift = Some(offset);
+-         },
+-         Op::Call(callee) if shift.is_some() && lock_step.is_none() => {
+-            lock_step = Some(callee);
++            held = Some((reg, index));
+          },
+          Op::Store {
+             value: Value::Imm(0),
+@@ -794,6 +821,20 @@ fn listener_shape(isa: Isa, steps: &[Step], locks: impl Fn(usize) -> bool) -> Op
+       }
+    }
+    let shift = shift?;
++   let (reg, load) = held?;
++   let args = (0..8)
++      .filter_map(|index| isa.arg(index))
++      .fold(0u32, |mask, reg| mask | 1 << reg);
++   let live = holders(isa, &steps[load + 1..], reg);
++   let lock = steps[load + 1..]
++      .iter()
++      .zip(live)
++      .find_map(|(step, live)| {
++         match step.op {
++            Op::Call(callee) if live & args != 0 && locks(callee) => Some(callee),
++            _ => None,
++         }
++      })?;
+    let low = *tested.first()?;
+    let mut modifiers = tested;
+    modifiers.insert(shift);
+@@ -803,8 +844,10 @@ fn listener_shape(isa: Isa, steps: &[Step], locks: impl Fn(usize) -> bool) -> Op
+       key_len:   usize::try_from(key_len?).ok()?,
+       modifiers: usize::try_from(low).ok()?,
+       shift:     usize::try_from(shift).ok()?,
++      held:      reg,
++      loaded:    load,
+       propagate: usize::try_from(propagate?).ok()?,
+-      lock_step: lock_step.filter(|&callee| locks(callee))?,
++      lock_step: lock,
+    })
+ }
+ 
+@@ -1411,6 +1454,79 @@ mod tests {
+       assert!(listener_shape(ISA, &listener(0x33, true), locks).is_none());
+    }
+ 
++   /// The listener with shift loaded into `reg` and `between` before the lock
++   /// step's call.
++   fn held_in(reg: Reg, between: &[Step]) -> Vec<Step> {
++      let mut steps = listener(0, true);
++      let load = steps
++         .iter()
++         .position(|step| matches!(step.op, Op::Load { offset: 0x32, .. }))
++         .expect("the shift load");
++      steps[load] = step(
++         Op::Load {
++            reg,
++            base: R15,
++            offset: 0x32,
++            size: 1,
++         },
++         1 << reg,
++      );
++      let tail = steps.split_off(load + 1);
++      steps.extend_from_slice(between);
++      steps.extend(tail);
++      steps
++   }
++
++   #[test]
++   fn the_lock_step_is_the_first_call_that_takes_shift() {
++      let found = listener_shape(
++         ISA,
++         &held_in(RBP, &[
++            step(Op::Call(CLEANUP), 0),
++            step(Op::Move { dst: RDI, src: RBP }, 1 << RDI),
++         ]),
++         locks,
++      )
++      .expect("listener");
++      assert_eq!((found.held, found.lock_step), (RBP, LOCK_STEP));
++   }
++
++   #[test]
++   fn a_register_written_after_it_took_shift_no_longer_holds_it() {
++      assert!(
++         listener_shape(
++            ISA,
++            &held_in(RBP, &[
++               step(Op::Move { dst: RDI, src: RBP }, 1 << RDI),
++               step(
++                  Op::Imm {
++                     reg:   RDI,
++                     value: 0,
++                  },
++                  1 << RDI
++               ),
++            ]),
++            locks,
++         )
++         .is_none()
++      );
++   }
++
++   #[test]
++   fn a_call_clobbers_a_caller_saved_register_that_took_shift() {
++      assert!(
++         listener_shape(
++            ISA,
++            &held_in(RAX, &[
++               step(Op::Call(CLEANUP), 0),
++               step(Op::Move { dst: RDI, src: RAX }, 1 << RDI),
++            ]),
++            locks,
++         )
++         .is_none()
++      );
++   }
++
+    #[test]
+    fn the_tab_listener_takes_no_other_call_for_the_lock_step() {
+       assert!(listener_shape(ISA, &listener(0, false), locks).is_none());
+diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
+index b8fcc8c8..2192ec76 100644
+--- a/crates/sigs/src/locate/header.rs
++++ b/crates/sigs/src/locate/header.rs
+@@ -1114,19 +1114,50 @@ fn text_color_setter(ix: &Index<'_>, name: usize) -> Found<(usize, usize)> {
+    colors.sort_unstable();
+    colors.dedup();
+    let (style_mut, text_color) = one("header text color setter", &colors)?;
+-   let head = ix.func(style_mut)?.head(4);
+-   let pushes_rax = head
++   let head = ix.func(style_mut)?.head(16);
++   let pushes = head
+       .first()
+-      .is_some_and(|step| ix.image.read(step.at, 1) == Some([0x50].as_slice()));
+-   let points_in = head
+-      .iter()
+-      .any(|step| matches!(step.op, Op::Offset { reg, base, .. } if reg == arg0 && base == ret));
+-   if !pushes_rax || !points_in {
+-      return Err("header style accessor has an unknown shape".to_owned());
++      .and_then(|step| ix.image.read(step.at, 1))
++      .is_some_and(|code| (0x50..=0x57).contains(&code[0]));
++   if !pushes || !passes_a_field(&head, arg0, ret) {
++      return Err(format!(
++         "header style accessor {style_mut:#x} has an unknown shape"
++      ));
+    }
+    Ok((style_mut, text_color))
+ }
+ 
++/// Whether `head` passes a field of what its first call returns to its next
++/// call, in `arg0`, directly or through copies made in between.
++fn passes_a_field(head: &[Step], arg0: Reg, ret: Reg) -> bool {
++   let mut result = 0u32;
++   let mut field = 0u32;
++   let mut called = false;
++   for step in head {
++      let (from_result, from_field) = match step.op {
++         Op::Move { src, .. } => (result & 1 << src != 0, field & 1 << src != 0),
++         Op::Offset { base, .. } => (false, result & 1 << base != 0),
++         _ => (false, false),
++      };
++      result &= !step.writes;
++      field &= !step.writes;
++      match step.op {
++         Op::Call(_) if called => return field & 1 << arg0 != 0,
++         Op::Call(_) => {
++            called = true;
++            result = 1 << ret;
++            field = 0;
++         },
++         Op::Move { dst, .. } | Op::Offset { reg: dst, .. } => {
++            result |= u32::from(from_result) << dst;
++            field |= u32::from(from_field) << dst;
++         },
++         _ => {},
++      }
++   }
++   false
++}
++
+ /// Locates [`NodeImage`] from the cozy header's avatar.
+ ///
+ /// The avatar draws its image with `movss xmm0, size; call avatar; lea arg1,
+@@ -1307,3 +1338,119 @@ pub fn reply_name(ix: &Index<'_>) -> Found<ReplySite> {
+          .map_err(|_| format!("reply message id below the frame ({id:#x})"))?,
+    })
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::passes_a_field;
++   use crate::index::{
++      Native,
++      Op,
++      Reg,
++      Step,
++   };
++
++   const RAX: Reg = 0;
++   const RBX: Reg = 3;
++   const RDI: Reg = 7;
++
++   const fn step(op: Op, writes: u32) -> Step {
++      Step {
++         at: 0,
++         len: 1,
++         op,
++         writeback: None,
++         writes,
++         native: Native::X86(iced_x86::Mnemonic::Nop),
++      }
++   }
++
++   /// The accessor's head with `between` after its first call.
++   fn accessor(between: &[Step]) -> Vec<Step> {
++      let mut head = vec![step(Op::Call(0x100), 1 << RAX)];
++      head.extend_from_slice(between);
++      head.push(step(Op::Call(0x200), 1 << RAX));
++      head
++   }
++
++   #[test]
++   fn a_field_of_the_result_reaches_the_next_call() {
++      assert!(passes_a_field(
++         &accessor(&[step(
++            Op::Offset {
++               reg:    RDI,
++               base:   RAX,
++               offset: 0x68,
++            },
++            1 << RDI
++         )]),
++         RDI,
++         RAX
++      ));
++      assert!(passes_a_field(
++         &accessor(&[
++            step(Op::Move { dst: RBX, src: RAX }, 1 << RBX),
++            step(
++               Op::Load {
++                  reg:    RAX,
++                  base:   RAX,
++                  offset: 0x68,
++                  size:   8,
++               },
++               1 << RAX
++            ),
++            step(
++               Op::Offset {
++                  reg:    RBX,
++                  base:   RBX,
++                  offset: 0x68,
++               },
++               1 << RBX
++            ),
++            step(Op::Move { dst: RDI, src: RBX }, 1 << RDI),
++         ]),
++         RDI,
++         RAX
++      ));
++   }
++
++   #[test]
++   fn copies_out_of_order_pass_no_field() {
++      assert!(!passes_a_field(
++         &accessor(&[
++            step(
++               Op::Offset {
++                  reg:    RBX,
++                  base:   RBX,
++                  offset: 0x68,
++               },
++               1 << RBX
++            ),
++            step(Op::Move { dst: RBX, src: RAX }, 1 << RBX),
++            step(Op::Move { dst: RDI, src: RBX }, 1 << RDI),
++         ]),
++         RDI,
++         RAX
++      ));
++      assert!(!passes_a_field(
++         &accessor(&[
++            step(
++               Op::Offset {
++                  reg:    RDI,
++                  base:   RAX,
++                  offset: 0x68,
++               },
++               1 << RDI
++            ),
++            step(
++               Op::Imm {
++                  reg:   RDI,
++                  value: 0,
++               },
++               1 << RDI
++            ),
++         ]),
++         RDI,
++         RAX
++      ));
++   }
++}
+diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
+index 9dc7ca43..1861c245 100644
+--- a/crates/sigs/src/locate/message.rs
++++ b/crates/sigs/src/locate/message.rs
+@@ -39,6 +39,7 @@ use crate::{
+          Val,
+       },
+    },
++   one,
+ };
+ 
+ /// Where a row or a message keeps a field the locators read.
+@@ -683,8 +684,9 @@ struct Call {
+ /// The vtable of the closure formatting the template is stored by one setter,
+ /// which the text builder calls on a user mention's item. Every item leaves the
+ /// builder through one call after the handler's setter, taking the item and a
+-/// stack slot no builder method writes to, and the game mention's icon is added
+-/// to its item by the first call after its id is loaded.
++/// stack slot no builder method writes to, but not the setter's output, and the
++/// game mention's icon is added to its item by the first call after its id is
++/// loaded.
+ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    let vtable = handler_vtable(ix)?;
+    // A vtable keeps its closure's size in its second word.
+@@ -723,6 +725,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+          call.index > setter_call.index
+             && same_item(call, setter_call)
+             && matches!(call.out, Arg::Slot(_))
++            && call.child != setter_call.out
+             && !calls
+                .iter()
+                .any(|other| other.target == call.target && other.out == setter_call.out)
+@@ -734,10 +737,14 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    };
+ 
+    let icon = ix.text(b"game-mention-icon");
+-   let icon_load = steps
+-      .iter()
+-      .position(|step| matches!(step.op, Op::Addr { target, .. } if icon.contains(&target)))
+-      .ok_or("game mention icon id not loaded by the text builder")?;
++   let maker = game_mention_maker(ix, &builder, &steps, &icon, args)?;
++   let (steps, calls) = maker
++      .as_ref()
++      .map_or((&steps[..], &calls[..]), |(steps, calls)| {
++         (&steps[..], &calls[..])
++      });
++   let icon_load =
++      icon_load(steps, &icon).ok_or("game mention icon id not loaded by the text builder")?;
+    let (first_call, _) = steps
+       .iter()
+       .enumerate()
+@@ -748,7 +755,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+       .iter()
+       .find(|call| call.index == first_call)
+       .ok_or("the first call after the game mention icon id has no known target")?;
+-   if !same_item(add_child, setter_call) {
++   if maker.is_none() && !same_item(add_child, setter_call) {
+       return Err("the call after the game mention icon id does not take the item".to_owned());
+    }
+    let (child_bytes, child_text_at) = child_copy(ix, add_child.target)?;
+@@ -759,7 +766,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+       child_tags,
+       child_url,
+       child_icon_size,
+-   } = item_layout(ix, &steps, add_child, &icon, child_bytes)?;
++   } = item_layout(ix, steps, add_child, &icon, child_bytes)?;
+ 
+    Ok(MessageMentions {
+       push_site,
+@@ -1057,21 +1064,23 @@ fn item_layout(
+       if !(start..add.index).contains(&index) {
+          return;
+       }
+-      match step.op {
+-         Op::Store {
+-            value: Value::Reg(value),
+-            base,
+-            offset,
+-            size: 8,
+-         } if base == sp && matches!(of(value), Val::Addr(target) if icon.contains(&target)) => {
+-            ids.extend(within(offset - child - 8, ID_BYTES, child_bytes));
++      let Op::Store {
++         value,
++         base,
++         offset,
++         size: 8,
++      } = step.op
++      else {
++         return;
++      };
++      let Some(at) = slot(regs, sp, base, offset) else {
++         return;
++      };
++      match value {
++         Value::Reg(value) if matches!(of(value), Val::Addr(target) if icon.contains(&target)) => {
++            ids.extend(within(at - child - 8, ID_BYTES, child_bytes));
+          },
+-         Op::Store {
+-            value: Value::Imm(MARGIN),
+-            base,
+-            offset,
+-            size: 8,
+-         } if base == sp => margins.extend(within(offset - child, MARGINS_BYTES, child_bytes)),
++         Value::Imm(MARGIN) => margins.extend(within(at - child, MARGINS_BYTES, child_bytes)),
+          _ => {},
+       }
+    });
+@@ -1132,8 +1141,9 @@ fn icon_fields(
+    child_bytes: usize,
+ ) -> Found<(Vec<u64>, usize, usize)> {
+    let sp = ix.isa.sp();
++   let regs = super::regs_of(ix, steps);
+    let vectors = built
+-      .filter_map(|index| vector_move(ix, index, &steps[index]))
++      .filter_map(|index| vector_move(ix, &regs[index], index, &steps[index]))
+       .collect::<Vec<_>>();
+    let store = vectors
+       .iter()
+@@ -1158,14 +1168,15 @@ fn icon_fields(
+    }
+    let mut child_tags = steps[..load.index]
+       .iter()
+-      .filter_map(|step| {
++      .zip(&regs)
++      .filter_map(|(step, regs)| {
+          match step.op {
+             Op::Store {
+                value: Value::Imm(tag),
+                base,
+                offset,
+                size: 8,
+-            } if base == sp && offset == load.offset => Some(tag),
++            } if slot(regs, sp, base, offset) == Some(load.offset) => Some(tag),
+             _ => None,
+          }
+       })
+@@ -1177,15 +1188,16 @@ fn icon_fields(
+    child_tags.dedup();
+    let mut urls = steps[..load.index]
+       .iter()
+-      .filter_map(|step| {
++      .zip(&regs)
++      .filter_map(|(step, regs)| {
+          match step.op {
+             Op::Store {
+                value: Value::Imm(tag),
+                base,
+                offset,
+                size: 1,
+-            } if base == sp && SHARED_STRING_TAGS.contains(&tag) => {
+-               usize::try_from(offset - load.offset)
++            } if SHARED_STRING_TAGS.contains(&tag) => {
++               usize::try_from(slot(regs, sp, base, offset)? - load.offset)
+                   .ok()
+                   .filter(|at| (8..16).contains(at))
+             },
+@@ -1227,20 +1239,21 @@ struct VectorMove {
+ }
+ 
+ /// `step`, at `index`, as a [`VectorMove`], when it is one.
+-fn vector_move(ix: &Index<'_>, index: usize, step: &Step) -> Option<VectorMove> {
++fn vector_move(ix: &Index<'_>, regs: &Regs, index: usize, step: &Step) -> Option<VectorMove> {
+    let Native::X86(Mnemonic::Movups | Mnemonic::Movaps | Mnemonic::Movss) = step.native else {
+       return None;
+    };
+    let insn = decode(ix, step)?;
+    let store = insn.op0_kind() == OpKind::Memory;
+    let xmm = insn.op_register(u32::from(store));
+-   if insn.memory_base() != Register::RSP || insn.memory_index() != Register::None || !xmm.is_xmm()
+-   {
++   if !insn.memory_base().is_gpr64() || insn.memory_index() != Register::None || !xmm.is_xmm() {
+       return None;
+    }
++   let base = Reg::try_from(insn.memory_base().full_register().number()).ok()?;
++   let offset = isize::try_from(insn.memory_displacement64().cast_signed()).ok()?;
+    Some(VectorMove {
+       index,
+-      offset: isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
++      offset: slot(regs, ix.isa.sp(), base, offset)?,
+       size: insn.memory_size().size(),
+       xmm,
+       store,
+@@ -1334,7 +1347,15 @@ fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs
+             },
+             item: set_by(sp, before, item),
+             item_val: regs[index][usize::from(item)],
+-            child: set_by(sp, before, child),
++            // A build can set the child's address long before the call.
++            child: match (
++               set_by(sp, before, child),
++               regs[index][usize::from(child)],
++               regs[index][usize::from(sp)],
++            ) {
++               (Arg::Reg(_) | Arg::Unknown, Val::Stack(at), Val::Stack(top)) => Arg::Slot(at - top),
++               (arg, ..) => arg,
++            },
+          })
+       })
+       .collect()
+@@ -1349,6 +1370,50 @@ fn same_item(call: &Call, other: &Call) -> bool {
+    }
+ }
+ 
++/// The game mention's own builder, with its steps and calls, when the text
++/// builder's `steps` do not load the `icon` id. Newer builds build a game
++/// mention in a function that the text builder calls, on its own copy of the
++/// item.
++fn game_mention_maker(
++   ix: &Index<'_>,
++   builder: &Func<'_>,
++   steps: &[Step],
++   icon: &[usize],
++   args: [Reg; 3],
++) -> Found<Option<(Vec<Step>, Vec<Call>)>> {
++   if icon_load(steps, icon).is_some() {
++      return Ok(None);
++   }
++   let mut makers = builder
++      .calls()
++      .into_iter()
++      .filter(|&callee| {
++         ix.func(callee)
++            .is_ok_and(|func| icon_load(&func.flat_steps(), icon).is_some())
++      })
++      .collect::<Vec<_>>();
++   makers.sort_unstable();
++   makers.dedup();
++   let steps = ix.func(one("game mention builder", &makers)?)?.flat_steps();
++   let calls = calls_of(ix.isa, &steps, args, &super::regs_of(ix, &steps));
++   Ok(Some((steps, calls)))
++}
++
++/// Where `steps` load the address of the `icon` id.
++fn icon_load(steps: &[Step], icon: &[usize]) -> Option<usize> {
++   steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Addr { target, .. } if icon.contains(&target)))
++}
++
++/// The stack slot that `base + offset` addresses, as an offset from `sp`.
++fn slot(regs: &Regs, sp: Reg, base: Reg, offset: isize) -> Option<isize> {
++   match (regs[usize::from(base)], regs[usize::from(sp)]) {
++      (Val::Stack(at), Val::Stack(top)) => Some(at - top + offset),
++      _ => None,
++   }
++}
++
+ fn set_by(sp: Reg, before: &[Step], reg: Reg) -> Arg {
+    before
+       .iter()
+@@ -1511,4 +1576,34 @@ mod tests {
+       assert_eq!(calls[0].item, calls[1].item);
+       assert!(!same_item(&calls[0], &calls[1]));
+    }
++
++   #[test]
++   fn a_child_address_set_long_before_the_call_is_a_slot() {
++      let mut steps = vec![lea(0, RDX, 0x60)];
++      steps.extend((1..=9).map(|at| mov(at, RAX, RBX)));
++      steps.push(call(10, 0x100));
++      assert_eq!(calls(&steps)[0].child, Arg::Slot(0x60));
++   }
++
++   #[test]
++   fn a_child_address_copied_through_another_register_is_a_slot() {
++      let calls = calls(&[lea(0, RBX, 0x60), mov(1, RDX, RBX), call(2, 0x100)]);
++      assert_eq!(calls[0].child, Arg::Slot(0x60));
++   }
++
++   #[test]
++   fn a_child_address_overwritten_before_the_call_is_no_slot() {
++      let load = step(
++         1,
++         Op::Load {
++            reg:    RDX,
++            base:   RDX,
++            offset: 0,
++            size:   8,
++         },
++         1 << RDX,
++      );
++      let calls = calls(&[lea(0, RDX, 0x60), load, call(2, 0x100)]);
++      assert!(!matches!(calls[0].child, Arg::Slot(_)));
++   }
+ }
+diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
+index 37feb27e..27fcc102 100644
+--- a/crates/sigs/src/locate/mouse_up.rs
++++ b/crates/sigs/src/locate/mouse_up.rs
+@@ -10,6 +10,7 @@
+ use std::collections::HashMap;
+ 
+ use super::{
++   rows::same_code,
+    scroll::{
+       LISTENERS,
+       x86,
+@@ -106,7 +107,10 @@ pub fn mouse_up(
+    let [(listeners, button)] = fields[..] else {
+       return Err(format!("mouse-up wrappers disagree: {fields:x?}"));
+    };
+-   let push = most_called(found.iter().map(|&(_, push, _)| push), "mouse-up pushes")?;
++   let push = most_called(
++      copies(ix, found.iter().map(|&(_, push, _)| push)),
++      "mouse-up pushes",
++   )?;
+    Ok(MouseUp {
+       listeners,
+       push,
+@@ -134,6 +138,25 @@ pub(super) fn most_called(targets: impl IntoIterator<Item = usize>, what: &str)
+    }
+ }
+ 
++/// `targets`, each one named by the first of them that runs the same code, so
++/// that the copies of one function count together.
++pub(super) fn copies(ix: &Index<'_>, targets: impl IntoIterator<Item = usize>) -> Vec<usize> {
++   let mut first = Vec::<usize>::new();
++   targets
++      .into_iter()
++      .map(|target| {
++         let copy = first
++            .iter()
++            .copied()
++            .find(|&copy| copy == target || same_code(ix, copy, target));
++         copy.unwrap_or_else(|| {
++            first.push(target);
++            target
++         })
++      })
++      .collect()
++}
++
+ /// Where the listener `wrapper` is pushed: the `Interactivity` `Vec` it goes
+ /// into, which fits in `interactivity_size` bytes, and the `push` called.
+ pub(super) fn pushes(
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index c7234b21..dab0fd4b 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -1020,7 +1020,7 @@ fn loaders<'ix>(ix: &'ix Index<'_>, anchors: &[usize]) -> Vec<Func<'ix>> {
+ 
+ /// Whether x86 functions `first` and `second` run the same instructions up
+ /// to their first `ret`. ELF builds keep a copy of `Div::child` per crate.
+-fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
++pub(super) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
+    let body = |start: usize| {
+       let func = ix.func(start).ok()?;
+       let steps = func.head(0x100);
+diff --git a/crates/sigs/src/locate/scroll_wheel.rs b/crates/sigs/src/locate/scroll_wheel.rs
+index 67043f30..b608fcc0 100644
+--- a/crates/sigs/src/locate/scroll_wheel.rs
++++ b/crates/sigs/src/locate/scroll_wheel.rs
+@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
+ 
+ use super::{
+    mouse_up::{
++      copies,
+       most_called,
+       pushes,
+    },
+@@ -75,6 +76,12 @@ pub fn scroll_wheel(
+          );
+       }
+    }
++   let pushes = copies(ix, found.iter().map(|&(_, _, push)| push));
++   let found = found
++      .into_iter()
++      .zip(pushes)
++      .map(|((check, field, _), push)| (check, field, push))
++      .collect::<Vec<_>>();
+    one_list(&found, taken)
+ }
+ 

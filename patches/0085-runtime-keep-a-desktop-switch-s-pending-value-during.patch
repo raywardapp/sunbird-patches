@@ -1,7 +1,7 @@
-From 9edb7d51f85b09cef3fc6aa9b2cd6a4e530fe53a Mon Sep 17 00:00:00 2001
+From 838b34c118a330eeb1900159d3e1271c8f72629c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 01:57:55 +0000
-Subject: [PATCH 085/100] runtime: keep a desktop switch's pending value during
+Subject: [PATCH 085/128] runtime: keep a desktop switch's pending value during
  its press
 
 Each new draw of the page data forgot the value that the last key press
@@ -17,18 +17,18 @@ From that frame on, it trusts the drawn value again, whether the plugin
 applied the press or not.
 ---
  crates/runtime-desktop/src/focus.rs       | 130 +++++++++++++++++++---
- crates/runtime-desktop/src/lib.rs         |   6 +-
+ crates/runtime-desktop/src/lib.rs         |   8 +-
  crates/runtime-desktop/src/modal.rs       |  34 ++++--
  crates/runtime-mobile/src/patches/tree.rs |   4 +-
  crates/runtime/src/lib.rs                 |   6 +-
  crates/runtime/src/wasm/pages.rs          |  12 +-
- 6 files changed, 154 insertions(+), 38 deletions(-)
+ 6 files changed, 155 insertions(+), 39 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
-index 1d60a25..476e291 100644
+index 2267dcc6..c8f5267f 100644
 --- a/crates/runtime-desktop/src/focus.rs
 +++ b/crates/runtime-desktop/src/focus.rs
-@@ -218,6 +218,26 @@ impl Armed {
+@@ -219,6 +219,26 @@ impl Armed {
     }
  }
  
@@ -55,7 +55,7 @@ index 1d60a25..476e291 100644
  #[derive(Default)]
  struct State {
     stops:      Vec<Stop>,
-@@ -228,9 +248,11 @@ struct State {
+@@ -229,9 +249,11 @@ struct State {
     owners:     Cache<usize>,
     /// The page scrollers the stops drawn now sit in, see [`Stop::owners`].
     chain:      Vec<usize>,
@@ -70,7 +70,7 @@ index 1d60a25..476e291 100644
     /// Which draw of the page's data the stops come from.
     generation: u64,
     /// The modal page the stops belong to.
-@@ -358,6 +380,36 @@ impl State {
+@@ -359,6 +381,36 @@ impl State {
        };
     }
  
@@ -107,7 +107,7 @@ index 1d60a25..476e291 100644
     /// Arms `stop`, the one Enter and Space would press, for the release of
     /// `key`. A repeat of the armed key keeps the arm as it is, and the other
     /// of Enter and Space arms `stop` for itself. Without a stop the key is
-@@ -483,12 +535,10 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
+@@ -488,12 +540,10 @@ pub fn frame(page: Option<u64>, generation: u64, window: *mut c_void, app: *mut
        };
        state.visible = false;
        state.reveal = false;
@@ -120,7 +120,7 @@ index 1d60a25..476e291 100644
        state.reveal = state.visible;
        if state.visible {
           crate::modal::force_redraw();
-@@ -544,6 +594,12 @@ pub fn pointer() {
+@@ -549,6 +599,12 @@ pub fn pointer() {
     lock().pointer();
  }
  
@@ -133,7 +133,7 @@ index 1d60a25..476e291 100644
  /// Makes `div`, a page scroller with the div id `key`, one the stops drawn
  /// next sit in, and returns what [`leave`] takes to end it.
  pub fn enter(div: &mut RawDiv, key: &str) -> usize {
-@@ -588,22 +644,22 @@ pub fn leave(depth: usize) {
+@@ -593,22 +649,22 @@ pub fn leave(depth: usize) {
     lock().chain.truncate(depth);
  }
  
@@ -167,7 +167,7 @@ index 1d60a25..476e291 100644
        }),
     );
  }
-@@ -1207,12 +1263,14 @@ mod tests {
+@@ -1222,12 +1278,14 @@ mod tests {
        PRIMARY,
        Painted,
        Place,
@@ -182,7 +182,7 @@ index 1d60a25..476e291 100644
        nest,
        next,
        owner,
-@@ -1505,6 +1563,46 @@ mod tests {
+@@ -1520,6 +1578,46 @@ mod tests {
        assert!(page().order(&paint()[..5]).is_none());
     }
  
@@ -230,21 +230,29 @@ index 1d60a25..476e291 100644
     fn a_new_frame_drops_the_handles_the_last_one_painted() {
        painted().push(handle(2, true));
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index b86a02d..1dc9f3e 100644
+index 71431586..c9272da4 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -172,7 +172,9 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
-       sections: vec![modal::ModalSection::Tree {
-          page:     id,
-          root:     page.root.clone(),
--         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
-+         on_event: Arc::new(move |event, press| {
-+            phoenix_runtime::wasm_page_event(id, event, press.map(|press| Box::new(press) as _));
-+         }),
-       }],
-       back:     None,
+@@ -213,14 +213,16 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+          danger: false,
+          primary: true,
+          on_press: Arc::new(move || {
+-            phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key));
++            phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key), None);
+          }),
+       }]));
     }
-@@ -889,7 +891,7 @@ impl Platform for Desktop {
+    sections.insert(0, modal::ModalSection::Tree {
+       page: id,
+       root,
+-      on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
++      on_event: Arc::new(move |event, press| {
++         phoenix_runtime::wasm_page_event(id, event, press.map(|press| Box::new(press) as _));
++      }),
+    });
+    modal::PageModalSpec {
+       title: page.title.clone(),
+@@ -948,7 +950,7 @@ impl Platform for Desktop {
           return Err(UiRefusal::NotFoundInThisBuild);
        }
        let dismissed: Arc<dyn Fn() + Send + Sync> =
@@ -254,7 +262,7 @@ index b86a02d..1dc9f3e 100644
        PAGES
           .lock()
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index be9c249..10d304c 100644
+index e959ee14..c1e90f98 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
 @@ -77,6 +77,7 @@ use phoenix_sigs::{
@@ -265,7 +273,7 @@ index be9c249..10d304c 100644
     gpui::{
        self,
        BtnSize,
-@@ -207,7 +208,7 @@ pub enum ModalSection {
+@@ -214,7 +215,7 @@ pub enum ModalSection {
     Tree {
        page:     u64,
        root:     PageNode,
@@ -274,7 +282,7 @@ index be9c249..10d304c 100644
     },
     /// Rows in one card under `title`, like a settings group on a phone.
     Group {
-@@ -1387,7 +1388,7 @@ enum ModalAction {
+@@ -1397,7 +1398,7 @@ enum ModalAction {
     Close,
     PageButton(Arc<dyn Fn() + Send + Sync>),
     PageRow(RowPress),
@@ -283,7 +291,7 @@ index be9c249..10d304c 100644
     SaveCode(String),
     CopyCode,
     TogglePreview,
-@@ -2038,7 +2039,7 @@ unsafe fn modal_switch_callback(
+@@ -2053,7 +2054,7 @@ unsafe fn modal_switch_callback(
        let id = unsafe { *self_ptr };
        if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(id) {
           let on = checked != 0;
@@ -292,7 +300,7 @@ index be9c249..10d304c 100644
        }
     });
  }
-@@ -3725,7 +3726,11 @@ fn build_page_body(
+@@ -3861,7 +3862,11 @@ fn build_page_body(
              checked,
              on_toggle,
           } => {
@@ -305,7 +313,7 @@ index be9c249..10d304c 100644
              if let Some(row) = modal_switch(id, label, description.as_deref(), *checked, action) {
                 body = gpui::push_div(body, row);
              }
-@@ -3786,7 +3791,7 @@ fn build_page_body(
+@@ -3922,7 +3927,7 @@ fn build_page_body(
  struct Tree<'a> {
     msym:     &'a ModalSymbols,
     page:     u64,
@@ -314,7 +322,7 @@ index be9c249..10d304c 100644
     /// Drawn on an inert page, without actions or a live text box.
     kept:     bool,
     window:   *mut c_void,
-@@ -3848,8 +3853,8 @@ impl Tree<'_> {
+@@ -3984,8 +3989,8 @@ impl Tree<'_> {
              let key = node.key;
              let action = page_action(
                 self.kept,
@@ -325,7 +333,7 @@ index be9c249..10d304c 100644
                 })),
              );
              modal_switch(&self.id(node), label, None, *on, action)
-@@ -3931,7 +3936,7 @@ impl Tree<'_> {
+@@ -4067,7 +4072,7 @@ impl Tree<'_> {
           self.kept,
           ModalAction::PageButton(Arc::new(move || {
              if !disabled {
@@ -334,7 +342,7 @@ index be9c249..10d304c 100644
              }
           })),
        );
-@@ -3957,7 +3962,7 @@ impl Tree<'_> {
+@@ -4093,7 +4098,7 @@ impl Tree<'_> {
        let on_event = Arc::clone(self.on_event);
        let key = node.key;
        let on_change: Arc<dyn Fn(String) + Send + Sync> =
@@ -343,7 +351,7 @@ index be9c249..10d304c 100644
        let id = self.id(node);
        let field = PageFieldSpec {
           id: &id,
-@@ -4062,7 +4067,11 @@ fn group_row(
+@@ -4204,7 +4209,11 @@ fn group_row(
           checked,
           on_toggle,
        } => {
@@ -356,7 +364,7 @@ index be9c249..10d304c 100644
           let picture = image.as_ref().and_then(|(uri, aspect_ratio)| {
              gpui::image_styled(uri, |s| {
                 s.length(s.at.size[0], gpui_px(ROW_IMAGE_HEIGHT * aspect_ratio));
-@@ -4296,9 +4305,9 @@ fn switch_stop(row: &mut RawDiv, id: &str, checked: bool, action: u64) {
+@@ -4438,9 +4447,9 @@ fn switch_stop(row: &mut RawDiv, id: &str, checked: bool, action: u64) {
        row,
        id,
        checked,
@@ -368,7 +376,7 @@ index be9c249..10d304c 100644
           }
        }),
     );
-@@ -4615,6 +4624,7 @@ unsafe fn field_element(
+@@ -4757,6 +4766,7 @@ unsafe fn field_element(
     reason = "assembles the single active native Mana Modal and scrim overlay"
  )]
  fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
@@ -377,7 +385,7 @@ index be9c249..10d304c 100644
  
     let Some(RenderFrame {
 diff --git a/crates/runtime-mobile/src/patches/tree.rs b/crates/runtime-mobile/src/patches/tree.rs
-index 6c1c3e2..7ee2349 100644
+index c90a3191..53398afb 100644
 --- a/crates/runtime-mobile/src/patches/tree.rs
 +++ b/crates/runtime-mobile/src/patches/tree.rs
 @@ -162,7 +162,7 @@ pub fn closed(page: u32) -> bool {
@@ -399,10 +407,10 @@ index 6c1c3e2..7ee2349 100644
  }
  
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 0c92299..66e1c61 100644
+index 15df21d8..5b30e6cc 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -701,8 +701,10 @@ pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option
+@@ -743,8 +743,10 @@ pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option
  }
  
  /// Passes what the user did on wasm page `page` to the plugin that opened it.
@@ -416,10 +424,10 @@ index 0c92299..66e1c61 100644
  
  /// Tells the plugin behind wasm profile tab `tab` that it opened on `user`.
 diff --git a/crates/runtime/src/wasm/pages.rs b/crates/runtime/src/wasm/pages.rs
-index 2b0a22c..ca909e8 100644
+index c5aae8f8..69ef6fbd 100644
 --- a/crates/runtime/src/wasm/pages.rs
 +++ b/crates/runtime/src/wasm/pages.rs
-@@ -312,8 +312,10 @@ pub(crate) fn close(id: u64) {
+@@ -308,8 +308,10 @@ pub(crate) fn close(id: u64) {
     }
  }
  
@@ -432,7 +440,7 @@ index 2b0a22c..ca909e8 100644
     let found = {
        let mut pages = lock(&PAGES);
        let Some(page) = pages.get(&id) else {
-@@ -356,10 +358,12 @@ pub fn event(id: u64, event: PageEvent) {
+@@ -352,10 +354,12 @@ pub fn event(id: u64, event: PageEvent) {
     let place = place_here();
     session.run(Box::new(move |accessor, exports| {
        Box::pin(async move {

@@ -1,7 +1,7 @@
-From 0b2cc79750bcdd1a1e2fc6079a258dc05fb0f03b Mon Sep 17 00:00:00 2001
+From 07f69f723a6c0f2dcda50a20f8f0b53219e67a97 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 10:51:50 +0000
-Subject: [PATCH 057/100] runtime: force desktop redraws on X11
+Subject: [PATCH 057/128] runtime: force desktop redraws on X11
 
 Desktop plugin UI forces a redraw when it changes, for example when a
 sheet opens. On Linux, this worked only on Wayland. On X11, an idle GPUI
@@ -23,14 +23,14 @@ Linux arm64 X11 redraws do not change.
 ---
  crates/runtime-desktop/src/located.rs   |   5 +
  crates/runtime-desktop/src/os.rs        |  76 +++++++++++++++
- crates/runtime-desktop/src/shortcuts.rs | 123 ++++++++++++++++++++++++
- 3 files changed, 204 insertions(+)
+ crates/runtime-desktop/src/shortcuts.rs | 121 ++++++++++++++++++++++++
+ 3 files changed, 202 insertions(+)
 
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index 9d78008..ac1c145 100644
+index 3fb1941c..9a1c0b4a 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -267,6 +267,9 @@ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
+@@ -295,6 +295,9 @@ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
  #[cfg(target_os = "linux")]
  pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
     Locator::new("locate::wayland_frame", |ix| locate::wayland_frame(ix));
@@ -40,7 +40,7 @@ index 9d78008..ac1c145 100644
  pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
  pub static MANA_THEME: Locator<ManaTheme> =
     Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
-@@ -336,6 +339,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -384,6 +387,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &PRIMARY_DISPLAY,
        #[cfg(target_os = "linux")]
        &WAYLAND_FRAME,
@@ -50,10 +50,10 @@ index 9d78008..ac1c145 100644
        &BUILD_EXPIRY,
        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index 6aad968..b001672 100644
+index affb5fa7..8d2fcb0b 100644
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
-@@ -242,6 +242,15 @@ mod linux {
+@@ -291,6 +291,15 @@ mod linux {
     type FrameFn = unsafe fn(*const usize, usize, usize, usize) -> usize;
     /// calloop's `Ping::ping(&ping)`.
     type PingFn = unsafe fn(*const usize);
@@ -69,7 +69,7 @@ index 6aad968..b001672 100644
  
     struct Frame {
        orig:         FrameFn,
-@@ -270,9 +279,12 @@ mod linux {
+@@ -319,9 +328,12 @@ mod linux {
     const FORCE_MS: u64 = 100;
  
     static FRAME: OnceLock<Frame> = OnceLock::new();
@@ -80,10 +80,10 @@ index 6aad968..b001672 100644
 +   /// The X11 window states refreshed since the last forced redraw.
 +   static REFRESHED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
  
-    fn now_ms() -> u64 {
-       u64::try_from(EPOCH.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
-@@ -302,6 +314,31 @@ mod linux {
-       unsafe { (frame.orig)(window, requested, b, c) }
+    thread_local! {
+       /// Set by [`DesktopOs::frame_again`] during the frame running on this
+@@ -368,6 +380,31 @@ mod linux {
+       result
     }
  
 +   /// Runs on GPUI's main thread when GPUI's X11 loop refreshes a window. An
@@ -114,7 +114,7 @@ index 6aad968..b001672 100644
     fn remember(window: Window) {
        let mut windows = WINDOWS.lock().unwrap_or_else(PoisonError::into_inner);
        if windows.contains(&window) {
-@@ -352,6 +389,34 @@ mod linux {
+@@ -418,6 +455,34 @@ mod linux {
        unsafe { (frame.ping)(&raw const ping) };
     }
  
@@ -149,7 +149,7 @@ index 6aad968..b001672 100644
     /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
     /// drivers and freeze the clip.
     fn skip_va_scaler(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-@@ -635,6 +700,10 @@ mod linux {
+@@ -701,6 +766,10 @@ mod linux {
           allow_avdec_h264(image, ix);
           offer_system_frames();
           install_primary_display(image, ix);
@@ -160,7 +160,7 @@ index 6aad968..b001672 100644
           let found = crate::located::WAYLAND_FRAME.get(ix);
           let found = match found {
              Ok(found) => found,
-@@ -665,6 +734,13 @@ mod linux {
+@@ -731,6 +800,13 @@ mod linux {
        }
  
        fn force_redraw(_validation_offset: usize) {
@@ -171,14 +171,14 @@ index 6aad968..b001672 100644
 +               .clear();
 +            crate::shortcuts::linux::expose();
 +         }
-          let Some(frame) = FRAME.get() else {
-             return;
-          };
+          FORCE_UNTIL.store(now_ms() + FORCE_MS, Ordering::Release);
+          Self::request_frames();
+       }
 diff --git a/crates/runtime-desktop/src/shortcuts.rs b/crates/runtime-desktop/src/shortcuts.rs
-index 5bf67c0..6d10ac5 100644
+index cf0b6aee..6f0cf3a9 100644
 --- a/crates/runtime-desktop/src/shortcuts.rs
 +++ b/crates/runtime-desktop/src/shortcuts.rs
-@@ -102,6 +102,7 @@ pub mod linux {
+@@ -151,6 +151,7 @@ pub mod linux {
           CStr,
           c_char,
           c_int,
@@ -186,17 +186,7 @@ index 5bf67c0..6d10ac5 100644
           c_void,
        },
        ptr::{
-@@ -109,7 +110,9 @@ pub mod linux {
-          NonNull,
-       },
-       sync::{
-+         Mutex,
-          OnceLock,
-+         PoisonError,
-          atomic::{
-             AtomicPtr,
-             AtomicU32,
-@@ -129,6 +132,30 @@ pub mod linux {
+@@ -181,6 +182,30 @@ pub mod linux {
        unsafe extern "C" fn(*mut c_void, Dispatcher, *const c_void, *mut c_void) -> c_int;
     type GetClass = unsafe extern "C" fn(*mut c_void) -> *const c_char;
     type NextEvent = unsafe extern "C" fn(*mut c_void) -> *mut u8;
@@ -227,16 +217,16 @@ index 5bf67c0..6d10ac5 100644
  
     /// The same bits in `X11` key state and in a Wayland keymap's modifier
     /// mask, whose first indices xkbcommon fixes as Shift, Lock, Control and
-@@ -136,6 +163,8 @@ pub mod linux {
-    const SHIFT: u32 = 1 << 0;
+@@ -189,6 +214,8 @@ pub mod linux {
     const CONTROL: u32 = 1 << 2;
     const ALT: u32 = 1 << 3;
+    const KEY_F1: u32 = 59;
 +   /// The X11 `Expose` event code.
 +   const EXPOSE: u8 = 12;
  
     static ADD_DISPATCHER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static POLL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-@@ -145,6 +174,8 @@ pub mod linux {
+@@ -198,6 +225,8 @@ pub mod linux {
     static MODIFIERS: AtomicU32 = AtomicU32::new(0);
     /// The evdev code of the taken key still held down, 0 for none.
     static HELD: AtomicU32 = AtomicU32::new(0);
@@ -245,7 +235,7 @@ index 5bf67c0..6d10ac5 100644
  
     pub fn tap_modifiers() -> phoenix_runtime::TapModifiers {
        let state = MODIFIERS.load(Ordering::Relaxed);
-@@ -161,6 +192,24 @@ pub mod linux {
+@@ -214,6 +243,24 @@ pub mod linux {
        if let Some(xcb) = open(c"libxcb.so.1") {
           attach(xcb, c"xcb_poll_for_event", poll_detour as *const (), &POLL);
           attach(xcb, c"xcb_wait_for_event", wait_detour as *const (), &WAIT);
@@ -270,7 +260,7 @@ index 5bf67c0..6d10ac5 100644
        }
        let Some(wayland) = open(c"libwayland-client.so.0") else {
           log::info!("shortcuts: no libwayland-client, X11 keys only");
-@@ -203,6 +252,72 @@ pub mod linux {
+@@ -256,6 +303,72 @@ pub mod linux {
        }
     }
  
@@ -343,7 +333,7 @@ index 5bf67c0..6d10ac5 100644
     /// Whether Discord loses the key with evdev `code`. Releases and repeats of
     /// a taken key go with it, so GPUI never sees half a key.
     fn filter(code: u32, pressed: bool, mods: u32) -> bool {
-@@ -250,6 +365,7 @@ pub mod linux {
+@@ -308,6 +421,7 @@ pub mod linux {
     fn next_event(connection: *mut c_void, slot: &AtomicPtr<c_void>) -> *mut u8 {
        const KEY_PRESS: u8 = 2;
        const KEY_RELEASE: u8 = 3;
@@ -351,7 +341,7 @@ index 5bf67c0..6d10ac5 100644
        const EVDEV: u32 = 8;
  
        // SAFETY: sunhook filled `slot` with the original before hooking.
-@@ -270,6 +386,13 @@ pub mod linux {
+@@ -328,6 +442,13 @@ pub mod linux {
                 u32::from(event.add(28).cast::<u16>().read_unaligned()),
              )
           };

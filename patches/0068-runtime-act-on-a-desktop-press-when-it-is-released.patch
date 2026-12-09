@@ -1,7 +1,7 @@
-From 095642075e024fa1b6e36726e4e52cf45243dd2c Mon Sep 17 00:00:00 2001
+From 712a97a101cd86c6b6b31a9f5d2d33411589f054 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 04:15:49 +0000
-Subject: [PATCH 068/100] runtime: act on a desktop press when it is released
+Subject: [PATCH 068/128] runtime: act on a desktop press when it is released
 
 The icon buttons and the plugin filter menu now act on a click, as
 Discord's controls do. A left press starts the click, and a left release
@@ -20,7 +20,8 @@ parent controls. A press of another mouse button does nothing.
 The scrim and the sheet rows still act on the press.
 ---
  crates/runtime-desktop/src/double_click.rs |   2 +-
- crates/runtime-desktop/src/gpui.rs         |  95 ++++---
+ crates/runtime-desktop/src/gpui.rs         |  91 ++++--
+ crates/runtime-desktop/src/gpui/general.rs |   7 +-
  crates/runtime-desktop/src/lib.rs          |   1 +
  crates/runtime-desktop/src/modal.rs        | 314 +++++++++++++++++++--
  crates/runtime/src/plugin_platform.rs      |   2 +-
@@ -29,11 +30,11 @@ The scrim and the sheet rows still act on the press.
  crates/sigs/src/locate/mouse_up.rs         | 272 ++++++++++++++++++
  crates/sigs/src/locate/scroll.rs           |   4 +-
  crates/sigscan/src/main.rs                 |  34 ++-
- 10 files changed, 662 insertions(+), 67 deletions(-)
+ 11 files changed, 665 insertions(+), 67 deletions(-)
  create mode 100644 crates/sigs/src/locate/mouse_up.rs
 
 diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
-index ea55ad8..359025b 100644
+index 1f36d618..ad7fa02e 100644
 --- a/crates/runtime-desktop/src/double_click.rs
 +++ b/crates/runtime-desktop/src/double_click.rs
 @@ -39,7 +39,7 @@ use crate::{
@@ -46,10 +47,10 @@ index ea55ad8..359025b 100644
  const PRESS_WINDOW: Duration = Duration::from_secs(2);
  
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index bab8707..963230f 100644
+index d36ae397..921d8da5 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -312,32 +312,25 @@ pub fn fraction(f: f32) -> u64 {
+@@ -301,32 +301,25 @@ pub fn fraction(f: f32) -> u64 {
  /// `CursorStyle::PointingHand`.
  const CURSOR_POINTING_HAND: u8 = 5;
  
@@ -75,7 +76,7 @@ index bab8707..963230f 100644
 -         && let Some(action) = lookup_action((data as u64).wrapping_sub(1))
 -      {
 -         run(action, window.cast_mut().cast(), app.cast());
--         crate::modal::force_redraw();
+-         crate::settings::refresh();
 -      }
 -   });
 +/// A plain element made clickable by [`Builder::clickable`], keyed on its
@@ -91,32 +92,32 @@ index bab8707..963230f 100644
 +
 +   fn click(action: Action, window: *mut c_void, app: *mut c_void) {
 +      run(action, window, app);
-+      crate::modal::force_redraw();
++      crate::settings::refresh();
 +   }
  }
 +
  type DivNewFn = unsafe extern "C" fn(*mut RawDiv, *const c_void) -> *mut RawDiv;
  type DivMutFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv) -> *mut RawDiv;
  type DivStyleMutFn = unsafe extern "C" fn(*mut RawDiv) -> *mut u8;
-@@ -478,7 +471,7 @@ impl Default for UiState {
- 
- static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
+@@ -504,7 +497,7 @@ fn set_all_plugins(on: bool) {
+    crate::modal::force_redraw();
+ }
  
 -#[derive(Clone)]
 +#[derive(Clone, PartialEq)]
  enum Action {
     SetTab(Tab),
     SetFilter(PluginFilter),
-@@ -487,7 +480,7 @@ enum Action {
+@@ -513,7 +506,7 @@ enum Action {
     ToggleCatalogFilterMenu,
     OpenPlugin(String),
     ToggleStaff,
 -   SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
 +   SetStartupSetting(Setter),
     ReloadAll,
+    SetAllPlugins(bool),
     OpenDevTools,
-    JoinServer,
-@@ -504,6 +497,16 @@ enum Action {
+@@ -539,6 +532,16 @@ enum Action {
     Choose(Vec<Self>),
  }
  
@@ -133,7 +134,7 @@ index bab8707..963230f 100644
  static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
  
  fn register_action(action: Action) -> u64 {
-@@ -541,7 +544,7 @@ unsafe fn switch_callback(
+@@ -576,7 +579,7 @@ unsafe fn switch_callback(
        };
        match action {
           Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
@@ -142,7 +143,7 @@ index bab8707..963230f 100644
              crate::config::update(|config| set(config, on));
              // The login entry is the registry or a file, so it is written off
              // Discord's UI thread.
-@@ -1147,12 +1150,11 @@ impl Builder {
+@@ -1204,12 +1207,11 @@ impl Builder {
        true
     }
  
@@ -157,45 +158,22 @@ index bab8707..963230f 100644
        div
     }
  
-@@ -1225,7 +1227,7 @@ impl Builder {
+@@ -1279,7 +1281,7 @@ impl Builder {
     }
  
     /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
 -   /// be drawn, running `action` when pressed.
 +   /// be drawn, running `action` when clicked.
     fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-       let pal = crate::mana_theme::sunbird_palette();
-       let color = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-@@ -3711,7 +3713,7 @@ fn startup_card(b: &Builder) -> RawDiv {
-          "Start Sunbird on login",
-          Some("Open Discord with Sunbird when you sign in to your computer."),
-          config.auto_start,
--         Action::SetStartupSetting(|config, on| config.auto_start = on),
-+         Action::SetStartupSetting(Setter(|config, on| config.auto_start = on)),
-       ),
-    );
-    #[cfg(windows)]
-@@ -3724,7 +3726,7 @@ fn startup_card(b: &Builder) -> RawDiv {
-             "Start minimized on login",
-             Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
-             config.start_minimized,
--            Action::SetStartupSetting(|config, on| config.start_minimized = on),
-+            Action::SetStartupSetting(Setter(|config, on| config.start_minimized = on)),
-          ),
-       );
-    }
-@@ -3736,7 +3738,7 @@ fn startup_card(b: &Builder) -> RawDiv {
-          "Auto-update Sunbird on launch",
-          Some("Download the newest Sunbird loader each time the launcher starts Discord."),
-          config.auto_update,
--         Action::SetStartupSetting(|config, on| config.auto_update = on),
-+         Action::SetStartupSetting(Setter(|config, on| config.auto_update = on)),
-       ),
-    );
-    let failed = crate::health::snapshot().feature_failures();
-@@ -3833,6 +3835,33 @@ mod tests {
+       let color = self.theme.muted;
+       let mut button = chain(self.sym.div_flex, self.raw_div());
+@@ -2675,8 +2677,37 @@ fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
++   use std::sync::PoisonError;
++
     use super::matches_query;
-    use crate::modal::ModalRow;
  
 +   #[test]
 +   fn a_release_runs_only_the_action_its_press_started_on() {
@@ -225,14 +203,53 @@ index bab8707..963230f 100644
 +   }
 +
     #[test]
-    fn a_held_page_lock_counts_as_open_without_waiting() {
-       let _held = super::PLUGIN_PAGE
+    fn search_ignores_dashes_and_word_order() {
+       let desc = Some("Keeps deleted messages and edit history");
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 01b78875..197db71b 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -8,6 +8,7 @@ use super::{
+    BtnVariant,
+    Builder,
+    RawDiv,
++   Setter,
+ };
+ 
+ pub(super) const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+@@ -98,7 +99,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+          "Start Sunbird on login",
+          Some("Open Discord with Sunbird when you sign in to your computer."),
+          config.auto_start,
+-         Action::SetStartupSetting(|config, on| config.auto_start = on),
++         Action::SetStartupSetting(Setter(|config, on| config.auto_start = on)),
+       ),
+    );
+    #[cfg(windows)]
+@@ -111,7 +112,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+             "Start minimized on login",
+             Some("Open Discord in the system tray when Sunbird starts at Windows sign-in."),
+             config.start_minimized,
+-            Action::SetStartupSetting(|config, on| config.start_minimized = on),
++            Action::SetStartupSetting(Setter(|config, on| config.start_minimized = on)),
+          ),
+       );
+    }
+@@ -123,7 +124,7 @@ fn startup_card(b: &Builder) -> RawDiv {
+          "Auto-update Sunbird on launch",
+          Some("Download the newest Sunbird loader each time the launcher starts Discord."),
+          config.auto_update,
+-         Action::SetStartupSetting(|config, on| config.auto_update = on),
++         Action::SetStartupSetting(Setter(|config, on| config.auto_update = on)),
+       ),
+    );
+    let failed = crate::health::snapshot().feature_failures();
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 044b760..d7b9436 100644
+index adae52eb..7d50681f 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -357,6 +357,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
-    modal::install(&image, &ix);
+@@ -412,6 +412,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("gpui_shortcuts", || gpui_shortcuts::install(&image, &ix));
     feature("modal_dismiss", || modal::install_dismiss(&ix));
     if X86_CODE {
 +      feature("mouse_up", || modal::install_mouse_up(&ix));
@@ -240,7 +257,7 @@ index 044b760..d7b9436 100644
        edge_scroll::install(&ix);
     }
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 9eeae36..7734894 100644
+index ea83f42b..07671850 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
 @@ -8,8 +8,10 @@
@@ -275,7 +292,7 @@ index 9eeae36..7734894 100644
        modal::{
           Dismiss,
           ModalLayout,
-@@ -546,10 +545,19 @@ struct DismissSymbols {
+@@ -551,10 +550,19 @@ struct DismissSymbols {
     is_hovered:           IsHoveredFn,
     /// `Div` offset of its `Box<Interactivity>`.
     interactivity:        usize,
@@ -295,7 +312,7 @@ index 9eeae36..7734894 100644
  /// `build(out, name, len, kind, closure)` of a dismiss stack entry's config.
  type DismissBuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u8, *const u8);
  /// `register(config, window, cx)`, which takes the config.
-@@ -618,6 +626,7 @@ static RECHECK: AtomicBool = AtomicBool::new(false);
+@@ -623,6 +631,7 @@ static RECHECK: AtomicBool = AtomicBool::new(false);
  static MODAL_SYM: OnceLock<ModalSymbols> = OnceLock::new();
  static FIELD_SYM: OnceLock<TextFieldSymbols> = OnceLock::new();
  static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
@@ -303,7 +320,7 @@ index 9eeae36..7734894 100644
  static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
  static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
  static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
-@@ -1549,22 +1558,240 @@ unsafe fn push_mouse_down(
+@@ -1575,22 +1584,240 @@ unsafe fn push_mouse_down(
     vtbl: &'static RcFnVtbl,
     data: impl FnOnce() -> Option<*mut u8>,
  ) -> bool {
@@ -552,7 +569,7 @@ index 9eeae36..7734894 100644
  }
  
  /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
-@@ -2157,15 +2384,16 @@ pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
+@@ -2239,15 +2466,16 @@ pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
  // Installation (`DllMain` / `crate::prepare`)
  // ---------------------------------------------------------------------------
  
@@ -574,7 +591,7 @@ index 9eeae36..7734894 100644
        }
     });
  }
-@@ -2176,7 +2404,7 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
+@@ -2258,7 +2486,7 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
  fn install_mouse_down_fallback(ix: &LazyIndex<'_>, div: &DivLayout) {
     match crate::located::get("modal::dismiss", || modal::dismiss(ix, div)) {
        Ok(found) => {
@@ -583,7 +600,7 @@ index 9eeae36..7734894 100644
           log::info!("desktop mouse_down: resolved {found:x?}");
        },
        Err(err) => log::warn!("desktop mouse_down: {err}, rowDoubleTap disabled"),
-@@ -2205,7 +2433,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+@@ -2287,7 +2515,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
           return;
        },
     };
@@ -592,7 +609,7 @@ index 9eeae36..7734894 100644
  
     let modal_sym = match (|| -> Result<ModalSymbols, &'static str> {
        let modal_new = sret_wrap(found.modal_new)?;
-@@ -4334,6 +4562,52 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+@@ -4500,6 +4728,52 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
  
  #[cfg(test)]
  mod tests {
@@ -646,7 +663,7 @@ index 9eeae36..7734894 100644
     fn coalesce_folds_whitespace_and_same_colors() {
        let tokens = [
 diff --git a/crates/runtime/src/plugin_platform.rs b/crates/runtime/src/plugin_platform.rs
-index 25c4727..4ab6c12 100644
+index 25c47270..4ab6c12a 100644
 --- a/crates/runtime/src/plugin_platform.rs
 +++ b/crates/runtime/src/plugin_platform.rs
 @@ -1,6 +1,6 @@
@@ -658,7 +675,7 @@ index 25c4727..4ab6c12 100644
  pub enum PluginPlatform {
     /// Older plugins omit the field and can run everywhere.
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 11e67a6..8cddef6 100644
+index 0cd6e7cc..344f0d9d 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -80,7 +80,7 @@ impl Update {
@@ -671,16 +688,18 @@ index 11e67a6..8cddef6 100644
     pub name:        String,
     pub title:       String,
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index ea960af..2b13891 100644
+index 0b62116e..e3905967 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -43,11 +43,12 @@ pub mod image;
+@@ -51,13 +51,14 @@ pub mod image;
  pub mod macos;
  #[cfg(desktop_locators)]
  pub mod media_viewer;
 +pub mod menu;
  #[cfg(desktop_locators)]
  pub mod message;
+ #[cfg(desktop_locators)]
+ pub mod message_fade;
  #[cfg(desktop_locators)]
  pub mod modal;
 -pub mod menu;
@@ -690,7 +709,7 @@ index ea960af..2b13891 100644
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
 new file mode 100644
-index 0000000..82fd340
+index 00000000..82fd340c
 --- /dev/null
 +++ b/crates/sigs/src/locate/mouse_up.rs
 @@ -0,0 +1,272 @@
@@ -967,7 +986,7 @@ index 0000000..82fd340
 +   }
 +}
 diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
-index 16d2567..f1724df 100644
+index 721d8508..402d2c52 100644
 --- a/crates/sigs/src/locate/scroll.rs
 +++ b/crates/sigs/src/locate/scroll.rs
 @@ -37,7 +37,7 @@ const SOURCE: &str = "elements/div.rs";
@@ -989,7 +1008,7 @@ index 16d2567..f1724df 100644
        Ok(())
     } else {
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index f9562e5..28cb16a 100644
+index b388573f..977abc78 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
 @@ -420,18 +420,36 @@ fn check(

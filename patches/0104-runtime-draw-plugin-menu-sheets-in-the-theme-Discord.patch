@@ -1,0 +1,159 @@
+From 3c0c004f50fb0f29691b7dfacccdcb4b0dc017c0 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:43:23 +0000
+Subject: [PATCH 104/128] runtime: draw plugin menu sheets in the theme Discord
+ shows
+
+On Android, a menu sheet from phoenix.ui.choose, phoenix.ui.showSheet
+or a message action submenu was always dark. The sheet came from a
+layout that was captured in the dark theme, and its text box used
+fixed dark colors. On the light theme, the sheet was dark over a light
+screen.
+
+The sheet now maps each captured color onto Discord's palette, as the
+settings pages do. The text box and its highlighted code use the
+settings page colors for the theme. A captured handle color is mapped
+too. When Discord has sent its palette, the palette sets the theme, so
+a sheet that opens before a settings page is drawn has the correct
+colors.
+---
+ crates/runtime-mobile/src/patches/targets.rs | 60 ++++++++++++--------
+ crates/runtime-mobile/src/settings/theme.rs  | 10 +++-
+ 2 files changed, 46 insertions(+), 24 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index 3afe776a..85fe068f 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -14,23 +14,29 @@ use phoenix_ui_mobile::{
+ };
+ use phoenix_wire::Value;
+ 
+-use crate::patches::{
+-   Contribution,
+-   Draft,
+-   Handler,
+-   Outcome,
+-   Place,
+-   Rendered,
+-   aids::{
+-      self,
+-      MessagePart,
+-      UserRow,
+-      message_part,
+-      user_row,
++use crate::{
++   patches::{
++      Contribution,
++      Draft,
++      Handler,
++      Outcome,
++      Place,
++      Rendered,
++      aids::{
++         self,
++         MessagePart,
++         UserRow,
++         message_part,
++         user_row,
++      },
++      menu::SheetBody,
++      mount,
++      tabs,
++   },
++   settings::theme::{
++      Color,
++      template_props,
+    },
+-   menu::SheetBody,
+-   mount,
+-   tabs,
+ };
+ 
+ const DANGER: i64 = 4_294_475_386;
+@@ -553,7 +559,7 @@ impl Templates {
+             kind:  ViewKind::Text,
+             props: vec![
+                (Prop::TEXT, Value::Str(body.text.clone())),
+-               (Prop::COLOR, Value::I64(0xFFF6_F6F7)),
++               (Prop::COLOR, Value::I64(Color::Text.argb())),
+                (Prop::FONT_SIZE, Value::F64(12.0)),
+                (Prop::LINE_HEIGHT, Value::F64(16.0)),
+                (prop!("fontWeight"), Value::I32(400)),
+@@ -571,15 +577,15 @@ impl Templates {
+                .into_iter()
+                .map(|(kind, run)| {
+                   let color = match kind {
+-                     crate::highlight::Kind::Plain => 0xFFF6_F6F7,
+-                     crate::highlight::Kind::Comment => 0xFF8B_949E,
+-                     crate::highlight::Kind::String => 0xFF7E_E787,
+-                     crate::highlight::Kind::Keyword => 0xFFFF_7B72,
+-                     crate::highlight::Kind::Number => 0xFF79_C0FF,
++                     crate::highlight::Kind::Plain => Color::Text,
++                     crate::highlight::Kind::Comment => Color::Comment,
++                     crate::highlight::Kind::String => Color::String,
++                     crate::highlight::Kind::Keyword => Color::Keyword,
++                     crate::highlight::Kind::Number => Color::Number,
+                   };
+                   Value::Obj(vec![
+                      (Prop::TEXT.key(), Value::Str(run.to_owned())),
+-                     (Prop::COLOR.key(), Value::I64(color)),
++                     (Prop::COLOR.key(), Value::I64(color.argb())),
+                   ])
+                })
+                .collect();
+@@ -617,6 +623,7 @@ impl Templates {
+          groups = &mut groups.kids[0];
+       }
+       groups.kids = kids;
++      themed(&mut sheet);
+       sheet
+    }
+ 
+@@ -1156,3 +1163,10 @@ pub fn text(props: &Props, rendered: &Rendered) -> Draft {
+    }
+    node
+ }
++
++/// `draft` and its kids with their dark template colors mapped onto the
++/// theme Discord shows now.
++fn themed(draft: &mut Draft) {
++   template_props(&mut draft.props);
++   draft.kids.iter_mut().for_each(themed);
++}
+diff --git a/crates/runtime-mobile/src/settings/theme.rs b/crates/runtime-mobile/src/settings/theme.rs
+index ca3ef727..5bb52ae2 100644
+--- a/crates/runtime-mobile/src/settings/theme.rs
++++ b/crates/runtime-mobile/src/settings/theme.rs
+@@ -166,8 +166,14 @@ fn luminance(color: i64) -> f64 {
+    0.0722f64.mul_add(blue, 0.7152f64.mul_add(green, 0.2126 * red)) / 255.0
+ }
+ 
++/// Whether Phoenix shows a light theme. Discord's palette decides once it
++/// sent one, because [`observe`] runs only on some batches and a menu sheet
++/// can open before it runs.
+ fn light() -> bool {
+-   THEME.load(Ordering::Relaxed) == LIGHT
++   palette().map_or_else(
++      || THEME.load(Ordering::Relaxed) == LIGHT,
++      |palette| !palette.dark,
++   )
+ }
+ 
+ /// The text colors Sunbird draws its pages with.
+@@ -239,6 +245,7 @@ pub fn template_color(color: i64) -> i64 {
+       0x3397_979F => 0x3300_0000,
+       0x1F97_979F => 0x1F00_0000,
+       0xFF24_2429 => 0xFFFF_FFFF,
++      0xFF14_1518 => 0xFFF2_F3F5,
+       0xFF8F_9097 => 0xFF6D_6F78,
+       0xFF96_979E | 0xFFAB_ACB2 => 0xFF5E_6168,
+       0xFFEF_EFF1 | 0xFFFB_FBFB => 0xFF1E_1F22,
+@@ -254,6 +261,7 @@ pub fn template_props(props: &mut Props) {
+          || *key == Prop::TINT
+          || *key == phoenix_ui_mobile::prop!("background")
+          || *key == phoenix_ui_mobile::prop!("borderColor")
++         || *key == phoenix_ui_mobile::prop!("handleColor")
+          || *key == phoenix_ui_mobile::prop!("placeholderColor");
+       if !colorish {
+          continue;

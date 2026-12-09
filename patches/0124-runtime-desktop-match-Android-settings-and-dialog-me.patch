@@ -1,0 +1,636 @@
+From 8d375a11c7156e066250bb14f16b24f6c6d15082 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:26:33 +0000
+Subject: [PATCH 124/128] runtime-desktop: match Android settings and dialog
+ metrics
+
+Draw the switch of a plugin settings row as Android draws it: a 56 x 28 px
+track with a white 20 px knob, in the accent color when it is on and in the
+divider color when it is off. A click anywhere on the row flips the switch,
+as on a phone. This switch replaces the Mana switch, which was 48 x 24 px
+with a dark knob when off.
+
+Give each group row a minimum height of 55 px, so that single-line rows
+repeat every 56 px with the line between them, as on Android. Use a 16 px
+row label and a 20 px source wordmark, which are the sizes that Android
+shows.
+
+Draw the focus ring of a sheet control around the control, not inside it,
+so that the ring does not cover the content at the edges of the control.
+A clipped control keeps the ring inside.
+
+Let the toast grow to 320 px wide, as on Android, where a two-line toast
+is 320 x 60 px. Give it a 1 px edge that separates it from a pale page.
+Make the close cross of a notification 9 px wide, as on Android.
+---
+ crates/runtime-desktop/src/focus.rs   |  28 ++-
+ crates/runtime-desktop/src/gpui.rs    |  23 --
+ crates/runtime-desktop/src/modal.rs   | 291 +++++++++++++++++---------
+ crates/runtime-desktop/src/notices.rs |  13 +-
+ crates/runtime-desktop/src/sheet.rs   |   9 +-
+ 5 files changed, 235 insertions(+), 129 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index 62619399..7be3d9d9 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -774,12 +774,20 @@ pub fn switch(
+       div,
+       key,
+       Arc::new(move || {
+-         let on = lock().flip(&owned, checked);
+-         set(on, PressGuard(owned.clone()));
++         let (on, press) = flip_switch(&owned, checked);
++         set(on, press);
+       }),
+    );
+ }
+ 
++/// Flips the switch `key`, drawn `checked`, for a press of a key or a mouse
++/// button. Returns the value to send and the guard that holds it until the
++/// plugin has handled it, so a second press before then sends the other value.
++pub fn flip_switch(key: &str, checked: bool) -> (bool, PressGuard) {
++   let on = lock().flip(key, checked);
++   (on, PressGuard(key.to_owned()))
++}
++
+ /// Makes `div` the next tab stop, for the control with the unique id `key`
+ /// on its page, that Enter and Space run `press` on. Returns the focus ring
+ /// while the stop shows it, which [`push_ring`] puts after the div's kids.
+@@ -788,6 +796,14 @@ pub fn stop(div: &mut RawDiv, key: &str, press: Press) -> Option<RawDiv> {
+    add(div, key, Some(press), Wraps::Nothing)
+ }
+ 
++/// Moves `ring`, from [`stop`], out of its stop by its own width, so it
++/// clears content that reaches the stop's edges. Only a stop that nothing
++/// clips takes it.
++pub fn around(mut ring: RawDiv) -> RawDiv {
++   gpui::style_div(&mut ring, |s| s.lengths(&s.at.inset, gpui_px(-RING)));
++   ring
++}
++
+ /// Pushes `ring`, from [`stop`], into `div` after its kids, so it paints over
+ /// them.
+ pub fn push_ring(div: &mut RawDiv, ring: Option<RawDiv>) {
+@@ -2003,6 +2019,14 @@ mod tests {
+       assert!(state.flip("s", false));
+    }
+ 
++   #[test]
++   fn two_clicks_before_the_plugin_handles_the_first_send_both_values() {
++      let (first, first_press) = super::flip_switch("clicked", false);
++      let (second, second_press) = super::flip_switch("clicked", false);
++      assert_eq!((first, second), (true, false));
++      drop((first_press, second_press));
++   }
++
+    #[test]
+    fn a_press_dropped_before_its_handler_ran_finishes() {
+       assert!(lock().flip("dropped", false));
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 504dcb14..d8b129a8 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1506,29 +1506,6 @@ pub fn build_raw_button(
+    Some(new_button(sym, id, label, variant, size, vtbl, rc_ptr))
+ }
+ 
+-/// A Mana `Switch` row whose `on_change` calls `vtbl` with `action_id`, for
+-/// switches outside the settings page (`crate::modal`).
+-pub fn build_raw_switch(
+-   id: &str,
+-   label: &str,
+-   description: Option<&str>,
+-   checked: bool,
+-   vtbl: *const RcFnVtbl,
+-   action_id: u64,
+-) -> Option<RawDiv> {
+-   let sym = SYMBOLS.get()?;
+-   let rc_ptr = alloc_rc_u64(action_id)?;
+-   Some(new_switch(
+-      sym,
+-      id,
+-      label,
+-      description,
+-      checked,
+-      vtbl,
+-      rc_ptr,
+-   ))
+-}
+-
+ /// A native Mana `Switch` in its `Div`, with our `Rc<dyn Fn(bool)>`
+ /// `on_change`.
+ fn new_switch(
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 75140529..fe520815 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1525,7 +1525,7 @@ enum ModalAction {
+    Close,
+    PageButton(Arc<dyn Fn() + Send + Sync>),
+    PageRow(RowPress),
+-   Switch(Arc<dyn Fn(bool, Option<PressGuard>) + Send + Sync>),
++   Switch(Flip),
+    SaveCode(String),
+    CopyCode,
+    TogglePreview,
+@@ -1554,7 +1554,6 @@ fn lookup_modal_action(id: u64) -> Option<ModalAction> {
+ 
+ static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_close_callback as *const c_void);
+ static KEPT_CLOSE_VTBL: RcFnVtbl = RcFnVtbl::for_u64(kept_close_callback as *const c_void);
+-static MODAL_SWITCH_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_switch_callback as *const c_void);
+ static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_button_callback as *const c_void);
+ 
+ // `Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>`
+@@ -2319,27 +2318,6 @@ const unsafe extern "C" fn kept_close_callback(
+ ) {
+ }
+ 
+-/// A modal `Switch`'s `on_change`, with the Rust ABI of the `Fn::call` slot
+-/// it fills, like `gpui::switch_callback`.
+-unsafe fn modal_switch_callback(
+-   self_ptr: *const u64,
+-   checked: u8,
+-   _window: *mut c_void,
+-   _app: *mut c_void,
+-) {
+-   if self_ptr.is_null() {
+-      return;
+-   }
+-   let _ = std::panic::catch_unwind(|| {
+-      // SAFETY: `self_ptr` points to `RcInner.action_id`.
+-      let id = unsafe { *self_ptr };
+-      if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(id) {
+-         let on = checked != 0;
+-         page_work(move || on_toggle(on, None));
+-      }
+-   });
+-}
+-
+ /// Mana `Button::on_click` invokes `Fn::call(&self, event, window, app)` — 4
+ /// arguments, giving us a live `*mut App` for reading native `FieldState`s.
+ unsafe extern "C" fn modal_button_callback(
+@@ -3669,6 +3647,7 @@ const POSITION_ABSOLUTE: u8 = 1;
+ const DISPLAY_FLEX: u8 = 1;
+ const ALIGN_CENTER: u8 = 4;
+ const ALIGN_START: u8 = 2;
++const ALIGN_FLEX_END: u8 = 3;
+ const OVERFLOW_HIDDEN: u8 = 2;
+ const CURSOR_POINTING_HAND: u8 = 5;
+ 
+@@ -4175,7 +4154,11 @@ fn build_page_body(
+             let on_toggle = Arc::clone(on_toggle);
+             let action = page_action(
+                kept,
+-               ModalAction::Switch(Arc::new(move |on, _press| on_toggle(on))),
++               ModalAction::Switch(Flip {
++                  id:        id.clone(),
++                  checked:   *checked,
++                  on_toggle: Arc::new(move |on, _press| on_toggle(on)),
++               }),
+             );
+             if let Some(row) = modal_switch(id, label, description.as_deref(), *checked, action) {
+                body = gpui::push_div(body, row);
+@@ -4297,13 +4280,18 @@ impl Tree<'_> {
+          PageKind::Toggle { label, on } => {
+             let on_event = Arc::clone(self.on_event);
+             let key = node.key;
++            let id = self.id(node);
+             let action = page_action(
+                self.kept,
+-               ModalAction::Switch(Arc::new(move |on, press| {
+-                  on_event(PageEvent::Toggled(key, on), press);
+-               })),
++               ModalAction::Switch(Flip {
++                  id:        id.clone(),
++                  checked:   *on,
++                  on_toggle: Arc::new(move |on, press| {
++                     on_event(PageEvent::Toggled(key, on), press);
++                  }),
++               }),
+             );
+-            modal_switch(&self.id(node), label, None, *on, action)
++            modal_switch(&id, label, None, *on, action)
+          },
+          PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
+             let path = crate::icons::path(icon)?;
+@@ -4501,7 +4489,6 @@ const DIVIDER_INSET: f32 = 56.0;
+ 
+ /// One row of a [`ModalSection::Group`] of page `page`, at row `row_idx` of
+ /// section `section`, drawn with element id `id`.
+-#[expect(clippy::too_many_lines, reason = "one arm per row kind")]
+ fn group_row(
+    row: &ModalRow,
+    id: &str,
+@@ -4522,41 +4509,29 @@ fn group_row(
+          let on_toggle = Arc::clone(on_toggle);
+          let action = page_action(
+             kept,
+-            ModalAction::Switch(Arc::new(move |on, _press| on_toggle(on))),
++            ModalAction::Switch(Flip {
++               id:        switch_id.clone(),
++               checked:   *checked,
++               on_toggle: Arc::new(move |on, _press| on_toggle(on)),
++            }),
+          );
+          let picture = image.as_ref().and_then(|(uri, aspect_ratio)| {
+             gpui::image_styled(uri, |s| {
+                s.length(s.at.size[0], gpui_px(ROW_IMAGE_HEIGHT * aspect_ratio));
+                s.length(s.at.size[1], gpui_px(ROW_IMAGE_HEIGHT));
+-               s.length(s.at.max_size[0], gpui::fraction(0.5));
+                s.float(s.at.flex_shrink, 0.0);
+             })
+          });
+-         // Mana leaves out an empty label and its knob then sits on the left,
+-         // so the image's switch keeps a zero-width one.
+-         let label = if picture.is_some() {
+-            "\u{200B}"
++         let mut text = gpui::v_stack(2.0)?;
++         let lead = if let Some(mut picture) = picture {
++            gpui::push_any(&mut text, &mut picture);
++            None
+          } else {
+-            label.as_str()
++            text = gpui::push_div(text, row_title(label, false)?);
++            icon.and_then(|path| row_icon(path, false))
+          };
+-         let switch = gpui::build_raw_switch(
+-            switch_id,
+-            label,
+-            description.as_deref(),
+-            *checked,
+-            &raw const MODAL_SWITCH_VTBL,
+-            action,
+-         )?;
+-         let mut row = match picture.or_else(|| icon.and_then(|path| row_icon(path, false))) {
+-            Some(mut lead) => {
+-               let mut line = gpui::h_row(12.0, true)?;
+-               gpui::push_any(&mut line, &mut lead);
+-               gpui::push_div(line, switch)
+-            },
+-            None => switch,
+-         };
+-         switch_stop(&mut row, switch_id, *checked, action);
+-         row
++         let start = row_start(lead, row_description(text, description.as_deref())?)?;
++         switch_row(switch_id, start, *checked, action)?
+       },
+       ModalRow::Item {
+          id: row_id,
+@@ -4570,29 +4545,12 @@ fn group_row(
+          on_press,
+       } => {
+          let mut line = gpui::h_row(12.0, true)?;
+-         let mut title = plain_text_div(label, danger.then(col_error), ROW_LABEL_PX)?;
+-         gpui::style_div(&mut title, |s| {
+-            if let Some(field) = s.at.font_weight {
+-               s.float(field, ROW_LABEL_WEIGHT);
+-            }
+-         });
+-         let mut lead = match description.as_deref().filter(|text| !text.is_empty()) {
+-            Some(description) => {
+-               let text = gpui::push_div(gpui::v_stack(2.0)?, title);
+-               gpui::push_div(text, plain_text_div(description, Some(col_muted()), 13.0)?)
+-            },
+-            None => title,
+-         };
+-         if let Some(mut icon) = icon.and_then(|path| row_icon(path, *danger)) {
+-            let mut start = gpui::h_row(12.0, false)?;
+-            gpui::push_any(&mut start, &mut icon);
+-            lead = gpui::push_div(start, lead);
+-         }
+-         gpui::style_div(&mut lead, |s| {
+-            s.float(s.at.flex_shrink, 1.0);
+-            s.length(s.at.min_size[0], gpui_px(0.0));
+-         });
+-         line = gpui::push_div(line, lead);
++         let text = gpui::push_div(gpui::v_stack(2.0)?, row_title(label, *danger)?);
++         let start = row_start(
++            icon.and_then(|path| row_icon(path, *danger)),
++            row_description(text, description.as_deref())?,
++         )?;
++         line = gpui::push_div(line, start);
+          line = gpui::push_div(line, item_end(value.as_deref(), *checked, *opens)?);
+          if !kept && let Some(on_press) = on_press {
+             pressable_row(
+@@ -4616,6 +4574,7 @@ fn group_row(
+    };
+    gpui::style_div(&mut div, |s| {
+       s.length(s.at.size[0], W_FULL);
++      s.length(s.at.min_size[1], gpui_px(ROW_MIN_HEIGHT));
+       s.length(s.at.padding[0], gpui_px(12.0));
+       s.length(s.at.padding[1], gpui_px(16.0));
+       s.length(s.at.padding[2], gpui_px(12.0));
+@@ -4624,6 +4583,50 @@ fn group_row(
+    Some(div)
+ }
+ 
++/// A row's `label` in the weight and size of a phone's row title, in the
++/// danger color for a `danger` row.
++fn row_title(label: &str, danger: bool) -> Option<RawDiv> {
++   let mut title = plain_text_div(label, danger.then(col_error), ROW_LABEL_PX)?;
++   gpui::style_div(&mut title, |s| {
++      if let Some(field) = s.at.font_weight {
++         s.float(field, ROW_LABEL_WEIGHT);
++      }
++   });
++   Some(title)
++}
++
++/// `text`, the column that holds a row's title, with the muted `description`
++/// under the title when it is not empty.
++fn row_description(text: RawDiv, description: Option<&str>) -> Option<RawDiv> {
++   match description.filter(|description| !description.is_empty()) {
++      Some(description) => {
++         Some(gpui::push_div(
++            text,
++            plain_text_div(description, Some(col_muted()), 13.0)?,
++         ))
++      },
++      None => Some(text),
++   }
++}
++
++/// The start of a row: its `lead` icon, then its `text`. It shrinks before
++/// the end of the row does.
++fn row_start(lead: Option<RawAnyElement>, text: RawDiv) -> Option<RawDiv> {
++   let mut start = match lead {
++      Some(mut lead) => {
++         let mut start = gpui::h_row(12.0, false)?;
++         gpui::push_any(&mut start, &mut lead);
++         gpui::push_div(start, text)
++      },
++      None => text,
++   };
++   gpui::style_div(&mut start, |s| {
++      s.float(s.at.flex_shrink, 1.0);
++      s.length(s.at.min_size[0], gpui_px(0.0));
++   });
++   Some(start)
++}
++
+ /// The right end of a [`ModalRow::Item`]: its value, then its checkmark or
+ /// chevron.
+ fn item_end(value: Option<&str>, checked: bool, opens: bool) -> Option<RawDiv> {
+@@ -4669,12 +4672,20 @@ fn row_icon(path: &'static str, danger: bool) -> Option<RawAnyElement> {
+ 
+ /// The size of a row's leading icon in px.
+ const ROW_ICON_PX: f32 = 20.0;
+-/// The height of an image drawn in place of a switch's label, in px.
+-const ROW_IMAGE_HEIGHT: f32 = 18.0;
+-/// The size of a Mana switch's label in px, which every row's label matches.
+-const ROW_LABEL_PX: f32 = 15.0;
+-/// The weight of a Mana switch's label, which every row's label matches.
++/// The height of an image drawn in place of a switch's label in px, as
++/// measured on a phone.
++const ROW_IMAGE_HEIGHT: f32 = 20.0;
++/// The size of a row's label in px, as measured on a phone.
++const ROW_LABEL_PX: f32 = 16.0;
++/// The weight of a row's label.
+ const ROW_LABEL_WEIGHT: f32 = 500.0;
++/// The least height of a group row in px. With the line under it, single-line
++/// rows repeat every 56 px, as on a phone.
++const ROW_MIN_HEIGHT: f32 = 55.0;
++/// A switch's track and knob in px, as measured on a phone.
++const TRACK_WIDTH: f32 = 56.0;
++const TRACK_HEIGHT: f32 = 28.0;
++const KNOB: f32 = 20.0;
+ 
+ /// The row above the sections of page `page` that runs `on_press`, labeled
+ /// `label`.
+@@ -4728,7 +4739,7 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
+    crate::focus::push_ring(row, ring);
+ }
+ 
+-/// A Mana switch that is also a tab stop, which Space and Enter flip.
++/// A switch labeled `label` over its `description`, with the element id `id`.
+ fn modal_switch(
+    id: &str,
+    label: &str,
+@@ -4736,34 +4747,54 @@ fn modal_switch(
+    checked: bool,
+    action: u64,
+ ) -> Option<RawDiv> {
+-   let mut switch = gpui::build_raw_switch(
+-      id,
+-      label,
+-      description,
+-      checked,
+-      &raw const MODAL_SWITCH_VTBL,
+-      action,
+-   )?;
+-   switch_stop(&mut switch, id, checked, action);
+-   Some(switch)
++   let text = gpui::push_div(gpui::v_stack(2.0)?, row_title(label, false)?);
++   let start = row_start(None, row_description(text, description)?)?;
++   switch_row(id, start, checked, action)
+ }
+ 
+-/// Makes `row`, which holds the switch `id` for `action`, the tab stop that
+-/// flips it.
+-fn switch_stop(row: &mut RawDiv, id: &str, checked: bool, action: u64) {
++/// `start`, then a switch drawn `checked` as a phone draws it. A click on the
++/// row, or Space or Enter on it, flips the switch `id` for `action`.
++fn switch_row(id: &str, start: RawDiv, checked: bool, action: u64) -> Option<RawDiv> {
++   let pal = crate::mana_theme::sunbird_palette();
++   let mut knob = gpui::raw_div()?;
++   gpui::style_div(&mut knob, |s| {
++      s.lengths(&s.at.size, gpui_px(KNOB));
++      s.lengths(&s.at.corner_radii, gpui_px(KNOB / 2.0));
++      s.solid_background(argb_to_hsla(0xFFFF_FFFF));
++   });
++   let mut track = gpui::h_row(0.0, false)?;
++   gpui::style_div(&mut track, |s| {
++      s.length(s.at.size[0], gpui_px(TRACK_WIDTH));
++      s.length(s.at.size[1], gpui_px(TRACK_HEIGHT));
++      s.lengths(&s.at.corner_radii, gpui_px(TRACK_HEIGHT / 2.0));
++      s.lengths(&s.at.padding, gpui_px((TRACK_HEIGHT - KNOB) / 2.0));
++      s.float(s.at.flex_shrink, 0.0);
++      if checked {
++         s.set(s.at.justify_content, ALIGN_FLEX_END);
++      }
++      let fill = if checked { pal.accent } else { pal.divider };
++      s.solid_background(crate::mana_theme::color_to_hsla(fill, None));
++   });
++   let mut row = gpui::push_div(
++      gpui::push_div(gpui::h_row(12.0, true)?, start),
++      gpui::push_div(track, knob),
++   );
+    if action == KEPT_ACTION {
+-      return;
++      return Some(row);
+    }
++   gpui::style_div(&mut row, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
++   listen_click::<SwitchClick>(&mut row, action);
+    crate::focus::switch(
+-      row,
++      &mut row,
+       id,
+       checked,
+       Arc::new(move |on, press| {
+-         if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(action) {
+-            page_work(move || on_toggle(on, Some(press)));
++         if let Some(ModalAction::Switch(flip)) = lookup_modal_action(action) {
++            page_work(move || (flip.on_toggle)(on, Some(press)));
+          }
+       }),
+    );
++   Some(row)
+ }
+ 
+ /// Makes `wrap`, which holds the button for `action`, the tab stop of the
+@@ -4829,6 +4860,43 @@ impl Click for RowClick {
+    }
+ }
+ 
++/// A click on a switch from [`switch_row`].
++struct SwitchClick;
++
++/// The [`Click::Key`] of a switch: the element id that names it, the value it
++/// shows and what it runs with the flipped value. Keys are equal when their
++/// ids are, so a release flips the value on screen.
++#[derive(Clone)]
++struct Flip {
++   id:        String,
++   checked:   bool,
++   on_toggle: Arc<dyn Fn(bool, Option<PressGuard>) + Send + Sync>,
++}
++
++impl PartialEq for Flip {
++   fn eq(&self, other: &Self) -> bool {
++      self.id == other.id
++   }
++}
++
++impl Click for SwitchClick {
++   type Key = Flip;
++
++   fn key(id: u64) -> Option<Flip> {
++      match lookup_modal_action(id) {
++         Some(ModalAction::Switch(flip)) => Some(flip),
++         _ => None,
++      }
++   }
++
++   fn click(flip: Flip, _window: *mut c_void, _app: *mut c_void) {
++      if active_modal().active.is_some() {
++         let (on, press) = crate::focus::flip_switch(&flip.id, flip.checked);
++         page_work(move || (flip.on_toggle)(on, Some(press)));
++      }
++   }
++}
++
+ /// What [`page_field`] draws and reports to.
+ struct PageFieldSpec<'a> {
+    id:          &'a str,
+@@ -5711,6 +5779,7 @@ mod tests {
+ 
+    use super::{
+       CardClick,
++      Flip,
+       PHASE_BUBBLE,
+       PHASE_CAPTURE,
+       Pressed,
+@@ -5736,6 +5805,28 @@ mod tests {
+       }
+    }
+ 
++   fn flip(id: &str, checked: bool) -> Flip {
++      Flip {
++         id: id.to_owned(),
++         checked,
++         on_toggle: Arc::new(|_, _| {}),
++      }
++   }
++
++   #[test]
++   fn a_switch_clicks_when_a_redraw_flips_it_between_press_and_release() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, flip("translate", false));
++      assert!(release(&mut pressed, &flip("translate", true), true));
++   }
++
++   #[test]
++   fn a_release_over_another_switch_does_not_click() {
++      let mut pressed: Pressed = None;
++      press(&mut pressed, flip("translate", false));
++      assert!(!release(&mut pressed, &flip("decode", false), true));
++   }
++
+    #[test]
+    fn a_row_clicks_when_a_refresh_redraws_it_between_press_and_release() {
+       let mut pressed: Pressed = None;
+diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
+index d90798c3..c035a419 100644
+--- a/crates/runtime-desktop/src/notices.rs
++++ b/crates/runtime-desktop/src/notices.rs
+@@ -56,9 +56,11 @@ const WIDTH: f32 = 400.0;
+ const TOP: f32 = 41.0;
+ /// Android's `toast_y_offset`, 48 dp above the bottom.
+ const TOAST_BOTTOM: f32 = 48.0;
+-const TOAST_WIDTH: f32 = 300.0;
++const TOAST_WIDTH: f32 = 320.0;
+ const BADGE: f32 = 40.0;
+ const BADGE_ICON: f32 = 20.0;
++/// The close cross's font size, which draws its mark 9 px wide as on a phone.
++const CROSS_PX: f32 = 26.0;
+ const TOAST_ICON: f32 = 24.0;
+ const CLYDE: f32 = 14.0;
+ 
+@@ -75,6 +77,9 @@ const WHITE: u32 = 0xFFFF_FFFF;
+ // `system_on_surface`, light then dark.
+ const TOAST_SURFACE: [u32; 2] = [0xFFEE_EDF4, 0xFF1E_1F25];
+ const TOAST_TEXT: [u32; 2] = [0xFF1A_1B20, 0xFFE2_E2E9];
++/// The toast's edge, which stands in for the shadow that sets it apart from a
++/// pale page on a phone.
++const TOAST_BORDER: [u32; 2] = [0x1F00_0000, BORDER];
+ /// The red of Desktop Phoenix's own app icon.
+ const APP_ICON: u32 = 0xFFD3_543F;
+ 
+@@ -336,7 +341,7 @@ impl crate::modal::Click for CloseClick {
+ 
+ /// Ends `card` with a plain `×` that closes notification `id`.
+ fn push_close(card: RawDiv, id: u64) -> Option<RawDiv> {
+-   let mut cross = text("\u{d7}", CROSS, 20.0)?;
++   let mut cross = text("\u{d7}", CROSS, CROSS_PX)?;
+    gpui::style_div(&mut cross, |s| {
+       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
+@@ -569,7 +574,7 @@ fn toast(notice: &Notice) -> Option<RawDiv> {
+    let mut words = text(&notice.title, TOAST_TEXT[mode], 14.0)?;
+    gpui::style_div(&mut words, |s| {
+       s.length(s.at.line_height, gpui_px(20.0));
+-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(12.0));
++      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(9.0));
+       s.length(s.at.min_size[0], gpui_px(0.0));
+       s.float(s.at.flex_shrink, 1.0);
+    });
+@@ -579,6 +584,8 @@ fn toast(notice: &Notice) -> Option<RawDiv> {
+       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(16.0));
+       s.lengths(&s.at.corner_radii, gpui_px(28.0));
+       s.length(s.at.max_size[0], gpui_px(TOAST_WIDTH));
++      s.lengths(&s.at.border_widths, gpui_px(1.0));
++      s.hsla(s.at.border_color, argb_to_hsla(TOAST_BORDER[mode]));
+       s.solid_background(argb_to_hsla(TOAST_SURFACE[mode]));
+    });
+    pill = gpui::push_div(pill, icon);
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 8454fcf9..625caa0e 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -582,7 +582,14 @@ fn node(
+       matches!(node.kind, Kind::Flow | Kind::HScroll) || props.direction == Some(Direction::Row);
+    let mut div = container(across)?;
+    gpui::style_div(&mut div, |s| style(s, node.kind, props, capped, in_row));
+-   let ring = pressable(&mut div, node.press, mount, presses, node.id);
++   // A clipped node would hide a ring around it.
++   let ring = pressable(&mut div, node.press, mount, presses, node.id).map(|ring| {
++      if props.clip {
++         ring
++      } else {
++         crate::focus::around(ring)
++      }
++   });
+    match node.kind {
+       Kind::Text => {
+          let mut text = gpui::str_to_any(props.text.as_deref().unwrap_or_default())?;

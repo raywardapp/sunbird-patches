@@ -1,7 +1,7 @@
-From b832bf5d607bc1fcb6c6700590ae71a30c4d1b14 Mon Sep 17 00:00:00 2001
+From 1b045655aa2d821344a24d26fe8c5da3f9b4b7d6 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 09:39:56 +0000
-Subject: [PATCH 097/100] runtime: send a worker draw before Rust's next batch
+Subject: [PATCH 096/128] runtime: send a worker draw before Rust's next batch
  can reuse its nodes
 
 The worker drew plugin UI from the patch state and then released the
@@ -22,7 +22,7 @@ settings worker also builds its page ops under the UI lock.
 ---
  crates/runtime-mobile/src/bridge/mod.rs       |  20 +++-
  crates/runtime-mobile/src/patches/banners.rs  |  22 ++--
- crates/runtime-mobile/src/patches/commands.rs |  35 ++++--
+ crates/runtime-mobile/src/patches/commands.rs |  73 +++++++-----
  crates/runtime-mobile/src/patches/emoji.rs    |  45 +++----
  crates/runtime-mobile/src/patches/events.rs   |   3 -
  crates/runtime-mobile/src/patches/mod.rs      |   6 +-
@@ -31,10 +31,10 @@ settings worker also builds its page ops under the UI lock.
  crates/runtime-mobile/src/patches/profile.rs  |  41 +++----
  crates/runtime-mobile/src/patches/worker.rs   | 111 +++++++++---------
  crates/runtime-mobile/src/settings/mod.rs     |   7 +-
- 11 files changed, 170 insertions(+), 146 deletions(-)
+ 11 files changed, 190 insertions(+), 164 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/bridge/mod.rs b/crates/runtime-mobile/src/bridge/mod.rs
-index 60f0e10..ea19522 100644
+index 60f0e10f..ea19522f 100644
 --- a/crates/runtime-mobile/src/bridge/mod.rs
 +++ b/crates/runtime-mobile/src/bridge/mod.rs
 @@ -32,6 +32,11 @@ use std::{
@@ -77,7 +77,7 @@ index 60f0e10..ea19522 100644
  }
  
 diff --git a/crates/runtime-mobile/src/patches/banners.rs b/crates/runtime-mobile/src/patches/banners.rs
-index 41c2fa7..2b2c760 100644
+index 41c2fa7a..2b2c760c 100644
 --- a/crates/runtime-mobile/src/patches/banners.rs
 +++ b/crates/runtime-mobile/src/patches/banners.rs
 @@ -36,9 +36,9 @@ use crate::{
@@ -129,10 +129,10 @@ index 41c2fa7..2b2c760 100644
 -   ops
  }
 diff --git a/crates/runtime-mobile/src/patches/commands.rs b/crates/runtime-mobile/src/patches/commands.rs
-index 2414a41..68c92da 100644
+index 5ea74478..284eb177 100644
 --- a/crates/runtime-mobile/src/patches/commands.rs
 +++ b/crates/runtime-mobile/src/patches/commands.rs
-@@ -35,6 +35,7 @@ use crate::{
+@@ -39,6 +39,7 @@ use crate::{
        patches,
        worker::{
           Job,
@@ -140,16 +140,61 @@ index 2414a41..68c92da 100644
           press_context,
           queue,
        },
-@@ -298,7 +299,7 @@ pub fn force_text(input: i32, text: &str) -> Op {
+@@ -132,24 +133,26 @@ pub fn queue_insert_composer(text: &str) -> Result<(), phoenix_runtime::UiRefusa
+ }
+ 
+ /// Appends `text` to the open message box and sends whether one was open.
+-pub(super) fn insert_composer(text: &str, answer: &std::sync::mpsc::SyncSender<bool>) -> Vec<Op> {
+-   let current = patches()
+-      .mirror
+-      .composer()
+-      .map(|(input, current)| (input, current.to_owned()));
+-   let Some((input, current)) = current else {
+-      let _ = answer.send(false);
+-      return Vec::new();
+-   };
+-   let next = current + text;
+-   if !bridge::inject(&change_text(input, &next)) {
+-      log::warn!("patches: the message box did not take the inserted text");
+-      let _ = answer.send(false);
+-      return Vec::new();
+-   }
+-   patches().mirror.set_composer_text(input, next.clone());
+-   let _ = answer.send(true);
+-   vec![force_text(input, &next)]
++pub(super) fn insert_composer(text: &str, answer: &std::sync::mpsc::SyncSender<bool>) {
++   draw(|state| {
++      let Some((input, current)) = state
++         .mirror
++         .composer()
++         .map(|(input, current)| (input, current.to_owned()))
++      else {
++         let _ = answer.send(false);
++         return Vec::new();
++      };
++      let next = current + text;
++      if !bridge::inject(&change_text(input, &next)) {
++         log::warn!("patches: the message box did not take the inserted text");
++         let _ = answer.send(false);
++         return Vec::new();
++      }
++      state.mirror.set_composer_text(input, next.clone());
++      let _ = answer.send(true);
++      vec![force_text(input, &next)]
++   });
+ }
+ 
+ pub fn commands() -> Vec<Command> {
+@@ -384,7 +387,7 @@ pub fn force_text(input: i32, text: &str) -> Op {
  
  /// Runs the commands and send interceptors on `text`, then sends what they
  /// left, or nothing.
 -pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
 +pub fn submit(input: i32, text: &str, frame: &[u8]) {
     let context = press_context(&Place::Screen);
-    let scripted = phoenix_runtime::engine().map_or(Sent::Unchanged, |engine| {
-       messages::submit(&engine, text, &context)
-@@ -315,26 +316,34 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
+    let wasm_command = text.strip_prefix('/').and_then(|rest| {
+       let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+@@ -425,26 +428,34 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
           }
        },
     };
@@ -197,7 +242,7 @@ index 2414a41..68c92da 100644
  
  static FALLBACK_ROW: std::sync::LazyLock<Node> = std::sync::LazyLock::new(|| {
 diff --git a/crates/runtime-mobile/src/patches/emoji.rs b/crates/runtime-mobile/src/patches/emoji.rs
-index a36e51c..b6be937 100644
+index fc99a4df..27a32603 100644
 --- a/crates/runtime-mobile/src/patches/emoji.rs
 +++ b/crates/runtime-mobile/src/patches/emoji.rs
 @@ -3,8 +3,6 @@
@@ -282,12 +327,12 @@ index a36e51c..b6be937 100644
 -   Vec::new()
  }
  
- fn give_back(frame: &[u8]) {
+ pub fn give_back(frame: &[u8]) {
 diff --git a/crates/runtime-mobile/src/patches/events.rs b/crates/runtime-mobile/src/patches/events.rs
-index b438e03..5af890c 100644
+index 23e83c46..43c3823f 100644
 --- a/crates/runtime-mobile/src/patches/events.rs
 +++ b/crates/runtime-mobile/src/patches/events.rs
-@@ -302,7 +302,6 @@ impl Patches {
+@@ -311,7 +311,6 @@ impl Patches {
                    place: slot.place.clone(),
                    index,
                    text: None,
@@ -295,7 +340,7 @@ index b438e03..5af890c 100644
                 });
              }
           },
-@@ -387,7 +386,6 @@ impl Patches {
+@@ -396,7 +395,6 @@ impl Patches {
                    place,
                    index,
                    text: Some(text.unwrap_or_default()),
@@ -303,7 +348,7 @@ index b438e03..5af890c 100644
                 });
              }
           },
-@@ -401,7 +399,6 @@ impl Patches {
+@@ -410,7 +408,6 @@ impl Patches {
                    place: slot.place.clone(),
                    index,
                    text: None,
@@ -312,10 +357,10 @@ index b438e03..5af890c 100644
              }
           },
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index ade7843..3ab35c2 100644
+index 079f7dc3..0f4b5cb9 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -63,7 +63,6 @@ use phoenix_ui_mobile::{
+@@ -64,7 +64,6 @@ use phoenix_ui_mobile::{
     Prop,
     Props,
     ViewKind,
@@ -323,7 +368,7 @@ index ade7843..3ab35c2 100644
     inspect::TreeJson,
     mirror::Mirror,
     set_prop,
-@@ -617,10 +616,7 @@ pub fn start() {
+@@ -618,10 +617,7 @@ pub fn start() {
        .name(WORKER_THREAD.to_owned())
        .spawn(move || {
           for job in receiver {
@@ -336,7 +381,7 @@ index ade7843..3ab35c2 100644
        });
     if let Err(err) = spawned {
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index 50a3649..8d520c9 100644
+index 50a3649e..8d520c93 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
 @@ -22,9 +22,9 @@ use crate::{
@@ -366,7 +411,7 @@ index 50a3649..8d520c9 100644
  
  #[cfg(test)]
 diff --git a/crates/runtime-mobile/src/patches/pages.rs b/crates/runtime-mobile/src/patches/pages.rs
-index 9e3285f..1cb88ba 100644
+index 5fc0cb07..47a79b1f 100644
 --- a/crates/runtime-mobile/src/patches/pages.rs
 +++ b/crates/runtime-mobile/src/patches/pages.rs
 @@ -24,9 +24,9 @@ use crate::{
@@ -380,7 +425,7 @@ index 9e3285f..1cb88ba 100644
           queue,
        },
     },
-@@ -575,20 +575,23 @@ impl Placed {
+@@ -581,20 +581,23 @@ impl Placed {
  
  /// Pushes wasm page `id`, and tells its plugin it closed when there was no
  /// navigator to push it onto.
@@ -412,7 +457,7 @@ index 9e3285f..1cb88ba 100644
 -   ops
  }
 diff --git a/crates/runtime-mobile/src/patches/profile.rs b/crates/runtime-mobile/src/patches/profile.rs
-index 3ca302e..539cf85 100644
+index 3ca302eb..539cf85f 100644
 --- a/crates/runtime-mobile/src/patches/profile.rs
 +++ b/crates/runtime-mobile/src/patches/profile.rs
 @@ -35,6 +35,7 @@ use crate::{
@@ -474,10 +519,10 @@ index 3ca302e..539cf85 100644
 +   }
  }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index e25e379..06874c5 100644
+index 1f12719c..248e47f5 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -118,8 +118,6 @@ pub enum Job {
+@@ -123,8 +123,6 @@ pub enum Job {
        place:        Place,
        index:        u32,
        text:         Option<String>,
@@ -486,7 +531,7 @@ index e25e379..06874c5 100644
     },
     PageHeight {
        pager:        i32,
-@@ -283,24 +281,24 @@ pub fn queue(job: Job) {
+@@ -288,24 +286,24 @@ pub fn queue(job: Job) {
     }
  }
  
@@ -519,7 +564,7 @@ index e25e379..06874c5 100644
        Job::Send {
           contribution,
           place,
-@@ -311,49 +309,46 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -316,50 +314,47 @@ pub fn run(job: Job) -> Vec<Op> {
           body,
           items,
           answer,
@@ -571,6 +616,7 @@ index e25e379..06874c5 100644
 +      Job::Suggest => draw(Patches::suggested),
 +      Job::Pick { input, name } => draw(|state| state.pick(input, &name)),
        Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
+       Job::InsertComposer { text, answer } => commands::insert_composer(&text, &answer),
        Job::Emoji { input, id, frame } => emoji::pick(input, &id, &frame),
        Job::Sticker { id, frame } => emoji::pick_sticker_press(&id, &frame),
 -      Job::RefreshPropPatches => patches().refresh_list_patches(),
@@ -580,7 +626,7 @@ index e25e379..06874c5 100644
        Job::ViewEvent {
           node,
           event,
-@@ -371,12 +366,12 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -377,12 +372,12 @@ pub fn run(job: Job) -> Vec<Op> {
              message_id.as_deref(),
              mention,
              frame,
@@ -597,7 +643,7 @@ index e25e379..06874c5 100644
        Job::DismissBanner(id) => banners::dismiss(id),
        Job::BannerPressed(id) => banners::pressed(id),
        Job::Mount {
-@@ -384,9 +379,9 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -390,9 +385,9 @@ pub fn run(job: Job) -> Vec<Op> {
           parent,
           before,
           node,
@@ -609,7 +655,7 @@ index e25e379..06874c5 100644
        Job::MountCallback {
           mount,
           callback: id,
-@@ -394,34 +389,41 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -400,34 +395,41 @@ pub fn run(job: Job) -> Vec<Op> {
     }
  }
  
@@ -660,7 +706,7 @@ index e25e379..06874c5 100644
     }
     let target = patches()
        .contributions
-@@ -435,7 +437,7 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -441,7 +443,7 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
     if let Place::User(Some(user)) = &place
        && wasm::tab_opened(contribution, user)
     {
@@ -669,7 +715,7 @@ index e25e379..06874c5 100644
     }
     let key = (contribution, place);
     let forget = |resolved: bool| {
-@@ -453,11 +455,11 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -459,11 +461,11 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        gone
     };
     if forget(true) {
@@ -683,7 +729,7 @@ index e25e379..06874c5 100644
     }
     let (_, place) = key;
     let owned = match &place {
-@@ -471,14 +473,14 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -477,14 +479,14 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        phoenix_runtime::engine()
           .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation))
     });
@@ -702,7 +748,7 @@ index e25e379..06874c5 100644
     let known = patches().users.get(&place).cloned();
     let user = known.unwrap_or_else(|| {
        let user = match &place {
-@@ -495,10 +497,12 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -501,10 +503,12 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        user
     });
     let Some(user) = user else {
@@ -717,7 +763,7 @@ index e25e379..06874c5 100644
     }
     let context = UiContext {
        user_id: Some(user),
-@@ -506,9 +510,9 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -512,9 +516,9 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
     };
     let outcome = phoenix_runtime::engine()
        .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
@@ -730,7 +776,7 @@ index e25e379..06874c5 100644
  }
  
  /// A row of Phoenix's cache by its key, as JSON.
-@@ -575,7 +579,7 @@ fn view_event(
+@@ -581,7 +585,7 @@ fn view_event(
     message_id: Option<&str>,
     mention: Option<(MentionKey, usize)>,
     frame: Option<Vec<u8>>,
@@ -739,7 +785,7 @@ index e25e379..06874c5 100644
     let context = message_id.map(|id| {
        let mut context = press_context(&Place::Message(id.to_owned()));
        if let Some(((name, index), count)) = mention {
-@@ -587,7 +591,7 @@ fn view_event(
+@@ -593,7 +597,7 @@ fn view_event(
     });
     let message = context.as_ref().and_then(|context| context.message.as_deref());
     if message.is_some_and(|message| double_tap::tapped(node, event, payload, message)) {
@@ -748,7 +794,7 @@ index e25e379..06874c5 100644
     }
     let consumed = phoenix_runtime::engine().is_some_and(|engine| {
        view::view_event(
-@@ -609,7 +613,6 @@ fn view_event(
+@@ -615,7 +619,6 @@ fn view_event(
           log::warn!("patches: view event re-inject failed");
        }
     }
@@ -757,7 +803,7 @@ index e25e379..06874c5 100644
  
  /// A snowflake, which Phoenix's cache keeps as a string or a number.
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index 03fe465..b50eadd 100644
+index 03fe4654..b50eadd9 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
 @@ -46,7 +46,6 @@ use phoenix_runtime::PluginInfo;

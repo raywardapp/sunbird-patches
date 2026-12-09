@@ -1,7 +1,7 @@
-From 7fc52ae6faf53e546ade0dc47bdca6091bfe2dec Mon Sep 17 00:00:00 2001
+From 127b8c471a2afeab3f8b3b3d1e8433eb4749bb58 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 06:57:33 +0000
-Subject: [PATCH 028/100] runtime: a recycled row's slots follow the message it
+Subject: [PATCH 028/128] runtime: a recycled row's slots follow the message it
  now shows
 
 A virtualized list reuses the nodes of a row and only renames them, so a
@@ -22,18 +22,18 @@ the row with the name in its preview, and keep the preview text. The
 runtime then gives the preview text back the first line indent that
 Phoenix set.
 ---
- crates/runtime-mobile/src/patches/mentions.rs |  10 +-
+ .../src/patches/mention_icons.rs              |  10 +-
  crates/runtime-mobile/src/patches/mod.rs      |  11 +-
  crates/runtime-mobile/src/patches/mount.rs    |   2 +-
- crates/runtime-mobile/src/patches/sink.rs     | 711 +++++++++++++++++-
+ crates/runtime-mobile/src/patches/sink.rs     | 713 +++++++++++++++++-
  crates/runtime-mobile/src/patches/slots.rs    |  68 +-
  crates/runtime-mobile/src/patches/tints.rs    |   2 +-
- 6 files changed, 758 insertions(+), 46 deletions(-)
+ 6 files changed, 760 insertions(+), 46 deletions(-)
 
-diff --git a/crates/runtime-mobile/src/patches/mentions.rs b/crates/runtime-mobile/src/patches/mentions.rs
-index 5831630..2e09dc2 100644
---- a/crates/runtime-mobile/src/patches/mentions.rs
-+++ b/crates/runtime-mobile/src/patches/mentions.rs
+diff --git a/crates/runtime-mobile/src/patches/mention_icons.rs b/crates/runtime-mobile/src/patches/mention_icons.rs
+index 58316306..2e09dc29 100644
+--- a/crates/runtime-mobile/src/patches/mention_icons.rs
++++ b/crates/runtime-mobile/src/patches/mention_icons.rs
 @@ -28,7 +28,7 @@ impl Patches {
     pub fn mention_names(&self, message: &str) -> Vec<String> {
        let mut names = Vec::new();
@@ -80,10 +80,10 @@ index 5831630..2e09dc2 100644
        }
     }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 566e9cf..a91f0c4 100644
+index c78a036e..22b43c53 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -482,13 +482,14 @@ struct Patches {
+@@ -483,13 +483,14 @@ struct Patches {
     tints:          HashMap<String, i64>,
     /// What plugins draw after each mention, by message id and mention name.
     marks:          HashMap<String, HashMap<String, Rendered>>,
@@ -104,7 +104,7 @@ index 566e9cf..a91f0c4 100644
     shown:          HashMap<i32, ContributionId>,
     /// The height Rust last gave each pager.
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index 7d21cf0..92b044b 100644
+index 7d21cf06..92b044b2 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
 @@ -363,7 +363,7 @@ mod tests {
@@ -117,7 +117,7 @@ index 7d21cf0..92b044b 100644
           patches.replace_mount(7, "body", vec![node(None, Vec::new())]),
           []
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 6200a6c..16c8451 100644
+index 7d5ddbf9..19f58ff2 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -244,10 +244,9 @@ impl Patches {
@@ -142,7 +142,7 @@ index 6200a6c..16c8451 100644
           self.anchor(
              named,
              skip_action_placement,
-@@ -339,21 +339,24 @@ impl Patches {
+@@ -339,21 +339,26 @@ impl Patches {
     /// Keeps the props of message texts, and returns the messages whose text
     /// was respanned or replaced in this batch, since either can change which
     /// account a shown mention stands for. A text that only scrolls out or
@@ -161,16 +161,18 @@ index 6200a6c..16c8451 100644
           .filter_map(|op| {
              match op {
                 Op::Update { id, props }
--                  if props.iter().any(|(key, _)| *key == super::mentions::SPANS) =>
+-                  if props.iter().any(|(key, _)| *key == super::mention_icons::SPANS) =>
 +                  if !moved.contains(id)
-+                     && props.iter().any(|(key, _)| *key == super::mentions::SPANS) =>
++                     && props
++                        .iter()
++                        .any(|(key, _)| *key == super::mention_icons::SPANS) =>
                 {
 -                  self.texts.get(id).map(|(message, _)| message.clone())
 +                  self.texts.get(id).and_then(|(message, _)| message.clone())
                 },
                 _ => None,
              }
-@@ -361,7 +364,7 @@ impl Patches {
+@@ -361,7 +366,7 @@ impl Patches {
           .collect::<HashSet<_>>();
        let mut removed = HashSet::new();
        for id in deleted {
@@ -179,7 +181,7 @@ index 6200a6c..16c8451 100644
           self.indents.remove(id);
           self.line_indents.remove(id);
        }
-@@ -369,14 +372,24 @@ impl Patches {
+@@ -369,14 +374,24 @@ impl Patches {
           if let Some(Value::F64(indent)) = get_prop(props, super::slots::FIRST_LINE_INDENT) {
              self.line_indents.insert(*id, *indent);
           }
@@ -210,7 +212,7 @@ index 6200a6c..16c8451 100644
        }
        for op in ops {
           if let Op::Update { id, props } = op
-@@ -404,6 +417,66 @@ impl Patches {
+@@ -404,6 +419,66 @@ impl Patches {
        changed
     }
  
@@ -261,7 +263,7 @@ index 6200a6c..16c8451 100644
 +         let (_, props) = &self.texts[id];
 +         let props = props
 +            .iter()
-+            .filter(|(key, _)| *key == Prop::COLOR || *key == super::mentions::SPANS)
++            .filter(|(key, _)| *key == Prop::COLOR || *key == super::mention_icons::SPANS)
 +            .cloned()
 +            .collect::<Props>();
 +         out.push(Op::Update {
@@ -277,7 +279,7 @@ index 6200a6c..16c8451 100644
     fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
        for id in named {
           let aid = self
-@@ -596,6 +669,25 @@ impl Patches {
+@@ -596,6 +671,25 @@ impl Patches {
     }
  }
  
@@ -303,7 +305,7 @@ index 6200a6c..16c8451 100644
  struct Splice {
     patch_ops:     HashMap<i32, (Props, Vec<String>)>,
     list_updates:  HashSet<i32>,
-@@ -649,32 +741,613 @@ fn blame(ops: &[Op], why: &str) {
+@@ -649,32 +743,613 @@ fn blame(ops: &[Op], why: &str) {
  
  #[cfg(test)]
  mod tests {
@@ -329,7 +331,7 @@ index 6200a6c..16c8451 100644
 +      Rendered,
 +      Slot,
 +      SlotKind,
-       mentions::SPANS,
+       mention_icons::SPANS,
 +      slots::FIRST_LINE_INDENT,
 +      targets::Target,
     };
@@ -923,7 +925,7 @@ index 6200a6c..16c8451 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 055adf6..3714244 100644
+index 055adf65..3714244a 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
 @@ -42,16 +42,23 @@ pub(super) fn indent(icons: usize) -> f64 {
@@ -1045,7 +1047,7 @@ index 055adf6..3714244 100644
        }
        let base = self.line_indents.get(&text).copied().unwrap_or_default();
 diff --git a/crates/runtime-mobile/src/patches/tints.rs b/crates/runtime-mobile/src/patches/tints.rs
-index cbaa53e..54bcc48 100644
+index 66cb3e27..0c5fca72 100644
 --- a/crates/runtime-mobile/src/patches/tints.rs
 +++ b/crates/runtime-mobile/src/patches/tints.rs
 @@ -58,7 +58,7 @@ impl Patches {

@@ -1,0 +1,102 @@
+From c8288a9df09737fe7da1fabdaad1038caf421b46 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 03:03:27 +0000
+Subject: [PATCH 123/128] runtime-desktop: space the author pills and put DM
+ pills before the tag
+
+On Android, the pills after a message author's name keep a space of
+4 dp from the name and from the server tag after them. On desktop, the
+pills touched the name and the tag. The pills row now has a margin of
+4 px on each side.
+
+On Android, a DM row shows the name, then the pills, then the server
+tag. On desktop, the pills came after the tag, because the DM hook added
+them to the row after the line that holds the name and the tag. In
+x86-64 builds, the locator now finds the call that adds the name box to
+that line, so the pills come directly after the name. Arm64 builds keep
+the earlier call.
+---
+ crates/runtime-desktop/src/headers.rs |  5 +++++
+ crates/sigs/src/locate/rows.rs        | 32 +++++++++++++++++++++++++--
+ 2 files changed, 35 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
+index ef1d1837..a064d44d 100644
+--- a/crates/runtime-desktop/src/headers.rs
++++ b/crates/runtime-desktop/src/headers.rs
+@@ -109,6 +109,9 @@ const SITES: usize = header::MAX_HEADER_BUILDERS;
+ const DISPLAY_FLEX: u8 = 1;
+ /// GPUI's `AlignItems::Center`.
+ const ALIGN_CENTER: u8 = 4;
++/// The space on each side of the author's pills, which Android leaves
++/// between the name, the pills and the server tag.
++const PILL_MARGIN: f32 = 4.0;
+ 
+ pub struct Symbols {
+    child_node: ChildNodeFn,
+@@ -843,6 +846,8 @@ fn append_pills(
+       s.set(s.at.align_items, ALIGN_CENTER);
+       s.set(s.at.align_self, ALIGN_CENTER);
+       s.lengths(&s.at.gap, gpui_px(4.0));
++      s.length(s.at.margin[1], gpui_px(PILL_MARGIN));
++      s.length(s.at.margin[3], gpui_px(PILL_MARGIN));
+       s.float(s.at.flex_shrink, 0.0);
+    });
+    for pill in pills {
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index a5c34d56..6e07b850 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -799,8 +799,10 @@ pub(super) fn dm_app_accessor(ix: &Index<'_>) -> Option<usize> {
+ }
+ 
+ /// Locates [`DmRow`]: the call adding the box built around the recipient's
+-/// name to the row, which loads `dm-status` for the presence dot. ELF builds
+-/// inline the box into the row.
++/// name to the row, which loads `dm-status` for the presence dot.
++///
++/// ELF builds inline the box into the row, and there the call adds it to the
++/// line that the guild tag follows it on.
+ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+    let isa = ix.isa;
+    let element = isa.slot_arg(1).ok_or("no argument registers")?;
+@@ -840,6 +842,12 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+          (in_box && is_child(ix, target)).then_some((at, target))
+       })
+       .ok_or("DM name child call not found")?;
++   let call = match isa {
++      Isa::X86_64 { .. } if inlined => {
++         box_add(ix, &code, anchor, call, child, element).ok_or("DM name box add not found")?
++      },
++      _ => call,
++   };
+    let in_row = |step: &&Step| (row.start..row.end).contains(&step.at);
+    let site = match Some(&code.steps[call]).filter(in_row) {
+       Some(step) => step.at,
+@@ -994,6 +1002,26 @@ pub fn profile_name(ix: &Index<'_>) -> Found<ProfileName> {
+    })
+ }
+ 
++/// The call adding the name box to the line that the guild tag follows it on:
++/// the first `Div::child` call after the box's own `child` that takes what it
++/// returned as its child. Decorations added there sit between the name and
++/// the tag.
++fn box_add(
++   ix: &Index<'_>,
++   code: &Code,
++   anchor: usize,
++   call: usize,
++   child: usize,
++   element: Reg,
++) -> Option<usize> {
++   let first = (anchor + 1..call).find(|&at| callee(&code.steps[at]) == Some(child))?;
++   let made = code.stack(first, ix.isa.slot()?, 0)?;
++   (first + 1..=call).find(|&at| {
++      callee(&code.steps[at]).is_some_and(|target| is_child(ix, target))
++         && code.stack(at, element, 0) == Some(made)
++   })
++}
++
+ /// Whether `target` can be `Div::child::<AnyElement>`, which on arm64 keeps
+ /// `x0` and `x8` and converts the child. Windows spills `x0` to the frame.
+ fn is_child(ix: &Index<'_>, target: usize) -> bool {

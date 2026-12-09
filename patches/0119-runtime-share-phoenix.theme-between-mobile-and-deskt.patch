@@ -1,0 +1,592 @@
+From c7f8391763edcdf9376ad33dd7178eef315bd39b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 01:56:56 +0000
+Subject: [PATCH 119/128] runtime: share phoenix.theme between mobile and
+ desktop
+
+Mobile and desktop each had a copy of `phoenix.theme`: the `get` and
+`onChange` functions, the list of handlers and the call to each handler
+after a theme change. The runtime now keeps one copy in `js/theme.rs`,
+and the handlers in its registry. The runtime unload removes the
+handlers of a plugin. Each platform gives only the function that reads
+its theme.
+
+Each handler now starts with a full budget on mobile too, as on
+desktop. Before, the mobile handlers shared one budget, so a slow
+handler could cause the runtime to stop the handlers after it.
+---
+ crates/runtime-desktop/src/js/mod.rs        |   8 -
+ crates/runtime-desktop/src/js/theme.rs      |  83 ----------
+ crates/runtime-desktop/src/js/ui.rs         |   5 +-
+ crates/runtime-desktop/src/mana_theme.rs    |   2 +-
+ crates/runtime-mobile/src/js/mod.rs         |  27 ++--
+ crates/runtime-mobile/src/js/theme.rs       |  77 ---------
+ crates/runtime-mobile/src/lib.rs            |   5 +-
+ crates/runtime-mobile/src/patches/worker.rs |   8 +-
+ crates/runtime/src/js/mod.rs                |   8 +
+ crates/runtime/src/js/theme.rs              | 166 ++++++++++++++++++++
+ 10 files changed, 198 insertions(+), 191 deletions(-)
+ delete mode 100644 crates/runtime-desktop/src/js/theme.rs
+ delete mode 100644 crates/runtime-mobile/src/js/theme.rs
+ create mode 100644 crates/runtime/src/js/theme.rs
+
+diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
+index 8711a893..7a75bfaa 100644
+--- a/crates/runtime-desktop/src/js/mod.rs
++++ b/crates/runtime-desktop/src/js/mod.rs
+@@ -5,7 +5,6 @@ pub mod commands;
+ pub mod fonts;
+ pub mod mount;
+ pub mod native;
+-pub mod theme;
+ pub mod themes;
+ pub mod ui;
+ 
+@@ -80,8 +79,6 @@ pub struct Desktop<'js> {
+    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
+    pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
+-   /// `phoenix.theme.onChange` handlers by id and plugin.
+-   pub theme_watchers:     RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
+    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.addComposerButton` presses by id and plugin.
+@@ -217,11 +214,6 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+    double_click::set_active(!taps.is_empty());
+    drop(taps);
+ 
+-   registry
+-      .theme_watchers
+-      .borrow_mut()
+-      .retain(|(_, plugin, _)| plugin != name);
+-
+    registry
+       .header_buttons
+       .borrow_mut()
+diff --git a/crates/runtime-desktop/src/js/theme.rs b/crates/runtime-desktop/src/js/theme.rs
+deleted file mode 100644
+index 6fb7ce38..00000000
+--- a/crates/runtime-desktop/src/js/theme.rs
++++ /dev/null
+@@ -1,83 +0,0 @@
+-//! `phoenix.theme`, the light or dark theme Discord shows and a change event.
+-
+-use std::sync::atomic::{
+-   AtomicU64,
+-   Ordering,
+-};
+-
+-use phoenix_runtime::js::{
+-   Engine,
+-   restart_budget,
+-};
+-use rquickjs::{
+-   CatchResultExt,
+-   Ctx,
+-   Exception,
+-   Function,
+-   Object,
+-   Value,
+-};
+-
+-use crate::js::Desktop;
+-
+-const fn name(dark: bool) -> &'static str {
+-   if dark { "dark" } else { "light" }
+-}
+-
+-pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
+-   static NEXT: AtomicU64 = AtomicU64::new(1);
+-
+-   let obj = Object::new(ctx.clone())?;
+-   obj.set(
+-      "get",
+-      Function::new(ctx.clone(), || name(crate::mana_theme::dark()))?,
+-   )?;
+-   let plugin = plugin.to_owned();
+-   obj.set(
+-      "onChange",
+-      Function::new(
+-         ctx.clone(),
+-         move |ctx: Ctx<'js>, function: Function<'js>| {
+-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+-            ctx.userdata::<Desktop<'js>>()
+-               .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
+-               .theme_watchers
+-               .borrow_mut()
+-               .push((id, plugin.clone(), function));
+-            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+-               if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+-                  registry
+-                     .theme_watchers
+-                     .borrow_mut()
+-                     .retain(|(held, ..)| *held != id);
+-               }
+-            })
+-         },
+-      )?,
+-   )?;
+-   Ok(obj)
+-}
+-
+-/// Reads the theme before each call, so the last call to each handler passes
+-/// what `get` returns, even when the threads for two switches run out of order.
+-pub fn changed(engine: &Engine) {
+-   engine.with(|ctx| {
+-      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+-         return;
+-      };
+-      let handlers = registry
+-         .theme_watchers
+-         .borrow()
+-         .iter()
+-         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
+-         .collect::<Vec<_>>();
+-      drop(registry);
+-      for (plugin, function) in handlers {
+-         let theme = name(crate::mana_theme::dark());
+-         restart_budget(&ctx);
+-         if let Err(err) = function.call::<_, Value<'_>>((theme,)).catch(&ctx) {
+-            log::error!("[{plugin}] theme.onChange: {err}");
+-         }
+-      }
+-   });
+-}
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 9dbb7a6a..c9c5f076 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -2975,7 +2975,10 @@ pub fn desktop_patch_api<'js>(
+    api.set("commands", commands::object(ctx, plugin)?)?;
+    api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
+    if crate::mana_theme::hooked() {
+-      api.set("theme", crate::js::theme::object(ctx, plugin)?)?;
++      api.set(
++         "theme",
++         phoenix_runtime::js::theme::object(ctx, plugin, crate::mana_theme::dark)?,
++      )?;
+    }
+    api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
+    api.set("spotify", spotify_object(ctx, plugin)?)?;
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 4249b189..6476e3ea 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1486,7 +1486,7 @@ fn set_active_mode(state: &mut ThemeState, mode: ThemeMode) {
+    state.active_mode = mode;
+    std::thread::spawn(|| {
+       if let Some(engine) = phoenix_runtime::engine() {
+-         crate::js::theme::changed(&engine);
++         phoenix_runtime::js::theme::changed(&engine, dark);
+       }
+    });
+ }
+diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
+index a9dfd0fe..f481ff23 100644
+--- a/crates/runtime-mobile/src/js/mod.rs
++++ b/crates/runtime-mobile/src/js/mod.rs
+@@ -5,7 +5,6 @@ pub mod bridge;
+ pub mod messages;
+ pub mod mount;
+ pub mod page;
+-pub mod theme;
+ pub mod ui;
+ pub mod view;
+ pub mod wire;
+@@ -46,31 +45,29 @@ pub struct Registered<'js> {
+ /// next to the core's registry.
+ #[derive(Default)]
+ pub struct Mobile<'js> {
+-   pub ui:             RefCell<HashMap<ContributionId, Callbacks<'js>>>,
++   pub ui:            RefCell<HashMap<ContributionId, Callbacks<'js>>>,
+    /// Slash commands by lowercase name.
+-   pub commands:       RefCell<HashMap<String, Registered<'js>>>,
++   pub commands:      RefCell<HashMap<String, Registered<'js>>>,
+    /// `phoenix.messages.onEmojiPick` handlers in registration order, by id.
+-   pub pickers:        RefCell<Vec<(u64, String, Function<'js>)>>,
++   pub pickers:       RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.messages.onStickerPick` handlers in registration order, by id.
+-   pub sticker_picks:  RefCell<Vec<(u64, String, Function<'js>)>>,
++   pub sticker_picks: RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.onEvent` handlers, by id.
+-   pub event_hooks:    RefCell<Vec<EventHook<'js>>>,
++   pub event_hooks:   RefCell<Vec<EventHook<'js>>>,
+    /// `phoenix.ui.onNode` watchers, by id.
+-   pub node_watchers:  RefCell<HashMap<u64, (String, Function<'js>)>>,
+-   /// `phoenix.theme.onChange` handlers in registration order, by id.
+-   pub theme_watchers: RefCell<Vec<(u64, String, Function<'js>)>>,
++   pub node_watchers: RefCell<HashMap<u64, (String, Function<'js>)>>,
+    /// Open full-screen plugin pages (`phoenix.ui.openPage`) and their button
+    /// callbacks, by page id.
+-   pub open_pages:     RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
++   pub open_pages:    RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
+    /// Active in-app notification banner tap callbacks (`phoenix.ui.notify`), by
+    /// banner id.
+-   pub banners:        RefCell<HashMap<u32, (String, Function<'js>)>>,
++   pub banners:       RefCell<HashMap<u32, (String, Function<'js>)>>,
+    /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
+    /// by mount id.
+-   pub mounts:         RefCell<HashMap<u32, (String, mount::Callbacks<'js>)>>,
++   pub mounts:        RefCell<HashMap<u32, (String, mount::Callbacks<'js>)>>,
+    /// The plugin that started the running `phoenix.rebuild`, and its
+    /// `onProgress`.
+-   pub rebuild:        RefCell<Option<(String, Function<'js>)>>,
++   pub rebuild:       RefCell<Option<(String, Function<'js>)>>,
+ }
+ 
+ // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+@@ -107,10 +104,6 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+       .node_watchers
+       .borrow_mut()
+       .retain(|_, (plugin, _)| plugin != name);
+-   registry
+-      .theme_watchers
+-      .borrow_mut()
+-      .retain(|(_, plugin, _)| plugin != name);
+    registry
+       .rebuild
+       .borrow_mut()
+diff --git a/crates/runtime-mobile/src/js/theme.rs b/crates/runtime-mobile/src/js/theme.rs
+deleted file mode 100644
+index af720db5..00000000
+--- a/crates/runtime-mobile/src/js/theme.rs
++++ /dev/null
+@@ -1,77 +0,0 @@
+-//! `phoenix.theme`, the app's light or dark theme and a change event.
+-
+-use phoenix_runtime::js::Engine;
+-use rquickjs::{
+-   CatchResultExt,
+-   Ctx,
+-   Exception,
+-   Function,
+-   Object,
+-   Value,
+-};
+-
+-use crate::js::{
+-   Mobile,
+-   ui::remover,
+-};
+-
+-const fn name(dark: bool) -> &'static str {
+-   if dark { "dark" } else { "light" }
+-}
+-
+-pub fn theme_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
+-   let obj = Object::new(ctx.clone())?;
+-   obj.set(
+-      "get",
+-      Function::new(ctx.clone(), || name(crate::theme::dark()))?,
+-   )?;
+-   let plugin = plugin.to_owned();
+-   obj.set(
+-      "onChange",
+-      Function::new(
+-         ctx.clone(),
+-         move |ctx: Ctx<'js>, function: Function<'js>| {
+-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+-            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+-            ctx.userdata::<Mobile<'js>>()
+-               .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
+-               .theme_watchers
+-               .borrow_mut()
+-               .push((id, plugin.clone(), function));
+-            remover(
+-               &ctx,
+-               move |ctx| {
+-                  if let Some(registry) = ctx.userdata::<Mobile<'js>>() {
+-                     registry
+-                        .theme_watchers
+-                        .borrow_mut()
+-                        .retain(|(existing, ..)| *existing != id);
+-                  }
+-               },
+-               None,
+-            )
+-         },
+-      )?,
+-   )?;
+-   Ok(obj)
+-}
+-
+-pub fn theme_changed(engine: &Engine, dark: bool) {
+-   engine.with(|ctx| {
+-      let Some(registry) = ctx.userdata::<Mobile<'_>>() else {
+-         return;
+-      };
+-      let handlers = registry
+-         .theme_watchers
+-         .borrow()
+-         .iter()
+-         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
+-         .collect::<Vec<_>>();
+-      drop(registry);
+-      for (plugin, function) in handlers {
+-         if let Err(err) = function.call::<_, Value<'_>>((name(dark),)).catch(&ctx) {
+-            log::error!("[{plugin}] theme.onChange: {err}");
+-         }
+-      }
+-   });
+-}
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 1bbccc14..8c0abcde 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -165,7 +165,10 @@ impl Platform for Mobile {
+       messages: &Object<'js>,
+    ) -> rquickjs::Result<()> {
+       js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
+-      api.set("theme", js::theme::theme_object(ctx, plugin)?)?;
++      api.set(
++         "theme",
++         phoenix_runtime::js::theme::object(ctx, plugin, crate::theme::dark)?,
++      )?;
+       if permissions.allows(Permission::Hooks) {
+          api.set("bridge", js::bridge::bridge_object(ctx)?)?;
+       }
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index 6a0b52d2..34cfb7f7 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -20,7 +20,10 @@ use std::{
+ use phoenix_runtime::{
+    PageEvent,
+    discord::me_id,
+-   js::Engine,
++   js::{
++      Engine,
++      theme,
++   },
+    store,
+ };
+ use phoenix_ui_mobile::{
+@@ -38,7 +41,6 @@ use crate::{
+    js::{
+       mount::mount_callback,
+       page::page_press,
+-      theme,
+       ui::{
+          ui_evaluate,
+          ui_press,
+@@ -292,7 +294,7 @@ pub fn queue(job: Job) {
+ pub fn run(job: Job) {
+    match job {
+       Job::Refresh(target) => draw(|state| state.redraw(target)),
+-      Job::Theme(dark) => callback(|engine| theme::theme_changed(engine, dark)),
++      Job::Theme(dark) => callback(|engine| theme::changed(engine, || dark)),
+       Job::Select {
+          pager,
+          contribution,
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index b518dcac..7757d94b 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -8,6 +8,7 @@ pub mod messages;
+ mod settings;
+ mod source_error;
+ mod storage;
++pub mod theme;
+ 
+ use std::{
+    borrow::Cow,
+@@ -329,6 +330,8 @@ pub struct Registry<'js> {
+    seen:               RefCell<SeenUrls>,
+    /// `phoenix.messages.onSend` interceptors in registration order, by id.
+    pub interceptors:   RefCell<Vec<(u64, String, Function<'js>)>>,
++   /// `phoenix.theme.onChange` handlers in registration order, by id.
++   theme_watchers:     RefCell<Vec<(u64, String, Function<'js>)>>,
+ }
+ 
+ // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+@@ -628,6 +631,10 @@ impl Engine {
+             .interceptors
+             .borrow_mut()
+             .retain(|(_, plugin, _)| plugin != name);
++         registry
++            .theme_watchers
++            .borrow_mut()
++            .retain(|(_, plugin, _)| plugin != name);
+          if let Some(platform) = crate::platform() {
+             platform.unload(&ctx, name);
+          }
+@@ -965,6 +972,7 @@ fn registry<'js>(
+       granted: RefCell::default(),
+       seen: RefCell::default(),
+       interceptors: RefCell::default(),
++      theme_watchers: RefCell::default(),
+    })
+ }
+ 
+diff --git a/crates/runtime/src/js/theme.rs b/crates/runtime/src/js/theme.rs
+new file mode 100644
+index 00000000..8a075d4d
+--- /dev/null
++++ b/crates/runtime/src/js/theme.rs
+@@ -0,0 +1,166 @@
++//! `phoenix.theme`, the light or dark theme the app shows and a change event.
++
++use std::sync::atomic::{
++   AtomicU64,
++   Ordering,
++};
++
++use rquickjs::{
++   CatchResultExt,
++   Ctx,
++   Exception,
++   Function,
++   Object,
++   Value,
++};
++
++use super::{
++   Engine,
++   Registry,
++   restart_budget,
++};
++
++const fn name(dark: bool) -> &'static str {
++   if dark { "dark" } else { "light" }
++}
++
++/// `plugin`'s `phoenix.theme`, where `dark` reads the theme the app shows.
++pub fn object<'js>(
++   ctx: &Ctx<'js>,
++   plugin: &str,
++   dark: fn() -> bool,
++) -> rquickjs::Result<Object<'js>> {
++   static NEXT: AtomicU64 = AtomicU64::new(1);
++
++   let obj = Object::new(ctx.clone())?;
++   obj.set("get", Function::new(ctx.clone(), move || name(dark()))?)?;
++   let plugin = plugin.to_owned();
++   obj.set(
++      "onChange",
++      Function::new(
++         ctx.clone(),
++         move |ctx: Ctx<'js>, function: Function<'js>| {
++            let id = NEXT.fetch_add(1, Ordering::Relaxed);
++            ctx.userdata::<Registry<'js>>()
++               .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
++               .theme_watchers
++               .borrow_mut()
++               .push((id, plugin.clone(), function));
++            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
++               if let Some(registry) = ctx.userdata::<Registry<'js>>() {
++                  registry
++                     .theme_watchers
++                     .borrow_mut()
++                     .retain(|(held, ..)| *held != id);
++               }
++            })
++         },
++      )?,
++   )?;
++   Ok(obj)
++}
++
++/// Runs every `onChange` handler, each on a budget of its own. `dark` is read
++/// before each call, so the last call to each handler passes what `get`
++/// returns, even when two switches run out of order.
++pub fn changed(engine: &Engine, dark: impl Fn() -> bool) {
++   engine.with(|ctx| {
++      let Some(registry) = ctx.userdata::<Registry<'_>>() else {
++         return;
++      };
++      let handlers = registry
++         .theme_watchers
++         .borrow()
++         .iter()
++         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
++         .collect::<Vec<_>>();
++      drop(registry);
++      for (plugin, function) in handlers {
++         let theme = name(dark());
++         restart_budget(&ctx);
++         if let Err(err) = function.call::<_, Value<'_>>((theme,)).catch(&ctx) {
++            log::error!("[{plugin}] theme.onChange: {err}");
++         }
++      }
++   });
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      cell::RefCell,
++      rc::Rc,
++   };
++
++   use rquickjs::Persistent;
++
++   use super::{
++      super::GatewayRegistry,
++      *,
++   };
++
++   #[test]
++   fn handlers_get_the_theme_until_unloaded_or_removed() {
++      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let calls = Rc::new(RefCell::new(Vec::new()));
++      let stop = engine.with(|ctx| {
++         let mut stops = Vec::new();
++         for plugin in ["a", "b", "c"] {
++            let theme = object(&ctx, plugin, || true).unwrap();
++            let held = calls.clone();
++            calls.borrow_mut().push(
++               theme
++                  .get::<_, Function<'_>>("get")
++                  .unwrap()
++                  .call::<_, String>(())
++                  .unwrap(),
++            );
++            let handler = Function::new(ctx.clone(), move |theme: String| {
++               held.borrow_mut().push(format!("{plugin}:{theme}"));
++            })
++            .unwrap();
++            let on_change = theme.get::<_, Function<'_>>("onChange").unwrap();
++            stops.push(on_change.call::<_, Function<'_>>((handler,)).unwrap());
++         }
++         Persistent::save(&ctx, stops.pop().unwrap())
++      });
++      changed(&engine, || false);
++      assert_eq!(calls.take(), [
++         "dark", "dark", "dark", "a:light", "b:light", "c:light"
++      ]);
++      engine.with(|ctx| stop.restore(&ctx).unwrap().call::<_, ()>(()).unwrap());
++      engine.unload("a");
++      changed(&engine, || true);
++      assert_eq!(calls.take(), ["b:dark"]);
++   }
++
++   #[test]
++   fn a_spinning_handler_leaves_the_next_its_own_budget() {
++      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
++      let calls = Rc::new(RefCell::new(Vec::new()));
++      engine.with(|ctx| {
++         let held = calls.clone();
++         let record = Function::new(ctx.clone(), move |theme: String| {
++            held.borrow_mut().push(theme);
++         })
++         .unwrap();
++         let spin = ctx
++            .eval::<Function<'_>, _>("() => { for (;;) {} }")
++            .unwrap();
++         let after = ctx
++            .eval::<Function<'_>, _>(
++               "(record) => (theme) => { for (let i = 0; i < 1e6; i++); record(theme); }",
++            )
++            .unwrap()
++            .call::<_, Function<'_>>((record,))
++            .unwrap();
++         for (plugin, handler) in [("spin", spin), ("after", after)] {
++            let theme = object(&ctx, plugin, || true).unwrap();
++            let on_change = theme.get::<_, Function<'_>>("onChange").unwrap();
++            on_change.call::<_, Function<'_>>((handler,)).unwrap();
++         }
++      });
++      changed(&engine, || false);
++      assert_eq!(calls.take(), ["light"]);
++   }
++}

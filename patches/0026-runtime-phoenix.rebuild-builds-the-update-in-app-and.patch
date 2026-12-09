@@ -1,7 +1,7 @@
-From c0edaeb35b6e773298b44fc52d0fc56b889dd419 Mon Sep 17 00:00:00 2001
+From 8260e1388d22fb975e691ef11893e20a039f282c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:32:14 +0000
-Subject: [PATCH 026/100] runtime: phoenix.rebuild builds the update in-app and
+Subject: [PATCH 026/128] runtime: phoenix.rebuild builds the update in-app and
  opens Android's installer
 
 On Android, a plugin can rebuild the app with the same inputs as the
@@ -11,6 +11,10 @@ and the plugin against their release pins. It fetches the account's
 signing key and refuses a key whose certificate did not sign this
 install. It merges the result under this package, signs it with that key
 and wipes the decoded key after it signs.
+
+On Android, the runtime never grants the native permission. A native
+library would run in the process where phoenix.rebuild decodes the
+signing key, so it could read the key.
 
 Android's installer opens when the app is in the foreground, and the
 runtime deletes the APK at the next start. The installer intent clears
@@ -48,26 +52,27 @@ deletes the APK and tells the user how much space to free.
  crates/runtime-mobile/src/js/mod.rs      |   7 +
  crates/runtime-mobile/src/lib.rs         |   3 +
  crates/runtime-mobile/src/rebuild.rs     | 925 +++++++++++++++++++++++
- crates/runtime/phoenix.d.ts              |  33 +
+ crates/runtime/phoenix.d.ts              |  35 +
  crates/runtime/src/fetch.rs              |   4 +-
  crates/runtime/src/js/mod.rs             |  56 +-
  crates/runtime/src/lib.rs                |   7 +
- 12 files changed, 1442 insertions(+), 48 deletions(-)
+ crates/runtime/src/native.rs             |  13 +-
+ 13 files changed, 1455 insertions(+), 50 deletions(-)
  create mode 100644 crates/runtime-mobile/src/rebuild.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index d4bf0f9..50c548d 100644
+index 3b65d4c6..fd07611b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1285,6 +1285,7 @@ name = "phoenix-runtime-mobile"
- version = "0.6.9"
+@@ -1283,6 +1283,7 @@ name = "phoenix-runtime-mobile"
+ version = "0.7.2"
  dependencies = [
   "base64",
 + "base64ct",
   "flub",
   "jni-sys",
   "libc",
-@@ -1300,6 +1301,7 @@ dependencies = [
+@@ -1298,6 +1299,7 @@ dependencies = [
   "serde",
   "serde_json",
   "sha2 0.11.3",
@@ -76,7 +81,7 @@ index d4bf0f9..50c548d 100644
  
  [[package]]
 diff --git a/crates/runtime-mobile/Cargo.toml b/crates/runtime-mobile/Cargo.toml
-index 1089686..200f587 100644
+index 1089686c..200f587a 100644
 --- a/crates/runtime-mobile/Cargo.toml
 +++ b/crates/runtime-mobile/Cargo.toml
 @@ -21,9 +21,11 @@ serde_json        = { workspace = true }
@@ -95,7 +100,7 @@ index 1089686..200f587 100644
  [target.'cfg(target_os = "ios")'.dependencies]
  phoenix-runtime = { features = [ "sqlite" ], workspace = true }
 diff --git a/crates/runtime-mobile/src/fetch.rs b/crates/runtime-mobile/src/fetch.rs
-index 5922d1d..e0b4d84 100644
+index 5922d1dd..e0b4d840 100644
 --- a/crates/runtime-mobile/src/fetch.rs
 +++ b/crates/runtime-mobile/src/fetch.rs
 @@ -3,6 +3,7 @@
@@ -285,7 +290,7 @@ index 5922d1d..e0b4d84 100644
  }
  
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
-index 65feb20..2e7d322 100644
+index 65feb205..2e7d322e 100644
 --- a/crates/runtime-mobile/src/install.rs
 +++ b/crates/runtime-mobile/src/install.rs
 @@ -3,7 +3,10 @@
@@ -628,10 +633,10 @@ index 65feb20..2e7d322 100644
           .as_ptr()
        );
 diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
-index 5750435..bf8774f 100644
+index b331f0c3..587afd9f 100644
 --- a/crates/runtime-mobile/src/js/messages.rs
 +++ b/crates/runtime-mobile/src/js/messages.rs
-@@ -223,6 +223,10 @@ pub fn patch_api<'js>(
+@@ -267,6 +267,10 @@ pub fn patch_api<'js>(
        )?,
     )?;
     api.set("ui", ui_object(ctx, plugin, permissions)?)?;
@@ -643,10 +648,10 @@ index 5750435..bf8774f 100644
  }
  
 diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
-index 3a0b2c0..22eb661 100644
+index fcebe9d1..a9dfd0fe 100644
 --- a/crates/runtime-mobile/src/js/mod.rs
 +++ b/crates/runtime-mobile/src/js/mod.rs
-@@ -59,6 +59,9 @@ pub struct Mobile<'js> {
+@@ -68,6 +68,9 @@ pub struct Mobile<'js> {
     /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
     /// by mount id.
     pub mounts:         RefCell<HashMap<u32, (String, mount::Callbacks<'js>)>>,
@@ -656,7 +661,7 @@ index 3a0b2c0..22eb661 100644
  }
  
  // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
-@@ -99,6 +102,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+@@ -108,6 +111,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
        .theme_watchers
        .borrow_mut()
        .retain(|(_, plugin, _)| plugin != name);
@@ -668,18 +673,18 @@ index 3a0b2c0..22eb661 100644
        patches::pages::close_page(id);
     }
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 43521ea..4498474 100644
+index 5e4a21e2..1a38c51b 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -18,6 +18,7 @@ mod js;
- #[cfg(target_os = "android")] mod jvm;
+@@ -21,6 +21,7 @@ mod js;
+ #[cfg(target_os = "android")] mod located;
  mod patches;
  mod picker;
 +#[cfg(target_os = "android")] mod rebuild;
  mod settings;
  mod socket;
  #[cfg(target_os = "android")] mod staff;
-@@ -229,6 +230,8 @@ impl Platform for Mobile {
+@@ -186,6 +187,8 @@ impl Platform for Mobile {
     fn started(&self, _first_run: bool, _plugins: &[String]) {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
@@ -690,7 +695,7 @@ index 43521ea..4498474 100644
              log::error!("host names: {err}");
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
 new file mode 100644
-index 0000000..cc9eabe
+index 00000000..cc9eabe1
 --- /dev/null
 +++ b/crates/runtime-mobile/src/rebuild.rs
 @@ -0,0 +1,925 @@
@@ -1620,10 +1625,10 @@ index 0000000..cc9eabe
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 4e99944..5aec893 100644
+index 87886d45..de3e1938 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1021,6 +1021,30 @@ declare namespace Phoenix {
+@@ -1024,6 +1024,30 @@ declare namespace Phoenix {
      define<const S extends Record<string, SettingSpec>>(schema: S): SettingValues<S>;
    }
  
@@ -1654,7 +1659,7 @@ index 4e99944..5aec893 100644
    interface Api {
      /// This runtime's version, which goes up when its plugin API grows.
      readonly runtimeVersion: number;
-@@ -1078,6 +1102,15 @@ declare namespace Phoenix {
+@@ -1083,6 +1107,15 @@ declare namespace Phoenix {
      /// never settles, also when the new code does not compile or throws and the old copy loads
      /// again.
      installFromUrl(url: string, sha256: string): Promise<void>;
@@ -1670,8 +1675,17 @@ index 4e99944..5aec893 100644
      /// Mobile only. The app's theme. Ash, Dark and Onyx are all `"dark"`.
      readonly theme?: Theme;
    }
+@@ -1194,6 +1227,8 @@ declare namespace Phoenix {
+   /// start on, while its plugin stays on, it runs from Sunbird's constructor before Discord's own
+   /// code, and the first `load` of such a library asks the user to restart.
+   /// On Desktop the debug console's inspection methods (`strings`, `read`, `dis`, ...) are here too.
++  /// Android never grants `native`, because `phoenix.rebuild` decodes the signing key in the app's
++  /// process.
+   interface Native {
+     /// Downloads the library for this platform from `url` (https) unless a copy is saved, checks
+     /// its SHA-256 against `sha256`, loads it and runs its `init`. Resolves to its id.
 diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
-index 9c9625b..f37d93a 100644
+index 9c9625b2..f37d93a2 100644
 --- a/crates/runtime/src/fetch.rs
 +++ b/crates/runtime/src/fetch.rs
 @@ -1,8 +1,8 @@
@@ -1686,10 +1700,10 @@ index 9c9625b..f37d93a 100644
  pub const TIMEOUT_MS: i32 = 15_000;
  
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 0c0f3b7..3171587 100644
+index 82ca0606..fed9a86c 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -241,6 +241,15 @@ impl Loaded {
+@@ -253,6 +253,15 @@ impl Loaded {
           self.origin = Origin::Replacing(old);
        }
     }
@@ -1705,7 +1719,7 @@ index 0c0f3b7..3171587 100644
  }
  
  type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
-@@ -445,12 +454,22 @@ impl Engine {
+@@ -460,12 +469,22 @@ impl Engine {
     /// The bundled copy, whether it runs or an installed one replaced it.
     #[must_use]
     pub fn bundled(&self, name: &str) -> Option<String> {
@@ -1734,7 +1748,7 @@ index 0c0f3b7..3171587 100644
     }
  
     #[must_use]
-@@ -1296,4 +1315,29 @@ mod tests {
+@@ -1343,4 +1362,29 @@ mod tests {
        assert!(!bundled_is_newer(&plugin("0.3.2"), &plugin("0.3.1-dev")));
        assert!(!bundled_is_newer(&plugin("0.3.2"), "phoenix;\n"));
     }
@@ -1765,10 +1779,10 @@ index 0c0f3b7..3171587 100644
 +   }
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 1b57df6..a20815a 100644
+index 51a1b184..5c321fe3 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -972,6 +972,13 @@ pub fn bundled(name: &str) -> Option<Code> {
+@@ -1044,6 +1044,13 @@ pub fn bundled(name: &str) -> Option<Code> {
     bundled_source(name).map(Code::Js)
  }
  
@@ -1782,3 +1796,40 @@ index 1b57df6..a20815a 100644
  /// What an uninstall left in the plugin's place.
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  pub enum Uninstalled {
+diff --git a/crates/runtime/src/native.rs b/crates/runtime/src/native.rs
+index df651eec..4ac6923f 100644
+--- a/crates/runtime/src/native.rs
++++ b/crates/runtime/src/native.rs
+@@ -280,12 +280,17 @@ pub(crate) fn pin(plugin: &str) {
+ 
+ /// `permissions` without `native` until the user accepts it for `plugin`,
+ /// asking once per run in the meantime. Accepting reloads the plugin.
++///
++/// Android never grants it, because `phoenix.rebuild` decodes the signing key
++/// in this process.
+ #[must_use]
+ pub fn grant(plugin: &str, permissions: Permissions) -> Permissions {
+    let Permissions::Declared(mut declared) = permissions else {
+       return permissions;
+    };
+-   if declared.contains(&Permission::Native) && !accepted().contains_key(plugin) {
++   if cfg!(target_os = "android") {
++      declared.remove(&Permission::Native);
++   } else if declared.contains(&Permission::Native) && !accepted().contains_key(plugin) {
+       declared.remove(&Permission::Native);
+       ask(plugin, None);
+    }
+@@ -293,8 +298,12 @@ pub fn grant(plugin: &str, permissions: Permissions) -> Permissions {
+ }
+ 
+ /// Whether the user accepted `plugin`'s native code. Wasm plugins import the
+-/// grant, so they ask through this when they first load a library.
++/// grant, so they ask through this when they first load a library. Always
++/// false on Android, as for [`grant`].
+ pub(crate) fn allowed(plugin: &str) -> bool {
++   if cfg!(target_os = "android") {
++      return false;
++   }
+    let allowed = accepted().contains_key(plugin);
+    if !allowed {
+       ask(plugin, None);

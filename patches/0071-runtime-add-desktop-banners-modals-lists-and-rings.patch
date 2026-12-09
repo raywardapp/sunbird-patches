@@ -1,7 +1,7 @@
-From 46dbea79122e5d973446d1e480b142dd82872ae5 Mon Sep 17 00:00:00 2001
+From 21f217fe85d1ea118a3797ddde6ab5976e2972ba Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 06:53:25 +0000
-Subject: [PATCH 071/100] runtime: add desktop banners, modals, lists and rings
+Subject: [PATCH 071/128] runtime: add desktop banners, modals, lists and rings
 
 Desktop now draws more of the view kinds that the phone draws. A plugin
 can mount a banner or a modal at the root, as it can mount a sheet. A
@@ -33,7 +33,7 @@ setting shows nothing, because these kinds draw only at the root.
 
 diff --git a/crates/runtime-desktop/src/banner.rs b/crates/runtime-desktop/src/banner.rs
 new file mode 100644
-index 0000000..a8d80f3
+index 00000000..a8d80f33
 --- /dev/null
 +++ b/crates/runtime-desktop/src/banner.rs
 @@ -0,0 +1,82 @@
@@ -120,7 +120,7 @@ index 0000000..a8d80f3
 +   Some(layer)
 +}
 diff --git a/crates/runtime-desktop/src/js/mount.rs b/crates/runtime-desktop/src/js/mount.rs
-index ebec57e..434ad5d 100644
+index ebec57e1..434ad5d8 100644
 --- a/crates/runtime-desktop/src/js/mount.rs
 +++ b/crates/runtime-desktop/src/js/mount.rs
 @@ -1,5 +1,6 @@
@@ -346,7 +346,7 @@ index ebec57e..434ad5d 100644
        });
     }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index df96f2f..3ba86cf 100644
+index 9ecba381..7674d519 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -7,6 +7,7 @@
@@ -358,10 +358,10 @@ index df96f2f..3ba86cf 100644
  mod call_buttons;
  mod call_idle;
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 7734894..07d3e8a 100644
+index 82e5ae25..5a403791 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -2901,10 +2901,19 @@ unsafe extern "C" fn overlay_render_detour(
+@@ -2989,10 +2989,19 @@ unsafe extern "C" fn overlay_render_detour(
        return out;
     }
     gpui::with_app(app, || {
@@ -384,16 +384,16 @@ index 7734894..07d3e8a 100644
        if !sret.is_null() {
           let _ = std::panic::catch_unwind(|| {
              if let Some(notices) = crate::notices::build() {
-@@ -3018,7 +3027,7 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3116,7 +3125,7 @@ unsafe extern "C" fn settings_layer_detour(
+       IN_SETTINGS.store(true, Ordering::Release);
+    }
     let _ = std::panic::catch_unwind(|| {
-       // SAFETY: `[cx]` is `*mut App` inside the layer's `Context`.
-       let app = unsafe { *(cx.cast::<*mut c_void>()) };
 -      let (scrim, notices) = gpui::with_app(app, || {
 +      let (scrim, banners, notices) = gpui::with_app(app, || {
           let scrim = if modal {
              build_overlay(window, app)
           } else {
-@@ -3027,11 +3036,13 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3125,11 +3134,13 @@ unsafe extern "C" fn settings_layer_detour(
           if scrim.is_some() {
              register_dismiss("sunbird-modal-over-settings", window, app);
           }
@@ -410,7 +410,7 @@ index 7734894..07d3e8a 100644
           return;
        }
        if scrim.is_some() {
-@@ -3053,7 +3064,7 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3151,7 +3162,7 @@ unsafe extern "C" fn settings_layer_detour(
           unsafe { ptr::write(sret, settings) };
           return;
        }
@@ -419,7 +419,7 @@ index 7734894..07d3e8a 100644
           over = gpui::push_div(over, layer);
        }
        gpui::write_any(over, sret);
-@@ -4224,6 +4235,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4372,6 +4383,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
           let mut card = crate::sheet::card(&sheet, interactive)?;
           let alpha = progress.clamp(0.0, 1.0);
           let mut scrim = scrim(sheet.scrim(SCRIM), alpha)?;
@@ -428,7 +428,7 @@ index 7734894..07d3e8a 100644
              gpui::style_div(&mut card, |s| {
                 s.float(s.at.opacity, alpha * sheet.opacity());
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
-index 66509fd..9a3220c 100644
+index 66509fd2..9a3220cc 100644
 --- a/crates/runtime-desktop/src/sheet.rs
 +++ b/crates/runtime-desktop/src/sheet.rs
 @@ -1,6 +1,6 @@
@@ -1087,10 +1087,10 @@ index 66509fd..9a3220c 100644
 +   }
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 6a05b4b..9e2ce9c 100644
+index f6701304..6acdec26 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1447,7 +1447,8 @@ declare namespace Phoenix {
+@@ -1490,7 +1490,8 @@ declare namespace Phoenix {
  
    /// A view setting's tree: a `MountNode` without callbacks. `settings.define` throws for a
    /// node with a callback or a kind Phoenix does not know. On desktop, a tree with a kind that
@@ -1100,7 +1100,7 @@ index 6a05b4b..9e2ce9c 100644
    interface SettingViewNode {
      kind?: string;
      props?: Record<string, unknown>;
-@@ -1949,31 +1950,45 @@ declare namespace Phoenix {
+@@ -2014,31 +2015,45 @@ declare namespace Phoenix {
      /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
      /// function that unmounts and deletes all created nodes.
      ///

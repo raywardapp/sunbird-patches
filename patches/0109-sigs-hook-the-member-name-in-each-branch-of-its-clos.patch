@@ -1,0 +1,604 @@
+From 288450d241a676396b4cd890a3d73ec6a3fa8249 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:19:52 +0000
+Subject: [PATCH 109/128] sigs: hook the member name in each branch of its
+ closure
+
+The member name closure of Desktop Phoenix adds the name to a Div in
+one branch and to a wrapper of the Div in the other branch. The two
+branches use different child functions. The locator kept only the calls
+to the child function of the first call, so it hooked only the Div
+branch, and rows that use the wrapper branch showed no pills.
+
+This change does not restore the pills in the 0.1.0.2498 member list.
+That list draws its rows with a different row renderer, and the row
+function that calls this closure does not run there.
+
+The locator now takes each call that adds the element that the name
+builder returned. It fails when these elements come from two calls,
+when a call cannot be hooked, or when the calls use more child
+functions than the runtime has detours. It gives these errors instead
+of "matched 0 times". A copy that is not from the stack no longer
+counts as a copy of the returned element.
+
+The locator also follows each child function to the call that pushes
+onto a field of its receiver. It fails unless every child function
+pushes with the Div push onto the Div children field, which the runtime
+uses to append the pills. sigscan gives the locator the same Div push
+and layout as the runtime. The runtime keeps the original function of
+each call site that it hooks.
+---
+ crates/runtime-desktop/src/members.rs |  44 ++-
+ crates/sigs/src/locate.rs             |   7 +-
+ crates/sigs/src/locate/rows.rs        | 370 +++++++++++++++++++++++---
+ 3 files changed, 368 insertions(+), 53 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index dd430ce5..54dd1cfc 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -33,6 +33,7 @@ use phoenix_sigs::locate::{
+       DmRow,
+       MemberName,
+       MemberRow,
++      NAME_CHILDREN,
+       ProfileName,
+       Recipient,
+    },
+@@ -350,7 +351,12 @@ impl Decorations {
+    }
+ }
+ 
+-static ORIG_NAME_CHILD: OnceLock<NameChildFn> = OnceLock::new();
++/// The `child` functions the name calls, one per detour in [`NAME_DETOURS`].
++static ORIG_NAME_CHILD: [OnceLock<NameChildFn>; NAME_CHILDREN] = [OnceLock::new(), OnceLock::new()];
++type NameDetourFn =
++   unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *const u8) -> *mut c_void;
++const NAME_DETOURS: [NameDetourFn; NAME_CHILDREN] =
++   [name_child_detour::<0>, name_child_detour::<1>];
+ /// Where the name detour finds the closure's environment: `[frame+slot]`, or
+ /// the frame itself with [`ENV_IS_FRAME`].
+ static CLOSURE_SLOT: AtomicUsize = AtomicUsize::new(ENV_IS_FRAME);
+@@ -360,7 +366,13 @@ static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
+ /// Locates the member row and hooks the calls adding its name, from
+ /// `DllMain`.
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-   let member = crate::located::get("rows::member_row", || rows::member_row(ix));
++   let member = crate::located::get("rows::member_row", || {
++      let push = crate::located::GPUI
++         .get(ix)?
++         .div_push_any
++         .ok_or("no div_push_any")?;
++      rows::member_row(ix, push, crate::located::GPUI_LAYOUTS.get(ix)?.div.children)
++   });
+    // Node rows draw through the header hooks' node primitives, not GPUI's.
+    #[cfg(arm64_desktop)]
+    if let Ok(MemberRow {
+@@ -670,18 +682,27 @@ fn install_name(
+    CLOSURE_SLOT.store(closure_slot.unwrap_or(ENV_IS_FRAME), Ordering::Release);
+    ENV_USER_ID.store(env, Ordering::Release);
+    let island = frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
++   let mut targets = Vec::new();
+    for &site in sites {
+       let Some(target) = callee_at(image, site) else {
+          continue;
+       };
+-      // SAFETY: `target` is the call's own `Div::child`, stored before a call
+-      // can reach the detour. ELF builds call identical copies of it, which
+-      // `member_row` checks.
+-      let _ = ORIG_NAME_CHILD.set(unsafe { std::mem::transmute::<usize, NameChildFn>(target) });
++      let slot = targets
++         .iter()
++         .position(|&known| known == target)
++         .unwrap_or_else(|| {
++            targets.push(target);
++            targets.len() - 1
++         });
++      // The locator rejects more than `NAME_CHILDREN` targets.
++      let (orig, detour) = (&ORIG_NAME_CHILD[slot], NAME_DETOURS[slot]);
++      // SAFETY: `target` is the call's own `child`, stored before a call can
++      // reach the detour.
++      let _ = orig.set(unsafe { std::mem::transmute::<usize, NameChildFn>(target) });
+       // SAFETY: runs from `prepare` before Discord threads execute; the island
+       // only sets the fourth argument register, which the three-argument
+-      // `Div::child` does not read.
+-      match unsafe { image.hook_call(site, &island, name_child_detour as *const () as usize) } {
++      // `child` does not read.
++      match unsafe { image.hook_call(site, &island, detour as *const () as usize) } {
+          Ok(_) => {
+             users::set_hooked(image, users::Kind::User);
+             log::info!("desktop members: hooked the member name @ {site:#x}");
+@@ -817,16 +838,17 @@ unsafe extern "C" fn builder_detour(
+    unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
+ }
+ 
+-unsafe extern "C" fn name_child_detour(
++unsafe extern "C" fn name_child_detour<const SLOT: usize>(
+    out: *mut c_void,
+    div: *mut c_void,
+    child: *mut c_void,
+    frame: *const u8,
+ ) -> *mut c_void {
+-   let Some(orig) = ORIG_NAME_CHILD.get().copied() else {
++   let Some(orig) = ORIG_NAME_CHILD[SLOT].get().copied() else {
+       return out;
+    };
+-   // SAFETY: forwards `Div::child`'s own arguments.
++   // SAFETY: forwards `child`'s own arguments. The locator checked that every
++   // `child` pushes onto the row's children the way `append_pieces` does.
+    let row = unsafe { orig(out, div, child) };
+    if !(MEMBERS.active() || users::USERS.active()) || row.is_null() || frame.is_null() {
+       return row;
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 37d0808f..4fea284f 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -815,7 +815,12 @@ pub const LOCATORS: &[Locator] = &[
+    Locator {
+       name:     "member row",
+       families: DESKTOP,
+-      run:      |ix| rows::member_row(ix).map(|row| format!("{row:x?}")),
++      run:      |ix| {
++         let gpui = gpui::gpui(ix)?;
++         let push = gpui.div_push_any.ok_or("no div_push_any")?;
++         let layout = gpui_layout::gpui_layouts(ix, &gpui)?;
++         rows::member_row(ix, push, layout.div.children).map(|row| format!("{row:x?}"))
++      },
+    },
+    #[cfg(desktop_locators)]
+    Locator {
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index dab0fd4b..ac26af49 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -38,6 +38,9 @@ use crate::{
+ };
+ 
+ const MEMBER_ID: &[u8] = b"member-{}-{}";
++/// How many different `child` functions the runtime can hook for the member
++/// name, one detour each.
++pub const NAME_CHILDREN: usize = 2;
+ const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
+ const DM_STATUS: &[u8] = b"dm-status";
+ const PROFILE_NAME: &[u8] = b"profile-name-text";
+@@ -138,7 +141,10 @@ impl Code {
+ /// Locates [`MemberRow`]: the row stores the address of the id slot it
+ /// formats `member-{}-{}` from in the environment of the closure adding the
+ /// name.
+-pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
++///
++/// On x86 the name's `child` calls must push with `div_push` onto the row's
++/// field at `children`, which is how the runtime appends to a `Div`.
++pub fn member_row(ix: &Index<'_>, div_push: usize, children: usize) -> Found<MemberRow> {
+    let isa = ix.isa;
+    let (Some(env_arg), Some(id_arg)) = (isa.slot_arg(1), isa.slot_arg(2)) else {
+       return Err("no argument registers".to_owned());
+@@ -147,7 +153,7 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
+    // Other views format the same id, but only the list's row hands it to the
+    // closure adding the name.
+    crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
+-      member_row_in(ix, func, &anchors, env_arg, id_arg)
++      member_row_in(ix, func, &anchors, env_arg, id_arg, (children, div_push))
+    })
+    .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
+ }
+@@ -313,6 +319,7 @@ fn member_row_in(
+    anchors: &[usize],
+    env_arg: Reg,
+    id_arg: Reg,
++   div: (usize, usize),
+ ) -> Found<MemberRow> {
+    let isa = ix.isa;
+    let code = Code::new(ix, func.flat_steps());
+@@ -352,37 +359,39 @@ fn member_row_in(
+    }
+    found.sort_unstable();
+    found.dedup();
+-   let mut rows = found
+-      .into_iter()
+-      .filter_map(|(closure, env)| {
+-         let name = match isa {
+-            Isa::X86_64 { win64 } => name_calls(ix, closure, win64, env).ok()?,
+-            _ => reads_user(ix, closure, env).then_some(MemberName::Closure { closure, env })?,
+-         };
+-         Some(MemberRow {
+-            func: func.start,
+-            name,
+-            window: None,
+-         })
++   let mut row = crate::locate::one_decoded("member name closure", found, |(closure, env)| {
++      let name = match isa {
++         Isa::X86_64 { win64 } => name_calls(ix, closure, win64, env, div)?,
++         _ => {
++            reads_user(ix, closure, env)
++               .then_some(MemberName::Closure { closure, env })
++               .ok_or("member name closure reads no user id")?
++         },
++      };
++      Ok(MemberRow {
++         func: func.start,
++         name,
++         window: None,
+       })
+-      .collect::<Vec<_>>();
+-   match rows.len() {
+-      1 => {
+-         let mut row = rows.remove(0);
+-         row.window = super::entry_hookable(ix, func.start)
+-            .and_then(|()| super::gpui::current_view(ix))
+-            .ok()
+-            .and_then(|view| super::gpui::direct_arg(ix, &code.steps, view));
+-         Ok(row)
+-      },
+-      count => Err(format!("member name closure matched {count} times")),
+-   }
++   })?;
++   row.window = super::entry_hookable(ix, func.start)
++      .and_then(|()| super::gpui::current_view(ix))
++      .ok()
++      .and_then(|view| super::gpui::direct_arg(ix, &code.steps, view));
++   Ok(row)
+ }
+ 
+-/// The closure's `Div::child` calls adding the element its name row was
+-/// returned into, in every branch. Styled names first wrap the name from the
+-/// environment with the same `Div::child`, which those calls skip.
+-fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<MemberName> {
++/// The closure's `child` calls adding the element its name row was returned
++/// into, in every branch. A branch can add it to a `Div` or to a wrapper that
++/// keeps the `Div` first, through a `child` of its own. Styled names first
++/// wrap the name from the environment, which those calls skip.
++fn name_calls(
++   ix: &Index<'_>,
++   closure: usize,
++   win64: bool,
++   env: usize,
++   div: (usize, usize),
++) -> Found<MemberName> {
+    let isa = ix.isa;
+    let env_arg = isa.slot_arg(1).ok_or("no argument registers")?;
+    let (frame_reg, frame) = x86_frame(win64);
+@@ -422,16 +431,35 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<
+          copied(0) && copied(16)
+       })
+       .collect::<Vec<_>>();
+-   let &(_, child, _) = calls.first().ok_or("member name adds no element")?;
+-   let sites = calls
++   let adds = calls
+       .iter()
+-      .filter(|&&(at, target, slot)| {
+-         (target == child || same_code(ix, target, child))
+-            && hookable(ix, &code.steps[at])
+-            && returned_into(ix, &code, 0, at, slot, false).is_some()
++      .map(|&(at, child, slot)| {
++         NameAdd {
++            at,
++            child,
++            from: returned_into(ix, &code, 0, at, slot, false),
++            hookable: hookable(ix, &code.steps[at]),
++         }
+       })
+-      .map(|&(at, ..)| at)
+       .collect::<Vec<_>>();
++   let sites = name_sites(&adds)?;
++   let receiver = isa.slot_arg(0).ok_or("no argument registers")?;
++   let mut pushes = adds
++      .iter()
++      .filter(|add| sites.contains(&add.at))
++      .map(|add| div_push(ix, add.child, receiver, 4))
++      .collect::<Option<Vec<_>>>()
++      .ok_or("member name child pushes onto no field of its receiver")?;
++   pushes.sort_unstable();
++   pushes.dedup();
++   let &[(children, push)] = &pushes[..] else {
++      return Err("member name children push into rows of two layouts".to_owned());
++   };
++   if (children, push) != div {
++      return Err(format!(
++         "member name children push with {push:#x} at +{children:#x}, not as a Div"
++      ));
++   }
+    let &last = sites.last().ok_or("member name calls not found")?;
+    if let Some(reg) = held {
+       let between = code
+@@ -450,6 +478,73 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<
+    })
+ }
+ 
++/// A call in the name closure that adds an element to a row: the step of the
++/// call that returned the element, and whether the call can be hooked.
++struct NameAdd {
++   at:       usize,
++   child:    usize,
++   from:     Option<usize>,
++   hookable: bool,
++}
++
++/// The calls adding the name: each call adding the element one call returned.
++/// Elements of two calls, or a call that cannot be hooked, mean the closure
++/// changed, and one hooked branch would leave the others without pills.
++fn name_sites(adds: &[NameAdd]) -> Found<Vec<usize>> {
++   let named = adds
++      .iter()
++      .filter(|add| add.from.is_some())
++      .collect::<Vec<_>>();
++   let first = named
++      .first()
++      .ok_or("member name adds no element a call returned")?;
++   if named.iter().any(|add| add.from != first.from) {
++      return Err("member name adds elements of two calls".to_owned());
++   }
++   if named.iter().any(|add| !add.hookable) {
++      return Err("member name call cannot be hooked".to_owned());
++   }
++   let mut children = named.iter().map(|add| add.child).collect::<Vec<_>>();
++   children.sort_unstable();
++   children.dedup();
++   if children.len() > NAME_CHILDREN {
++      return Err(format!(
++         "member name calls {} child functions",
++         children.len()
++      ));
++   }
++   Ok(named.iter().map(|add| add.at).collect())
++}
++
++/// The `(children, push)` that `func` adds an element to its receiver in
++/// `receiver` with: the call taking the receiver's field at `children`, past
++/// calls and jumps that take the receiver itself.
++fn div_push(ix: &Index<'_>, func: usize, receiver: Reg, depth: u8) -> Option<(usize, usize)> {
++   let first = ix.isa.arg(0)?;
++   let body = ix.func(func).ok()?;
++   let steps = body.steps();
++   let live = super::selectable::holders(ix.isa, &steps, receiver);
++   steps.iter().enumerate().find_map(|(at, step)| {
++      let callee = match step.op {
++         Op::Call(callee) => callee,
++         Op::Jump(target) if !(body.start..body.end).contains(&target) => target,
++         _ => return None,
++      };
++      if live[at] & 1 << first != 0 {
++         return Some(div_push(ix, callee, first, depth.checked_sub(1)?));
++      }
++      let set = steps[..at]
++         .iter()
++         .rposition(|step| step.writes & 1 << first != 0)?;
++      match steps[set].op {
++         Op::Offset { reg, base, offset } if reg == first && live[set] & 1 << base != 0 => {
++            Some(Some((usize::try_from(offset).ok()?, callee)))
++         },
++         _ => None,
++      }
++   })?
++}
++
+ /// Whether `closure`, of 100 instructions or more, reads the user id behind
+ /// `[x1+env]`.
+ fn reads_user(ix: &Index<'_>, closure: usize, env: usize) -> bool {
+@@ -908,12 +1003,12 @@ fn returned_into(
+          let (load, source) = (from..index).rev().find_map(|earlier| {
+             match vector(ix, &code.steps[earlier])? {
+                (true, loaded, base, offset) if loaded == vreg => {
+-                  Some((earlier, code.stack(earlier, base, offset)?))
++                  Some((earlier, code.stack(earlier, base, offset)))
+                },
+                _ => None,
+             }
+          })?;
+-         return returned_into(ix, code, from, load, source, true);
++         return returned_into(ix, code, from, load, source?, true);
+       }
+       if let Op::Store {
+          value,
+@@ -932,12 +1027,12 @@ fn returned_into(
+          let (copy, source) = (from..index).rev().find_map(|earlier| {
+             match load(&code.steps[earlier])? {
+                (loaded, base, offset) if loaded == held => {
+-                  Some((earlier, code.stack(earlier, base, offset)?))
++                  Some((earlier, code.stack(earlier, base, offset)))
+                },
+                _ => None,
+             }
+          })?;
+-         return returned_into(ix, code, from, copy, source, true);
++         return returned_into(ix, code, from, copy, source?, true);
+       }
+    }
+    None
+@@ -1104,3 +1199,196 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+       _ => None,
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use std::borrow::Cow;
++
++   use phoenix_hook::image::{
++      DataHits,
++      Format,
++      FunctionStarts,
++      Image,
++      Segment,
++   };
++
++   use super::{
++      MemberName,
++      NameAdd,
++      name_calls,
++      name_sites,
++   };
++   use crate::{
++      Found,
++      index::{
++         Index,
++         Isa,
++      },
++   };
++
++   fn add(at: usize, child: usize, from: Option<usize>) -> NameAdd {
++      NameAdd {
++         at,
++         child,
++         from,
++         hookable: true,
++      }
++   }
++
++   const WRAPPER_CHILD: usize = 0x1563_46D5;
++   const DIV_CHILD: usize = 0xB47_4200;
++
++   /// The name closure of Desktop Phoenix 0.1.0.2498. One branch adds the name
++   /// that step 97 returned through the wrapper's `child` at 0xbf72654, the
++   /// other through `Div::child` at 0xbf72735.
++   fn build_2498() -> Vec<NameAdd> {
++      vec![
++         add(0xBF7_2495, DIV_CHILD, None),
++         add(0xBF7_2579, DIV_CHILD, None),
++         add(0xBF7_2654, WRAPPER_CHILD, Some(97)),
++         add(0xBF7_2681, DIV_CHILD, None),
++         add(0xBF7_26DF, DIV_CHILD, None),
++         add(0xBF7_2735, DIV_CHILD, Some(97)),
++         add(0xBF7_275D, DIV_CHILD, None),
++      ]
++   }
++
++   #[test]
++   fn every_branch_adding_the_name_is_hooked() {
++      assert_eq!(name_sites(&build_2498()), Ok(vec![0xBF7_2654, 0xBF7_2735]));
++   }
++
++   #[test]
++   fn a_name_call_that_cannot_be_hooked_fails() {
++      let mut adds = build_2498();
++      adds[2].hookable = false;
++      assert!(name_sites(&adds).is_err());
++   }
++
++   #[test]
++   fn elements_of_two_calls_fail() {
++      let mut adds = build_2498();
++      adds[3].from = Some(120);
++      assert!(name_sites(&adds).is_err());
++   }
++
++   #[test]
++   fn three_child_functions_fail() {
++      let mut adds = build_2498();
++      adds[5].child = 0x1000;
++      adds[0].from = Some(97);
++      adds[0].child = 0x2000;
++      assert!(name_sites(&adds).is_err());
++   }
++
++   const CLOSURE: usize = 0x1000;
++   /// The name closure's two branches and the functions they call, at
++   /// [`CLOSURE`]. It keeps the environment in rbx, then:
++   /// `lea rdi, [rsp+0x100]; call name`, copies the name to `[rsp+0x40]` and
++   /// calls `wrapper_child` at 0x1047; stores `[rbx]` loaded after
++   /// `mov rax, [rsp+0x100]` and calls `div_child` at 0x1076; copies the name
++   /// again and calls `div_child` at 0x10aa. `wrapper_child` (0x10b9) pushes
++   /// through the jump at 0x10e2, and `div_child` (0x10c7) calls `name` with
++   /// a frame address before it pushes directly, onto `push_child` (0x10e4,
++   /// `add rdi, 0x40; jmp 0x10f0`). `other_push` (0x10ea) adds 0x48 instead.
++   /// The code ends with `int3` padding.
++   const BRANCHES: [u8; 257] = [
++      0x53, 0x48, 0x81, 0xEC, 0x00, 0x04, 0x00, 0x00, 0x48, 0x89, 0xD3, 0x48, 0x8D, 0xBC, 0x24,
++      0x00, 0x01, 0x00, 0x00, 0xE8, 0xA0, 0x00, 0x00, 0x00, 0x0F, 0x10, 0x84, 0x24, 0x00, 0x01,
++      0x00, 0x00, 0x0F, 0x10, 0x8C, 0x24, 0x10, 0x01, 0x00, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x40,
++      0x0F, 0x11, 0x4C, 0x24, 0x50, 0x48, 0x8D, 0xBC, 0x24, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8D,
++      0xB4, 0x24, 0x00, 0x03, 0x00, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x40, 0xE8, 0x6D, 0x00, 0x00,
++      0x00, 0x48, 0x8B, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x03, 0x48, 0x89, 0x44,
++      0x24, 0x40, 0x48, 0x89, 0x44, 0x24, 0x50, 0x48, 0x8D, 0xBC, 0x24, 0x00, 0x02, 0x00, 0x00,
++      0x48, 0x8D, 0xB4, 0x24, 0x00, 0x03, 0x00, 0x00, 0x48, 0x8D, 0x54, 0x24, 0x40, 0xE8, 0x4C,
++      0x00, 0x00, 0x00, 0x0F, 0x10, 0x84, 0x24, 0x00, 0x01, 0x00, 0x00, 0x0F, 0x10, 0x8C, 0x24,
++      0x10, 0x01, 0x00, 0x00, 0x0F, 0x11, 0x44, 0x24, 0x40, 0x0F, 0x11, 0x4C, 0x24, 0x50, 0x48,
++      0x8D, 0xBC, 0x24, 0x00, 0x02, 0x00, 0x00, 0x48, 0x8D, 0xB4, 0x24, 0x00, 0x03, 0x00, 0x00,
++      0x48, 0x8D, 0x54, 0x24, 0x40, 0xE8, 0x18, 0x00, 0x00, 0x00, 0x48, 0x81, 0xC4, 0x00, 0x04,
++      0x00, 0x00, 0x5B, 0xC3, 0xC3, 0x53, 0x48, 0x89, 0xF3, 0x48, 0x89, 0xDF, 0xE8, 0x1D, 0x00,
++      0x00, 0x00, 0x5B, 0xC3, 0x53, 0x48, 0x89, 0xF3, 0x48, 0x8D, 0x7C, 0x24, 0x08, 0x48, 0x89,
++      0xD6, 0xE8, 0xE0, 0xFF, 0xFF, 0xFF, 0x48, 0x89, 0xDF, 0xE8, 0x04, 0x00, 0x00, 0x00, 0x5B,
++      0xC3, 0xEB, 0x00, 0x48, 0x83, 0xC7, 0x40, 0xEB, 0x06, 0x48, 0x83, 0xC7, 0x48, 0xEB, 0x00,
++      0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
++      0xCC, 0xCC,
++   ];
++   /// `push_child`'s field and the push it jumps to.
++   const DIV: (usize, usize) = (0x40, 0x10F0);
++   /// ULEB128 deltas of the eight functions in [`BRANCHES`], from 0x800.
++   const STARTS: [u8; 11] = [
++      0x80, 0x10, 0xB8, 0x01, 0x01, 0x0E, 0x1B, 0x02, 0x06, 0x06, 0x00,
++   ];
++
++   fn name_calls_in(code: Vec<u8>, div: (usize, usize)) -> Found<Vec<usize>> {
++      let image = Image {
++         path:            String::new(),
++         format:          Format::Elf,
++         build_id:        None,
++         segments:        vec![
++            Segment {
++               addr:       CLOSURE,
++               bytes:      Cow::Owned(code),
++               executable: true,
++               writable:   false,
++            },
++            Segment {
++               addr:       0x3000,
++               bytes:      Cow::Borrowed(&STARTS),
++               executable: false,
++               writable:   false,
++            },
++         ],
++         eh_frame_hdr:    None,
++         arm_exidx:       None,
++         pdata:           None,
++         pointer_width:   8,
++         function_starts: Some(FunctionStarts::new(0x3000, STARTS.len(), 0x800)),
++         data_hits:       DataHits::default(),
++      };
++      let ix = Index::new(&image, Isa::X86_64 { win64: false });
++      match name_calls(&ix, CLOSURE, false, 0x10, div)? {
++         MemberName::Calls { sites, .. } => Ok(sites),
++         MemberName::Closure { .. } | MemberName::Builder { .. } => {
++            Err("not the x86 calls".to_owned())
++         },
++      }
++   }
++
++   #[test]
++   fn both_branches_are_found_and_the_reloaded_name_is_not() {
++      assert_eq!(
++         name_calls_in(BRANCHES.to_vec(), DIV),
++         Ok(vec![0x1047, 0x10AA])
++      );
++   }
++
++   #[test]
++   fn children_pushing_onto_two_fields_fail() {
++      let mut code = BRANCHES.to_vec();
++      // `div_child` calls `other_push`.
++      code[0xDC..0xE0].copy_from_slice(&0x0A_i32.to_le_bytes());
++      assert_eq!(
++         name_calls_in(code, DIV),
++         Err("member name children push into rows of two layouts".to_owned())
++      );
++   }
++
++   #[test]
++   fn a_child_pushing_onto_no_field_fails() {
++      let mut code = BRANCHES.to_vec();
++      // `div_child` calls `name`, which takes no field of its receiver.
++      code[0xDC..0xE0].copy_from_slice(&(-0x28_i32).to_le_bytes());
++      assert_eq!(
++         name_calls_in(code, DIV),
++         Err("member name child pushes onto no field of its receiver".to_owned())
++      );
++   }
++
++   #[test]
++   fn children_pushing_unlike_the_div_fail() {
++      assert_eq!(
++         name_calls_in(BRANCHES.to_vec(), (0x48, 0x10F0)),
++         Err("member name children push with 0x10f0 at +0x40, not as a Div".to_owned())
++      );
++   }
++}

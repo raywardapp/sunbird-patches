@@ -1,7 +1,7 @@
-From 732062ec57027185af888f94d534a94aa159783e Mon Sep 17 00:00:00 2001
+From 2c142006e2098d19049633ad68f5bba25d166806 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:58:09 +0000
-Subject: [PATCH 067/100] runtime: share the settings grouping rule between
+Subject: [PATCH 067/128] runtime: share the settings grouping rule between
  platforms
 
 The rule that groups a plugin's settings into sections now lives in the
@@ -11,38 +11,38 @@ the shared runtime covers the rule, in place of the desktop copy of that
 test. A desktop test covers the sections that a field and a select
 without a section draw.
 ---
- crates/runtime-desktop/src/gpui.rs           | 180 +++++++------------
- crates/runtime-mobile/src/settings/plugin.rs | 102 ++++-------
- crates/runtime/src/lib.rs                    | 152 ++++++++++++++++
- 3 files changed, 250 insertions(+), 184 deletions(-)
+ .../runtime-desktop/src/gpui/plugin_page.rs   | 198 +++++++-----------
+ crates/runtime-mobile/src/settings/plugin.rs  | 109 ++++------
+ crates/runtime/src/lib.rs                     | 175 ++++++++++++++++
+ 3 files changed, 295 insertions(+), 187 deletions(-)
 
-diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 3a3457a..bab8707 100644
---- a/crates/runtime-desktop/src/gpui.rs
-+++ b/crates/runtime-desktop/src/gpui.rs
-@@ -30,6 +30,7 @@ use std::{
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index bdddf0cb..c48fe74e 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -18,6 +18,7 @@ use std::{
  use phoenix_runtime::{
     Chosen,
     Control,
 +   SettingGroup,
-    update::{
-       self,
-       Catalog,
-@@ -3414,11 +3415,8 @@ fn settings_page(plugin: &phoenix_runtime::PluginInfo, key: &str) -> Option<Page
+ };
+ 
+ use super::{
+@@ -307,11 +308,8 @@ fn settings_page(plugin: &phoenix_runtime::PluginInfo, key: &str) -> Option<Page
     })
  }
  
 -/// The sections that `settings` of `plugin` draw on one page, grouped as on a
 -/// phone. A run of settings with the same section is one card under it.
 -/// Switches, buttons, pages and views without a section share one "Settings"
--/// card above the rest, and every field, select and multiselect without a
--/// section is a section of its own.
+-/// card above the rest, and every field, notice, select and multiselect
+-/// without a section is a section of its own.
 +/// The sections that `settings` of `plugin` draw on one page, grouped by
 +/// [`phoenix_runtime::setting_groups`].
  fn setting_sections<'a>(
     plugin: &str,
     settings: impl Iterator<Item = &'a phoenix_runtime::Setting>,
-@@ -3426,59 +3424,23 @@ fn setting_sections<'a>(
+@@ -319,59 +317,23 @@ fn setting_sections<'a>(
     let settings = settings.filter(|setting| {
        !matches!(&setting.control, Control::View(view) if !view.0.is::<crate::sheet::Node>())
     });
@@ -119,18 +119,18 @@ index 3a3457a..bab8707 100644
  }
  
  /// The rows of a setting that is not a field in its card. Each change shows
-@@ -3597,12 +3559,14 @@ fn toggle_choice(plugin: &str, key: &str, value: &str) {
+@@ -490,12 +452,14 @@ fn toggle_choice(plugin: &str, key: &str, value: &str) {
     }
  }
  
--/// The section a text, number or secret setting draws as, or `None` for the
--/// other kinds.
+-/// The section a text, number or secret setting or a notice draws as, or
+-/// `None` for the other kinds.
 -fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<ModalSection> {
 -   let (plugin, key) = (plugin.to_owned(), setting.key.clone());
 -   Some(match &setting.control {
 +/// The section a setting that [`SettingGroup::Own`] holds draws as: a text,
-+/// number or secret field, or a select or multiselect as a card under its
-+/// title. Panics for the other kinds, which
++/// number or secret field, a notice, or a select or multiselect as a card
++/// under its title. Panics for the other kinds, which
 +/// [`phoenix_runtime::setting_groups`] never puts in `Own`.
 +fn own_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
 +   match &setting.control {
@@ -139,7 +139,7 @@ index 3a3457a..bab8707 100644
           ModalSection::Field {
              id:          format!("sunbird-set-{plugin}-{key}"),
              label:       setting.title.clone(),
-@@ -3615,6 +3579,7 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
+@@ -508,6 +472,7 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
           }
        },
        Control::Number(value) => {
@@ -147,7 +147,7 @@ index 3a3457a..bab8707 100644
           ModalSection::Field {
              id:          format!("sunbird-set-{plugin}-{key}"),
              label:       setting.title.clone(),
-@@ -3635,14 +3600,14 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
+@@ -528,14 +493,14 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
        // empty.
        Control::Secret(value) => {
           let shown = if value.is_empty() { "Not set" } else { "Set" };
@@ -162,13 +162,13 @@ index 3a3457a..bab8707 100644
 +            title:  setting.title.clone(),
              // Closing the editor brings the page back, still showing the old
              // value.
--            then: Some(Arc::new(move || refresh_plugin_page(&reopen))),
-+            then:   Some(Arc::new(move || refresh_plugin_page(&reopen))),
+-            then: Some(Arc::new(move || refresh(&reopen))),
++            then:   Some(Arc::new(move || refresh(&reopen))),
           };
           ModalSection::Group {
              title: None,
-@@ -3658,8 +3623,18 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
-             }],
+@@ -558,8 +523,19 @@ fn field_section(plugin: &str, setting: &phoenix_runtime::Setting) -> Option<Mod
+             danger: *danger,
           }
        },
 -      _ => return None,
@@ -181,14 +181,15 @@ index 3a3457a..bab8707 100644
 +      },
 +      Control::Switch(_) | Control::Button { .. } | Control::Page(_) | Control::View(_) => {
 +         unreachable!(
-+            "setting_groups puts only fields and selects without a section in a group of their own"
++            "setting_groups puts only fields, notices and selects without a section in a group of \
++             their own"
 +         )
 +      },
 +   }
  }
  
- /// A muted heading above a card, so a long tab reads as groups.
-@@ -3851,16 +3826,12 @@ mod tests {
+ #[cfg(test)]
+@@ -567,15 +543,11 @@ mod tests {
     use std::sync::PoisonError;
  
     use phoenix_runtime::{
@@ -197,7 +198,6 @@ index 3a3457a..bab8707 100644
        Setting,
     };
  
-    use super::matches_query;
 -   use crate::modal::{
 -      ModalRow,
 -      ModalSection,
@@ -206,7 +206,7 @@ index 3a3457a..bab8707 100644
  
     #[test]
     fn a_held_page_lock_counts_as_open_without_waiting() {
-@@ -3909,58 +3880,29 @@ mod tests {
+@@ -624,58 +596,46 @@ mod tests {
        ));
     }
  
@@ -277,11 +277,28 @@ index 3a3457a..bab8707 100644
 +            super::ModalSection::Group { title: Some(title), rows },
 +         ] if label == "name" && title == "mode" && rows.len() == 2
 +      ));
++   }
++
++   #[test]
++   fn a_notice_draws_as_a_notice_section() {
++      let notice = |description: Option<&str>, danger: bool| {
++         let mut notice = setting("n", Some("A"), Control::Notice { danger });
++         notice.description = description.map(str::to_owned);
++         super::own_section("p", &notice)
++      };
++      assert!(matches!(
++         notice(Some("Read this"), true),
++         super::ModalSection::Notice { title, text, danger: true } if title == "n" && text == "Read this"
++      ));
++      assert!(matches!(
++         notice(None, false),
++         super::ModalSection::Notice { text, danger: false, .. } if text.is_empty()
++      ));
     }
  
     #[test]
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 8ca33e5..ab3f0d0 100644
+index 5e1332c6..531617f8 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
 @@ -5,6 +5,7 @@ use phoenix_runtime::{
@@ -292,15 +309,15 @@ index 8ca33e5..ab3f0d0 100644
  };
  use phoenix_ui_mobile::Prop;
  use phoenix_wire::Value;
-@@ -120,75 +121,46 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+@@ -122,78 +123,50 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
     sections
  }
  
 -/// The settings on page setting `page`, or on the plugin's page for `None`.
 -/// Switches, buttons, pages and views without a section share one "Settings"
 -/// group above the rest. A run of settings with the same section is one group
--/// under it, and every text, secret and number field and every select and
--/// multiselect without a section is a section of its own.
+-/// under it, and every notice, text, secret and number field and every select
+-/// and multiselect without a section is a section of its own.
 +/// The sections of the settings on page setting `page`, or on the plugin's
 +/// page for `None`, grouped by [`phoenix_runtime::setting_groups`].
  pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
@@ -318,7 +335,7 @@ index 8ca33e5..ab3f0d0 100644
 -      }
 -      let is_field = matches!(
 -         setting.control,
--         Control::Text(_) | Control::Secret(_) | Control::Number(_)
+-         Control::Text(_) | Control::Secret(_) | Control::Number(_) | Control::Notice { .. }
 -      );
 -      let alone = is_field
 -         || matches!(
@@ -334,7 +351,10 @@ index 8ca33e5..ab3f0d0 100644
 -      let members = match joined {
 -         Some(title) => &mut group.get_or_insert_with(|| (title, Group::default())).1,
 -         None if alone => {
--            let mut own = section(&setting.title, rows);
+-            let mut own = match setting.control {
+-               Control::Notice { danger } => notice_section(&setting.title, rows, danger),
+-               _ => section(&setting.title, rows),
+-            };
 -            own.key = Some(Key::Setting(setting.key.clone()));
 -            sections.push(own);
 -            continue;
@@ -368,7 +388,11 @@ index 8ca33e5..ab3f0d0 100644
 +      .map(|group| {
 +         match group {
 +            SettingGroup::Own(setting) => {
-+               let mut own = section(&setting.title, keyed_rows(&plugin.name, setting));
++               let rows = keyed_rows(&plugin.name, setting);
++               let mut own = match setting.control {
++                  Control::Notice { danger } => notice_section(&setting.title, rows, danger),
++                  _ => section(&setting.title, rows),
++               };
 +               own.key = Some(Key::Setting(setting.key.clone()));
 +               own
 +            },
@@ -405,17 +429,17 @@ index 8ca33e5..ab3f0d0 100644
  
  /// The rows a setting of plugin `name` draws as.
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index ac0fcc9..0c92299 100644
+index 799966bc..15df21d8 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -403,6 +403,77 @@ pub enum Control {
+@@ -431,6 +431,77 @@ pub enum Control {
     View(View),
  }
  
 +/// Settings that draw as one section of a plugin's page.
 +pub enum SettingGroup<'a> {
-+   /// A text, secret or number field, or a select or multiselect without a
-+   /// section, that is a section of its own.
++   /// A text, secret or number field, a notice, or a select or multiselect
++   /// without a section, that is a section of its own.
 +   Own(&'a Setting),
 +   /// Settings that share one section under `title`.
 +   Shared {
@@ -428,8 +452,8 @@ index ac0fcc9..0c92299 100644
 +///
 +/// Switches, buttons, pages and views without a section share one "Settings"
 +/// group above the rest. A run of settings with the same section is one group
-+/// under it, and every text, secret and number field, and every select and
-+/// multiselect without a section, is a group of its own.
++/// under it, and every text, secret and number field and notice, and every
++/// select and multiselect without a section, is a group of its own.
 +pub fn setting_groups<'a>(
 +   settings: impl IntoIterator<Item = &'a Setting>,
 +) -> Vec<SettingGroup<'a>> {
@@ -439,7 +463,7 @@ index ac0fcc9..0c92299 100644
 +   for setting in settings {
 +      let field = matches!(
 +         setting.control,
-+         Control::Text(_) | Control::Secret(_) | Control::Number(_)
++         Control::Text(_) | Control::Secret(_) | Control::Number(_) | Control::Notice { .. }
 +      );
 +      let joined = setting.section.as_deref().filter(|_| !field);
 +      if run.as_ref().map(|(title, _)| *title) != joined
@@ -486,7 +510,7 @@ index ac0fcc9..0c92299 100644
  /// A "view" setting's tree, as [`Platform::setting_view`] parsed it.
  #[derive(Clone)]
  pub struct View(pub Arc<dyn Any + Send + Sync>);
-@@ -1209,3 +1280,84 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+@@ -1284,3 +1355,107 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
        }
     }
  }
@@ -569,5 +593,28 @@ index ac0fcc9..0c92299 100644
 +         (None, vec!["mode"]),
 +         (Some(""), vec!["bare"]),
 +      ]);
++   }
++
++   #[test]
++   fn notices_are_sections_of_their_own() {
++      let notice = |key: &str, section: Option<&str>, danger: bool| {
++         setting(key, section, Control::Notice { danger })
++      };
++      let settings = [
++         button("a1", Some("A")),
++         notice("warning", Some("A"), true),
++         button("a2", Some("A")),
++         notice("info", None, false),
++      ];
++      let shape: Vec<Option<&str>> = setting_groups(&settings)
++         .into_iter()
++         .map(|group| {
++            match group {
++               SettingGroup::Own(setting) => Some(setting.key.as_str()),
++               SettingGroup::Shared { .. } => None,
++            }
++         })
++         .collect();
++      assert_eq!(shape, vec![None, Some("warning"), None, Some("info")]);
 +   }
 +}

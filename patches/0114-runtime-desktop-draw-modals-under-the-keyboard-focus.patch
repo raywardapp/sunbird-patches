@@ -1,0 +1,418 @@
+From c541b7ea586a15fc8d562521f976a08ad3e08a5a Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:45:09 +0000
+Subject: [PATCH 114/128] runtime-desktop: draw modals under the keyboard focus
+ ring
+
+Desktop Phoenix draws the keyboard focus ring in a Deferred at a
+constant priority in the modal band of mana's layers. The runtime drew
+its modals at the priority of Discord's own modal layer, which is
+higher. Thus the modal card covered the ring, and Tab in a dialog
+showed no focus.
+
+A new locator finds the ring priority. It scans the function heads for
+a function that only returns a constant between the modal band start
+and the next band. It fails when it finds more or less than one such
+function. It also fails when no callee of the focus_ring.rs code calls
+the function.
+
+The runtime draws its modals one priority below the ring. When the
+locator fails, the runtime logs a warning and draws modals at the
+priority of the modal layer, as before.
+---
+ crates/runtime-desktop/src/located.rs |   4 +
+ crates/runtime-desktop/src/modal.rs   |  27 ++++--
+ crates/sigs/src/locate.rs             |  53 ++++++++++
+ crates/sigs/src/locate/modal.rs       | 133 +++++++++++++++++++++++---
+ crates/sigs/src/locate/rows.rs        |  45 +--------
+ 5 files changed, 199 insertions(+), 63 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index afdaae77..183db4bf 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -340,6 +340,8 @@ pub static SELECTABLE: Locator<Selectable> =
+ pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
+ pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
+ pub static LAYERS: Locator<Layers> = Locator::new("modal::layers", |ix| modal::layers(ix));
++pub static FOCUS_RING: Locator<usize> =
++   Locator::new("modal::focus_ring", |ix| modal::focus_ring(ix));
+ pub static DISMISS_STACK: Locator<DismissStack> =
+    Locator::new("dismiss_stack::dismiss_stack", |ix| {
+       dismiss_stack::dismiss_stack(ix)
+@@ -421,6 +423,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &RAIL_ITEM,
+       &DISMISS_STACK,
+       &LAYERS,
++      #[cfg(x86_desktop)]
++      &FOCUS_RING,
+       &CHANNEL_SIDEBAR,
+       &STREAM_QUALITY,
+       &SERVER_TOOLTIP,
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 8ebabea7..75140529 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -635,7 +635,8 @@ struct RawDeferred {
+ /// [`phoenix_sigs::locate::modal::layers`].
+ struct Layers {
+    deferred_into_any: DeferredIntoAnyFn,
+-   /// The priority Discord's own modals draw at, over its popouts.
++   /// The priority modals draw at: over Discord's popouts and under the
++   /// keyboard focus ring, which a dialog's buttons draw.
+    modal:             usize,
+ }
+ 
+@@ -1642,14 +1643,22 @@ pub fn install_layers(ix: &crate::located::LazyIndex<'_>) {
+       );
+       return;
+    };
+-   // SAFETY: the functions `sigs` found where the overlay list calls them,
+-   // with the signatures it calls them with.
+-   let layers = unsafe {
+-      let priority = std::mem::transmute::<usize, LayerPriorityFn>(found.priority);
+-      Layers {
+-         deferred_into_any: std::mem::transmute::<usize, DeferredIntoAnyFn>(deferred_into_any),
+-         modal:             priority(MODAL_LAYER, 0),
+-      }
++   let modal = match crate::located::FOCUS_RING.get(ix) {
++      Ok(ring) => ring - 1,
++      Err(err) => {
++         log::warn!("desktop modal: {err}, modals draw over the focus ring");
++         // SAFETY: the function `sigs` found where the overlay list calls it,
++         // with the signature it calls it with.
++         unsafe { std::mem::transmute::<usize, LayerPriorityFn>(found.priority)(MODAL_LAYER, 0) }
++      },
++   };
++   // SAFETY: the function `sigs` found where the overlay list calls it, with
++   // the signature it calls it with.
++   let layers = Layers {
++      deferred_into_any: unsafe {
++         std::mem::transmute::<usize, DeferredIntoAnyFn>(deferred_into_any)
++      },
++      modal,
+    };
+    log::info!(
+       "desktop modal: modals draw at layer priority {:#x}",
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index c3a1f3cd..19fc64c6 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -637,6 +637,18 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| modal::layers(ix).map(|found| format!("{found:x?}")),
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "focus ring",
++      families: DESKTOP,
++      run:      |ix| {
++         if matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
++            modal::focus_ring(ix).map(|ring| format!("{ring:#x}"))
++         } else {
++            Ok("not x86-64 code".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "mana select",
+       families: DESKTOP,
+@@ -2774,3 +2786,44 @@ mod tests {
+       assert!(x11_pick([(0x1000, two)], RDI).is_err());
+    }
+ }
++
++/// An ELF image of x86 `code` at 0x1000, its functions at the ULEB128 deltas
++/// in `starts` from 0x800.
++#[cfg(test)]
++pub(crate) fn code_image(
++   code: Vec<u8>,
++   starts: &'static [u8],
++) -> phoenix_hook::image::Image<'static> {
++   use phoenix_hook::image::{
++      DataHits,
++      Format,
++      FunctionStarts,
++      Image,
++      Segment,
++   };
++   Image {
++      path:            String::new(),
++      format:          Format::Elf,
++      build_id:        None,
++      segments:        vec![
++         Segment {
++            addr:       0x1000,
++            bytes:      std::borrow::Cow::Owned(code),
++            executable: true,
++            writable:   false,
++         },
++         Segment {
++            addr:       0x3000,
++            bytes:      std::borrow::Cow::Borrowed(starts),
++            executable: false,
++            writable:   false,
++         },
++      ],
++      eh_frame_hdr:    None,
++      arm_exidx:       None,
++      pdata:           None,
++      pointer_width:   8,
++      function_starts: Some(FunctionStarts::new(0x3000, starts.len(), 0x800)),
++      data_hits:       DataHits::default(),
++   }
++}
+diff --git a/crates/sigs/src/locate/modal.rs b/crates/sigs/src/locate/modal.rs
+index 0a7cf942..903d29ab 100644
+--- a/crates/sigs/src/locate/modal.rs
++++ b/crates/sigs/src/locate/modal.rs
+@@ -1,10 +1,13 @@
+ //! Discord's native modal overlay and GPUI's next-frame scheduler.
+ 
+-use std::collections::{
+-   BTreeSet,
+-   HashMap,
+-   HashSet,
+-   VecDeque,
++use std::{
++   collections::{
++      BTreeSet,
++      HashMap,
++      HashSet,
++      VecDeque,
++   },
++   ops::Range,
+ };
+ 
+ use iced_x86::{
+@@ -40,6 +43,9 @@ use crate::{
+    one,
+ };
+ 
++/// The priorities of mana's modal kind of layer, up to the next kind.
++const MODAL_BAND: Range<u64> = 0x1000_0000..0x2000_0000;
++const FOCUS_RING_SOURCE: &str = "mana-gpui/src/components/focus_ring.rs";
+ const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
+ 
+ /// What the native modal overlay builds and hooks.
+@@ -369,6 +375,53 @@ pub fn layers(ix: &Index<'_>) -> Found<Layers> {
+    })
+ }
+ 
++/// Locates the priority mana draws the keyboard focus ring at.
++///
++/// A modal drawn at or over it hides the ring. The priority comes from the one
++/// function that only returns a constant in [`MODAL_BAND`], and the ring's
++/// builder, a callee of the code that panics in `focus_ring.rs`, calls it.
++pub fn focus_ring(ix: &Index<'_>) -> Found<usize> {
++   let builders = ix
++      .source(FOCUS_RING_SOURCE)
++      .iter()
++      .flat_map(Func::calls)
++      .collect::<Vec<_>>();
++   focus_ring_in(ix, &builders)
++}
++
++/// [`focus_ring`] among the functions `builders` that can build the ring.
++fn focus_ring_in(ix: &Index<'_>, builders: &[usize]) -> Found<usize> {
++   let ret = ix.isa.ret();
++   let ring = ix
++      .heads(2, |head| ring_value(head, ret).is_some())
++      .one("focus ring priority")?;
++   let built = builders.iter().any(|&builder| {
++      ix.func(builder)
++         .is_ok_and(|builder| builder.calls().contains(&ring.start))
++   });
++   if !built {
++      return Err(format!(
++         "no focus ring builder calls the focus ring priority at {:#x}",
++         ring.start
++      ));
++   }
++   ring_value(&ring.head(2), ret).ok_or_else(|| format!("{:#x} returns no constant", ring.start))
++}
++
++/// The constant that `head`, a `mov ret, imm; ret`, returns in [`MODAL_BAND`].
++fn ring_value(head: &[Step], ret: Reg) -> Option<usize> {
++   match head {
++      [
++         Step {
++            op: Op::Imm { reg, value },
++            ..
++         },
++         Step { op: Op::Ret, .. },
++      ] if *reg == ret && MODAL_BAND.contains(value) => usize::try_from(*value).ok(),
++      _ => None,
++   }
++}
++
+ /// `(into_any, priority)` for each call in `steps` that `erases` and that gets,
+ /// in `deferred_arg`, a `Deferred` whose priority the call before it returned
+ /// and nothing changed in between.
+@@ -1050,14 +1103,21 @@ pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use super::deferred_calls;
+-   use crate::index::{
+-      Isa,
+-      Native,
+-      Op,
+-      Reg,
+-      Step,
+-      Value,
++   use super::{
++      deferred_calls,
++      focus_ring_in,
++   };
++   use crate::{
++      index::{
++         Index,
++         Isa,
++         Native,
++         Op,
++         Reg,
++         Step,
++         Value,
++      },
++      locate::code_image,
+    };
+ 
+    const ISA: Isa = Isa::X86_64 { win64: false };
+@@ -1128,4 +1188,51 @@ mod tests {
+       });
+       assert!(found.is_empty());
+    }
++
++   /// ULEB128 deltas of the three functions in [`rings`], from 0x800.
++   const RING_STARTS: [u8; 5] = [0x80, 0x10, 0x10, 0x10, 0x00];
++   const BUILDER: usize = 0x1000;
++   const OTHER: usize = 0x1020;
++
++   /// A builder at [`BUILDER`] that calls a function that returns `ring`, and
++   /// [`OTHER`], which returns `other`.
++   fn rings(ring: u32, other: u32) -> Vec<u8> {
++      let mut code = vec![0xCC; 0x30];
++      code[..6].copy_from_slice(&[0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3]);
++      for (at, value) in [(0x10, ring), (0x20, other)] {
++         code[at] = 0xB8;
++         code[at + 1..at + 5].copy_from_slice(&value.to_le_bytes());
++         code[at + 5] = 0xC3;
++      }
++      code
++   }
++
++   fn focus_ring_of(code: Vec<u8>, builders: &[usize]) -> crate::Found<usize> {
++      let image = code_image(code, &RING_STARTS);
++      focus_ring_in(&Index::new(&image, ISA), builders)
++   }
++
++   #[test]
++   fn the_one_constant_in_the_modal_band_that_the_builder_calls_is_the_ring() {
++      assert_eq!(
++         focus_ring_of(rings(0x1000_03FD, 0x405), &[BUILDER]),
++         Ok(0x1000_03FD)
++      );
++   }
++
++   #[test]
++   fn no_constant_in_the_modal_band_finds_no_ring() {
++      assert!(focus_ring_of(rings(0x0FFF_FFFF, 0x405), &[BUILDER]).is_err());
++      assert!(focus_ring_of(rings(0x2000_0000, 0x405), &[BUILDER]).is_err());
++   }
++
++   #[test]
++   fn two_constants_in_the_modal_band_find_no_ring() {
++      assert!(focus_ring_of(rings(0x1000_03FD, 0x1000_0300), &[BUILDER]).is_err());
++   }
++
++   #[test]
++   fn a_constant_no_builder_calls_is_no_ring() {
++      assert!(focus_ring_of(rings(0x1000_03FD, 0x405), &[OTHER]).is_err());
++   }
+ }
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index b53750c4..a5c34d56 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -1382,16 +1382,6 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::borrow::Cow;
+-
+-   use phoenix_hook::image::{
+-      DataHits,
+-      Format,
+-      FunctionStarts,
+-      Image,
+-      Segment,
+-   };
+-
+    use super::{
+       MemberListRow,
+       MemberName,
+@@ -1406,6 +1396,7 @@ mod tests {
+          Index,
+          Isa,
+       },
++      locate::code_image,
+    };
+ 
+    fn add(at: usize, child: usize, from: Option<usize>) -> NameAdd {
+@@ -1501,36 +1492,8 @@ mod tests {
+       0x80, 0x10, 0xB8, 0x01, 0x01, 0x0E, 0x1B, 0x02, 0x06, 0x06, 0x00,
+    ];
+ 
+-   fn image_of(code: Vec<u8>, starts: &'static [u8]) -> Image<'static> {
+-      Image {
+-         path:            String::new(),
+-         format:          Format::Elf,
+-         build_id:        None,
+-         segments:        vec![
+-            Segment {
+-               addr:       CLOSURE,
+-               bytes:      Cow::Owned(code),
+-               executable: true,
+-               writable:   false,
+-            },
+-            Segment {
+-               addr:       0x3000,
+-               bytes:      Cow::Borrowed(starts),
+-               executable: false,
+-               writable:   false,
+-            },
+-         ],
+-         eh_frame_hdr:    None,
+-         arm_exidx:       None,
+-         pdata:           None,
+-         pointer_width:   8,
+-         function_starts: Some(FunctionStarts::new(0x3000, starts.len(), 0x800)),
+-         data_hits:       DataHits::default(),
+-      }
+-   }
+-
+    fn name_calls_in(code: Vec<u8>, div: (usize, usize)) -> Found<Vec<usize>> {
+-      let image = image_of(code, &STARTS);
++      let image = code_image(code, &STARTS);
+       let ix = Index::new(&image, Isa::X86_64 { win64: false });
+       match name_calls(&ix, CLOSURE, false, 0x10, div)? {
+          MemberName::Calls { sites, .. } => Ok(sites),
+@@ -1605,7 +1568,7 @@ mod tests {
+ 
+    #[test]
+    fn the_member_list_hook_is_on_the_member_branch() {
+-      let image = image_of(LIST_ROW.to_vec(), &LIST_STARTS);
++      let image = code_image(LIST_ROW.to_vec(), &LIST_STARTS);
+       let ix = Index::new(&image, Isa::X86_64 { win64: false });
+       let row = ix
+          .func(CLOSURE)
+@@ -1626,7 +1589,7 @@ mod tests {
+    fn list_row_with(at: usize, bytes: &[u8]) -> Found<MemberListRow> {
+       let mut code = LIST_ROW.to_vec();
+       code[at..at + bytes.len()].copy_from_slice(bytes);
+-      let image = image_of(code, &LIST_STARTS);
++      let image = code_image(code, &LIST_STARTS);
+       let ix = Index::new(&image, Isa::X86_64 { win64: false });
+       ix.func(CLOSURE)
+          .and_then(|func| member_list_row_in(&ix, func))

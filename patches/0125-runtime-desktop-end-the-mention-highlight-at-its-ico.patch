@@ -1,0 +1,240 @@
+From e546c742c0ab09801807f9d2255416e9d0db70e6 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:36:29 +0000
+Subject: [PATCH 125/128] runtime-desktop: end the mention highlight at its
+ icon, make badges readable and explain identify
+
+The icon after a user mention had a 3px margin after it, which Discord
+uses after a game mention's icon, before the name. The mention's
+highlight also reaches 2px past the item. Thus the highlight went on
+6px after the red mark, and on phones it stops 1dp after it. The margin
+after the icon is now -2px, the same margin that Discord gives the dot
+before a role mention on its outer side. The highlight thus ends at the
+icon, as on phones.
+
+On a light theme, the text of the "Partial Desktop", "Unsupported" and
+"Unverified" badges was a pale color on a pale fill, with a contrast of
+1.3:1. On a light theme the text now has the same hue with a lightness
+of 0.25, for a contrast of at least 5.6:1. The dark theme colors do not
+change.
+
+The authorize dialog named the `identify` scope and did not say what it
+gives the app. When `identify` is the only scope, the dialog now says,
+in the words of Discord's authorize screen on phones, that the app gets
+access to the username, avatar and banner, and cannot read messages or
+send messages as the user. The dialog names other scopes as before.
+---
+ crates/runtime-desktop/src/discord.rs  | 47 ++++++++++++++++++---
+ crates/runtime-desktop/src/gpui.rs     | 56 +++++++++++++++++++++-----
+ crates/runtime-desktop/src/mentions.rs | 21 +++++++++-
+ 3 files changed, 108 insertions(+), 16 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index 48704135..e8219f6e 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -1517,6 +1517,26 @@ struct Authorized {
+    location: String,
+ }
+ 
++/// What the authorize dialog tells the user. It explains `identify` alone in
++/// the words of Discord's own authorize screen, and names any other scopes.
++fn authorize_text(name: &str, request: &Authorization) -> String {
++   let redirect = &request.redirect_uri;
++   match request.scopes.as_slice() {
++      [scope] if scope == "identify" => {
++         format!(
++            "{name} gets access to your username, avatar and banner. It cannot read your messages \
++             or send messages as you. Discord sends you back to {redirect}."
++         )
++      },
++      scopes => {
++         format!(
++            "{name} asks for: {}. Discord sends you back to {redirect}.",
++            scopes.join(", ")
++         )
++      },
++   }
++}
++
+ /// Asks the user in a native dialog, then authorizes with Phoenix's session.
+ /// Desktop has no authorize screen a link can open. The location holds a
+ /// credential and is never logged.
+@@ -1539,11 +1559,7 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+       .map_err(|_| unexpected(&info))?
+       .application
+       .name;
+-   let body = format!(
+-      "{name} asks for: {}. Discord sends you back to {}.",
+-      request.scopes.join(", "),
+-      request.redirect_uri,
+-   );
++   let body = authorize_text(&name, request);
+    let picked = modal::ask(
+       format!("Authorize {name}?"),
+       Some(ModalSection::Text {
+@@ -1580,6 +1596,27 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+ mod tests {
+    use super::*;
+ 
++   #[test]
++   fn the_authorize_dialog_explains_identify() {
++      let request = |scopes: &[&str]| {
++         Authorization {
++            client_id:     "1".to_owned(),
++            redirect_uri:  "https://example.com/back".to_owned(),
++            scopes:        scopes.iter().map(|&scope| scope.to_owned()).collect(),
++            response_type: "code".to_owned(),
++         }
++      };
++      assert_eq!(
++         authorize_text("App", &request(&["identify"])),
++         "App gets access to your username, avatar and banner. It cannot read your messages or \
++          send messages as you. Discord sends you back to https://example.com/back."
++      );
++      assert_eq!(
++         authorize_text("App", &request(&["identify", "guilds"])),
++         "App asks for: identify, guilds. Discord sends you back to https://example.com/back."
++      );
++   }
++
+    #[test]
+    fn extracts_send_channel_id() {
+       assert_eq!(
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index d8b129a8..d869088d 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1053,7 +1053,7 @@ impl Builder {
+    /// desktop plugins, when `str_into_any` and `div_push_any` are available.
+    fn compat_badge(&self, compat: DesktopCompat) -> Option<RawDiv> {
+       let label = compat.tag()?;
+-      let (bg, text) = compat.colors()?;
++      let (bg, text) = compat.colors(crate::mana_theme::dark())?;
+       let mut badge = self.text_line(label, text, 12.0)?;
+       self.style_div(&mut badge, |s| {
+          s.solid_background(bg);
+@@ -2559,6 +2559,9 @@ const DESKTOP_FULL: &[&str] = &[
+ 
+ const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
+ 
++/// The lightness of a compat badge's text on a light theme.
++const LIGHT_BADGE_TEXT: f32 = 0.25;
++
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ enum DesktopCompat {
+    Full,
+@@ -2590,17 +2593,20 @@ impl DesktopCompat {
+       }
+    }
+ 
+-   /// `(background, text)` HSLA colors for non-full compat badges.
+-   const fn colors(self) -> Option<([f32; 4], [f32; 4])> {
+-      match self {
+-         Self::Full => None,
++   /// `(background, text)` HSLA colors for non-full compat badges. On a light
++   /// theme the text is dark, for a contrast of at least 4.5:1 on the badge.
++   const fn colors(self, dark: bool) -> Option<([f32; 4], [f32; 4])> {
++      let (background, [h, s, l, a]) = match self {
++         Self::Full => return None,
+          // Warm amber
+-         Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
++         Self::Partial => ([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0]),
+          // Soft violet/purple — distinct from neutral buttons and red Remove
+-         Self::Unsupported => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
++         Self::Unsupported => ([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0]),
+          // Soft sky blue
+-         Self::Unverified => Some(([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0])),
+-      }
++         Self::Unverified => ([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0]),
++      };
++      let l = if dark { l } else { LIGHT_BADGE_TEXT };
++      Some((background, [h, s, l, a]))
+    }
+ }
+ 
+@@ -2709,6 +2715,38 @@ mod tests {
+ 
+    use super::matches_query;
+ 
++   #[test]
++   fn compat_badge_text_is_readable_on_both_themes() {
++      use phoenix_themes::{
++         Color,
++         Hsla,
++      };
++
++      use super::DesktopCompat;
++      let color = |[h, s, l, a]: [f32; 4]| Color::from_hsla(Hsla { h, s, l, a });
++      // The plugin card under a badge on each theme.
++      for (dark, card) in [
++         (true, Color::rgb(0x2B, 0x2D, 0x31)),
++         (false, Color::rgb(0xF4, 0xF4, 0xF5)),
++      ] {
++         for compat in [
++            DesktopCompat::Partial,
++            DesktopCompat::Unsupported,
++            DesktopCompat::Unverified,
++         ] {
++            let (background, text) = compat.colors(dark).unwrap();
++            let fill = card.mix(color(background).with_alpha(255), background[3]);
++            let contrast = color(text).contrast_ratio(fill);
++            assert!(
++               contrast >= 4.5,
++               "{:?} on a {} theme has a contrast of {contrast}",
++               compat.tag(),
++               if dark { "dark" } else { "light" }
++            );
++         }
++      }
++   }
++
+    #[test]
+    fn a_release_runs_only_the_action_its_press_started_on() {
+       use crate::modal::Click;
+diff --git a/crates/runtime-desktop/src/mentions.rs b/crates/runtime-desktop/src/mentions.rs
+index adfdf45a..ae96bb74 100644
+--- a/crates/runtime-desktop/src/mentions.rs
++++ b/crates/runtime-desktop/src/mentions.rs
+@@ -67,7 +67,10 @@ const CHILD_MARGIN: usize = 0x88;
+ /// What an unset label or id holds.
+ const UNSET: u8 = 0xFF;
+ const ICON_SIZE: f32 = 16.0;
+-const ICON_MARGIN: f32 = 3.0;
++/// The margin after the icon. The mention's highlight reaches 2px past the
++/// item, so the highlight ends at the icon, as on phones. Discord gives the
++/// dot before a role mention the same margin on its outer side.
++const ICON_END: f32 = -2.0;
+ /// The gap before the icon, after the mention's name, as on phones.
+ const ICON_GAP: f32 = 4.0;
+ const MAX_MESSAGES: usize = 4096;
+@@ -496,7 +499,7 @@ fn icon_child(source: u64, url: &str, after: usize) -> Child {
+    put(CHILD_ID, &[UNSET]);
+    put(CHILD_TEXT_AT, &after.to_le_bytes());
+    put(CHILD_ICON_SIZE, &ICON_SIZE.to_le_bytes());
+-   put(CHILD_MARGIN, &ICON_MARGIN.to_le_bytes());
++   put(CHILD_MARGIN, &ICON_END.to_le_bytes());
+    put(CHILD_MARGIN + 4, &ICON_GAP.to_le_bytes());
+    // SAFETY: the URL's 24 bytes fit at `CHILD_URL`, and the child, moved into
+    // the item, hands the `Arc` to Discord, which frees it.
+@@ -811,6 +814,20 @@ mod tests {
+       BODY.replace(None);
+    }
+ 
++   #[test]
++   fn an_icon_child_ends_the_highlight_at_the_icon() {
++      let child = icon_child(1, "icon", 5);
++      assert_eq!(
++         child.0[CHILD_MARGIN..CHILD_MARGIN + 4],
++         (-2.0f32).to_le_bytes(),
++         "the margin after the icon takes back the highlight's 2px"
++      );
++      assert_eq!(
++         child.0[CHILD_MARGIN + 4..CHILD_MARGIN + 8],
++         ICON_GAP.to_le_bytes()
++      );
++   }
++
+    #[test]
+    fn next_icon_needs_the_same_user_and_name() {
+       let id = 105;

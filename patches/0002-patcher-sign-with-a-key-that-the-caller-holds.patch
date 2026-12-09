@@ -1,7 +1,7 @@
-From c1b49c7c69829212258be12f2ea45ca0ef02c21a Mon Sep 17 00:00:00 2001
+From 726d015772824025644c7beb0be636bb13db72c6 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:14:48 +0000
-Subject: [PATCH 002/100] patcher: sign with a key that the caller holds
+Subject: [PATCH 002/128] patcher: sign with a key that the caller holds
 
 The patcher signed every APK with Sunbird's key and its proof of
 rotation, which a Rayward build must not use. SigningKey::generate makes
@@ -15,21 +15,21 @@ the repository root. Git ignores this directory and cargo clean leaves
 it in place, so the next APK can install over the last one.
 ---
  AGENTS.md                     |   2 +-
- Cargo.lock                    | 258 +++++++++++++++++++++-----
+ Cargo.lock                    | 258 ++++++++++++++++++++----
  README.md                     |   2 +-
  crates/patcher-web/Cargo.toml |   2 +
  crates/patcher-web/src/lib.rs |  39 +++-
  crates/patcher/Cargo.toml     |   6 +-
  crates/patcher/keys/README.md |  13 +-
- crates/patcher/src/lib.rs     |  46 +++--
- crates/patcher/src/main.rs    |  77 ++++++--
- crates/patcher/src/sign.rs    | 340 +++++++++++++++++++---------------
+ crates/patcher/src/lib.rs     |  52 ++---
+ crates/patcher/src/main.rs    |  77 +++++--
+ crates/patcher/src/sign.rs    | 364 ++++++++++++++++++----------------
  scripts/dev.ps1               |   3 +
  scripts/phoenix.nu            |   4 +-
- 12 files changed, 541 insertions(+), 251 deletions(-)
+ 12 files changed, 542 insertions(+), 280 deletions(-)
 
 diff --git a/AGENTS.md b/AGENTS.md
-index f8ffc04..13f47df 100644
+index 8171afcb..eb525be7 100644
 --- a/AGENTS.md
 +++ b/AGENTS.md
 @@ -10,7 +10,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
@@ -42,7 +42,7 @@ index f8ffc04..13f47df 100644
  - Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files. The one exception is `enum event` in `wit/gateway.wit`, the events whose payloads the SDK types. The host still checks each against the live registry when a plugin subscribes, and `subscribe-raw` reaches the rest by registry name.
  - No committed build output: `web/plugins/lib*.so` and `web/pkg/` are built by `scripts/site.nu`, plugin bundles by `web/tools/bundle-plugins.ts`. The Frida gadgets in `web/plugins/frida-*` are the one exception (kept for x86 WSA debugging).
 diff --git a/Cargo.lock b/Cargo.lock
-index cdb4635..e6383e0 100644
+index 3dfa410a..dfbb71da 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -144,7 +144,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -252,7 +252,7 @@ index cdb4635..e6383e0 100644
 +
  [[package]]
  name = "patcher"
- version = "0.6.9"
+ version = "0.7.2"
 @@ -1089,22 +1172,25 @@ dependencies = [
   "crc32fast",
   "flate2",
@@ -274,13 +274,13 @@ index cdb4635..e6383e0 100644
  
  [[package]]
  name = "patcher-web"
- version = "0.6.9"
+ version = "0.7.2"
  dependencies = [
 + "getrandom",
   "js-sys",
   "patcher",
   "wasm-bindgen",
-@@ -1269,16 +1355,6 @@ version = "0.2.18"
+@@ -1268,16 +1354,6 @@ version = "0.2.18"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
  
@@ -297,7 +297,7 @@ index cdb4635..e6383e0 100644
  [[package]]
  name = "pkcs8"
  version = "0.11.0"
-@@ -1339,6 +1415,33 @@ dependencies = [
+@@ -1338,6 +1414,33 @@ dependencies = [
   "syn 3.0.10",
  ]
  
@@ -331,7 +331,7 @@ index cdb4635..e6383e0 100644
  [[package]]
  name = "proc-macro-crate"
  version = "3.5.0"
-@@ -1463,6 +1566,16 @@ dependencies = [
+@@ -1462,6 +1565,16 @@ dependencies = [
   "serde_core",
  ]
  
@@ -348,7 +348,7 @@ index cdb4635..e6383e0 100644
  [[package]]
  name = "rquickjs"
  version = "0.14.0"
-@@ -1509,27 +1622,6 @@ dependencies = [
+@@ -1508,27 +1621,6 @@ dependencies = [
   "cc",
  ]
  
@@ -376,7 +376,7 @@ index cdb4635..e6383e0 100644
  [[package]]
  name = "rusqlite"
  version = "0.43.0"
-@@ -1580,6 +1672,20 @@ version = "1.2.0"
+@@ -1579,6 +1671,20 @@ version = "1.2.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
  
@@ -397,7 +397,7 @@ index cdb4635..e6383e0 100644
  [[package]]
  name = "semver"
  version = "1.0.28"
-@@ -1643,6 +1749,17 @@ dependencies = [
+@@ -1642,6 +1748,17 @@ dependencies = [
   "serde",
  ]
  
@@ -415,7 +415,7 @@ index cdb4635..e6383e0 100644
  [[package]]
  name = "sha2"
  version = "0.10.9"
-@@ -1750,6 +1867,12 @@ dependencies = [
+@@ -1749,6 +1866,12 @@ dependencies = [
   "misstep",
  ]
  
@@ -427,8 +427,8 @@ index cdb4635..e6383e0 100644
 +
  [[package]]
  name = "sunbird-sdk"
- version = "0.6.9"
-@@ -1846,6 +1969,27 @@ dependencies = [
+ version = "0.7.2"
+@@ -1845,6 +1968,27 @@ dependencies = [
   "syn 3.0.10",
  ]
  
@@ -456,7 +456,7 @@ index cdb4635..e6383e0 100644
  [[package]]
  name = "toml_datetime"
  version = "1.1.3+spec-1.1.0"
-@@ -2410,6 +2554,32 @@ dependencies = [
+@@ -2409,6 +2553,32 @@ dependencies = [
   "wasmparser 0.263.0",
  ]
  
@@ -490,10 +490,10 @@ index cdb4635..e6383e0 100644
  name = "zeroize"
  version = "1.9.2"
 diff --git a/README.md b/README.md
-index 167303f..76a3564 100644
+index 96355e6f..ab6f6c3d 100644
 --- a/README.md
 +++ b/README.md
-@@ -222,7 +222,7 @@ A few notes from the type file are worth knowing before you start:
+@@ -235,7 +235,7 @@ A few notes from the type file are worth knowing before you start:
  - **Runtime:** [`crates/runtime`](crates/runtime) starts QuickJS, gives each plugin its permission-scoped `phoenix` object, and evaluates the bundled and installed plugin files. The mobile and desktop runtime crates provide the platform settings, UI, and transport pieces behind that API.
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
@@ -503,7 +503,7 @@ index 167303f..76a3564 100644
  
  ## Building from source
 diff --git a/crates/patcher-web/Cargo.toml b/crates/patcher-web/Cargo.toml
-index 74d9aec..1ceaf54 100644
+index 74d9aec2..1ceaf54c 100644
 --- a/crates/patcher-web/Cargo.toml
 +++ b/crates/patcher-web/Cargo.toml
 @@ -9,6 +9,8 @@ version.workspace = true
@@ -516,7 +516,7 @@ index 74d9aec..1ceaf54 100644
  patcher      = { path = "../patcher" }
  wasm-bindgen = "=0.2.130"
 diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
-index b2cb9c6..c5e036e 100644
+index b2cb9c61..c5e036ea 100644
 --- a/crates/patcher-web/src/lib.rs
 +++ b/crates/patcher-web/src/lib.rs
 @@ -12,7 +12,10 @@ use std::{
@@ -624,7 +624,7 @@ index b2cb9c6..c5e036e 100644
 +   Ok(pair)
 +}
 diff --git a/crates/patcher/Cargo.toml b/crates/patcher/Cargo.toml
-index cd8c20a..23d0282 100644
+index cd8c20a7..23d02828 100644
 --- a/crates/patcher/Cargo.toml
 +++ b/crates/patcher/Cargo.toml
 @@ -10,16 +10,18 @@ base64       = { workspace = true }
@@ -649,7 +649,7 @@ index cd8c20a..23d0282 100644
  [lints]
  workspace = true
 diff --git a/crates/patcher/keys/README.md b/crates/patcher/keys/README.md
-index 864a8e8..62993fa 100644
+index 864a8e82..62993fa6 100644
 --- a/crates/patcher/keys/README.md
 +++ b/crates/patcher/keys/README.md
 @@ -1,11 +1,2 @@
@@ -667,7 +667,7 @@ index 864a8e8..62993fa 100644
 +These are Sunbird's historical APK signing files. No build reads them. Each build signs the APK
 +with the key and certificate that the caller supplies.
 diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
-index 2892473..1f6ac12 100644
+index dee85d49..fe7f5bf3 100644
 --- a/crates/patcher/src/lib.rs
 +++ b/crates/patcher/src/lib.rs
 @@ -6,9 +6,9 @@
@@ -691,7 +691,20 @@ index 2892473..1f6ac12 100644
  
  use crate::{
     icon_aliases::Format,
-@@ -571,7 +572,11 @@ impl<'a> Apk<'a> {
+@@ -177,12 +178,6 @@ pub fn manifest_info(apk: &[u8]) -> Result<manifest::Info, Error> {
+    manifest::read(&record.entry(apk).data()?)
+ }
+ 
+-/// Whether `apk` is signed with Sunbird's key, so an update this crate signs
+-/// installs over it.
+-pub fn signed_by_sunbird(apk: &[u8]) -> Result<bool, Error> {
+-   sign::by_phoenix(apk)
+-}
+-
+ /// The loader's name in the APK.
+ pub const LOADER: &str = host::INJECTED;
+ 
+@@ -575,7 +570,11 @@ impl<'a> Apk<'a> {
  
  /// Swaps the loader of an APK this patcher made, one merged from the splits,
  /// for `loader` and signs it again, so the install updates in place.
@@ -704,7 +717,7 @@ index 2892473..1f6ac12 100644
     let mut swapped = false;
     let mut entries = Vec::new();
     for record in zip::read(apk)? {
-@@ -596,12 +601,12 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
+@@ -600,12 +599,12 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
           "no {LOADER} for this machine in the APK"
        )));
     }
@@ -720,7 +733,7 @@ index 2892473..1f6ac12 100644
     Ok(Apk(archive.parts))
  }
  
-@@ -610,6 +615,7 @@ fn signed(entries: Vec<Entry<'_>>) -> Result<Apk<'_>, Error> {
+@@ -614,6 +613,7 @@ fn signed(entries: Vec<Entry<'_>>) -> Result<Apk<'_>, Error> {
  pub fn splits<'a>(
     apks: &'a mut [(String, Vec<u8>)],
     prepared: &'a Prepared,
@@ -728,7 +741,7 @@ index 2892473..1f6ac12 100644
     log: &mut dyn FnMut(&str),
  ) -> Result<Vec<(&'a str, Apk<'a>)>, Error> {
     let mut progress = Progress::default();
-@@ -631,7 +637,7 @@ pub fn splits<'a>(
+@@ -635,7 +635,7 @@ pub fn splits<'a>(
     patched
        .into_iter()
        .map(|(name, entries)| {
@@ -737,7 +750,7 @@ index 2892473..1f6ac12 100644
           log(&format!("signed {name}"));
           Ok((name, apk))
        })
-@@ -668,6 +674,7 @@ pub fn merge<'a>(
+@@ -672,6 +672,7 @@ pub fn merge<'a>(
     prepared: &'a Prepared,
     package: &PackageName,
     label: Option<&str>,
@@ -745,7 +758,7 @@ index 2892473..1f6ac12 100644
     log: &mut dyn FnMut(&str),
  ) -> Result<Apk<'a>, Error> {
     let (mut base, mut abi, mut configs) = (None, None, Vec::new());
-@@ -765,7 +772,7 @@ pub fn merge<'a>(
+@@ -769,7 +770,7 @@ pub fn merge<'a>(
     ));
  
     log("signing");
@@ -754,7 +767,7 @@ index 2892473..1f6ac12 100644
  }
  
  /// A piece of a streamed merged APK, in file order.
-@@ -776,24 +783,24 @@ pub enum MergePart<'a> {
+@@ -780,24 +781,24 @@ pub enum MergePart<'a> {
     Bytes(Cow<'a, [u8]>),
  }
  
@@ -786,7 +799,7 @@ index 2892473..1f6ac12 100644
     }
  
     fn emit_bytes(&mut self, bytes: Cow<'a, [u8]>) -> Result<(), Error> {
-@@ -859,6 +866,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+@@ -863,6 +864,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
     prepared: &'a Prepared,
     package: &PackageName,
     label: Option<&str>,
@@ -794,7 +807,7 @@ index 2892473..1f6ac12 100644
     log: &mut dyn FnMut(&str),
     emit: impl FnMut(MergePart<'a>) -> Result<(), Error>,
  ) -> Result<(), Error> {
-@@ -885,7 +893,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+@@ -889,7 +891,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
        Some(names) => format!("plugins: {}", names.join(", ")),
     });
  
@@ -803,7 +816,7 @@ index 2892473..1f6ac12 100644
     let mut progress = Progress::default();
     let mut names = emit_base_split(
        &mut stream,
-@@ -934,7 +942,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+@@ -938,7 +940,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
     reason = "streams the base split alongside the config tables it merges"
  )]
  fn emit_base_split<'a, S, F>(
@@ -812,7 +825,7 @@ index 2892473..1f6ac12 100644
     apks: &[&S],
     base_idx: usize,
     records: &[Record],
-@@ -1037,7 +1045,7 @@ where
+@@ -1041,7 +1043,7 @@ where
     reason = "streams the ABI split's libraries and appended payload"
  )]
  fn emit_abi_split<'a, S, F>(
@@ -822,7 +835,7 @@ index 2892473..1f6ac12 100644
     abi_src: &S,
     records: &[Record],
 diff --git a/crates/patcher/src/main.rs b/crates/patcher/src/main.rs
-index 724daae..a9c899b 100644
+index 724daae4..a9c899b9 100644
 --- a/crates/patcher/src/main.rs
 +++ b/crates/patcher/src/main.rs
 @@ -1,17 +1,19 @@
@@ -985,7 +998,7 @@ index 724daae..a9c899b 100644
     for (name, apk) in signed {
        save(&out.join(name), &apk)?;
 diff --git a/crates/patcher/src/sign.rs b/crates/patcher/src/sign.rs
-index e1c9813..2ce1ccf 100644
+index 853b2313..2ce1ccf6 100644
 --- a/crates/patcher/src/sign.rs
 +++ b/crates/patcher/src/sign.rs
 @@ -1,7 +1,5 @@
@@ -998,7 +1011,7 @@ index e1c9813..2ce1ccf 100644
  
  use std::{
     borrow::Cow,
-@@ -9,26 +7,52 @@ use std::{
+@@ -9,206 +7,241 @@ use std::{
     num::NonZero,
     ops::Range,
     panic,
@@ -1011,6 +1024,7 @@ index e1c9813..2ce1ccf 100644
 +   time::Duration,
  };
  
+-use memchr::memmem;
 -use rsa::{
 -   Pkcs1v15Sign,
 -   PrivateKey,
@@ -1056,7 +1070,16 @@ index e1c9813..2ce1ccf 100644
  };
  
  use crate::{
-@@ -40,170 +64,184 @@ use crate::{
+    Error,
+-   bytes::{
+-      Bytes,
+-      le32,
+-   },
++   bytes::le32,
+    zip::{
+       Archive,
+       Source,
+-      directory,
     },
  };
  
@@ -1240,7 +1263,7 @@ index e1c9813..2ce1ccf 100644
     }
 +   hasher.finalize().to_vec()
 +}
- 
++
 +/// The digest of one chunk, given as the slices of the parts it spans.
 +fn digest_chunk(slices: &[&[u8]]) -> Result<Vec<u8>, Error> {
 +   let size = le32(slices.iter().map(|slice| slice.len()).sum())?;
@@ -1249,7 +1272,7 @@ index e1c9813..2ce1ccf 100644
 +      .chain(slices.iter().copied());
 +   Ok(digest(&parts.collect::<Vec<_>>()))
 +}
-+
+ 
 +impl SigningKey {
 +   /// The signing block over the chunk `digests` of an APK.
     fn block(&self, digests: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
@@ -1368,7 +1391,7 @@ index e1c9813..2ce1ccf 100644
     }
  
     pub fn update(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
-@@ -212,13 +250,13 @@ impl Signer {
+@@ -217,13 +250,13 @@ impl Signer {
           self.buf.extend_from_slice(&bytes[..take]);
           bytes = &bytes[take..];
           if self.buf.len() == CHUNK {
@@ -1384,7 +1407,7 @@ index e1c9813..2ce1ccf 100644
           bytes = tail;
        }
        if !bytes.is_empty() {
-@@ -244,7 +282,7 @@ impl Signer {
+@@ -249,7 +282,7 @@ impl Signer {
  
     fn finish_section(&mut self) -> Result<(), Error> {
        if !self.buf.is_empty() {
@@ -1393,7 +1416,7 @@ index e1c9813..2ce1ccf 100644
           self.buf.clear();
        }
        Ok(())
-@@ -264,7 +302,7 @@ impl Signer {
+@@ -269,7 +302,7 @@ impl Signer {
        self.finish_section()?;
        self.update(end)?;
        self.finish_section()?;
@@ -1402,10 +1425,27 @@ index e1c9813..2ce1ccf 100644
        let start = le32(entries_len + block.len())?;
        end.get_mut(16..20)
           .ok_or(Error::Truncated)?
-@@ -273,19 +311,17 @@ impl Signer {
+@@ -278,36 +311,17 @@ impl Signer {
     }
  }
  
+-/// Whether `apk`'s signing block carries phoenix's certificate, as every APK
+-/// this crate signs does and an APK signed with another key does not.
+-pub fn by_phoenix(apk: &[u8]) -> Result<bool, Error> {
+-   let start = directory(apk)?.range.start;
+-   let bytes = Bytes(apk);
+-   let magic = start.checked_sub(MAGIC.len()).ok_or(Error::Truncated)?;
+-   if bytes.slice(magic..start)? != MAGIC {
+-      return Ok(false);
+-   }
+-   let size = magic.checked_sub(8).ok_or(Error::Truncated)?;
+-   let block = usize::try_from(u64::from_le_bytes(bytes.array(size)?))
+-      .ok()
+-      .and_then(|length| start.checked_sub(length.checked_add(8)?))
+-      .ok_or(Error::Truncated)?;
+-   Ok(memmem::find(bytes.slice(block..start)?, CERTIFICATE).is_some())
+-}
+-
 -/// Signs `archive`: the signing block goes in front of the central directory
 -/// and the end record points past it.
 -pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
@@ -1427,7 +1467,7 @@ index e1c9813..2ce1ccf 100644
  
     let start = le32(entries.iter().map(|part| part.len()).sum::<usize>() + block.len())?;
     let end = archive.parts[directory + 1].to_mut();
-@@ -319,7 +355,7 @@ fn split_section<'p>(parts: &'p [Cow<'_, [u8]>], out: &mut Vec<Vec<&'p [u8]>>) {
+@@ -341,7 +355,7 @@ fn split_section<'p>(parts: &'p [Cow<'_, [u8]>], out: &mut Vec<Vec<&'p [u8]>>) {
  
  /// The digests of `chunks` in order. Chunks are hashed independently, so on
  /// native targets threads take them one at a time from a shared index.
@@ -1436,7 +1476,7 @@ index e1c9813..2ce1ccf 100644
     let threads = if cfg!(target_arch = "wasm32") {
        1
     } else {
-@@ -333,7 +369,7 @@ fn digest_chunks(hash: Hash, chunks: &[Vec<&[u8]>]) -> Result<Vec<Vec<u8>>, Erro
+@@ -355,7 +369,7 @@ fn digest_chunks(hash: Hash, chunks: &[Vec<&[u8]>]) -> Result<Vec<Vec<u8>>, Erro
           let Some(chunk) = chunks.get(index) else {
              return Ok::<_, Error>(done);
           };
@@ -1445,7 +1485,7 @@ index e1c9813..2ce1ccf 100644
        }
     };
     let mut done = thread::scope(|scope| {
-@@ -372,6 +408,8 @@ mod tests {
+@@ -394,6 +408,8 @@ mod tests {
  
     #[test]
     fn streaming_signer_matches_batch_sign() {
@@ -1454,7 +1494,7 @@ index e1c9813..2ce1ccf 100644
        let sizes = [0usize, 13, CHUNK - 1, CHUNK, CHUNK + 7, 2 * CHUNK + 500];
        let payloads = sizes
           .into_iter()
-@@ -384,7 +422,7 @@ mod tests {
+@@ -406,7 +422,7 @@ mod tests {
           .map(|(name, data)| Entry::stored(name.clone(), &data[..]).unwrap())
           .collect::<Vec<_>>();
        let mut archive = zip::write(entries).unwrap();
@@ -1463,7 +1503,7 @@ index e1c9813..2ce1ccf 100644
        let batch = archive
           .parts
           .into_iter()
-@@ -392,7 +430,7 @@ mod tests {
+@@ -414,7 +430,7 @@ mod tests {
           .collect::<Vec<_>>();
  
        let mut writer = Writer::default();
@@ -1473,10 +1513,10 @@ index e1c9813..2ce1ccf 100644
        for (name, data) in &payloads {
           let entry = Entry::stored(name.clone(), &data[..]).unwrap();
 diff --git a/scripts/dev.ps1 b/scripts/dev.ps1
-index fdb9d36..6c818fe 100644
+index 1753f9fc..7aa6dd54 100644
 --- a/scripts/dev.ps1
 +++ b/scripts/dev.ps1
-@@ -294,7 +294,10 @@ try {
+@@ -342,7 +342,10 @@ try {
        (Join-Path $SplitDir "config.xxhdpi.apk"),
        (Join-Path $SplitDir "config.en.apk")
     ) | Where-Object { Test-Path $_ }
@@ -1488,7 +1528,7 @@ index fdb9d36..6c818fe 100644
        @plugins @splits
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 diff --git a/scripts/phoenix.nu b/scripts/phoenix.nu
-index a8be2ae..9837e98 100644
+index a8be2ae4..9837e988 100644
 --- a/scripts/phoenix.nu
 +++ b/scripts/phoenix.nu
 @@ -34,7 +34,9 @@ def main [--fast, ...apks: path] {

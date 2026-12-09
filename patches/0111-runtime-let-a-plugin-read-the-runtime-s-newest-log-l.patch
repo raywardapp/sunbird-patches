@@ -1,0 +1,287 @@
+From 89fbd17dd2ae524108758da0331151b7a9aa82ff Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 09:42:05 +0000
+Subject: [PATCH 111/128] runtime: let a plugin read the runtime's newest log
+ lines
+
+The Console page shows the newest lines of the runtime's log, but a
+plugin could not read them. A plugin that sends a problem report could
+not include the lines that show what went wrong.
+
+phoenix.consoleLines() now gives the kept lines, oldest first. Each line
+has its level, its text and the time it was logged as milliseconds since
+the Unix epoch, so a reader in another time zone can show it in its own
+time. The text is on one line and is cut to the length of a line in the
+log file. A plugin gets the full text of a bracketed line only when it
+wrote that line through phoenix.log, because a plugin can log any text
+and the runtime logs what plugins show under names such as [toast].
+Other bracketed lines keep only the name. Each text that is shown goes
+through the same scrub as a crash report, which removes IDs, email
+addresses and tokens.
+
+Only a plugin with the hooks permission gets phoenix.consoleLines().
+Such a plugin already reaches the host modules and the view tree, so the
+log gives it nothing new.
+
+The lines from phoenix.log now have their own log target, so the log
+can tell them from runtime lines. The rebuild progress callback logged
+its error without the name of its plugin, so that line now starts with
+the name.
+---
+ crates/runtime-mobile/src/rebuild.rs |  9 +--
+ crates/runtime/phoenix.d.ts          | 11 ++++
+ crates/runtime/src/console.rs        | 92 +++++++++++++++++++++++++++-
+ crates/runtime/src/crash.rs          |  2 +-
+ crates/runtime/src/js/mod.rs         | 27 +++++++-
+ 5 files changed, 130 insertions(+), 11 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
+index fdca3c95..22e3f0a9 100644
+--- a/crates/runtime-mobile/src/rebuild.rs
++++ b/crates/runtime-mobile/src/rebuild.rs
+@@ -744,17 +744,12 @@ fn report(event: Option<&Progress>) {
+          mobile.rebuild.borrow_mut().take();
+          return;
+       };
+-      let Some(callback) = mobile
+-         .rebuild
+-         .borrow()
+-         .as_ref()
+-         .map(|(_, callback)| callback.clone())
+-      else {
++      let Some((plugin, callback)) = mobile.rebuild.borrow().clone() else {
+          return;
+       };
+       let outcome = progress_object(&ctx, event).and_then(|event| callback.call::<_, ()>((event,)));
+       if let Err(err) = outcome.catch(&ctx) {
+-         log::warn!("rebuild onProgress: {err}");
++         log::warn!("[{plugin}] rebuild onProgress: {err}");
+       }
+    });
+ }
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 086b68c4..bd8ed393 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -946,6 +946,12 @@ declare namespace Phoenix {
+     after?(payload: P, ok: boolean): void;
+   }
+ 
++  interface ConsoleLine {
++    at: number;
++    level: "ERROR" | "WARN" | "INFO" | "DEBUG" | "TRACE";
++    text: string;
++  }
++
+   interface Log {
+     debug(...args: unknown[]): void;
+     info(...args: unknown[]): void;
+@@ -1085,6 +1091,11 @@ declare namespace Phoenix {
+     readonly runtimeVersion: number;
+     /// A 12-character digest of this runtime's inputs, which a plugin-only release keeps.
+     readonly build: string;
++    /// The runtime's newest log lines, oldest first, with IDs, email addresses and tokens taken out
++    /// of `text` as in a crash report. `at` is milliseconds since the Unix epoch. A line that another
++    /// plugin logged keeps only that plugin's name. Present with `hooks`, which already reaches
++    /// everything the runtime logs.
++    consoleLines(): ConsoleLine[];
+     /// Holds every hook point with `gateway`, and none without.
+     readonly gateway: Gateway;
+     /// Observes a hook point after the client handled it.
+diff --git a/crates/runtime/src/console.rs b/crates/runtime/src/console.rs
+index dd1f96a7..ae4cf1e6 100644
+--- a/crates/runtime/src/console.rs
++++ b/crates/runtime/src/console.rs
+@@ -34,11 +34,25 @@ const CAPACITY: usize = 200;
+ 
+ static LINES: Mutex<VecDeque<Line>> = Mutex::new(VecDeque::new());
+ 
+-/// A kept log line: its level, local time as `HH:MM:SS`, and text.
++/// The log target of the lines a plugin writes through `phoenix.log`.
++pub const PLUGIN_TARGET: &str = "plugin";
++
++/// A kept log line: its level, local time as `HH:MM:SS`, milliseconds since
++/// the Unix epoch, and text, and whether a plugin wrote it through
++/// `phoenix.log`.
+ #[derive(Clone)]
+ pub struct Line {
++   pub level:  log::Level,
++   pub time:   String,
++   pub at:     i64,
++   pub text:   String,
++   pub plugin: bool,
++}
++
++/// A kept line as a plugin reads it.
++pub struct Entry {
++   pub at:    i64,
+    pub level: log::Level,
+-   pub time:  String,
+    pub text:  String,
+ }
+ 
+@@ -220,7 +234,13 @@ impl<L: Log> Log for Tee<L> {
+       let line = Line {
+          level: record.level(),
+          time: clock(),
++         at: std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map_or(0, |since| {
++               i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
++            }),
+          text,
++         plugin: record.target() == PLUGIN_TARGET,
+       };
+       keep(line);
+       if let Some(platform) = crate::platform() {
+@@ -295,6 +315,41 @@ pub fn lines() -> Vec<Line> {
+       .collect()
+ }
+ 
++/// The kept lines, oldest first, as `plugin` reads them.
++#[must_use]
++pub fn lines_for(plugin: &str) -> Vec<Entry> {
++   LINES
++      .lock()
++      .unwrap_or_else(PoisonError::into_inner)
++      .iter()
++      .map(|line| shown_to(plugin, line))
++      .collect()
++}
++
++/// `line` with its text on one line, cut as the log file cuts it and scrubbed
++/// as a crash report is. A line that starts with a name in brackets keeps only
++/// that name unless `plugin` wrote it, since a plugin can log anything and the
++/// runtime logs what plugins show under names such as `[toast]`.
++fn shown_to(plugin: &str, line: &Line) -> Entry {
++   let text = match line
++      .text
++      .strip_prefix('[')
++      .and_then(|rest| rest.split_once("] "))
++   {
++      Some((name, _)) if !(line.plugin && name == plugin) => format!("[{name}] (left out)"),
++      _ => {
++         let mut text = line.text.replace('\n', "\\n");
++         text.truncate(text.floor_char_boundary(LINE_LIMIT));
++         crate::crash::scrub(&text)
++      },
++   };
++   Entry {
++      at: line.at,
++      level: line.level,
++      text,
++   }
++}
++
+ #[cfg(test)]
+ mod tests {
+    use super::*;
+@@ -303,10 +358,43 @@ mod tests {
+       Line {
+          level: log::Level::Info,
+          time: "13:12:03".to_owned(),
++         at: 1_764_900_000_000,
+          text,
++         plugin: false,
+       }
+    }
+ 
++   #[test]
++   fn a_plugin_reads_only_its_own_lines_and_the_runtime_s() {
++      let shown = |text: &str, plugin: bool| {
++         let entry = shown_to("rayward", &Line {
++            plugin,
++            ..line(text.to_owned())
++         });
++         assert_eq!(
++            (entry.at, entry.level),
++            (1_764_900_000_000, log::Level::Info)
++         );
++         entry.text
++      };
++      assert_eq!(
++         shown("[rayward] Problem report failed\nagain", true),
++         "[rayward] Problem report failed\\nagain"
++      );
++      assert_eq!(shown("[other] token abc", true), "[other] (left out)");
++      assert_eq!(
++         shown("[rayward] title from another plugin", false),
++         "[rayward] (left out)"
++      );
++      assert_eq!(
++         shown("patches: DM 1536714550064455691: no row", false),
++         "patches: DM <id>: no row"
++      );
++      let long = shown(&format!("[rayward] {}", "é".repeat(LINE_LIMIT)), true);
++      assert!(long.len() <= LINE_LIMIT);
++      assert!(long.starts_with("[rayward] é"));
++   }
++
+    #[test]
+    fn a_file_line_is_one_line_and_bounded() {
+       assert_eq!(
+diff --git a/crates/runtime/src/crash.rs b/crates/runtime/src/crash.rs
+index 8be562c0..7eb3dc1c 100644
+--- a/crates/runtime/src/crash.rs
++++ b/crates/runtime/src/crash.rs
+@@ -351,7 +351,7 @@ fn tail(text: &str, lines: usize) -> String {
+ /// does not start with 0, and run of 32 or more characters with both letters
+ /// and digits replaced with a placeholder. A run is letters, digits, `_` and
+ /// `-`.
+-fn scrub(text: &str) -> String {
++pub(crate) fn scrub(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    let mut previous = String::new();
+diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
+index 677603c4..b518dcac 100644
+--- a/crates/runtime/src/js/mod.rs
++++ b/crates/runtime/src/js/mod.rs
+@@ -1074,6 +1074,9 @@ fn api<'js>(
+    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
+    api.set("runtimeVersion", crate::update::NUMBER)?;
+    api.set("build", env!("RAYWARD_BUILD"))?;
++   if permissions.allows(Permission::Hooks) {
++      api.set("consoleLines", console_lines(ctx, plugin)?)?;
++   }
+    api.set(
+       "installFromUrl",
+       install_from_url(ctx, plugin, source, permissions)?,
+@@ -1135,7 +1138,12 @@ fn log_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
+                      .map_or_else(|| Ok("undefined".to_owned()), |json| json.to_string())
+                })
+                .collect::<rquickjs::Result<Vec<_>>>()?;
+-            log::log!(level, "[{name}] {}", parts.join(" "));
++            log::log!(
++               target: crate::console::PLUGIN_TARGET,
++               level,
++               "[{name}] {}",
++               parts.join(" ")
++            );
+             Ok::<_, rquickjs::Error>(())
+          })?,
+       )?;
+@@ -1143,6 +1151,23 @@ fn log_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
+    Ok(log)
+ }
+ 
++/// `phoenix.consoleLines`, the kept log lines as `plugin` reads them.
++fn console_lines<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
++   let owner = plugin.to_owned();
++   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
++      crate::console::lines_for(&owner)
++         .into_iter()
++         .map(|entry| {
++            let object = Object::new(ctx.clone())?;
++            object.set("at", entry.at)?;
++            object.set("level", entry.level.as_str())?;
++            object.set("text", entry.text)?;
++            Ok(object)
++         })
++         .collect::<rquickjs::Result<Vec<_>>>()
++   })
++}
++
+ /// The name and source of every `*.js` file in `dir`. A file that cannot be
+ /// read is logged and left out, so one bad download keeps no other plugin off.
+ fn installed(dir: &std::path::Path) -> Result<Vec<(String, String)>, Error> {

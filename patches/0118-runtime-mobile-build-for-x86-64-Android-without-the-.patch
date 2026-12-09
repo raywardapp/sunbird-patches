@@ -1,0 +1,100 @@
+From adb6927f8187d94b794e4accc5b825478e9da236 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 00:38:54 +0000
+Subject: [PATCH 118/128] runtime-mobile: build for x86-64 Android without the
+ access gate
+
+The access gate hooks the access evaluator with ShadowHook, which
+phoenix-hook gives only on Arm. Thus the runtime did not compile for
+x86-64 Android, which the emulator uses.
+
+The gate and the saved locators that only Arm code reads now build only
+on arm64 and armv7 Android. On x86-64 Android, the runtime starts
+without the gate. The staff unlock functions that do nothing on x86-64
+keep their signatures, as on armv7.
+---
+ crates/runtime-mobile/src/lib.rs   | 17 ++++++++++++++---
+ crates/runtime-mobile/src/staff.rs | 16 +++++++++++++---
+ 2 files changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index e1284ec0..1bbccc14 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -13,13 +13,21 @@ mod discord;
+ mod favorite_media;
+ #[cfg(target_os = "android")] mod fetch;
+ #[cfg(target_os = "android")] mod fonts;
+-#[cfg(target_os = "android")] mod gate;
+ #[cfg(target_os = "ios")] mod foundation;
++#[cfg(all(
++   target_os = "android",
++   any(target_arch = "aarch64", target_arch = "arm")
++))]
++mod gate;
+ mod host;
+ #[cfg(target_os = "android")] mod install;
+ mod js;
+ #[cfg(target_os = "android")] mod jvm;
+-#[cfg(target_os = "android")] mod located;
++#[cfg(all(
++   target_os = "android",
++   any(target_arch = "aarch64", target_arch = "arm")
++))]
++mod located;
+ mod patches;
+ mod picker;
+ #[cfg(target_os = "android")] mod rebuild;
+@@ -92,7 +100,10 @@ struct Mobile;
+ /// Starts phoenix inside Phoenix's mobile client.
+ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+    let image = phoenix_runtime::target()?;
+-   #[cfg(target_os = "android")]
++   #[cfg(all(
++      target_os = "android",
++      any(target_arch = "aarch64", target_arch = "arm")
++   ))]
+    gate::open(&image, &home);
+    let registry = phoenix_runtime::hook(&image)?;
+    phoenix_runtime::start_hooked(&Mobile, image, registry, home, bundled)
+diff --git a/crates/runtime-mobile/src/staff.rs b/crates/runtime-mobile/src/staff.rs
+index d8a0aef3..cdb2334a 100644
+--- a/crates/runtime-mobile/src/staff.rs
++++ b/crates/runtime-mobile/src/staff.rs
+@@ -12,6 +12,13 @@ use std::ffi::c_void;
+ 
+ use phoenix_hook::image::Image;
+ 
++#[cfg_attr(
++   not(any(target_arch = "aarch64", target_arch = "arm")),
++   allow(
++      clippy::missing_const_for_fn,
++      reason = "only the x86-64 one is a no-op"
++   )
++)]
+ pub fn start(image: &'static Image<'static>) {
+    imp::start(image);
+ }
+@@ -23,8 +30,11 @@ pub fn start(image: &'static Image<'static>) {
+ /// `store` is the store state a gateway handler was called with, and the
+ /// caller runs inside that handler.
+ #[cfg_attr(
+-   target_arch = "arm",
+-   allow(clippy::missing_const_for_fn, reason = "only the arm32 one is a no-op")
++   not(target_arch = "aarch64"),
++   allow(
++      clippy::missing_const_for_fn,
++      reason = "the arm32 and x86-64 ones are no-ops"
++   )
+ )]
+ pub unsafe fn apply(store: *mut c_void) {
+    // SAFETY: forwarded from the caller.
+@@ -164,7 +174,7 @@ mod imp {
+ 
+    use phoenix_hook::image::Image;
+ 
+-   pub fn start(_image: &'static Image<'static>) {}
++   pub const fn start(_image: &'static Image<'static>) {}
+ 
+    pub const unsafe fn apply(_state: *mut c_void) {}
+ }

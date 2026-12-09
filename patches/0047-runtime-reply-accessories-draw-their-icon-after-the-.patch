@@ -1,7 +1,7 @@
-From 0773ddfae195a94e4cd93b3c7da1b8af550ad120 Mon Sep 17 00:00:00 2001
+From fee547a3aa67c30ccd9211d9430f04d1c0d00998 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:57:28 +0000
-Subject: [PATCH 047/100] runtime: reply accessories draw their icon after the
+Subject: [PATCH 047/128] runtime: reply accessories draw their icon after the
  name in desktop reply previews
 
 On Desktop Phoenix for Linux x86_64, a reply accessory draws its icon
@@ -30,7 +30,7 @@ as text under the content.
  5 files changed, 395 insertions(+), 138 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index a614d49..1e4fd24 100644
+index 3875b9bd..2b3cf979 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -17,6 +17,10 @@
@@ -204,11 +204,11 @@ index a614d49..1e4fd24 100644
  /// the moment it is queued, and each queueing gives it a new revision.
 -static PILLS: LazyLock<RwLock<BoundedCache<Drawn>>> =
 +static AUTHOR_PILLS: LazyLock<RwLock<BoundedCache<Drawn>>> =
-+   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_PILLS)));
-+static REPLY_PILLS: LazyLock<RwLock<BoundedCache<Drawn>>> =
     LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_PILLS)));
 -static AUTHOR_COUNT: AtomicUsize = AtomicUsize::new(0);
 -static PILL_WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
++static REPLY_PILLS: LazyLock<RwLock<BoundedCache<Drawn>>> =
++   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_PILLS)));
 +/// How many accessories each spot has, by `Spot`.
 +static COUNTS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 +static PILL_WORKER: OnceLock<mpsc::Sender<Key>> = OnceLock::new();
@@ -461,8 +461,8 @@ index a614d49..1e4fd24 100644
        }
        if !pill.text.is_empty() {
           let text = SmolStr::new(&pill.text);
-@@ -914,12 +1017,48 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
-          }
+@@ -885,7 +988,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+          return node;
        }
     }
 -   match std::panic::catch_unwind(|| pills_for(message_id)) {
@@ -470,6 +470,8 @@ index a614d49..1e4fd24 100644
        Ok(pills) if !pills.is_empty() => append_pills(node, symbols, pills),
        _ => node,
     }
+@@ -942,6 +1045,42 @@ fn append_drawn(
+    node
  }
  
 +/// `child_node` adding the reply preview's name, then the reply accessories'
@@ -511,7 +513,7 @@ index a614d49..1e4fd24 100644
  /// Message header decorations on arm64
  /// ([`phoenix_sigs::locate::header::message_header`]).
  #[cfg(arm64_desktop)]
-@@ -1182,8 +1321,8 @@ mod tests {
+@@ -1221,8 +1360,8 @@ mod tests {
        }
     }
  
@@ -522,7 +524,7 @@ index a614d49..1e4fd24 100644
           drawn
              .pills
              .iter()
-@@ -1192,43 +1331,79 @@ mod tests {
+@@ -1231,43 +1370,79 @@ mod tests {
        })
     }
  
@@ -624,10 +626,10 @@ index a614d49..1e4fd24 100644
     }
  }
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 8d4fcc2..e123179 100644
+index e23de81e..ea97ff51 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -70,7 +70,9 @@ use crate::{
+@@ -74,7 +74,9 @@ use crate::{
     forward,
     headers::{
        self,
@@ -637,7 +639,7 @@ index 8d4fcc2..e123179 100644
     },
     holds::{
        self,
-@@ -114,16 +116,17 @@ pub struct DesktopAccessory<'js> {
+@@ -118,16 +120,17 @@ pub struct DesktopAccessory<'js> {
     pub plugin:   String,
     pub priority: i32,
     pub render:   Function<'js>,
@@ -662,7 +664,7 @@ index 8d4fcc2..e123179 100644
  }
  
  /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
-@@ -276,7 +279,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
+@@ -286,7 +289,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
        .accessories
        .borrow()
        .iter()
@@ -671,7 +673,7 @@ index 8d4fcc2..e123179 100644
        .cloned()
        .collect()
  }
-@@ -380,8 +383,8 @@ pub fn render_accessories(
+@@ -390,8 +393,8 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -682,7 +684,7 @@ index 8d4fcc2..e123179 100644
  fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
     if let Some(text) = value.as_string() {
        let text = text.to_string().ok()?;
-@@ -423,9 +426,9 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
+@@ -433,9 +436,9 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
     })
  }
  
@@ -695,7 +697,7 @@ index 8d4fcc2..e123179 100644
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return;
     };
-@@ -433,14 +436,14 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -443,14 +446,14 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
        .accessories
        .borrow()
        .iter()
@@ -712,7 +714,7 @@ index 8d4fcc2..e123179 100644
        return;
     };
     for acc in snapshot {
-@@ -453,18 +456,12 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -463,18 +466,12 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
              };
              let plugin = acc.plugin.clone();
              let resolved = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -733,7 +735,7 @@ index 8d4fcc2..e123179 100644
              });
              if let (Ok(then), Ok(resolved), Ok(rejected)) =
                 (promise.get::<_, Function<'_>>("then"), resolved, rejected)
-@@ -473,26 +470,20 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -483,26 +480,20 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
              }
           },
           Ok(val) => {
@@ -766,7 +768,7 @@ index 8d4fcc2..e123179 100644
  }
  
  /// The plugin API name registering `place`'s decorations.
-@@ -741,12 +732,16 @@ fn add_message_accessory<'js>(
+@@ -751,12 +742,16 @@ fn add_message_accessory<'js>(
  
     let render = options.get::<_, Function<'js>>("render")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
@@ -787,7 +789,7 @@ index 8d4fcc2..e123179 100644
        } else {
           accessories::clear_cache();
        }
-@@ -763,7 +758,7 @@ fn add_message_accessory<'js>(
+@@ -773,7 +768,7 @@ fn add_message_accessory<'js>(
           plugin: plugin.to_owned(),
           priority,
           render,
@@ -796,7 +798,7 @@ index 8d4fcc2..e123179 100644
        });
        count_accessories(&list);
     }
-@@ -783,7 +778,7 @@ fn add_message_accessory<'js>(
+@@ -793,7 +788,7 @@ fn add_message_accessory<'js>(
           ctx.clone(),
           move |ctx: Ctx<'js>, message_id: Opt<Option<String>>| {
              match message_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
@@ -806,10 +808,10 @@ index 8d4fcc2..e123179 100644
                    if let Some(revision) = accessories::begin_render(mid) {
                       let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 1675cbf..549f1cc 100644
+index d4c6cb08..d8ec5674 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1729,8 +1729,10 @@ declare namespace Phoenix {
+@@ -1772,8 +1772,10 @@ declare namespace Phoenix {
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
      /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory draws its
      /// text, icon and background as a pill. The pill ignores `detail`, `label` and `onPress`, and
@@ -823,10 +825,10 @@ index 1675cbf..549f1cc 100644
        placement?: "content" | "header" | "author" | "reply" | "mention";
        priority?: number;
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index 66be972..aa176f9 100644
+index 169ee2d0..b8fcc8c8 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -1210,3 +1210,83 @@ fn node_image(ix: &Index<'_>, child_node: usize) -> Found<NodeImage> {
+@@ -1227,3 +1227,83 @@ fn node_image(ix: &Index<'_>, child_node: usize) -> Found<NodeImage> {
     images.dedup();
     one("header image leaf", &images)
  }
@@ -911,7 +913,7 @@ index 66be972..aa176f9 100644
 +   })
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index bfe102e..8cd416d 100644
+index a6d2f25c..2dfa233f 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
 @@ -443,6 +443,11 @@ fn check(

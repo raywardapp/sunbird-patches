@@ -1,0 +1,207 @@
+From a5e9accfe61cc9b8df101747502c0f5f514e657e Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 16:12:45 +0000
+Subject: [PATCH 117/128] runtime-desktop: draw a member list pill that arrives
+ after its row
+
+Desktop Phoenix 0.1.0.2498 builds a member list row as builder nodes,
+and builds the nodes again only when the member changes, for example on
+hover. The member list hook added the pills component only when the
+answer for the member was already known. A row built before its answer
+arrived therefore got no component, and a redraw did not add one. After
+a cold start, the pill of the signed-in user showed only after the
+pointer moved over the row.
+
+The hook now adds the component for each member. The component asks for
+the pills each time it draws, so the answer shows on the next redraw. It
+adds its end space only when it has pills, so a row without pills keeps
+its layout.
+---
+ crates/runtime-desktop/src/gpui.rs    | 10 +++--
+ crates/runtime-desktop/src/members.rs | 62 +++++++++++++++++----------
+ crates/runtime-desktop/src/users.rs   | 21 ++++-----
+ 3 files changed, 57 insertions(+), 36 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 802f0711..504dcb14 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2293,17 +2293,18 @@ pub fn pill_style(s: &Style, pill: &Pill) {
+ /// its background. A pill with no text, no detail it can show and no icon that
+ /// can be drawn is left out. `listen` gets the box of each pill that has a
+ /// press, with its accessory, and returns whether it added the listener.
++/// Returns whether it added the pills.
+ pub fn append_pills(
+    div: *mut c_void,
+    pills: &[Pill],
+    lead: f32,
+    listen: impl Fn(&mut RawDiv, u64) -> bool,
+-) {
++) -> bool {
+    let Some(sym) = SYMBOLS.get() else {
+-      return;
++      return false;
+    };
+    let Some(push) = sym.div_push_any else {
+-      return;
++      return false;
+    };
+    let mut pills = pills
+       .iter()
+@@ -2318,7 +2319,7 @@ pub fn append_pills(
+       })
+       .peekable();
+    if div.is_null() || pills.peek().is_none() {
+-      return;
++      return false;
+    }
+    let b = Builder::new(sym);
+    let mut row = b.h_row(4.0, false);
+@@ -2377,6 +2378,7 @@ pub fn append_pills(
+          .cast::<c_void>();
+       push(children, any.as_mut_ptr());
+    }
++   true
+ }
+ 
+ /// The pill's icon, when it has one and this render [`can_draw_images`].
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index c50daab9..4d0f2a94 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -602,18 +602,22 @@ unsafe extern "C" fn line_child_detour(line: usize, name: usize, frame: *const u
+          .read_unaligned()
+          .read_unaligned()
+    };
+-   if user_id < MIN_SNOWFLAKE || !has_pills(user_id) {
+-      return line;
+-   }
+-   add_list_pills(line, user_id).unwrap_or(line)
++   with_list_pills(line, user_id, add_list_pills)
+ }
+ 
+-/// Whether the member decorations or the user accessories drew something for
+-/// `user_id`, queueing them when unknown.
+-fn has_pills(user_id: u64) -> bool {
+-   let members = MEMBERS.active() && lines_for(user_id).is_some();
+-   let accessories = users::USERS.active() && !users::USERS.pills_for(user_id).is_empty();
+-   members || accessories
++/// Adds the pills component of `user_id` to a member list `line` with `add`.
++/// Phoenix builds the row's nodes again only when the member changes, so a
++/// row built before its answer arrives must already hold the component that
++/// draws it.
++fn with_list_pills(
++   line: usize,
++   user_id: u64,
++   add: impl FnOnce(usize, u64) -> Option<usize>,
++) -> usize {
++   if user_id < MIN_SNOWFLAKE {
++      return line;
++   }
++   add(line, user_id).unwrap_or(line)
+ }
+ 
+ /// Adds a component drawing `user_id`'s decorations to the member's name line.
+@@ -654,13 +658,14 @@ unsafe extern "C" fn list_pills(
+    // SAFETY: the Rc holds the user id until its drop.
+    let user_id = unsafe { data.read() };
+    let mut row = gpui::h_row(LIST_GAP, false).expect("install checked the GPUI builders");
+-   gpui::style_div(&mut row, |s| {
+-      s.length(s.at.padding[3], gpui::gpui_px(LIST_GAP));
+-      s.float(s.at.flex_shrink, 0.0);
+-   });
+    let div = row.as_mut_ptr().cast::<c_void>();
+-   decorate(div, user_id, 0.0);
+-   users::decorate(users::Kind::User, div, user_id, 0.0);
++   let members = decorate(div, user_id, 0.0);
++   if users::decorate(users::Kind::User, div, user_id, 0.0) || members {
++      gpui::style_div(&mut row, |s| {
++         s.length(s.at.padding[3], gpui::gpui_px(LIST_GAP));
++         s.float(s.at.flex_shrink, 0.0);
++      });
++   }
+    // SAFETY: `out` is Discord's AnyElement return slot.
+    unsafe { out.write(gpui::div_any(row).expect("install checked the GPUI builders")) };
+    out
+@@ -1039,14 +1044,15 @@ unsafe extern "C" fn name_child_detour<const SLOT: usize>(
+ }
+ 
+ /// Appends what the member decorations drew for `user_id` to `row`, `lead`
+-/// pixels after the name.
+-fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
++/// pixels after the name. Returns whether they drew something.
++fn decorate(row: *mut c_void, user_id: u64, lead: f32) -> bool {
+    if !MEMBERS.active() || user_id < MIN_SNOWFLAKE {
+-      return;
+-   }
+-   if let Some(lines) = lines_for(user_id) {
+-      let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, lead));
++      return false;
+    }
++   let Some(lines) = lines_for(user_id) else {
++      return false;
++   };
++   std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, lead)).unwrap_or(false)
+ }
+ 
+ /// The text decorations drew for `user_id`, queueing them when unknown.
+@@ -1438,6 +1444,18 @@ mod tests {
+       DECORATIONS.cache.read().unwrap().contains_key(user_id)
+    }
+ 
++   #[test]
++   fn a_member_row_without_an_answer_yet_gets_the_pills_component() {
++      let user_id = 1_536_714_550_064_455_691;
++      let mut added = Vec::new();
++      let line = with_list_pills(7, user_id, |line, user_id| {
++         added.push(user_id);
++         Some(line + 1)
++      });
++      assert_eq!((line, added), (8, vec![user_id]));
++      assert_eq!(with_list_pills(7, 42, |_, _| panic!("not a user")), 7);
++   }
++
+    #[test]
+    fn a_render_from_before_a_clear_is_not_kept() {
+       let before = DECORATIONS.generation();
+diff --git a/crates/runtime-desktop/src/users.rs b/crates/runtime-desktop/src/users.rs
+index ee881a1a..9ea8b477 100644
+--- a/crates/runtime-desktop/src/users.rs
++++ b/crates/runtime-desktop/src/users.rs
+@@ -93,25 +93,26 @@ pub fn hooked(kind: Kind) -> bool {
+ }
+ 
+ /// Appends the pills `kind`'s accessories drew for `user_id` to `row`,
+-/// `lead` pixels after the name.
+-pub fn decorate(kind: Kind, row: *mut c_void, user_id: u64, lead: f32) {
++/// `lead` pixels after the name. Returns whether they drew something.
++pub fn decorate(kind: Kind, row: *mut c_void, user_id: u64, lead: f32) -> bool {
+    let cache = kind.cache();
+    if !cache.active() || user_id < MIN_SNOWFLAKE {
+-      return;
++      return false;
+    }
+-   if let Ok(pills) = panic::catch_unwind(|| cache.pills_for(user_id))
+-      && !pills.is_empty()
+-   {
+-      let _ = panic::catch_unwind(|| {
++   let Ok(pills) = panic::catch_unwind(|| cache.pills_for(user_id)) else {
++      return false;
++   };
++   !pills.is_empty()
++      && panic::catch_unwind(|| {
+          gpui::append_pills(row, &pills, lead, |pill, accessory| {
+             listen(pill, Press {
+                user_id,
+                accessory,
+                kind,
+             })
+-         });
+-      });
+-   }
++         })
++      })
++      .unwrap_or(false)
+ }
+ 
+ /// A press on a pill of `kind`'s accessory `accessory` for `user_id`.

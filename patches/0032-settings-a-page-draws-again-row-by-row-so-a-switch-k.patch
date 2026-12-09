@@ -1,7 +1,7 @@
-From dcf48799af3d4c9af91a0aaaffe0de8c51bed535 Mon Sep 17 00:00:00 2001
+From 09c68c45774577c5dcbe48febc43b3cde8aae565 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:27:44 +0000
-Subject: [PATCH 032/100] settings: a page draws again row by row, so a switch
+Subject: [PATCH 032/128] settings: a page draws again row by row, so a switch
  keeps its node
 
 A page drew again in place only when every section kept its shape. In
@@ -42,17 +42,17 @@ title in another language.
  crates/runtime-mobile/src/settings/cards.rs  |   1 +
  crates/runtime-mobile/src/settings/mod.rs    |  48 +-
  crates/runtime-mobile/src/settings/pages.rs  |   7 +-
- crates/runtime-mobile/src/settings/plugin.rs |  69 ++-
+ crates/runtime-mobile/src/settings/plugin.rs |  71 ++-
  crates/runtime-mobile/src/settings/render.rs | 199 +++++--
  crates/runtime-mobile/src/settings/rows.rs   |   3 +
  crates/runtime-mobile/src/settings/tests.rs  | 536 +++++++++++++++++++
  crates/runtime-mobile/src/settings/tree.rs   |  48 +-
  crates/runtime/phoenix.d.ts                  |   2 +
- 9 files changed, 803 insertions(+), 110 deletions(-)
+ 9 files changed, 803 insertions(+), 112 deletions(-)
  create mode 100644 crates/runtime-mobile/src/settings/tests.rs
 
 diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
-index 0739842..9cacb88 100644
+index 0739842a..9cacb88c 100644
 --- a/crates/runtime-mobile/src/settings/cards.rs
 +++ b/crates/runtime-mobile/src/settings/cards.rs
 @@ -184,6 +184,7 @@ pub fn grow(mut tree: Tree) -> Tree {
@@ -64,7 +64,7 @@ index 0739842..9cacb88 100644
        props,
        kids,
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index 06ce0a4..4f318e8 100644
+index 06ce0a43..4f318e84 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
 @@ -15,6 +15,7 @@ mod pages;
@@ -140,7 +140,7 @@ index 06ce0a4..4f318e8 100644
  static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
  /// Set while a [`Job::Log`] is queued, so a burst of lines costs one update.
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 5e0544e..9b6439e 100644
+index 23dc4bae..a80be740 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -40,6 +40,7 @@ use crate::settings::{
@@ -171,10 +171,10 @@ index 5e0544e..9b6439e 100644
           .collect()
     };
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 31b303c..8ca33e5 100644
+index b2237afa..5e1332c6 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
-@@ -30,7 +30,10 @@ use crate::{
+@@ -32,7 +32,10 @@ use crate::{
           view_row,
        },
        theme::Color,
@@ -186,9 +186,9 @@ index 31b303c..8ca33e5 100644
     },
  };
  
-@@ -123,14 +126,18 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
- /// under it, and every text, secret and number field and every select and
- /// multiselect without a section is a section of its own.
+@@ -125,14 +128,18 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+ /// under it, and every notice, text, secret and number field and every select
+ /// and multiselect without a section is a section of its own.
  pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
 -   let mut loose = Vec::new();
 +   let mut loose = Group::default();
@@ -207,8 +207,8 @@ index 31b303c..8ca33e5 100644
 +      }
        let is_field = matches!(
           setting.control,
-          Control::Text(_) | Control::Secret(_) | Control::Number(_)
-@@ -142,30 +149,48 @@ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
+          Control::Text(_) | Control::Secret(_) | Control::Number(_) | Control::Notice { .. }
+@@ -144,35 +151,51 @@ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
           );
        let joined = setting.section.as_deref().filter(|_| !is_field);
        if group.as_ref().map(|(title, _)| *title) != joined
@@ -224,15 +224,20 @@ index 31b303c..8ca33e5 100644
 -               .get_or_insert_with(|| (title, Vec::new()))
 -               .1
 -               .extend(rows);
+-         },
 +      let members = match joined {
 +         Some(title) => &mut group.get_or_insert_with(|| (title, Group::default())).1,
-+         None if alone => {
-+            let mut own = section(&setting.title, rows);
+          None if alone => {
+-            sections.push(match setting.control {
++            let mut own = match setting.control {
+                Control::Notice { danger } => notice_section(&setting.title, rows, danger),
+                _ => section(&setting.title, rows),
+-            });
++            };
 +            own.key = Some(Key::Setting(setting.key.clone()));
 +            sections.push(own);
 +            continue;
           },
--         None if alone => sections.push(section(&setting.title, rows)),
 -         None => loose.extend(rows),
 -      }
 +         None => &mut loose,
@@ -272,7 +277,7 @@ index 31b303c..8ca33e5 100644
  /// The rows a setting of plugin `name` draws as.
  fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
     let description = setting.description.as_deref();
-@@ -219,11 +244,13 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+@@ -226,11 +249,13 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
           options
              .iter()
              .map(|choice| {
@@ -289,7 +294,7 @@ index 31b303c..8ca33e5 100644
              .collect()
        },
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index c876fb3..c3178b1 100644
+index c876fb3c..c3178b18 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -1,12 +1,16 @@
@@ -570,36 +575,36 @@ index c876fb3..c3178b1 100644
              sections,
              slots,
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 7c65d04..605e747 100644
+index 14ea5309..e14575dc 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
-@@ -26,6 +26,7 @@ use crate::{
-       theme::template_props,
+@@ -29,6 +29,7 @@ use crate::{
+       },
        tree::{
           Animate,
 +         Key,
           Tree,
           text,
        },
-@@ -48,6 +49,7 @@ pub fn section(title: &str, rows: Vec<Tree>) -> Tree {
-    let layouts = templates();
-    let mut section = Tree::from_template(&layouts.section);
-    let mut group = Tree::from_template(&layouts.group);
-+   group.key = Some(Key::Body);
-    group.kids = rows
-       .into_iter()
-       .enumerate()
-@@ -62,6 +64,7 @@ pub fn section(title: &str, rows: Vec<Tree>) -> Tree {
-       section.kids.push(header);
+@@ -65,6 +66,7 @@ fn section_with_title(title: &str, rows: Vec<Tree>, title_color: Option<i64>) ->
     }
-    section.kids.push(group);
+    if !rows.is_empty() {
+       let mut group = Tree::from_template(&layouts.group);
++      group.key = Some(Key::Body);
+       group.kids = rows
+          .into_iter()
+          .enumerate()
+@@ -75,6 +77,7 @@ fn section_with_title(title: &str, rows: Vec<Tree>, title_color: Option<i64>) ->
+          .collect();
+       section.kids.push(group);
+    }
 +   section.key = Some(Key::Section(title.to_owned()));
     section
  }
  
 diff --git a/crates/runtime-mobile/src/settings/tests.rs b/crates/runtime-mobile/src/settings/tests.rs
 new file mode 100644
-index 0000000..14f0641
+index 00000000..14f0641c
 --- /dev/null
 +++ b/crates/runtime-mobile/src/settings/tests.rs
 @@ -0,0 +1,536 @@
@@ -1140,7 +1145,7 @@ index 0000000..14f0641
 +   assert_eq!(deletes(&ops), shown);
 +}
 diff --git a/crates/runtime-mobile/src/settings/tree.rs b/crates/runtime-mobile/src/settings/tree.rs
-index 05a82c1..da50ab4 100644
+index 05a82c15..da50ab45 100644
 --- a/crates/runtime-mobile/src/settings/tree.rs
 +++ b/crates/runtime-mobile/src/settings/tree.rs
 @@ -26,6 +26,9 @@ use crate::{
@@ -1234,10 +1239,10 @@ index 05a82c1..da50ab4 100644
  
  pub fn text(value: &str) -> Value {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index b20747d..f5b404b 100644
+index cf4c77c5..a601e1a6 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1431,6 +1431,8 @@ declare namespace Phoenix {
+@@ -1474,6 +1474,8 @@ declare namespace Phoenix {
      kind?: string;
      props?: Record<string, unknown>;
      children?: SettingViewNode[];

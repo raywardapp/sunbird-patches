@@ -1,7 +1,7 @@
-From 67cfe7ff16c8f0001d280ea7ef1354e2da5561c9 Mon Sep 17 00:00:00 2001
+From 02b0f154564c7503d441c7d004022139f78e1f1a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 19:12:04 +0000
-Subject: [PATCH 062/100] runtime: test the desktop sheet queue
+Subject: [PATCH 062/128] runtime: test the desktop sheet queue
 
 The sheet queue code is now in methods of `ModalState`, so host tests
 can run it. The tests check that a sheet waits behind a page, a dialog
@@ -15,10 +15,10 @@ a sheet that is not dismissible stays.
  1 file changed, 230 insertions(+), 24 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 13c60d9..e51ec56 100644
+index f646cdbc..a9769bfa 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -708,6 +708,14 @@ struct RenderFrame {
+@@ -713,6 +713,14 @@ struct RenderFrame {
     instance_id: u64,
  }
  
@@ -33,7 +33,7 @@ index 13c60d9..e51ec56 100644
  struct ModalState {
     active:      Option<ActiveModal>,
     closing:     Option<ActiveModal>,
-@@ -778,6 +786,38 @@ impl ModalState {
+@@ -783,6 +791,38 @@ impl ModalState {
        true
     }
  
@@ -72,7 +72,7 @@ index 13c60d9..e51ec56 100644
     fn render_frame(&mut self, now: Instant) -> Option<RenderFrame> {
        if let Some(active) = self.active.as_mut() {
           let (progress, animating) = match self.transition {
-@@ -1871,12 +1911,7 @@ pub fn close_page(id: u64) {
+@@ -1946,12 +1986,7 @@ pub fn close_page(id: u64) {
  /// Shows `sheet`, newly mounted, over the sheet on screen. With a page, a
  /// dialog or an editor on screen, it waits until none of them is open.
  pub fn open_sheet(sheet: Arc<Sheet>) {
@@ -86,7 +86,7 @@ index 13c60d9..e51ec56 100644
     force_redraw();
  }
  
-@@ -1909,12 +1944,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+@@ -1984,12 +2019,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
  /// Unmounts the sheet with this id, showing the sheet under it if it was on
  /// screen.
  pub fn close_sheet(id: u32) {
@@ -100,7 +100,7 @@ index 13c60d9..e51ec56 100644
     force_redraw();
  }
  
-@@ -1998,24 +2028,23 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
+@@ -2073,24 +2103,23 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
  fn close_active() {
     resolve_pending_choice();
     let mut guard = active_modal();
@@ -120,7 +120,7 @@ index 13c60d9..e51ec56 100644
 -   let changed = guard.close(Instant::now());
 -   drop(guard);
 -   if changed {
--      force_redraw();
+-      refresh_overlays();
 +   match guard.dismiss(Instant::now()) {
 +      Dismissed::Nothing => return,
 +      Dismissed::Modal => {},
@@ -132,11 +132,11 @@ index 13c60d9..e51ec56 100644
 +      },
     }
 +   drop(guard);
-+   force_redraw();
++   refresh_overlays();
  }
  
  fn set_editor_status(status: FieldStatus) {
-@@ -4176,4 +4205,181 @@ mod tests {
+@@ -4342,4 +4371,181 @@ mod tests {
        assert_eq!(super::caret_indent("\tconst b = ;", 12), 14);
        assert_eq!(super::caret_indent("x", 1), 0);
     }

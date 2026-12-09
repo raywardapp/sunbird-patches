@@ -1,0 +1,167 @@
+From 5b6a60e50d9a2c24d163d52c99c10e51769aa27e Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 14:08:20 +0800
+Subject: [PATCH 128/128] runtime: let a plugin read the width of a mounted
+ sheet
+
+A plugin that puts a control beside a line of text in a sheet must
+know how wide the sheet is. A plugin could not read that width, so it
+had to use the width of a small phone. On a wider phone, the control
+went under the text when there was space for it beside the text.
+
+phoenix.ui.sheetWidth() now gives the width of a sheet that mount
+draws on the root, in the units of the sheet's props. On Android, it
+is the width of the app's window in dp, up to 500, which is the
+maximum width of Discord's sheet view. Android keeps the window width
+current when the device turns and in split screen. On desktop, it is
+the width of the card that holds the sheet.
+---
+ crates/runtime-desktop/src/js/ui.rs  |  4 ++
+ crates/runtime-desktop/src/sheet.rs  |  2 +-
+ crates/runtime-mobile/src/install.rs | 57 ++++++++++++++++++++++++++++
+ crates/runtime-mobile/src/js/ui.rs   |  7 ++++
+ crates/runtime/phoenix.d.ts          |  6 +++
+ 5 files changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index c9c5f076..18b3f497 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -3263,6 +3263,10 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+          }
+       })?,
+    )?;
++   ui.set(
++      "sheetWidth",
++      Function::new(ctx.clone(), || crate::sheet::WIDTH)?,
++   )?;
+    let mount_owner = plugin.to_owned();
+    ui.set(
+       "mount",
+diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
+index 625caa0e..9f15e1d8 100644
+--- a/crates/runtime-desktop/src/sheet.rs
++++ b/crates/runtime-desktop/src/sheet.rs
+@@ -35,7 +35,7 @@ use crate::gpui::{
+ };
+ 
+ /// The card's width, in px: about a phone's, which sheets are laid out for.
+-const WIDTH: f32 = 480.0;
++pub const WIDTH: f32 = 480.0;
+ /// Discord's title bar, in px, which a top banner sits under.
+ const TITLE_BAR: f32 = 33.0;
+ /// The share of the window the card may cover on each axis.
+diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
+index cc7c40b4..05da8d0d 100644
+--- a/crates/runtime-mobile/src/install.rs
++++ b/crates/runtime-mobile/src/install.rs
+@@ -55,10 +55,14 @@ const OBJECT: Class = class!(java::lang::Object);
+ const STORAGE_MANAGER: Class = class!(android::os::storage::StorageManager);
+ const UUID: Class = class!(java::util::UUID);
+ const IO_EXCEPTION: Class = class!(java::io::IOException);
++const RESOURCES: Class = class!(android::content::res::Resources);
++const CONFIGURATION: Class = class!(android::content::res::Configuration);
+ 
+ const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
+ const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+ const FLAG_ACTIVITY_CLEAR_TASK: i32 = 0x0000_8000;
++/// Discord's sheet view caps itself at this width in dp.
++const SHEET_MAX_WIDTH: i32 = 500;
+ const PACKAGE_MANAGER: Class = class!(android::content::pm::PackageManager);
+ const COMPONENT_NAME: Class = class!(android::content::ComponentName);
+ 
+@@ -498,6 +502,59 @@ pub fn foreground() -> Result<bool, String> {
+    }
+ }
+ 
++/// The width of a sheet in dp. It spans the app's window, from the
++/// configuration Android keeps current through rotation and split screen, up to
++/// the maximum width of Discord's sheet view.
++pub fn sheet_width() -> Result<i32, String> {
++   let env = jvm::env().ok_or("no JNI env")?;
++   // SAFETY: `env` is this thread's, and every reference made here is local
++   // to the frame popped below.
++   unsafe {
++      if jni!(env, PushLocalFrame, 8) != 0 {
++         return Err(failure(env, "out of local references"));
++      }
++      let result = application(env).and_then(|app| {
++         let context = CONTEXT.find(env)?;
++         let get_resources = method(env, context, c"getResources", signature!(() -> RESOURCES))?;
++         let resources = checked(
++            env,
++            jni!(env, CallObjectMethodA, app, get_resources, ptr::null()),
++            "no Resources",
++         )?;
++         let get_configuration = method(
++            env,
++            RESOURCES.find(env)?,
++            c"getConfiguration",
++            signature!(() -> CONFIGURATION),
++         )?;
++         let configuration = checked(
++            env,
++            jni!(
++               env,
++               CallObjectMethodA,
++               resources,
++               get_configuration,
++               ptr::null()
++            ),
++            "no Configuration",
++         )?;
++         let field = jni!(
++            env,
++            GetFieldID,
++            CONFIGURATION.find(env)?,
++            c"screenWidthDp".as_ptr(),
++            c"I".as_ptr()
++         );
++         if field.is_null() {
++            return Err(failure(env, "no screenWidthDp"));
++         }
++         Ok(jni!(env, GetIntField, configuration, field).min(SHEET_MAX_WIDTH))
++      });
++      jni!(env, PopLocalFrame, ptr::null_mut());
++      result
++   }
++}
++
+ /// Asks Android for `bytes` of free space on the volume of the app's `files`
+ /// directory. Android can delete cached files, this app's included, to make
+ /// that space. Returns 0 when Android made the space, or the number of bytes
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index c9a4d5a9..529b8c5c 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -454,6 +454,13 @@ pub fn ui_object<'js>(
+    add_notify(ctx, plugin, &ui)?;
+    #[cfg(target_os = "android")]
+    add_fonts(ctx, plugin, &ui)?;
++   #[cfg(target_os = "android")]
++   ui.set(
++      "sheetWidth",
++      Function::new(ctx.clone(), |ctx: Ctx<'js>| {
++         crate::install::sheet_width().map_err(|err| Exception::throw_message(&ctx, &err))
++      })?,
++   )?;
+    let owner = plugin.to_owned();
+    ui.set(
+       "disableHaptics",
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index e324693e..44d609b5 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -2074,6 +2074,12 @@ declare namespace Phoenix {
+     /// CDN draws only for a plugin with `http`. Any other tree draws nothing, and its remover does
+     /// nothing.
+     mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
++    /// The width of a sheet that `mount` draws on `"root"`, in the units of its props. On Android
++    /// it is the window's width, which the sheet spans up to its maximum of 500. On desktop it is
++    /// the full width of the card that holds the sheet, 480. A window less than 480 / 0.9 wide
++    /// makes the card narrower than that, because the card covers at most 90% of the window's
++    /// width.
++    sheetWidth(): number;
+     /// Shows a native Discord in-app notification banner at the top of the screen. A press closes
+     /// it. Desktop shows the three newest at once, newest first, and the others after one is
+     /// closed. Returns a function that dismisses it early.

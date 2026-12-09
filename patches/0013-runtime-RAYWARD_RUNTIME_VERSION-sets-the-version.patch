@@ -1,7 +1,7 @@
-From cf00046b07921a7e7e15c5a1f0aab17848550acd Mon Sep 17 00:00:00 2001
+From 0c1ce04226317e4349f60422bb35c8e8761eccc2 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 12:17:14 +0000
-Subject: [PATCH 013/100] runtime: RAYWARD_RUNTIME_VERSION sets the version
+Subject: [PATCH 013/128] runtime: RAYWARD_RUNTIME_VERSION sets the version
 
 Rayward applies its patches without committing them, so the upstream
 commit alone would give every patched build the same version. The build
@@ -12,27 +12,34 @@ The patch adds update::BASE, the upstream Sunbird release under the
 patches. outdated() now compares a plugin's @min-sunbird with BASE
 instead of the runtime version.
 ---
- crates/runtime/build.rs      | 29 ++++++-----------------------
+ crates/runtime/build.rs      | 45 +++++-------------------------------
  crates/runtime/src/lib.rs    |  2 +-
- crates/runtime/src/update.rs | 10 +++++++---
- 3 files changed, 14 insertions(+), 27 deletions(-)
+ crates/runtime/src/update.rs | 10 +++++---
+ 3 files changed, 14 insertions(+), 43 deletions(-)
 
 diff --git a/crates/runtime/build.rs b/crates/runtime/build.rs
-index 46e31f3..eb1a153 100644
+index d1e6cbe6..163a55f9 100644
 --- a/crates/runtime/build.rs
 +++ b/crates/runtime/build.rs
-@@ -1,28 +1,11 @@
+@@ -1,47 +1,14 @@
 -//! Bakes the build's version into `PHOENIX_VERSION`: the commit's UTC date and
 -//! short hash, `2026.11.22.2049-146126e`, so versions sort by date. Without
--//! git it is `0`, older than any site build.
+-//! git it is `0`, older than any site build. A prerelease build
+-//! (`SUNBIRD_PRERELEASE`, the workflow's run number) appends `-pre.<run>`, so
+-//! it never matches a stable build or another prerelease run, and the
+-//! launchers and `update::Channel::of_build` can tell which channel it is.
 -
 -use std::process::Command;
 +//! The runtime requires `RAYWARD_PUBLIC_BASE` for its plugin site and
 +//! `RAYWARD_RUNTIME_VERSION` for `PHOENIX_VERSION`.
  
+ #[path = "../platform.rs"] mod platform;
+ 
  fn main() {
+    platform::aliases();
 -   // Moves on every commit, checkout and reset.
 -   println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
+-   println!("cargo:rerun-if-env-changed=SUNBIRD_PRERELEASE");
 -   let version = Command::new("git")
 -      .args([
 -         "log",
@@ -49,6 +56,18 @@ index 46e31f3..eb1a153 100644
 -      .map(|version| version.trim().to_owned())
 -      .filter(|version| !version.is_empty())
 -      .unwrap_or_else(|| "0".to_owned());
+-   let version = match std::env::var("SUNBIRD_PRERELEASE") {
+-      Ok(run) if !run.is_empty() => {
+-         // The site reads the version back with `[\w.-]+` and the stepping
+-         // stone loaders keep a 47-byte slot for it.
+-         assert!(
+-            run.len() <= 10 && run.bytes().all(|byte| byte.is_ascii_digit()),
+-            "SUNBIRD_PRERELEASE must be a run number, not {run:?}"
+-         );
+-         format!("{version}-pre.{run}")
+-      },
+-      _ => version,
+-   };
 +   println!("cargo:rerun-if-env-changed=RAYWARD_RUNTIME_VERSION");
 +   let version = std::env::var("RAYWARD_RUNTIME_VERSION").expect(
 +      "set RAYWARD_RUNTIME_VERSION to the number in sunbird/RUNTIME_VERSION in raywardapp/plugin",
@@ -57,10 +76,10 @@ index 46e31f3..eb1a153 100644
     println!("cargo:rerun-if-env-changed=RAYWARD_PUBLIC_BASE");
     let public_base = std::env::var("RAYWARD_PUBLIC_BASE").expect(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 1bc3c85..1b57df6 100644
+index 79ef906b..51a1b184 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -296,7 +296,7 @@ pub struct Header {
+@@ -321,7 +321,7 @@ pub struct Header {
     /// them on.
     pub default_off: bool,
     /// `// @min-sunbird <version>`, the oldest loader the plugin runs on,
@@ -70,7 +89,7 @@ index 1bc3c85..1b57df6 100644
  }
  
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 2de2fff..1d2072e 100644
+index bddf58c7..7e0941b8 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -23,8 +23,12 @@ use crate::{
@@ -83,11 +102,11 @@ index 2de2fff..1d2072e 100644
  pub const VERSION: &str = env!("PHOENIX_VERSION");
 +/// The upstream Sunbird release these patches apply to, which a plugin's
 +/// `@min-sunbird` is compared with.
-+pub const BASE: &str = "2026.12.04.2002-49ae9ed";
++pub const BASE: &str = "2026.12.07.1821-8cc24e8";
  /// Rayward's mirror of the Sunbird plugins built from the same commit as this
  /// runtime, `sunbird/PUBLIC_BASE` in raywardapp/plugin.
  pub const SITE: &str = env!("RAYWARD_PUBLIC_BASE");
-@@ -250,11 +254,11 @@ fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
+@@ -246,11 +250,11 @@ fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
     Ok(index.plugins)
  }
  

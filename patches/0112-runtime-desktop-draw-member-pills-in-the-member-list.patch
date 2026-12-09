@@ -1,0 +1,594 @@
+From 999f90e355f9ea13efc3cedf33130713ffd1a5db Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:52:20 +0000
+Subject: [PATCH 112/128] runtime-desktop: draw member pills in the member list
+ of 0.1.0.2498
+
+Desktop Phoenix 0.1.0.2498 has a new member list. Its row function
+builds each row as a tree of builder nodes and does not use a Div, and
+the old row function that the member name hook uses does not run. The
+member list therefore showed no pills.
+
+A new locator finds the new row function, which formats member-{}-{}
+and takes the member from a list entry with the tag 1. It finds the
+frame slot that keeps the address of the user id. It finds the call
+that adds the node with the name text to the name line, and it uses
+only the code that runs for a member. The header branch of the same
+function also adds a text node to a line, so the locator fails when
+it finds more or less than one call.
+
+The runtime hooks this call. After the call, it adds a keyed component
+to the name line. The component draws the member decorations and the
+user accessories of the member, as the old row does. It uses the node
+and component builders that the favorite media locator finds.
+---
+ crates/runtime-desktop/src/members.rs | 160 +++++++++++++++
+ crates/sigs/src/locate.rs             |  12 ++
+ crates/sigs/src/locate/rows.rs        | 272 +++++++++++++++++++++++++-
+ 3 files changed, 439 insertions(+), 5 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index 54dd1cfc..c50daab9 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -7,6 +7,10 @@
+ //! In the member list's row renderer, the function formatting `member-{}-{}`
+ //! found by [`rows::member_row`], the calls adding the member's name to its
+ //! row are pointed at a detour that adds plugin decorations right after it.
++//! The member list of Desktop Phoenix 0.1.0.2498 builds its rows as a tree of
++//! builder nodes instead, found by [`rows::member_list_row`]: the call adding
++//! the name's node to its line is pointed at a detour that adds a component
++//! drawing the decorations to that line.
+ 
+ use std::{
+    ffi::c_void,
+@@ -28,9 +32,14 @@ use phoenix_hook::image::Image;
+ use phoenix_runtime::Decoration;
+ use phoenix_sigs::locate::{
+    Frame,
++   favorite_media::{
++      POSTER_ELEMENT_CAP,
++      PosterStar,
++   },
+    rows::{
+       self,
+       DmRow,
++      MemberListRow,
+       MemberName,
+       MemberRow,
+       NAME_CHILDREN,
+@@ -58,6 +67,20 @@ use crate::{
+    users,
+ };
+ 
++/// `(line, name) -> line`, a builder node's child add in the member list.
++type LineChildFn = unsafe extern "C" fn(usize, usize) -> usize;
++/// `(out, key, len, rc, vtable, fallback) -> out`, a keyed component.
++type ComponentFn = unsafe extern "C" fn(
++   *mut u8,
++   *const u8,
++   usize,
++   *mut gpui::RcInner,
++   *const gpui::RcFnVtbl,
++   usize,
++) -> *mut u8;
++/// `(node, &component) -> node`.
++type PushFn = unsafe extern "C" fn(usize, *mut u8) -> usize;
++
+ /// `Div::child` by value, as the name row adds the name: `(sret, div, &name)`.
+ type NameChildFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
+ 
+@@ -72,6 +95,8 @@ enum CacheEntry {
+ const MAX_CACHE_ENTRIES: usize = 8192;
+ /// Snowflakes from 2015 on are far above this, so anything below is not an id.
+ pub const MIN_SNOWFLAKE: u64 = 1 << 40;
++/// Pixels between the member list's name and its pills, and between pills.
++const LIST_GAP: f32 = 4.0;
+ 
+ /// Where decorations keyed by user id go.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -436,6 +461,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+       Ok(_) => log::warn!("desktop members: the member row hooks no name calls, skipping"),
+       Err(err) => log::warn!("desktop members: {err}, skipping"),
+    }
++   if phoenix_hook::x86::Abi::of(image) == phoenix_hook::x86::Abi::SysV && gpui::located() {
++      install_member_list(image, ix);
++   }
+    match dm {
+       Ok(DmRow {
+          site,
+@@ -506,6 +534,138 @@ extern "C" fn capture_member(slot: usize, regs: &member_hook::Regs) {
+    }
+ }
+ 
++static ORIG_LINE_CHILD: OnceLock<LineChildFn> = OnceLock::new();
++static LIST_BUILDERS: OnceLock<PosterStar> = OnceLock::new();
++/// `[rsp+LIST_USER]` at the line's child add holds the member's user id
++/// address.
++static LIST_USER: AtomicUsize = AtomicUsize::new(0);
++/// The component's closure over the member's user id.
++static LIST_PILLS_VTABLE: gpui::RcFnVtbl = gpui::RcFnVtbl::for_u64(list_pills as *const c_void);
++
++/// Locates the member list row and the component builders, and hooks the row.
++fn install_member_list(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let list = crate::located::get("rows::member_list_row", || rows::member_list_row(ix));
++   let poster = crate::located::FAVORITE_MEDIA.get(ix).and_then(|found| {
++      found
++         .poster
++         .ok_or_else(|| "no component builders".to_owned())
++   });
++   match (list, poster) {
++      (Ok(row), Ok(poster)) => install_list_row(image, row, poster),
++      (Err(err), _) | (_, Err(err)) => {
++         log::warn!("desktop members: {err}, skipping the member list rows");
++      },
++   }
++}
++
++fn install_list_row(image: &Image<'static>, row: MemberListRow, builders: PosterStar) {
++   let Some(target) = callee_at(image, row.site) else {
++      log::warn!("desktop members: no call at the member list row's name line");
++      return;
++   };
++   LIST_USER.store(row.user, Ordering::Release);
++   let _ = LIST_BUILDERS.set(builders);
++   // SAFETY: `target` is the call's own child add, stored before a call can
++   // reach the detour.
++   let _ = ORIG_LINE_CHILD.set(unsafe { std::mem::transmute::<usize, LineChildFn>(target) });
++   let island = Frame::Stack.island(phoenix_hook::x86::Abi::of(image).arg(2));
++   // SAFETY: runs from `prepare` before Discord threads execute; the island
++   // only sets the third argument register, which the two-argument child add
++   // does not read.
++   match unsafe { image.hook_call(row.site, &island, line_child_detour as *const () as usize) } {
++      Ok(_) => {
++         users::set_hooked(image, users::Kind::User);
++         log::info!(
++            "desktop members: hooked the member list name @ {:#x}",
++            row.site
++         );
++      },
++      Err(err) => log::warn!("desktop members: member list name hook failed: {err}"),
++   }
++}
++
++unsafe extern "C" fn line_child_detour(line: usize, name: usize, frame: *const u8) -> usize {
++   let Some(orig) = ORIG_LINE_CHILD.get().copied() else {
++      return line;
++   };
++   // SAFETY: forwards the child add's own arguments.
++   let line = unsafe { orig(line, name) };
++   if !(MEMBERS.active() || users::USERS.active()) || frame.is_null() {
++      return line;
++   }
++   // SAFETY: the locator found the frame slot holding the address of the
++   // list entry's user id, which the row keeps for its whole run.
++   let user_id = unsafe {
++      frame
++         .add(LIST_USER.load(Ordering::Relaxed))
++         .cast::<*const u64>()
++         .read_unaligned()
++         .read_unaligned()
++   };
++   if user_id < MIN_SNOWFLAKE || !has_pills(user_id) {
++      return line;
++   }
++   add_list_pills(line, user_id).unwrap_or(line)
++}
++
++/// Whether the member decorations or the user accessories drew something for
++/// `user_id`, queueing them when unknown.
++fn has_pills(user_id: u64) -> bool {
++   let members = MEMBERS.active() && lines_for(user_id).is_some();
++   let accessories = users::USERS.active() && !users::USERS.pills_for(user_id).is_empty();
++   members || accessories
++}
++
++/// Adds a component drawing `user_id`'s decorations to the member's name line.
++fn add_list_pills(line: usize, user_id: u64) -> Option<usize> {
++   let builders = LIST_BUILDERS.get()?;
++   let key = format!("sunbird-member-pills-{user_id}");
++   let rc = gpui::alloc_rc_u64(user_id)?;
++   let mut element = gpui::Scratch::<POSTER_ELEMENT_CAP>::zeroed();
++   // SAFETY: the favorite media locator checked these builders; the component
++   // takes the Rc and the fallback node, and the push moves the
++   // `element_size`-byte component into the line.
++   unsafe {
++      let fallback =
++         std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(builders.node_new)();
++      std::mem::transmute::<usize, ComponentFn>(builders.component)(
++         element.as_mut_ptr(),
++         key.as_ptr(),
++         key.len(),
++         rc,
++         &raw const LIST_PILLS_VTABLE,
++         fallback,
++      );
++      Some(std::mem::transmute::<usize, PushFn>(builders.push)(
++         line,
++         element.as_mut_ptr(),
++      ))
++   }
++}
++
++/// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement`, drawing the
++/// decorations and user accessories of the user id in `data`.
++unsafe extern "C" fn list_pills(
++   out: *mut gpui::RawAnyElement,
++   data: *const u64,
++   _window: usize,
++   _app: usize,
++) -> *mut gpui::RawAnyElement {
++   // SAFETY: the Rc holds the user id until its drop.
++   let user_id = unsafe { data.read() };
++   let mut row = gpui::h_row(LIST_GAP, false).expect("install checked the GPUI builders");
++   gpui::style_div(&mut row, |s| {
++      s.length(s.at.padding[3], gpui::gpui_px(LIST_GAP));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   let div = row.as_mut_ptr().cast::<c_void>();
++   decorate(div, user_id, 0.0);
++   users::decorate(users::Kind::User, div, user_id, 0.0);
++   // SAFETY: `out` is Discord's AnyElement return slot.
++   unsafe { out.write(gpui::div_any(row).expect("install checked the GPUI builders")) };
++   out
++}
++
+ /// The callee of the call at `site`, before it is hooked: `call rel32`, or
+ /// through a pointer slot in ELF builds.
+ fn callee_at(image: &Image<'_>, site: usize) -> Option<usize> {
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 4fea284f..c3a1f3cd 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -823,6 +823,18 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "member list row",
++      families: DESKTOP,
++      run:      |ix| {
++         if ix.isa == (crate::index::Isa::X86_64 { win64: false }) {
++            rows::member_list_row(ix).map(|row| format!("{row:x?}"))
++         } else {
++            Ok("not x86-64 System V code".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "dm row",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
+index ac26af49..b53750c4 100644
+--- a/crates/sigs/src/locate/rows.rs
++++ b/crates/sigs/src/locate/rows.rs
+@@ -3,6 +3,8 @@
+ //!
+ //! x86 hooks the `Div::child` calls adding the name through islands, arm64
+ //! the name closure and the DM row at their entries.
++//! The member list of 0.1.0.2498 builds its rows from builder nodes, and
++//! x86 hooks the call adding the name's node to its line.
+ 
+ use iced_x86::{
+    Decoder,
+@@ -69,6 +71,17 @@ pub struct MemberRow {
+    pub window: Option<usize>,
+ }
+ 
++/// The member list row that builds a tree of builder nodes instead of a
++/// `Div`, from Desktop Phoenix 0.1.0.2498 on.
++#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
++pub struct MemberListRow {
++   /// The call `(line, name) -> line` that adds the node holding the name's
++   /// text to the name's line.
++   pub site: usize,
++   /// `[rsp+user]` at `site` holds the address of the member's user id.
++   pub user: usize,
++}
++
+ /// Where the member's name joins its row.
+ #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+ pub enum MemberName {
+@@ -574,6 +587,173 @@ fn reads_user(ix: &Index<'_>, closure: usize, env: usize) -> bool {
+    func.size() / 4 >= 100 && reads
+ }
+ 
++/// Locates [`MemberListRow`] in the function formatting `member-{}-{}` that
++/// takes the member from a list entry tagged `1`.
++pub fn member_list_row(ix: &Index<'_>) -> Found<MemberListRow> {
++   if ix.isa != (Isa::X86_64 { win64: false }) {
++      return Err("the member list row is located on System V x86 only".to_owned());
++   }
++   let anchors = ix.text(MEMBER_ID);
++   crate::locate::one_decoded("member list row", loaders(ix, &anchors), |func| {
++      member_list_row_in(ix, func)
++   })
++}
++
++/// [`member_list_row`] in one function loading the id template.
++fn member_list_row_in(ix: &Index<'_>, func: Func<'_>) -> Found<MemberListRow> {
++   let code = Code::new(ix, func.steps());
++   let (stored, slot) = member_slot(&code).ok_or("member list row keeps no member")?;
++   let member = reachable(&code.steps, stored, None);
++   let sites = (0..code.steps.len())
++      .filter(|&at| member[at])
++      .filter_map(|text| {
++         let push = adds_child(ix, callee(&code.steps[text])?, 1)?;
++         line_add(ix, &code.steps, text, push)
++      })
++      .collect::<Vec<_>>();
++   let [site] = sites[..] else {
++      return Err(format!(
++         "member list row adds a text node to a line {} times",
++         sites.len()
++      ));
++   };
++   if reachable(&code.steps, 0, Some(stored))[site] {
++      return Err("member list name line runs without the member store".to_owned());
++   }
++   if code.steps.iter().enumerate().any(|(at, step)| {
++      at != stored
++         && store(step).is_some_and(|(_, base, offset)| code.stack(at, base, offset) == Some(slot))
++   }) {
++      return Err("member list row stores to its member slot twice".to_owned());
++   }
++   if !hookable(ix, &code.steps[site]) {
++      return Err("member list name line call cannot be hooked".to_owned());
++   }
++   let sp = code
++      .stack(site, 4, 0)
++      .ok_or("member list row moves its stack pointer")?;
++   Ok(MemberListRow {
++      site: code.steps[site].at,
++      user: usize::try_from(slot - sp).map_err(|_| "member slot is below the stack pointer")?,
++   })
++}
++
++/// The step storing the member's user id address and its slot from `rsp` at
++/// entry: the list entry's first byte is compared with `1`, and its address
++/// plus `0x10` is stored to the frame.
++fn member_slot(code: &Code) -> Option<(usize, isize)> {
++   let steps = &code.steps;
++   steps.iter().enumerate().find_map(|(at, step)| {
++      let Op::Load {
++         reg: tag,
++         base: entry,
++         offset: 0,
++         size: 1,
++      } = step.op
++      else {
++         return None;
++      };
++      steps
++         .get(at + 1..at + 4)?
++         .iter()
++         .any(|step| {
++            step.op
++               == Op::Cmp {
++                  reg:   tag,
++                  value: 1,
++               }
++         })
++         .then_some(())?;
++      let live = super::selectable::holders(Isa::X86_64 { win64: false }, &steps[at..], entry);
++      let (offset_at, id) = (at..steps.len().min(at + NEAR)).find_map(|later| {
++         match steps[later].op {
++            Op::Offset {
++               reg,
++               base,
++               offset: 0x10,
++            } if live[later - at] & 1 << base != 0 => Some((later, reg)),
++            _ => None,
++         }
++      })?;
++      (offset_at + 1..steps.len().min(offset_at + 4)).find_map(|store_at| {
++         let (value, base, offset) = store(&steps[store_at])?;
++         (value == id)
++            .then(|| code.stack(store_at, base, offset))
++            .flatten()
++            .map(|slot| (store_at, slot))
++      })
++   })
++}
++
++/// Which steps run after `from`, following jumps and branches inside the
++/// function and never past `barrier`.
++fn reachable(steps: &[Step], from: usize, barrier: Option<usize>) -> Vec<bool> {
++   let index = |addr: usize| steps.binary_search_by_key(&addr, |step| step.at).ok();
++   let mut seen = vec![false; steps.len()];
++   let mut stack = vec![from];
++   while let Some(at) = stack.pop() {
++      if std::mem::replace(&mut seen[at], true) || Some(at) == barrier {
++         continue;
++      }
++      let next = (at + 1 < steps.len()).then_some(at + 1);
++      let follow = match steps[at].op {
++         Op::Ret => [None, None],
++         Op::Jump(target) => [index(target), None],
++         Op::Branch(target) => [index(target), next],
++         _ => [next, None],
++      };
++      stack.extend(follow.into_iter().flatten().filter(|&to| !seen[to]));
++   }
++   seen
++}
++
++/// The push that `func` adds a child tagged `tag` with to the node in its
++/// first argument: it writes the tag to a frame slot whose address is the
++/// push's second argument. Node children are tagged `0` and text children `1`.
++fn adds_child(ix: &Index<'_>, func: usize, tag: u64) -> Option<usize> {
++   let code = Code::new(ix, ix.func(func).ok()?.head(24));
++   let child = Isa::X86_64 { win64: false }.arg(1)?;
++   let (tagged, slot) = code.steps.iter().enumerate().find_map(|(at, step)| {
++      let (base, offset) = match step.op {
++         Op::Store {
++            value: Value::Imm(value),
++            base,
++            offset,
++            size: 4,
++         } if value == tag => (base, offset),
++         _ if tag == 0 => {
++            let (base, offset, size) = crate::locate::clears(ix, step)?;
++            (size == 4).then_some((base, offset))?
++         },
++         _ => return None,
++      };
++      Some((at, code.stack(at, base, offset)?))
++   })?;
++   (tagged + 1..code.steps.len()).find_map(|at| {
++      let push = callee(&code.steps[at])?;
++      (code.regs[at][usize::from(child)] == Val::Stack(slot)).then_some(push)
++   })
++}
++
++/// The call adding the node that the text add at step `text` returned to
++/// another node as its child, through the same `push`.
++fn line_add(ix: &Index<'_>, steps: &[Step], text: usize, push: usize) -> Option<usize> {
++   let isa = Isa::X86_64 { win64: false };
++   let child = isa.arg(1)?;
++   let rest = steps.get(text + 1..)?;
++   let live = super::selectable::holders(isa, rest, isa.ret());
++   rest
++      .iter()
++      .zip(live)
++      .enumerate()
++      .find_map(|(at, (step, live))| {
++         let callee = callee(step)?;
++         (live & 1 << child != 0).then_some((text + 1 + at, callee))
++      })
++      .filter(|&(_, callee)| adds_child(ix, callee, 0) == Some(push))
++      .map(|(at, _)| at)
++}
++
+ struct DmRender<'ix> {
+    row:      Func<'ix>,
+    name_box: Func<'ix>,
+@@ -1213,8 +1393,10 @@ mod tests {
+    };
+ 
+    use super::{
++      MemberListRow,
+       MemberName,
+       NameAdd,
++      member_list_row_in,
+       name_calls,
+       name_sites,
+    };
+@@ -1319,8 +1501,8 @@ mod tests {
+       0x80, 0x10, 0xB8, 0x01, 0x01, 0x0E, 0x1B, 0x02, 0x06, 0x06, 0x00,
+    ];
+ 
+-   fn name_calls_in(code: Vec<u8>, div: (usize, usize)) -> Found<Vec<usize>> {
+-      let image = Image {
++   fn image_of(code: Vec<u8>, starts: &'static [u8]) -> Image<'static> {
++      Image {
+          path:            String::new(),
+          format:          Format::Elf,
+          build_id:        None,
+@@ -1333,7 +1515,7 @@ mod tests {
+             },
+             Segment {
+                addr:       0x3000,
+-               bytes:      Cow::Borrowed(&STARTS),
++               bytes:      Cow::Borrowed(starts),
+                executable: false,
+                writable:   false,
+             },
+@@ -1342,9 +1524,13 @@ mod tests {
+          arm_exidx:       None,
+          pdata:           None,
+          pointer_width:   8,
+-         function_starts: Some(FunctionStarts::new(0x3000, STARTS.len(), 0x800)),
++         function_starts: Some(FunctionStarts::new(0x3000, starts.len(), 0x800)),
+          data_hits:       DataHits::default(),
+-      };
++      }
++   }
++
++   fn name_calls_in(code: Vec<u8>, div: (usize, usize)) -> Found<Vec<usize>> {
++      let image = image_of(code, &STARTS);
+       let ix = Index::new(&image, Isa::X86_64 { win64: false });
+       match name_calls(&ix, CLOSURE, false, 0x10, div)? {
+          MemberName::Calls { sites, .. } => Ok(sites),
+@@ -1391,4 +1577,80 @@ mod tests {
+          Err("member name children push with 0x10f0 at +0x40, not as a Div".to_owned())
+       );
+    }
++
++   /// A member list row at [`CLOSURE`] on the 0.1.0.2498 shape. It looks up
++   /// the list entry into rbx and branches on its first byte: `0` goes to a
++   /// header (0x102f), `1` stores `rbx+0x10` at `[rsp+0x388]` and goes to the
++   /// member (0x1059). Each builds a text node with `text_add` (0x108f) and
++   /// adds it to a fresh node with `node_add` (0x10a8), the member at 0x107c.
++   const LIST_ROW: [u8; 213] = [
++      0x53, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x08, 0x04, 0x00, 0x00, 0xE8, 0x7D, 0x00, 0x00, 0x00,
++      0x48, 0x89, 0xC3, 0x0F, 0xB6, 0x03, 0x85, 0xC0, 0x74, 0x16, 0x83, 0xF8, 0x01, 0x75, 0x63,
++      0x49, 0x89, 0xDF, 0x49, 0x83, 0xC7, 0x10, 0x4C, 0x89, 0xBC, 0x24, 0x88, 0x03, 0x00, 0x00,
++      0xEB, 0x2A, 0xE8, 0x59, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC7, 0x48, 0x8D, 0xB4, 0x24, 0xC0,
++      0x00, 0x00, 0x00, 0xE8, 0x4B, 0x00, 0x00, 0x00, 0x49, 0x89, 0xC7, 0xE8, 0x41, 0x00, 0x00,
++      0x00, 0x48, 0x89, 0xC7, 0x4C, 0x89, 0xFE, 0xE8, 0x51, 0x00, 0x00, 0x00, 0xEB, 0x28, 0xE8,
++      0x2F, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC7, 0x48, 0x8D, 0xB4, 0x24, 0xC0, 0x00, 0x00, 0x00,
++      0xE8, 0x21, 0x00, 0x00, 0x00, 0x48, 0x89, 0xC3, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x89,
++      0xC7, 0x48, 0x89, 0xDE, 0xE8, 0x27, 0x00, 0x00, 0x00, 0x48, 0x81, 0xC4, 0x08, 0x04, 0x00,
++      0x00, 0x41, 0x5F, 0x5B, 0xC3, 0xC3, 0xC3, 0xC3, 0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x74,
++      0x24, 0x28, 0xC7, 0x06, 0x01, 0x00, 0x00, 0x00, 0xE8, 0xEB, 0xFF, 0xFF, 0xFF, 0x48, 0x83,
++      0xC4, 0x48, 0xC3, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x44, 0x24, 0x08, 0x83, 0x20, 0x00,
++      0x48, 0x89, 0x70, 0x08, 0x48, 0x89, 0xC6, 0xE8, 0xCE, 0xFF, 0xFF, 0xFF, 0x48, 0x83, 0xC4,
++      0x28, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
++      0xCC, 0xCC, 0xCC,
++   ];
++   /// ULEB128 deltas of the six functions in [`LIST_ROW`], from 0x800.
++   const LIST_STARTS: [u8; 9] = [0x80, 0x10, 0x8C, 0x01, 0x01, 0x01, 0x01, 0x19, 0x00];
++
++   #[test]
++   fn the_member_list_hook_is_on_the_member_branch() {
++      let image = image_of(LIST_ROW.to_vec(), &LIST_STARTS);
++      let ix = Index::new(&image, Isa::X86_64 { win64: false });
++      let row = ix
++         .func(CLOSURE)
++         .and_then(|func| member_list_row_in(&ix, func));
++      assert!(
++         matches!(
++            row,
++            Ok(MemberListRow {
++               site: 0x107C,
++               user: 0x388,
++            })
++         ),
++         "{row:x?}"
++      );
++   }
++
++   /// [`member_list_row_in`] on [`LIST_ROW`] with `bytes` written at `at`.
++   fn list_row_with(at: usize, bytes: &[u8]) -> Found<MemberListRow> {
++      let mut code = LIST_ROW.to_vec();
++      code[at..at + bytes.len()].copy_from_slice(bytes);
++      let image = image_of(code, &LIST_STARTS);
++      let ix = Index::new(&image, Isa::X86_64 { win64: false });
++      ix.func(CLOSURE)
++         .and_then(|func| member_list_row_in(&ix, func))
++   }
++
++   #[test]
++   fn a_name_line_the_header_joins_is_not_hooked() {
++      // The header keeps its text node in rbx and jumps to the member's line
++      // add.
++      let row = list_row_with(0x44, &[0x48, 0x89, 0xC3, 0xE9, 0x25, 0x00, 0x00, 0x00]);
++      assert!(row.is_err(), "{row:x?}");
++   }
++
++   #[test]
++   fn a_member_slot_written_again_is_rejected() {
++      // `mov [rsp+0x388], rsi` before the member's text add.
++      let row = list_row_with(0x61, &[0x48, 0x89, 0xB4, 0x24, 0x88, 0x03, 0x00, 0x00]);
++      assert!(row.is_err(), "{row:x?}");
++   }
++
++   #[test]
++   fn a_zero_store_the_push_never_gets_is_no_node_add() {
++      // The node add passes `rsp` instead of its cleared slot to the push.
++      let row = list_row_with(0xB8, &[0x48, 0x89, 0xE6]);
++      assert!(row.is_err(), "{row:x?}");
++   }
+ }

@@ -1,0 +1,197 @@
+From 76cea72f6a07a3363f65fc53f42e8cbf49fb642a Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 15:28:20 +0000
+Subject: [PATCH 116/128] runtime-desktop: open a Discord profile link in this
+ app
+
+On Android, openUrl gives a discord.com link to this app first, so a
+profile link opens the profile over the plugin's sheet. On desktop, the
+same link opened the browser.
+
+A second start of Discord gives its discord:// argument to the running
+Discord. The running Discord writes its local port and a token to
+app.port in its data directory, and reads a token line and a JSON list
+of arguments on that port. openUrl now sends a
+https://discord.com/users/<id> link there as discord://-/users/<id>, so
+Discord opens the profile itself. The OS handler and the launcher are
+not used. Other links open in the default browser as before.
+---
+ crates/runtime-desktop/src/js/ui.rs |   3 +-
+ crates/runtime-desktop/src/lib.rs   |   4 +-
+ crates/runtime-desktop/src/link.rs  | 107 ++++++++++++++++++++++++++++
+ crates/runtime/phoenix.d.ts         |   5 +-
+ 4 files changed, 114 insertions(+), 5 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/link.rs
+
+diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
+index 7ad1a8c6..9dbb7a6a 100644
+--- a/crates/runtime-desktop/src/js/ui.rs
++++ b/crates/runtime-desktop/src/js/ui.rs
+@@ -3015,8 +3015,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+                ),
+             ));
+          }
+-         phoenix_ui_desktop::open_url(&url)
+-            .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
++         crate::link::open_url(&url).map_err(|err| Exception::throw_message(&ctx, &err))
+       })?,
+    )?;
+    let notify_owner = plugin.to_owned();
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 834d50ee..11b26326 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -46,6 +46,7 @@ mod health;
+ mod holds;
+ mod icons;
+ mod js;
++mod link;
+ mod located;
+ mod looks;
+ pub mod mana_theme;
+@@ -562,6 +563,7 @@ pub fn open_gate_only(home: &Path) -> Result<(), Error> {
+ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
+    safe_mode::begin(&home);
+    mana_theme::load_persisted(&home);
++   link::set_home(&home);
+    let prepared = PREPARED
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+@@ -1191,7 +1193,7 @@ impl Platform for Desktop {
+    }
+ 
+    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+-      phoenix_ui_desktop::open_url(url).map_err(|err| {
++      link::open_url(url).map_err(|err| {
+          log::warn!("open {url}: {err}");
+          UiRefusal::Failed
+       })
+diff --git a/crates/runtime-desktop/src/link.rs b/crates/runtime-desktop/src/link.rs
+new file mode 100644
+index 00000000..e14c9593
+--- /dev/null
++++ b/crates/runtime-desktop/src/link.rs
+@@ -0,0 +1,107 @@
++//! Opens Discord profile links inside this Discord.
++
++use std::{
++   fs,
++   io::Write,
++   net::TcpStream,
++   path::{
++      Path,
++      PathBuf,
++   },
++   sync::OnceLock,
++};
++
++static DATA: OnceLock<PathBuf> = OnceLock::new();
++
++/// Keeps Desktop Phoenix's data directory, the parent of the runtime's `home`.
++pub fn set_home(home: &Path) {
++   if let Some(data) = home.parent() {
++      let _ = DATA.set(data.to_owned());
++   }
++}
++
++/// Opens `url`. A `https://discord.com/users/<id>` link opens the profile in
++/// this Discord, as Android does. Other links go to the OS.
++pub fn open_url(url: &str) -> Result<(), String> {
++   match profile_link(url) {
++      Some(link) => {
++         let data = DATA.get().ok_or("the runtime has no data directory")?;
++         hand_over(data, &link)
++      },
++      None => phoenix_ui_desktop::open_url(url).map_err(|err| err.to_string()),
++   }
++}
++
++/// The `discord://` link of the profile that `url` shows, if it is a profile
++/// link.
++fn profile_link(url: &str) -> Option<String> {
++   let id = url.strip_prefix("https://discord.com/users/")?;
++   (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
++      .then(|| format!("discord://-/users/{id}"))
++}
++
++/// Gives `link` to Discord the way a second start of Discord does. The running
++/// Discord writes `<port> <token>` to `app.port` in `data` and takes a token
++/// line and a JSON list of arguments on that local port.
++fn hand_over(data: &Path, link: &str) -> Result<(), String> {
++   let path = data.join("app.port");
++   let text = fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
++   let (port, token) = text
++      .trim()
++      .split_once(' ')
++      .ok_or_else(|| format!("{}: no port and token", path.display()))?;
++   let port: u16 = port
++      .parse()
++      .map_err(|_| format!("{}: bad port", path.display()))?;
++   let args = serde_json::to_string(&[link]).map_err(|err| err.to_string())?;
++   let mut stream =
++      TcpStream::connect(("127.0.0.1", port)).map_err(|err| format!("port {port}: {err}"))?;
++   stream
++      .write_all(format!("{token}\n{args}\n").as_bytes())
++      .map_err(|err| format!("port {port}: {err}"))
++}
++
++#[cfg(test)]
++mod tests {
++   use std::{
++      io::Read,
++      net::TcpListener,
++   };
++
++   use super::*;
++
++   #[test]
++   fn only_profile_links_go_to_discord() {
++      assert_eq!(
++         profile_link("https://discord.com/users/1536265817899933716").as_deref(),
++         Some("discord://-/users/1536265817899933716")
++      );
++      assert_eq!(profile_link("https://discord.com/users/"), None);
++      assert_eq!(profile_link("https://discord.com/users/123/profile"), None);
++      assert_eq!(profile_link("https://discord.com/channels/1/2"), None);
++      assert_eq!(profile_link("https://example.com/users/123"), None);
++   }
++
++   #[test]
++   fn hands_the_link_to_the_running_discord() {
++      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++      let port = listener.local_addr().unwrap().port();
++      let data = std::env::temp_dir().join(format!("link-test-{}", std::process::id()));
++      fs::create_dir_all(&data).unwrap();
++      fs::write(data.join("app.port"), format!("{port} c4fff164\n")).unwrap();
++
++      hand_over(&data, "discord://-/users/42").unwrap();
++      let mut got = String::new();
++      listener
++         .accept()
++         .unwrap()
++         .0
++         .read_to_string(&mut got)
++         .unwrap();
++      assert_eq!(got, "c4fff164\n[\"discord://-/users/42\"]\n");
++
++      fs::remove_file(data.join("app.port")).unwrap();
++      assert!(hand_over(&data, "discord://-/users/42").is_err());
++      fs::remove_dir(&data).unwrap();
++   }
++}
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index c1ffd41c..69206ee0 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -2104,8 +2104,9 @@ declare namespace Phoenix {
+     patchView?(name: string, patch: ViewPatch): ViewPatchHandle;
+     /// Copies `text` to the device clipboard.
+     copy(text: string): void;
+-    /// Opens a link. On desktop, an `https://`, `http://` or `discord://` link opens in the default
+-    /// browser, anything else throws, and links off Discord need `http`. On mobile, only an
++    /// Opens a link. On desktop, a `https://discord.com/users/<id>` link opens the profile in this
++    /// app, another `https://`, `http://` or `discord://` link opens in the default browser,
++    /// anything else throws, and links off Discord need `http`. On mobile, only an
+     /// `https://` URL opens, and the function is present with `http`. Android first offers a
+     /// `discord.com` link such as `https://discord.com/users/<id>` to this app, and the system
+     /// opens any URL that this app does not take in the app that takes it, or in the browser.

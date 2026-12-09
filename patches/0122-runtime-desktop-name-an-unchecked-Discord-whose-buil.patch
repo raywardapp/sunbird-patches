@@ -1,0 +1,111 @@
+From de90d7ddea6a1a37be4c75e1cc76a5122b96b2d1 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 02:12:47 +0000
+Subject: [PATCH 122/128] runtime-desktop: name an unchecked Discord whose
+ build cannot be read
+
+When the Linux launcher started a Discord build that Rayward did not
+check, plugins get `phoenix.uncheckedDiscord`. If the runtime could not
+read that build, it left the field out, so plugins read the build as
+checked. A Discord that updated itself can change where its build is
+written, so this can occur.
+
+The launcher now passes the sha256 of the executable in
+`RAYWARD_UNCHECKED_DISCORD`. For a build that the runtime cannot read,
+`uncheckedDiscord` is `sha256:` and that digest, so each such build has
+its own name, and the runtime logs a warning.
+---
+ crates/runtime-desktop/src/discord_version.rs | 31 +++++++++----------
+ crates/runtime-desktop/src/lib.rs             |  2 +-
+ crates/runtime/phoenix.d.ts                   |  3 +-
+ 3 files changed, 18 insertions(+), 18 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
+index 253b2cfc..5b5e7b48 100644
+--- a/crates/runtime-desktop/src/discord_version.rs
++++ b/crates/runtime-desktop/src/discord_version.rs
+@@ -1,18 +1,17 @@
+ //! The installed Discord's version.
+ 
+-use std::ffi::OsStr;
+-
+-/// The installed version when `RAYWARD_UNCHECKED_DISCORD` is `1`, which the
+-/// Linux launcher sets when the executable is not the build Rayward checked.
++/// The installed version when the Linux launcher passes `digest`, the sha256
++/// of a Discord executable that is not the build Rayward checked. A build that
++/// Discord changed so its version cannot be read is named by that digest.
+ pub fn unchecked(
+-   flag: Option<&OsStr>,
++   digest: Option<String>,
+    installed: impl FnOnce() -> Option<String>,
+ ) -> Option<String> {
+-   if flag == Some(OsStr::new("1")) {
+-      installed()
+-   } else {
+-      None
+-   }
++   let digest = digest?;
++   Some(installed().unwrap_or_else(|| {
++      log::warn!("the launcher started an unchecked Discord whose build cannot be read");
++      format!("sha256:{digest}")
++   }))
+ }
+ 
+ /// The build that Phoenix names in its executable, such as
+@@ -92,8 +91,6 @@ pub fn installed() -> Option<String> {
+ 
+ #[cfg(test)]
+ mod tests {
+-   use std::ffi::OsStr;
+-
+    use super::unchecked;
+ 
+    #[cfg(target_os = "linux")]
+@@ -110,14 +107,16 @@ mod tests {
+    }
+ 
+    #[test]
+-   fn unchecked_needs_the_launcher_flag() {
++   fn unchecked_needs_the_launcher_digest() {
+       let installed = || Some("0.1.0.2383".to_owned());
+       assert_eq!(
+-         unchecked(Some(OsStr::new("1")), installed).as_deref(),
++         unchecked(Some("ab12".to_owned()), installed).as_deref(),
+          Some("0.1.0.2383")
+       );
+       assert_eq!(unchecked(None, installed), None);
+-      assert_eq!(unchecked(Some(OsStr::new("0")), installed), None);
+-      assert_eq!(unchecked(Some(OsStr::new("")), installed), None);
++      assert_eq!(
++         unchecked(Some("ab12".to_owned()), || None).as_deref(),
++         Some("sha256:ab12")
++      );
+    }
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 11b26326..56615382 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1219,7 +1219,7 @@ impl Platform for Desktop {
+       }
+       js::ui::desktop_patch_api(ctx, plugin, api, messages)?;
+       if let Some(version) = discord_version::unchecked(
+-         std::env::var_os("RAYWARD_UNCHECKED_DISCORD").as_deref(),
++         std::env::var("RAYWARD_UNCHECKED_DISCORD").ok(),
+          discord_version::installed,
+       ) {
+          api.set("uncheckedDiscord", version)?;
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 69206ee0..e324693e 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1142,7 +1142,8 @@ declare namespace Phoenix {
+     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
+     readonly fonts?: Fonts;
+     /// The running Discord's build, such as `"0.1.0-dev.20261202182935.gd033504"`, on Desktop
+-    /// Phoenix when the Linux launcher started a Discord build that Rayward did not check.
++    /// Phoenix when the Linux launcher started a Discord build that Rayward did not check, or
++    /// `"sha256:"` and its executable's digest when that build cannot be read.
+     readonly uncheckedDiscord?: string;
+     /// Downloads this plugin's new code from an https URL whose file is named like the plugin
+     /// (`rayward.js` for `rayward`), saves it and reloads the plugin. It cannot replace another

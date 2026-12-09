@@ -1,8 +1,8 @@
-From 5ecb125f32eeaeff25ef0ef80546139def6cf70e Mon Sep 17 00:00:00 2001
+From 4dd4dff9e53ba6513dd3602d9267ad3e44493075 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 17:22:26 +0000
-Subject: [PATCH] runtime-desktop: keep the page and sheets under a dialog
- drawn
+Subject: [PATCH 102/128] runtime-desktop: keep the page and sheets under a
+ dialog drawn
 
 On desktop, a choice dialog showed alone over the window, and the page
 under it went out of view. A sheet over a sheet showed only the page
@@ -20,10 +20,10 @@ not draw it. A page closed under a dialog now redraws the screen.
  2 files changed, 284 insertions(+), 49 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 1258163..ff4298d 100644
+index 48a5d31b..8ebabea7 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -433,6 +433,8 @@ enum ActiveModal {
+@@ -440,6 +440,8 @@ enum ActiveModal {
     /// A mounted sheet, over the page it returns to when it closes.
     Sheet {
        sheet: Arc<Sheet>,
@@ -32,7 +32,7 @@ index 1258163..ff4298d 100644
        under: Option<(u64, PageModalSpec)>,
     },
  }
-@@ -441,10 +443,26 @@ enum ActiveModal {
+@@ -448,10 +450,26 @@ enum ActiveModal {
  /// dialog draws as the page it is.
  enum Snapshot {
     Page(PageModalSpec),
@@ -61,7 +61,7 @@ index 1258163..ff4298d 100644
  }
  
  // ---------------------------------------------------------------------------
-@@ -805,6 +823,12 @@ struct ModalState {
+@@ -812,6 +830,12 @@ struct ModalState {
     /// Mounted sheets, oldest first. The newest always shows over the page,
     /// and waits while a dialog or editor is open.
     sheets:      Vec<Arc<Sheet>>,
@@ -74,7 +74,7 @@ index 1258163..ff4298d 100644
  }
  
  impl ModalState {
-@@ -818,6 +842,8 @@ impl ModalState {
+@@ -825,6 +849,8 @@ impl ModalState {
           showing:     0,
           root:        None,
           sheets:      Vec::new(),
@@ -83,7 +83,7 @@ index 1258163..ff4298d 100644
        }
     }
  
-@@ -907,17 +933,23 @@ impl ModalState {
+@@ -914,17 +940,23 @@ impl ModalState {
        let modal = match modal {
           ActiveModal::Page { id, spec } => {
              self.root = None;
@@ -110,7 +110,7 @@ index 1258163..ff4298d 100644
        };
        self.closing = None;
        self.active = Some(modal);
-@@ -926,6 +958,7 @@ impl ModalState {
+@@ -933,6 +965,7 @@ impl ModalState {
  
     /// Closes page `id` on screen. Under a dialog, editor or sheet the page is
     /// dropped, so the cover stays and its close does not bring the page back.
@@ -118,7 +118,7 @@ index 1258163..ff4298d 100644
     fn close_page(&mut self, id: u64, now: Instant) -> bool {
        match self.active.as_mut() {
           Some(ActiveModal::Page { id: cur, .. }) if *cur == id => self.close(now),
-@@ -936,9 +969,15 @@ impl ModalState {
+@@ -943,9 +976,15 @@ impl ModalState {
              self.root = None;
              true
           },
@@ -136,7 +136,7 @@ index 1258163..ff4298d 100644
              | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
           ) if under.as_ref().is_some_and(|(cur, _)| *cur == id) => {
              *under = None;
-@@ -955,10 +994,11 @@ impl ModalState {
+@@ -962,10 +1001,11 @@ impl ModalState {
        };
        let page_under = under(&taken);
        let root_page = page_under.as_ref().map(|(_, spec)| spec.back.is_none());
@@ -150,7 +150,7 @@ index 1258163..ff4298d 100644
                 under: page_under,
              })
           },
-@@ -986,6 +1026,10 @@ impl ModalState {
+@@ -993,6 +1033,10 @@ impl ModalState {
     }
  
     fn open_sheet(&mut self, sheet: Arc<Sheet>, now: Instant) {
@@ -161,7 +161,7 @@ index 1258163..ff4298d 100644
        self.sheets.push(Arc::clone(&sheet));
        if matches!(
           self.active,
-@@ -994,11 +1038,21 @@ impl ModalState {
+@@ -1001,11 +1045,21 @@ impl ModalState {
           return;
        }
        let under = self.page();
@@ -185,7 +185,7 @@ index 1258163..ff4298d 100644
        if matches!(&self.active, Some(ActiveModal::Sheet { sheet, .. }) if sheet.id == id) {
           self.close(now);
        }
-@@ -1053,7 +1107,7 @@ impl ModalState {
+@@ -1060,7 +1114,7 @@ impl ModalState {
           };
           return Some(RenderFrame {
              root_page: is_root_page(active),
@@ -194,7 +194,7 @@ index 1258163..ff4298d 100644
              progress,
              animating,
              interactive: true,
-@@ -1075,7 +1129,7 @@ impl ModalState {
+@@ -1082,7 +1136,7 @@ impl ModalState {
        }
        Some(RenderFrame {
           root_page: is_root_page(closing),
@@ -203,7 +203,7 @@ index 1258163..ff4298d 100644
           progress,
           animating: true,
           interactive: false,
-@@ -1091,10 +1145,30 @@ const fn is_root_page(modal: &ActiveModal) -> bool {
+@@ -1098,10 +1152,30 @@ const fn is_root_page(modal: &ActiveModal) -> bool {
     matches!(modal, ActiveModal::Page { spec, .. } if spec.back.is_none())
  }
  
@@ -236,7 +236,7 @@ index 1258163..ff4298d 100644
        ActiveModal::CodeEditor(ed) => {
           Snapshot::CodeEditor(CodeEditorModal {
              plugin:       ed.plugin.clone(),
-@@ -1121,11 +1195,18 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
+@@ -1128,11 +1202,18 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
              under:        None,
           })
        },
@@ -260,7 +260,7 @@ index 1258163..ff4298d 100644
        },
     }
  }
-@@ -4864,7 +4945,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -5006,7 +5087,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        return None;
     };
     let mounted = match &modal_snapshot {
@@ -269,7 +269,7 @@ index 1258163..ff4298d 100644
        _ => None,
     };
     crate::focus::frame(
-@@ -4895,33 +4976,23 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -5037,33 +5118,23 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        )
     };
  
@@ -316,7 +316,7 @@ index 1258163..ff4298d 100644
           // A dialog's options are its footer buttons, the first one rightmost
           // like Discord's own confirms. A picker keeps its list in the body.
           // Either closes from the header's X.
-@@ -5146,12 +5217,72 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -5290,12 +5361,72 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        listen_scrim(&mut scrim, &mut card, true, showing);
        crate::focus::card(&mut card);
     }
@@ -389,7 +389,7 @@ index 1258163..ff4298d 100644
  /// `scrim` holding the kept `root` page out of sight, when there is one.
  fn with_hidden_root(
     scrim: RawDiv,
-@@ -5729,6 +5860,107 @@ mod tests {
+@@ -5914,6 +6045,107 @@ mod tests {
        assert!(frame.root.is_some());
     }
  
@@ -497,7 +497,7 @@ index 1258163..ff4298d 100644
     #[test]
     fn a_return_to_the_root_under_a_dialog_shows_it_when_the_dialog_closes() {
        let now = std::time::Instant::now();
-@@ -5886,9 +6118,11 @@ mod tests {
+@@ -6071,9 +6303,11 @@ mod tests {
        let now = std::time::Instant::now();
        for cover in covering(Some((1, page()))) {
           let kind = std::mem::discriminant(&cover);
@@ -511,7 +511,7 @@ index 1258163..ff4298d 100644
              state.active.as_ref().map(std::mem::discriminant),
              Some(kind)
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
-index a69fab1..2ea1f2f 100644
+index a69fab1a..2ea1f2fa 100644
 --- a/crates/runtime-desktop/src/sheet.rs
 +++ b/crates/runtime-desktop/src/sheet.rs
 @@ -492,9 +492,10 @@ const fn unpack(packed: u64) -> (u32, u32) {

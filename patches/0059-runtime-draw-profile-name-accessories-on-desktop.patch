@@ -1,7 +1,7 @@
-From 7039f6c56bcc1815be2f4b9f1aa9b115c2961b53 Mon Sep 17 00:00:00 2001
+From 97123e256b5bef2ffb37de1708bb1e4c0e8cbb5a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 15:03:38 +0000
-Subject: [PATCH 059/100] runtime: draw profile name accessories on desktop
+Subject: [PATCH 059/128] runtime: draw profile name accessories on desktop
 
 On Desktop Phoenix for Linux x86_64,
 `phoenix.ui.addProfileNameAccessory` now draws its pill after the
@@ -41,7 +41,7 @@ without the profile name hook has no `addProfileNameAccessory`.
  8 files changed, 387 insertions(+), 85 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index 916a3e1..dab1da1 100644
+index f2cd9553..bd6ee2f8 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
 @@ -44,6 +44,7 @@ use crate::{
@@ -102,10 +102,10 @@ index 916a3e1..dab1da1 100644
     for place in [Place::Members, Place::Headers, Place::Channels] {
        let mut decorations = registry.decorations(place).borrow_mut();
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 54b65c3..db9b80a 100644
+index f00ef8a9..a7703ac8 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -650,13 +650,19 @@ fn ask_pills<'js>(
+@@ -660,13 +660,19 @@ fn ask_pills<'js>(
     }
  }
  
@@ -128,7 +128,7 @@ index 54b65c3..db9b80a 100644
     drop(registry);
     let Ok(arg) = user_context(ctx, user_id, me) else {
        return;
-@@ -668,7 +674,7 @@ fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option
+@@ -678,7 +684,7 @@ fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option
        .collect::<Vec<_>>();
     ask_pills(
        ctx,
@@ -137,7 +137,7 @@ index 54b65c3..db9b80a 100644
        snapshot,
        &arg,
        move |id, priority, pill| {
-@@ -678,12 +684,13 @@ fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option
+@@ -688,12 +694,13 @@ fn evaluate_users_in_ctx<'js>(ctx: &Ctx<'js>, user_id: u64, ask: u64, me: Option
                 ..pill
              }
           });
@@ -153,7 +153,7 @@ index 54b65c3..db9b80a 100644
  fn user_context<'js>(
     ctx: &Ctx<'js>,
     user_id: u64,
-@@ -700,16 +707,16 @@ fn user_context<'js>(
+@@ -710,16 +717,16 @@ fn user_context<'js>(
     Ok(arg)
  }
  
@@ -163,7 +163,7 @@ index 54b65c3..db9b80a 100644
 +/// Runs the `onPress` of the `kind` accessory `accessory` for a press on its
 +/// pill of `user_id`.
 +pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u64) {
-    let viewer = current_user_id();
+    let viewer = me_id();
     engine.with(|ctx| {
        let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
           return;
@@ -174,7 +174,7 @@ index 54b65c3..db9b80a 100644
           .borrow()
           .iter()
           .find(|entry| entry.id == accessory)
-@@ -722,7 +729,7 @@ pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
+@@ -732,7 +739,7 @@ pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
           .and_then(|arg| on_press.call::<_, Value<'_>>((arg,)))
           .catch(&ctx);
        if let Err(err) = called {
@@ -183,7 +183,7 @@ index 54b65c3..db9b80a 100644
        }
     });
  }
-@@ -730,9 +737,21 @@ pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
+@@ -740,9 +747,21 @@ pub fn press_user(engine: &Engine, user_id: u64, accessory: u64) {
  /// Evaluates every user accessory for `user_id` while it still waits for
  /// them.
  pub fn render_users(engine: &Engine, user_id: u64) {
@@ -201,13 +201,13 @@ index 54b65c3..db9b80a 100644
 +fn render_user_pills(engine: &Engine, kind: users::Kind, user_id: u64) {
     engine.with(|ctx| {
 -      if let Some(ask) = users::USERS.claim(user_id) {
--         evaluate_users_in_ctx(&ctx, user_id, ask, current_user_id());
+-         evaluate_users_in_ctx(&ctx, user_id, ask, me_id());
 +      if let Some(ask) = kind.cache().claim(user_id) {
-+         evaluate_users_in_ctx(&ctx, kind, user_id, ask, current_user_id());
++         evaluate_users_in_ctx(&ctx, kind, user_id, ask, me_id());
        }
     });
  }
-@@ -967,11 +986,13 @@ fn add_decoration<'js>(
+@@ -977,11 +996,13 @@ fn add_decoration<'js>(
     Ok(remove)
  }
  
@@ -222,7 +222,7 @@ index 54b65c3..db9b80a 100644
  ) -> rquickjs::Result<Function<'js>> {
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
  
-@@ -979,15 +1000,15 @@ fn add_user_accessory<'js>(
+@@ -989,15 +1010,15 @@ fn add_user_accessory<'js>(
     let on_press = options.get::<_, Option<Function<'js>>>("onPress")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -241,7 +241,7 @@ index 54b65c3..db9b80a 100644
        list.push(DesktopMember {
           id,
           plugin: plugin.to_owned(),
-@@ -996,15 +1017,15 @@ fn add_user_accessory<'js>(
+@@ -1006,15 +1027,15 @@ fn add_user_accessory<'js>(
           end: false,
           on_press,
        });
@@ -260,7 +260,7 @@ index 54b65c3..db9b80a 100644
           clear();
        }
     })?;
-@@ -1012,8 +1033,8 @@ fn add_user_accessory<'js>(
+@@ -1022,8 +1043,8 @@ fn add_user_accessory<'js>(
        "update",
        Function::new(ctx.clone(), move |user_id: Opt<String>| {
           match user_id.0.and_then(|s| s.parse::<u64>().ok()) {
@@ -271,7 +271,7 @@ index 54b65c3..db9b80a 100644
           }
        })?,
     )?;
-@@ -2880,14 +2901,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -3066,14 +3087,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        })?,
     )?;
  
@@ -297,10 +297,10 @@ index 54b65c3..db9b80a 100644
  
     let tab_owner = plugin.to_owned();
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index ac1c145..e76e886 100644
+index 9a1c0b4a..5bfe3535 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -109,6 +109,7 @@ use phoenix_sigs::{
+@@ -124,6 +124,7 @@ use phoenix_sigs::{
        rows::{
           self,
           DmRow,
@@ -308,18 +308,18 @@ index ac1c145..e76e886 100644
        },
        scale_fade::{
           self,
-@@ -259,6 +260,8 @@ pub static MESSAGE_CONTEXT_MENU: Locator<MessageMenu> =
-       menu::message_context_menu(ix)
-    });
+@@ -287,6 +288,8 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
+    menu::target_menus(ix, item)
+ });
  pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 +pub static PROFILE_NAME: Locator<ProfileName> =
 +   Locator::new("rows::profile_name", |ix| rows::profile_name(ix));
  #[cfg(target_os = "linux")]
  pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
     Locator::new("locate::linux_primary_display", |ix| {
-@@ -334,6 +337,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
-       &ANIMATION_FRAME,
+@@ -382,6 +385,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &MESSAGE_CONTEXT_MENU,
+       &TARGET_MENUS,
        &DM_ROW,
 +      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 +      &PROFILE_NAME,
@@ -327,7 +327,7 @@ index ac1c145..e76e886 100644
        #[cfg(target_os = "linux")]
        &PRIMARY_DISPLAY,
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
-index 0c3a3bf..b7b6304 100644
+index 3bc2af72..b9c3a5f8 100644
 --- a/crates/runtime-desktop/src/members.rs
 +++ b/crates/runtime-desktop/src/members.rs
 @@ -1,6 +1,8 @@
@@ -349,7 +349,7 @@ index 0c3a3bf..b7b6304 100644
        Recipient,
     },
  };
-@@ -369,6 +372,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -413,6 +416,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
        Ok(_) => log::warn!("desktop members: the DM row hooks no name call, skipping the DM list"),
        Err(err) => log::warn!("desktop members: {err}, skipping the DM list"),
     }
@@ -362,8 +362,8 @@ index 0c3a3bf..b7b6304 100644
 +   }
  }
  
- /// The callee of the call at `site`, before it is hooked: `call rel32`, or
-@@ -398,7 +408,7 @@ fn install_dm(image: &Image<'static>, site: usize, frame: Frame, some: usize, us
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+@@ -498,7 +508,7 @@ fn install_dm(
     // SAFETY: as in `install_name`.
     match unsafe { image.hook_call(site, &island, dm_child_detour as *const () as usize) } {
        Ok(_) => {
@@ -372,7 +372,7 @@ index 0c3a3bf..b7b6304 100644
           log::info!("desktop members: hooked the DM name @ {site:#x}");
        },
        Err(err) => log::warn!("desktop members: DM name hook failed: {err}"),
-@@ -434,7 +444,7 @@ unsafe extern "C" fn dm_child_detour(
+@@ -545,7 +555,7 @@ unsafe extern "C" fn dm_child_detour(
        slot(&DM_USER)
     };
     decorate(row, user_id, DM_LEAD);
@@ -381,7 +381,7 @@ index 0c3a3bf..b7b6304 100644
     row
  }
  
-@@ -442,6 +452,71 @@ unsafe extern "C" fn dm_child_detour(
+@@ -553,6 +563,71 @@ unsafe extern "C" fn dm_child_detour(
  /// does not, so DM decorations add that space themselves.
  const DM_LEAD: f32 = 4.0;
  
@@ -453,7 +453,7 @@ index 0c3a3bf..b7b6304 100644
  /// Points the calls adding the member's name to its row at
  /// [`name_child_detour`], so decorations follow the name inside that row. The
  /// islands hand the detour the row function's frame or the closure's
-@@ -469,7 +544,7 @@ fn install_name(
+@@ -580,7 +655,7 @@ fn install_name(
        // `Div::child` does not read.
        match unsafe { image.hook_call(site, &island, name_child_detour as *const () as usize) } {
           Ok(_) => {
@@ -462,7 +462,7 @@ index 0c3a3bf..b7b6304 100644
              log::info!("desktop members: hooked the member name @ {site:#x}");
           },
           Err(err) => log::warn!("desktop members: member name hook failed: {err}"),
-@@ -512,7 +587,7 @@ unsafe extern "C" fn name_child_detour(
+@@ -749,7 +824,7 @@ unsafe extern "C" fn name_child_detour(
        id.read_unaligned()
     };
     decorate(row, user_id, 0.0);
@@ -472,7 +472,7 @@ index 0c3a3bf..b7b6304 100644
  }
  
 diff --git a/crates/runtime-desktop/src/users.rs b/crates/runtime-desktop/src/users.rs
-index f6a7532..ee881a1 100644
+index f6a75328..ee881a1a 100644
 --- a/crates/runtime-desktop/src/users.rs
 +++ b/crates/runtime-desktop/src/users.rs
 @@ -1,7 +1,9 @@
@@ -664,10 +664,10 @@ index f6a7532..ee881a1 100644
 +   let _ = worker.send(press);
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 3d07cc3..b30961b 100644
+index 4f5ff938..74754df9 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1495,8 +1495,8 @@ declare namespace Phoenix {
+@@ -1538,8 +1538,8 @@ declare namespace Phoenix {
    }
  
    interface ProfileContext extends UiContext {
@@ -678,7 +678,7 @@ index 3d07cc3..b30961b 100644
      userId?: string;
    }
  
-@@ -1784,8 +1784,12 @@ declare namespace Phoenix {
+@@ -1827,8 +1827,12 @@ declare namespace Phoenix {
      /// from before it, and a no-op where the server list could not be hooked. `update` changes the
      /// label (only `label` is read).
      addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
@@ -694,10 +694,10 @@ index 3d07cc3..b30961b 100644
        priority?: number;
        render(ctx: ProfileContext): Rendered | Promise<Rendered>;
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index b9195e1..ea960af 100644
+index 139dc1a7..0b62116e 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -736,6 +736,18 @@ pub const LOCATORS: &[Locator] = &[
+@@ -813,6 +813,18 @@ pub const LOCATORS: &[Locator] = &[
        run:      |ix| rows::dm_row(ix).map(|row| format!("{row:x?}")),
     },
     #[cfg(desktop_locators)]
@@ -717,7 +717,7 @@ index b9195e1..ea960af 100644
        name:     "message row",
        families: DESKTOP,
 diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
-index 59101a7..03200f6 100644
+index 384b828e..c7234b21 100644
 --- a/crates/sigs/src/locate/rows.rs
 +++ b/crates/sigs/src/locate/rows.rs
 @@ -1,4 +1,5 @@
@@ -736,7 +736,7 @@ index 59101a7..03200f6 100644
  /// How many steps before a call its arguments are set.
  const NEAR: usize = 12;
  const CALL_REACH: usize = 40;
-@@ -391,6 +394,121 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+@@ -601,6 +604,121 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
     })
  }
  

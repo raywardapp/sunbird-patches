@@ -1,7 +1,7 @@
-From 5abe2be5f7e0d0d33bb49fada119e6bfd5a3504a Mon Sep 17 00:00:00 2001
+From 792484ccbbbe25ed9f9c19f65fbbaaf998e627dd Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 20:39:55 +0000
-Subject: [PATCH 045/100] runtime: author accessories draw after the name in
+Subject: [PATCH 045/128] runtime: author accessories draw after the name in
  desktop message headers
 
 On Desktop Phoenix for Linux x86_64, addMessageAccessory with placement
@@ -23,19 +23,19 @@ pill. A press on a pill does nothing. Builds that cannot draw the pill
 draw only the text of an author accessory under the content.
 ---
  crates/runtime-desktop/src/gpui.rs    |  24 +-
- crates/runtime-desktop/src/headers.rs | 483 +++++++++++++++++++++++---
+ crates/runtime-desktop/src/headers.rs | 428 ++++++++++++++++++++++++--
  crates/runtime-desktop/src/js/mod.rs  |   3 +-
- crates/runtime-desktop/src/js/ui.rs   | 193 ++++++++--
+ crates/runtime-desktop/src/js/ui.rs   | 193 ++++++++++--
  crates/runtime/phoenix.d.ts           |   5 +-
- crates/sigs/src/locate/header.rs      | 233 +++++++++++++
- crates/sigscan/src/main.rs            |  19 +
- 7 files changed, 881 insertions(+), 79 deletions(-)
+ crates/sigs/src/locate/header.rs      | 233 ++++++++++++++
+ crates/sigscan/src/main.rs            |  19 ++
+ 7 files changed, 855 insertions(+), 50 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 352bf69..4023bc1 100644
+index 73fa1c4f..83a81720 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -806,10 +806,20 @@ pub struct Style {
+@@ -867,10 +867,20 @@ pub struct Style {
  }
  
  impl Style {
@@ -57,7 +57,7 @@ index 352bf69..4023bc1 100644
           unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
        }
     }
-@@ -888,10 +898,8 @@ impl Builder {
+@@ -957,10 +967,8 @@ impl Builder {
        // SAFETY: `div_style_mut` returns `Div`'s boxed `StyleRefinement`.
        let ptr = unsafe { (self.sym.div_style_mut)(&raw mut *div) };
        if !ptr.is_null() {
@@ -70,7 +70,7 @@ index 352bf69..4023bc1 100644
        }
     }
  
-@@ -2109,10 +2117,8 @@ fn svg_icon(
+@@ -2169,10 +2177,8 @@ fn svg_icon(
           .read_unaligned()
     };
     if !style.is_null() {
@@ -84,7 +84,7 @@ index 352bf69..4023bc1 100644
        s.float(s.at.flex_shrink, 0.0);
        s.hsla(s.at.text_color, color);
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 2488ff2..a614d49 100644
+index 395cc9a4..3875b9bd 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -12,6 +12,11 @@
@@ -120,7 +120,7 @@ index 2488ff2..a614d49 100644
  };
  
 @@ -39,6 +50,13 @@ use crate::{
-       invalidate_discord_windows,
+       redraw,
     },
     cache::BoundedCache,
 +   gpui::{
@@ -414,7 +414,7 @@ index 2488ff2..a614d49 100644
 +            .is_some()
 +   });
 +   if changed {
-+      invalidate_discord_windows();
++      redraw();
 +   }
 +}
 +
@@ -556,11 +556,13 @@ index 2488ff2..a614d49 100644
  unsafe extern "C" fn name_detour<const SITE: usize>(
     node: *mut c_void,
     child: *mut c_void,
-@@ -551,45 +869,55 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -550,14 +868,27 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+       return node;
     };
     // SAFETY: forwards `child_node`'s own arguments.
-    let mut node = unsafe { (symbols.child_node)(node, child) };
+-   let node = unsafe { (symbols.child_node)(node, child) };
 -   if !HEADERS.active() || node.is_null() || frame.is_null() {
++   let mut node = unsafe { (symbols.child_node)(node, child) };
 +   if node.is_null() || frame.is_null() {
        return node;
     }
@@ -568,84 +570,25 @@ index 2488ff2..a614d49 100644
 +   let Some(&slot) = symbols.slots.get(SITE) else {
        return node;
     };
--   // The name keeps its own gap, so only text right after other text needs one.
--   let mut after_text = false;
--   for item in drawn {
--      node = match &symbols.text {
--         Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
--            let text = if after_text {
--               format!(" {}", item.text)
--            } else {
--               item.text
--            };
--            after_text = true;
--            append_text(node, symbols.child_node, fns, &text, item.color)
--         },
--         _ => {
--            after_text = false;
--            append_icons(
--               node,
--               symbols.svg_new,
--               symbols.push_svg,
--               symbols.svg_color,
--               item
--                  .icons
--                  .into_iter()
--                  .map(|icon| (icon.path(), icon.color))
--                  .collect(),
--            )
--         },
--      };
--      if node.is_null() {
--         break;
+-   append_drawn(symbols, node, drawn)
 +   // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
 +   let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
 +   if HEADERS.active()
 +      && let Ok(drawn) = std::panic::catch_unwind(|| drawn_for_message(message_id))
 +   {
-+      // The name keeps its own gap, so only text right after other text needs
-+      // one.
-+      let mut after_text = false;
-+      for item in drawn {
-+         node = match &symbols.text {
-+            Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
-+               let text = if after_text {
-+                  format!(" {}", item.text)
-+               } else {
-+                  item.text
-+               };
-+               after_text = true;
-+               append_text(node, symbols.child_node, fns, &text, item.color)
-+            },
-+            _ => {
-+               after_text = false;
-+               append_icons(
-+                  node,
-+                  symbols.svg_new,
-+                  symbols.push_svg,
-+                  symbols.svg_color,
-+                  item
-+                     .icons
-+                     .into_iter()
-+                     .map(|icon| (icon.path(), icon.color))
-+                     .collect(),
-+               )
-+            },
-+         };
-+         if node.is_null() {
-+            return node;
-+         }
-       }
-    }
--   node
++      node = append_drawn(symbols, node, drawn);
++      if node.is_null() {
++         return node;
++      }
++   }
 +   match std::panic::catch_unwind(|| pills_for(message_id)) {
 +      Ok(pills) if !pills.is_empty() => append_pills(node, symbols, pills),
 +      _ => node,
 +   }
  }
  
- /// Message header decorations on arm64
-@@ -844,4 +1172,63 @@ mod tests {
+ /// Appends `drawn` to `node` as the member list's name builder hook does, or
+@@ -880,4 +1211,63 @@ mod tests {
        let len = usize::from_ne_bytes(cut.0[16..].try_into().unwrap());
        assert_eq!(len, SmolStr::MAX);
     }
@@ -710,7 +653,7 @@ index 2488ff2..a614d49 100644
 +   }
  }
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index a25c596..c0c0550 100644
+index eee39d8b..8cabf7b7 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
 @@ -131,8 +131,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
@@ -721,14 +664,14 @@ index a25c596..c0c0550 100644
 +      ui::count_accessories(&list);
        accessories::clear_cache();
 +      crate::headers::clear_pills();
-       accessories::invalidate_discord_windows();
+       accessories::redraw();
     }
     drop(list);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index eff1929..8d4fcc2 100644
+index 16f18a9c..e23de81e 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -29,6 +29,7 @@ use phoenix_runtime::{
+@@ -33,6 +33,7 @@ use phoenix_runtime::{
        },
        checked_icon,
        granted,
@@ -736,7 +679,7 @@ index eff1929..8d4fcc2 100644
        restart_budget,
     },
     permissions::url_host,
-@@ -67,6 +68,10 @@ use crate::{
+@@ -71,6 +72,10 @@ use crate::{
     double_click,
     emoji,
     forward,
@@ -747,7 +690,7 @@ index eff1929..8d4fcc2 100644
     holds::{
        self,
        Hold,
-@@ -109,6 +114,16 @@ pub struct DesktopAccessory<'js> {
+@@ -113,6 +118,16 @@ pub struct DesktopAccessory<'js> {
     pub plugin:   String,
     pub priority: i32,
     pub render:   Function<'js>,
@@ -764,7 +707,7 @@ index eff1929..8d4fcc2 100644
  }
  
  /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
-@@ -256,6 +271,16 @@ fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
+@@ -266,6 +281,16 @@ fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
        .collect()
  }
  
@@ -781,7 +724,7 @@ index eff1929..8d4fcc2 100644
  fn evaluate_accessories_in_ctx<'js>(
     ctx: &Ctx<'js>,
     message_id: u64,
-@@ -264,7 +289,7 @@ fn evaluate_accessories_in_ctx<'js>(
+@@ -274,7 +299,7 @@ fn evaluate_accessories_in_ctx<'js>(
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return Vec::new();
     };
@@ -790,7 +733,7 @@ index eff1929..8d4fcc2 100644
     drop(registry);
     if snapshot.is_empty() {
        return Vec::new();
-@@ -323,7 +348,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
+@@ -333,7 +358,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return out;
     };
@@ -799,7 +742,7 @@ index eff1929..8d4fcc2 100644
     drop(registry);
  
     let id_str = message_id.to_string();
-@@ -355,6 +380,121 @@ pub fn render_accessories(
+@@ -365,6 +390,121 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -921,7 +864,7 @@ index eff1929..8d4fcc2 100644
  /// The plugin API name registering `place`'s decorations.
  const fn api_name(place: Place) -> &'static str {
     match place {
-@@ -601,9 +741,19 @@ fn add_message_accessory<'js>(
+@@ -611,9 +751,19 @@ fn add_message_accessory<'js>(
  
     let render = options.get::<_, Function<'js>>("render")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
@@ -934,7 +877,7 @@ index eff1929..8d4fcc2 100644
 +      } else {
 +         accessories::clear_cache();
 +      }
-+      accessories::invalidate_discord_windows();
++      accessories::redraw();
 +   };
  
 -   let count = {
@@ -942,7 +885,7 @@ index eff1929..8d4fcc2 100644
        let registry = ctx
           .userdata::<Desktop<'js>>()
           .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-@@ -613,34 +763,37 @@ fn add_message_accessory<'js>(
+@@ -623,34 +773,37 @@ fn add_message_accessory<'js>(
           plugin: plugin.to_owned(),
           priority,
           render,
@@ -962,7 +905,7 @@ index eff1929..8d4fcc2 100644
           list.retain(|entry| entry.id != id);
 -         accessories::set_active_count(list.len());
 -         accessories::clear_cache();
--         accessories::invalidate_discord_windows();
+-         accessories::redraw();
 +         count_accessories(&list);
 +         clear();
        }
@@ -989,7 +932,7 @@ index eff1929..8d4fcc2 100644
              }
 -         } else {
 -            accessories::clear_cache();
--            accessories::invalidate_discord_windows();
+-            accessories::redraw();
 -         }
 -      })?,
 +         },
@@ -998,10 +941,10 @@ index eff1929..8d4fcc2 100644
     Ok(remove)
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index ff279e0..1675cbf 100644
+index aa55c12f..d4c6cb08 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1727,7 +1727,10 @@ declare namespace Phoenix {
+@@ -1770,7 +1770,10 @@ declare namespace Phoenix {
      /// draws only its icon inline after that mention, and its `name` in place of the one the
      /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
@@ -1014,10 +957,10 @@ index ff279e0..1675cbf 100644
        placement?: "content" | "header" | "author" | "reply" | "mention";
        priority?: number;
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index cff9be3..66be972 100644
+index 1b7ed08b..169ee2d0 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -977,3 +977,236 @@ fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
+@@ -994,3 +994,236 @@ fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
        })
     })
  }
@@ -1255,7 +1198,7 @@ index cff9be3..66be972 100644
 +   one("header image leaf", &images)
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index eee3956..bfe102e 100644
+index 7c320c63..a6d2f25c 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
 @@ -442,6 +442,25 @@ fn check(

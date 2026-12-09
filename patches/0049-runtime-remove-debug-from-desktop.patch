@@ -1,7 +1,7 @@
-From 41ff5997133ed58ed0a5a08edc118c14915bd041 Mon Sep 17 00:00:00 2001
+From 47cb9e0ff5bb8c1ed7855744c2adfea8690e3b0f Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 06:16:23 +0000
-Subject: [PATCH 049/100] runtime: remove /debug from desktop
+Subject: [PATCH 049/128] runtime: remove /debug from desktop
 
 This patch removes upstream's /debug command from the desktop runtime.
 That command posts the recent log and the device details to a Discord
@@ -15,8 +15,10 @@ method.
 
 When no plugin adds a command, the desktop command index stays as
 Discord sends it.
+A wasm plugin can now register a command named debug, because no
+built-in command has that name.
 ---
- crates/runtime-desktop/src/commands.rs        |  22 +--
+ crates/runtime-desktop/src/commands.rs        |  19 +--
  crates/runtime-desktop/src/discord_version.rs |   3 +
  crates/runtime-desktop/src/js/commands.rs     |   5 -
  crates/runtime-desktop/src/lib.rs             |  28 ----
@@ -27,25 +29,27 @@ Discord sends it.
  crates/runtime/src/debug.rs                   | 131 ------------------
  crates/runtime/src/lib.rs                     |   1 -
  crates/runtime/src/platform.rs                |   6 -
- 11 files changed, 38 insertions(+), 214 deletions(-)
+ crates/runtime/src/wasm/commands.rs           |   4 +-
+ 12 files changed, 38 insertions(+), 215 deletions(-)
  delete mode 100644 crates/runtime/src/debug.rs
 
 diff --git a/crates/runtime-desktop/src/commands.rs b/crates/runtime-desktop/src/commands.rs
-index ed3741e..4161945 100644
+index b6cef31d..93f0f63f 100644
 --- a/crates/runtime-desktop/src/commands.rs
 +++ b/crates/runtime-desktop/src/commands.rs
-@@ -49,23 +49,12 @@ pub fn sync(entries: Vec<Entry>) {
-    *ENTRIES.lock().unwrap_or_else(PoisonError::into_inner) = entries;
+@@ -98,7 +98,7 @@ pub fn remove_wasm(id: u64) {
+       .retain(|(entry_id, _)| *entry_id != id);
  }
  
 -/// The plugins' commands, and `/debug` unless a plugin took its name.
 +/// The plugins' commands.
  pub fn entries() -> Vec<Entry> {
--   let mut entries = ENTRIES
-+   ENTRIES
+    let mut entries = ENTRIES
        .lock()
-       .unwrap_or_else(PoisonError::into_inner)
--      .clone();
+@@ -114,17 +114,6 @@ pub fn entries() -> Vec<Entry> {
+       }
+    }
+    entries.sort_by(|left, right| left.name.cmp(&right.name));
 -   if !entries
 -      .iter()
 -      .any(|entry| entry.name == phoenix_runtime::debug::COMMAND)
@@ -54,34 +58,27 @@ index ed3741e..4161945 100644
 -         name:        phoenix_runtime::debug::COMMAND.to_owned(),
 -         description: phoenix_runtime::debug::DESCRIPTION.to_owned(),
 -         plugin:      "Sunbird".to_owned(),
+-         parameters:  Vec::new(),
 -      });
 -   }
--   entries
-+      .clone()
+    entries
  }
  
- /// The index response to `method url`, when the plugin commands belong in it.
-@@ -130,6 +119,10 @@ const STRING: u8 = 3;
- const ARGS: &str = "args";
+@@ -199,7 +188,11 @@ impl<'a> From<&'a Parameter> for CommandOption<'a> {
+ const CHAT_INPUT: u8 = 1;
  
  fn add_entries(body: Vec<u8>) -> Vec<u8> {
+-   with_entries(body, &entries())
 +   let entries = entries();
 +   if entries.is_empty() {
 +      return body;
 +   }
-    let Ok(mut index) = serde_json::from_slice::<Index>(&body) else {
-       return body;
-    };
-@@ -140,7 +133,6 @@ fn add_entries(body: Vec<u8>) -> Vec<u8> {
-       icon:        None,
-       flags:       "0",
-    };
--   let entries = entries();
-    let commands = entries.iter().enumerate().map(|(at, entry)| {
-       Command {
-          id:                         (at + 2).to_string(),
++   with_entries(body, &entries)
+ }
+ 
+ fn with_entries(body: Vec<u8>, entries: &[Entry]) -> Vec<u8> {
 diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
-index fa90d38..43fdd3b 100644
+index ba5ab1ef..4a9b308b 100644
 --- a/crates/runtime-desktop/src/discord_version.rs
 +++ b/crates/runtime-desktop/src/discord_version.rs
 @@ -3,6 +3,7 @@
@@ -94,27 +91,27 @@ index fa90d38..43fdd3b 100644
     std::fs::read_dir(dir)
 @@ -23,6 +24,7 @@ pub fn installed() -> Option<String> {
  
- /// The exe's file version, from its version resource.
+ /// The exe's version, from its version resource's `FileVersion` string.
  #[cfg(windows)]
 +#[expect(dead_code, reason = "the desktop crash report reads it")]
  pub fn installed() -> Option<String> {
-    use std::{
-       ffi::c_void,
-@@ -94,6 +96,7 @@ pub fn installed() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    crate::version_info::of(&exe).map(|version| crate::version_info::display(&version))
+@@ -30,6 +32,7 @@ pub fn installed() -> Option<String> {
  
- /// Phoenix stores the release and build number separately in its app bundle.
+ /// Phoenix stores the release and build number in its app bundle.
  #[cfg(target_os = "macos")]
 +#[expect(dead_code, reason = "the desktop crash report reads it")]
  pub fn installed() -> Option<String> {
     #[derive(serde::Deserialize)]
     struct Bundle {
 diff --git a/crates/runtime-desktop/src/js/commands.rs b/crates/runtime-desktop/src/js/commands.rs
-index d1bf7e8..eeac60a 100644
+index 51f1e54b..dd92ed43 100644
 --- a/crates/runtime-desktop/src/js/commands.rs
 +++ b/crates/runtime-desktop/src/js/commands.rs
-@@ -151,11 +151,6 @@ pub fn run(ctx: &Ctx<'_>, name: &str, args: &str, channel: &str) -> Outcome {
-       .get(&name.to_lowercase())
-       .map(|command| (command.plugin.clone(), command.execute.clone()))
+@@ -177,11 +177,6 @@ pub fn run(ctx: &Ctx<'_>, name: &str, input: Input<'_>, channel: &str) -> Outcom
+          )
+       })
     else {
 -      if name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND) {
 -         let channel = channel.to_owned();
@@ -125,10 +122,10 @@ index d1bf7e8..eeac60a 100644
     };
     drop(registry);
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 7b7f4cb..f7015c0 100644
+index f9989719..6ffa69f4 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -1284,34 +1284,6 @@ impl Platform for Desktop {
+@@ -1422,34 +1422,6 @@ impl Platform for Desktop {
        }
     }
  
@@ -164,10 +161,10 @@ index 7b7f4cb..f7015c0 100644
        &self,
        title: Option<&str>,
 diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index 265c55a..6aad968 100644
+index 2dd099e6..affb5fa7 100644
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
-@@ -31,6 +31,7 @@ pub trait DesktopOs {
+@@ -48,6 +48,7 @@ pub trait DesktopOs {
     fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>>;
  
     /// The OS and its version, for `/debug`.
@@ -176,7 +173,7 @@ index 265c55a..6aad968 100644
  
     /// Whether the primary mouse button is down right now, where the OS says.
 diff --git a/crates/runtime-mobile/src/about.rs b/crates/runtime-mobile/src/about.rs
-index c37f3da..991ebd9 100644
+index c37f3da8..991ebd97 100644
 --- a/crates/runtime-mobile/src/about.rs
 +++ b/crates/runtime-mobile/src/about.rs
 @@ -2,8 +2,33 @@
@@ -215,7 +212,7 @@ index c37f3da..991ebd9 100644
     let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
     let info = patcher::manifest_info(map.bytes()).map_err(|err| err.to_string())?;
 diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
-index a998807..b48b2d4 100644
+index a9988077..b48b2d47 100644
 --- a/crates/runtime-mobile/src/crash.rs
 +++ b/crates/runtime-mobile/src/crash.rs
 @@ -25,7 +25,6 @@ use jni_sys::{
@@ -236,10 +233,10 @@ index a998807..b48b2d4 100644
        .into_keys()
        .collect::<Vec<_>>();
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index cae86f7..8d49216 100644
+index 9a4c7f20..0c0102f8 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -413,31 +413,6 @@ impl Platform for Mobile {
+@@ -390,31 +390,6 @@ impl Platform for Mobile {
        debug::ROUTES
     }
  
@@ -273,7 +270,7 @@ index cae86f7..8d49216 100644
        plugin: &str,
 diff --git a/crates/runtime/src/debug.rs b/crates/runtime/src/debug.rs
 deleted file mode 100644
-index 8ac72bb..0000000
+index 8ac72bb6..00000000
 --- a/crates/runtime/src/debug.rs
 +++ /dev/null
 @@ -1,131 +0,0 @@
@@ -409,10 +406,10 @@ index 8ac72bb..0000000
 -   .into_bytes())
 -}
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 9f5f154..4f74738 100644
+index 71ed1b18..f3e9f97e 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -42,7 +42,6 @@ use phoenix_sigs::{
+@@ -43,7 +43,6 @@ pub mod arguments;
  mod atomic_file;
  pub mod console;
  pub mod crash;
@@ -421,10 +418,10 @@ index 9f5f154..4f74738 100644
  pub mod fetch;
  pub mod gateway;
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 98fabb8..83e30c8 100644
+index e742fc18..dea9efae 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
-@@ -581,12 +581,6 @@ pub trait Platform: Sync {
+@@ -707,12 +707,6 @@ pub trait Platform: Sync {
        ""
     }
  
@@ -437,3 +434,18 @@ index 98fabb8..83e30c8 100644
     /// Adds or replaces the wasm button `id` in `slot`. A press reaches
     /// [`crate::wasm_button_pressed`].
     fn mount_button(
+diff --git a/crates/runtime/src/wasm/commands.rs b/crates/runtime/src/wasm/commands.rs
+index 7e5aacb6..f41d4d0b 100644
+--- a/crates/runtime/src/wasm/commands.rs
++++ b/crates/runtime/src/wasm/commands.rs
+@@ -171,9 +171,7 @@ impl Guest {
+       parameters: Option<Vec<Parameter>>,
+    ) -> Result<Resource<Command>, commands::DeclareError> {
+       let platform = crate::platform().ok_or(commands::DeclareError::NotOnThisPlatform)?;
+-      let name = normalize_name(name)
+-         .filter(|name| name != crate::debug::COMMAND)
+-         .ok_or(commands::DeclareError::Taken)?;
++      let name = normalize_name(name).ok_or(commands::DeclareError::Taken)?;
+       let icon = icon
+          .filter(|icon| icon_uri(icon).is_none_or(|uri| self.plugin.permissions.image(uri)))
+          .map(IconSpec::from);
