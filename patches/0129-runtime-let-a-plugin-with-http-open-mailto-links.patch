@@ -1,0 +1,65 @@
+From c595167cfb4f9111239ff05b412b56ab341ff75b Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:32:58 +0000
+Subject: [PATCH 129/132] runtime: let a plugin with http open mailto links
+
+A plugin that tells the user to email for support must open the mail
+app with the address filled in. The link check refused a mailto link,
+so the open-url import refused it on every platform.
+
+The link check now accepts a mailto link from a plugin that has the
+http permission, so the open-url import opens it on mobile. The desktop
+opener and the JavaScript openUrl on mobile check the scheme
+separately, so this change alone does not let them open mailto links.
+---
+ crates/runtime/src/permissions.rs | 7 +++++--
+ wit/http.wit                      | 4 +++-
+ 2 files changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/crates/runtime/src/permissions.rs b/crates/runtime/src/permissions.rs
+index 741bcc3..29704a6 100644
+--- a/crates/runtime/src/permissions.rs
++++ b/crates/runtime/src/permissions.rs
+@@ -491,11 +491,12 @@ impl Permissions {
+       !links.0.is_empty() && links.0.values().all(|found| self.refused(found).is_none())
+    }
+ 
+-   /// Whether the plugin may open `url` in the browser: Discord's own links,
+-   /// or any web link with `http`.
++   /// Whether the plugin may open `url`: Discord's own links, or any web or
++   /// `mailto:` link with `http`.
+    #[must_use]
+    pub fn link(&self, url: &str) -> bool {
+       url.starts_with("discord://")
++         || (url.starts_with("mailto:") && self.allows(Permission::Http))
+          || url_hosts(url).is_some_and(|found| self.refused(&found).is_none())
+    }
+ 
+@@ -559,8 +560,10 @@ mod tests {
+       assert!(!none.link("https://lens.google.com/uploadbyurl?url=x"));
+       assert!(!none.link("https://discord.com@example.com/"));
+       assert!(!none.link("file:///C:/Windows/notepad.exe"));
++      assert!(!none.link("mailto:contact@example.com"));
+       let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
+       assert!(http.link("https://lens.google.com/uploadbyurl?url=x"));
++      assert!(http.link("mailto:contact@example.com"));
+    }
+ 
+    #[test]
+diff --git a/wit/http.wit b/wit/http.wit
+index 022c508..fe7bf62 100644
+--- a/wit/http.wit
++++ b/wit/http.wit
+@@ -31,6 +31,8 @@ interface http {
+ 
+    fetch: async func(request: request) -> result<response, fetch-error>;
+ 
+-   /// Opens a web link in the system browser and retains the HTTP grant for link-only plugins.
++   /// Opens a Discord link. A plugin with `http` can also open web links and
++   /// `mailto:` links. Import this function to retain the HTTP grant for a
++   /// link-only plugin.
+    open-url: func(url: string) -> result<_, ui-error>;
+ }
+-- 
+2.56.1
+

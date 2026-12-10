@@ -1,0 +1,69 @@
+From 938f74e300cc9e7422c2707daebc0bfd11a0d972 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:33:10 +0000
+Subject: [PATCH 130/132] runtime-desktop: open mailto links from plugins with
+ http
+
+On desktop, phoenix.ui.openUrl opened only https, http and discord
+links, so it refused a mailto link.
+
+openUrl now gives a mailto link to the OS. A mailto link can carry an
+address, a subject and a body. Thus the error for a refused URL and the
+log line for a URL that does not open no longer contain the URL. When no
+handler opens a URL, xdg-open prints it to standard error. The Linux
+host discards that output for all targets, including the plugins
+directory.
+---
+ crates/runtime-desktop/src/lib.rs | 2 +-
+ crates/ui-desktop/src/lib.rs      | 6 ++++--
+ crates/ui-desktop/src/linux.rs    | 2 +-
+ 3 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 5661538..45439be 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1194,7 +1194,7 @@ impl Platform for Desktop {
+ 
+    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+       link::open_url(url).map_err(|err| {
+-         log::warn!("open {url}: {err}");
++         log::warn!("open url: {err}");
+          UiRefusal::Failed
+       })
+    }
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index 10eeba6..6d1f6f4 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -392,10 +392,12 @@ pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
+ 
+ /// Opens `url` in the system's default browser / handler.
+ pub fn open_url(url: &str) -> Result<(), Error> {
+-   if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
++   if !["https://", "http://", "discord://", "mailto:"]
++      .iter()
++      .any(|scheme| url.starts_with(scheme))
+    {
+       return Err(Error::Platform {
+-         message: format!("refusing to open non-web URL: {url}"),
++         message: "refusing to open a URL with an unsupported scheme".to_owned(),
+       });
+    }
+    Os::open(url)
+diff --git a/crates/ui-desktop/src/linux.rs b/crates/ui-desktop/src/linux.rs
+index b6f3ae9..01c57d7 100644
+--- a/crates/ui-desktop/src/linux.rs
++++ b/crates/ui-desktop/src/linux.rs
+@@ -382,7 +382,7 @@ impl DesktopHost for Host {
+    }
+ 
+    fn open(target: &str) -> Result<(), Error> {
+-      spawn_reaped(Command::new("xdg-open").arg(target))
++      spawn_reaped(Command::new("xdg-open").arg(target).stderr(Stdio::null()))
+    }
+ 
+    fn pick_path(pick: &Pick) -> Option<PathBuf> {
+-- 
+2.56.1
+

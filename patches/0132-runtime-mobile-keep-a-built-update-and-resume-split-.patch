@@ -1,0 +1,873 @@
+From ea089a4b5568ff9b528ceb08d6a9875b9a4242db Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:37:29 +0000
+Subject: [PATCH 132/132] runtime-mobile: keep a built update and resume split
+ downloads
+
+An in-app rebuild opens Android's installer only while the app is in the
+foreground. The runtime deleted the signed APK at each start. Android
+can stop the app before the user taps Update. The user can also close
+the installer and open the app again. In both cases, the next rebuild
+downloaded the signing key, the runtime files, the notice files and the
+plugin again. It hashed the kept Discord splits again, and patched and
+signed the APK again.
+
+The runtime now keeps the signed APK. Its name comes from the running
+build, the bundled JavaScript plugins of this install and the pins of
+the rebuild. A rebuild with the same name opens the installer on the
+kept APK, and a rebuild with another name deletes it. At startup, the
+runtime removes updates from a different build or set of bundled
+plugins. It also removes unfinished APKs and the old phoenix-update.apk
+file. A plugin-only update keeps the build, so the bundled plugins in
+the name let a start delete the APK that it just installed. The APK is
+written under a temporary name and gets its final name only when it is
+complete and on disk. A failed check for free space also keeps the APK.
+The rebuild documentation now says that the update keeps the bundled
+JavaScript plugins of this install.
+
+A user who left the app during a split download made the rebuild fail.
+The runtime now waits for the foreground before it requests the signing
+key and before each download attempt. It requests the key only after the
+downloads, right before it signs the APK, so the key is not in memory
+while the runtime waits.
+
+A split download can stop before its end, on a network error or on a
+short answer. It then continues from the byte where it stopped. It gives
+up after as many retries without progress as the download of the runtime
+files. The split is hashed while it is written to disk, so the download
+accepts only an answer that starts at the requested byte. An answer that
+starts at byte zero restarts the split. For this, the runtime crate
+makes RETRIES and fetch::offset public.
+---
+ crates/runtime-mobile/src/rebuild.rs | 572 +++++++++++++++++++++++----
+ crates/runtime/phoenix.d.ts          |   8 +-
+ crates/runtime/src/fetch.rs          |   9 +-
+ 3 files changed, 498 insertions(+), 91 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
+index 22e3f0a..0f8bf20 100644
+--- a/crates/runtime-mobile/src/rebuild.rs
++++ b/crates/runtime-mobile/src/rebuild.rs
+@@ -5,9 +5,12 @@
+ //! runtime checks the splits, the runtime files, the notice files and the
+ //! plugin against their pins. The other plugins come from this install's own
+ //! APK. Discord's splits stay for the next rebuild, which hashes them again
+-//! before it uses them. The runtime fetches the key itself and does not give
+-//! the decoded key to the plugin. It holds the key in memory from the start of
+-//! the rebuild until the APK is signed, then wipes it.
++//! before it uses them. The signed APK stays until another update starts or
++//! this install's build or bundled JavaScript plugins change, so a rebuild of
++//! the same update opens Android's installer on it again. The runtime fetches
++//! the key itself and does not give the decoded key to the plugin. It requests
++//! the key once the downloads are done, holds it in memory until the APK is
++//! signed, then wipes it.
+ 
+ use std::{
+    collections::BTreeMap,
+@@ -18,14 +21,12 @@ use std::{
+    io::{
+       BufWriter,
+       Read,
++      Seek,
+       Write,
+    },
+    ops::ControlFlow,
+    os::fd::AsRawFd,
+-   path::{
+-      Path,
+-      PathBuf,
+-   },
++   path::Path,
+    sync::atomic::{
+       AtomicBool,
+       Ordering,
+@@ -42,6 +43,7 @@ use base64ct::{
+    Encoding,
+ };
+ use patcher::{
++   Apk,
+    Bundled,
+    Library,
+    PackageName,
+@@ -52,7 +54,11 @@ use patcher::{
+ use phoenix_runtime::{
+    fetch::{
+       FetchError,
++      Head,
++      RETRIES,
+       Request,
++      Stream,
++      offset,
+       resume,
+    },
+    js::background::{
+@@ -86,9 +92,11 @@ use crate::{
+ /// Google Play's split download, which redirects to its download hosts.
+ const TRACKER: &str = "https://tracker.vendetta.rocks/tracker/download";
+ const HOPS: usize = 5;
+-/// Where the signed APK waits for Android's installer, under the `files`
+-/// directory Discord's `FileProvider` shares.
+-const UPDATE_APK: &str = "phoenix-update.apk";
++/// The start of the names of the signed APKs that wait for Android's
++/// installer, under the `files` directory Discord's `FileProvider` shares.
++const UPDATE_PREFIX: &str = "phoenix-update-";
++/// Where an older runtime left the signed APK.
++const OLD_UPDATE_APK: &str = "phoenix-update.apk";
+ /// Verified splits, named by their SHA-256 and kept for the next rebuild in the
+ /// app's cache, so Android can reclaim them when it needs the space.
+ const SPLITS_DIR: &str = "phoenix-rebuild";
+@@ -98,8 +106,7 @@ const STEP_STARTS: [&str; 3] = ["added ", "manifest:", "signing"];
+ /// Hashing a kept split outpaces any download, so its progress is reported by
+ /// time rather than per MiB.
+ const CHECK_REPORT_INTERVAL: Duration = Duration::from_millis(100);
+-/// How long a download of a Rayward file that fails on the network waits
+-/// before it starts again.
++/// How long a download that stops before its end waits before it continues.
+ const RETRY_PAUSE: Duration = Duration::from_secs(2);
+ /// Bytes of a Rayward file between two progress reports, after the first.
+ const FETCH_REPORT_BYTES: u64 = 256 << 10;
+@@ -197,15 +204,19 @@ struct Key {
+    certificate: String,
+ }
+ 
++/// Whether `text` is `len` lowercase hex digits.
++fn lower_hex(text: &str, len: usize) -> bool {
++   text.len() == len
++      && text
++         .bytes()
++         .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
++}
++
+ /// A split's SHA-256 in the shape `hex` writes, since it names the split's
+ /// file.
+ fn digest<'de, D: Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let digest = String::deserialize(input)?;
+-   if digest.len() != 64
+-      || !digest
+-         .bytes()
+-         .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+-   {
++   if !lower_hex(&digest, 64) {
+       return Err(serde::de::Error::custom(
+          "a split's sha256 is not 64 lowercase hex digits",
+       ));
+@@ -241,8 +252,9 @@ enum Progress {
+    Install,
+ }
+ 
+-/// Builds the update and opens Android's installer on it once the app is in
+-/// the foreground, where Android lets it start the installer.
++/// Builds the update, or takes the one this install already built from the
++/// same plan, and opens Android's installer on it once the app is in the
++/// foreground, where Android lets it start the installer.
+ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+    let files = crate::install::files_dir()
+       .ok_or_else(|| "Discord's files directory could not be found.".to_owned())?;
+@@ -250,14 +262,14 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+       .ok_or_else(|| "Discord's cache directory could not be found.".to_owned())?
+       .join(SPLITS_DIR);
+    prune(&splits_dir, &plan.discord);
+-   let apk = build(plan, &files, &splits_dir, progress)?;
++   let bundled = phoenix_runtime::bundled_plugins();
++   let name = update_name(plan, &bundled);
++   remove_updates(&files, &name);
++   let apk = files.join(name);
++   if !apk.exists() {
++      build(plan, bundled, &apk, &splits_dir, progress)?;
++   }
+    progress(Progress::Install);
+-   let wait_for_foreground = || -> Result<(), String> {
+-      while !crate::install::foreground()? {
+-         thread::sleep(Duration::from_secs(1));
+-      }
+-      Ok(())
+-   };
+    wait_for_foreground()?;
+    // Through Android 13, Android's installer first copies the APK with a plain
+    // write, which does not make Android clear app caches, and its session then
+@@ -278,7 +290,6 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+       short = allocate()?;
+    }
+    if short > 0 {
+-      let _ = fs::remove_file(&apk);
+       return Err(format!(
+          "Free up at least {} MB on this phone, then update again.",
+          short.div_ceil(1_000_000)
+@@ -290,13 +301,23 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+    crate::install::open(&apk).map_err(|err| format!("Android's installer did not open: {err}"))
+ }
+ 
++/// Returns once the app is in the foreground, where Android opens the
++/// installer.
++fn wait_for_foreground() -> Result<(), String> {
++   while !crate::install::foreground()? {
++      thread::sleep(Duration::from_secs(1));
++   }
++   Ok(())
++}
++
++/// Builds the update at `apk`, which exists only once the APK is complete.
+ fn build(
+    plan: &Plan,
+-   files: &Path,
++   bundled: BTreeMap<String, String>,
++   apk: &Path,
+    splits_dir: &Path,
+    progress: &mut dyn FnMut(Progress),
+-) -> Result<PathBuf, String> {
+-   let key = signing_key(&plan.key)?;
++) -> Result<(), String> {
+    let package = current_package()?;
+    let mut fetched = 0_u64;
+    let mut fetch_file = |url: &str, sha256: &str| {
+@@ -328,7 +349,7 @@ fn build(
+    }
+    let source = fetch_file(&plan.plugin.url, &plan.plugin.sha256)?;
+    let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
+-   let mut plugins = phoenix_runtime::bundled_plugins()
++   let mut plugins = bundled
+       .into_iter()
+       .map(|(name, source)| (name, Bundled::Js(source)))
+       .collect::<BTreeMap<_, _>>();
+@@ -374,7 +395,9 @@ fn build(
+          progress(Progress::Patch { step });
+       }
+    };
+-   let apk = patcher::merge(
++   wait_for_foreground()?;
++   let key = signing_key(&plan.key)?;
++   let signed = patcher::merge(
+       &mut mapped,
+       &prepared,
+       &package,
+@@ -384,19 +407,113 @@ fn build(
+    )
+    .map_err(|err| format!("Patching failed: {err}"))?;
+    drop(key);
+-   let path = files.join(UPDATE_APK);
++   write_apk(&signed, apk)
++}
++
++/// Writes `signed` beside `apk` and moves it there once it is on disk in full.
++fn write_apk(signed: &Apk<'_>, apk: &Path) -> Result<(), String> {
++   let part = apk.with_extension("part");
+    let mut out =
+-      BufWriter::new(File::create(&path).map_err(|err| format!("{}: {err}", path.display()))?);
+-   let written = apk
++      BufWriter::new(File::create(&part).map_err(|err| format!("{}: {err}", part.display()))?);
++   let written = signed
+       .parts()
+-      .try_for_each(|part| out.write_all(part))
+-      .and_then(|()| out.flush());
++      .try_for_each(|bytes| out.write_all(bytes))
++      .and_then(|()| out.flush())
++      .and_then(|()| out.get_ref().sync_all())
++      .and_then(|()| fs::rename(&part, apk));
+    if let Err(err) = written {
+       drop(out);
+-      let _ = fs::remove_file(&path);
++      let _ = fs::remove_file(&part);
+       return Err(format!("Writing the APK failed: {err}"));
+    }
+-   Ok(path)
++   Ok(())
++}
++
++/// The start of the name of each APK that this build makes with `bundled`, the
++/// bundled JavaScript plugins of this install. A plugin-only update keeps the
++/// build, so only the plugins tell the installed APK from a kept update.
++fn update_prefix(bundled: &BTreeMap<String, String>) -> String {
++   let bundled = bundled
++      .iter()
++      .map(|(name, source)| {
++         format!(
++            "{name} {}\n",
++            phoenix_runtime::sha256_hex(source.as_bytes())
++         )
++      })
++      .collect::<Vec<_>>()
++      .concat();
++   format!(
++      "{UPDATE_PREFIX}{}-{}-",
++      env!("RAYWARD_BUILD"),
++      &phoenix_runtime::sha256_hex(bundled.as_bytes())[..16]
++   )
++}
++
++/// The name of the APK that `plan` makes from this build with `bundled`, so a
++/// kept APK is used only for the same update of the same install.
++fn update_name(plan: &Plan, bundled: &BTreeMap<String, String>) -> String {
++   let files = plan
++      .files
++      .iter()
++      .map(|(name, sha256)| format!("file {name} {sha256}\n"));
++   let notices = plan
++      .notices
++      .iter()
++      .map(|(name, sha256)| format!("notice {name} {sha256}\n"));
++   let splits = plan
++      .discord
++      .splits
++      .iter()
++      .map(|(name, pin)| format!("split {name} {} {}\n", pin.size, pin.sha256));
++   let pins = files.chain(notices).chain(splits).collect::<String>()
++      + &format!(
++         "discord {}\nplugin {} {}\n",
++         plan.discord.version_code, plan.plugin.name, plan.plugin.sha256
++      );
++   format!(
++      "{}{}.apk",
++      update_prefix(bundled),
++      &phoenix_runtime::sha256_hex(pins.as_bytes())[..16]
++   )
++}
++
++/// Deletes the update files in `files`, except the finished APKs whose names
++/// start with `keep`.
++fn remove_updates(files: &Path, keep: &str) {
++   let Ok(entries) = fs::read_dir(files) else {
++      return;
++   };
++   for entry in entries.flatten() {
++      let name = entry.file_name();
++      let Some(name) = name.to_str() else {
++         continue;
++      };
++      let finished = Path::new(name).extension().is_some_and(|ext| ext == "apk");
++      if update_file(name) && !(name.starts_with(keep) && finished) {
++         let _ = fs::remove_file(entry.path());
++      }
++   }
++}
++
++/// Whether `name` is an APK that an older runtime left, or an APK or an
++/// unfinished `.part` file named as [`update_name`] names it.
++fn update_file(name: &str) -> bool {
++   name == OLD_UPDATE_APK
++      || name
++         .strip_prefix(UPDATE_PREFIX)
++         .and_then(|rest| {
++            rest
++               .strip_suffix(".apk")
++               .or_else(|| rest.strip_suffix(".part"))
++         })
++         .is_some_and(|rest| {
++            matches!(
++               rest.split('-').collect::<Vec<_>>()[..],
++               [build, plugins, pins]
++                  if lower_hex(build, 12) && lower_hex(plugins, 16) && lower_hex(pins, 16)
++            )
++         })
+ }
+ 
+ /// The account's key from Rayward's API, once its certificate is the one this
+@@ -478,7 +595,12 @@ fn fetch_pinned(url: &str, sha256: &str, progress: &mut dyn FnMut(u64)) -> Resul
+             progress(loaded);
+          }
+       },
+-      &mut |from, chunk| fetch::stream(url, from, chunk),
++      &mut |from, chunk| {
++         if let Err(message) = wait_for_foreground() {
++            return Ok(ControlFlow::Break(message));
++         }
++         fetch::stream(url, from, chunk)
++      },
+    )?;
+    if phoenix_runtime::sha256_hex(&body) != sha256 {
+       return Err(format!("{url} is not the pinned file."));
+@@ -570,25 +692,45 @@ fn download_split(
+    progress: &mut dyn FnMut(Progress),
+ ) -> Result<File, String> {
+    let partial = path.with_extension("part");
+-   let downloaded = save_split(version_code, split, pin, &partial, path, progress);
++   let downloaded = save_split(
++      split,
++      pin,
++      &partial,
++      path,
++      RETRY_PAUSE,
++      progress,
++      &mut |from, chunk| {
++         if let Err(message) = wait_for_foreground() {
++            return Ok(ControlFlow::Break(format!(
++               "could not be downloaded: {message}"
++            )));
++         }
++         stream_split(version_code, split, from, chunk)
++      },
++   );
+    if downloaded.is_err() {
+       let _ = fs::remove_file(&partial);
+    }
+    downloaded
+ }
+ 
+-/// Downloads the split to `partial` and moves it to `path`, as
+-/// [`download_split`] describes.
++/// Downloads the split through `get` to `partial` and moves it to `path`, as
++/// [`download_split`] describes. A transfer can stop before the end of the
++/// split, on a network error or a short answer. After `pause`, it continues
++/// from the byte where it stopped. It gives up after [`RETRIES`] retries in a
++/// row that add nothing, as [`resume`] does. The split is hashed as it is
++/// written, so it takes only an answer that starts at the requested byte. An
++/// answer that starts at byte zero restarts the split.
+ fn save_split(
+-   version_code: u64,
+    split: &str,
+    pin: &Pin,
+    partial: &Path,
+    path: &Path,
++   pause: Duration,
+    progress: &mut dyn FnMut(Progress),
++   get: &mut Stream<'_>,
+ ) -> Result<File, String> {
+    let failed = |what: &str| format!("Discord's {split} split {what}.");
+-   let mut url = format!("{TRACKER}/{version_code}/{split}");
+    let file = File::options()
+       .read(true)
+       .write(true)
+@@ -600,8 +742,27 @@ fn save_split(
+    let mut hash = Sha256::new();
+    let mut loaded = 0_u64;
+    let mut reported = 0_u64;
+-   for _ in 0..=HOPS {
+-      let flow = fetch::stream(&url, 0, &mut |_, chunk| {
++   let mut idle = 0;
++   let mut furthest = 0_u64;
++   loop {
++      let from = loaded;
++      let mut started = false;
++      let flow = get(from, &mut |head, chunk| {
++         if !started {
++            started = true;
++            match offset(head).map(|start| start as u64) {
++               Some(start) if start == from => {},
++               Some(0) => {
++                  if let Err(err) = writer.rewind() {
++                     return ControlFlow::Break(format!("could not be saved: {err}"));
++                  }
++                  hash = Sha256::new();
++                  loaded = 0;
++                  reported = 0;
++               },
++               _ => return ControlFlow::Break("did not continue where it stopped".to_owned()),
++            }
++         }
+          loaded += chunk.len() as u64;
+          if loaded > pin.size {
+             return ControlFlow::Break("is larger than the pinned version".to_owned());
+@@ -619,45 +780,73 @@ fn save_split(
+             });
+          }
+          ControlFlow::Continue(())
+-      })
+-      .map_err(|err| {
+-         failed(&match err {
+-            FetchError::Platform { message, .. } => format!("could not be downloaded: {message}"),
+-            FetchError::Backend(err) => format!("could not be downloaded: {err}"),
+-            _ => "could not be downloaded".to_owned(),
+-         })
+-      })?;
+-      let head = match flow {
+-         ControlFlow::Continue(head) => head,
+-         ControlFlow::Break(reason) => return Err(failed(&reason)),
++      });
++      let cut = match flow {
++         Ok(ControlFlow::Continue(head)) if (200..300).contains(&head.status) => None,
++         Ok(ControlFlow::Continue(head)) => {
++            return Err(failed(&format!("answered {}", head.status)));
++         },
++         Ok(ControlFlow::Break(reason)) => return Err(failed(&reason)),
++         Err(FetchError::Platform { message, .. }) => Some(message),
++         Err(FetchError::Backend(err)) => {
++            return Err(failed(&format!("could not be downloaded: {err}")));
++         },
++         Err(_) => return Err(failed("could not be downloaded")),
+       };
+-      if (300..400).contains(&head.status) {
+-         let next = head
+-            .header("location")
+-            .ok_or_else(|| failed("was redirected nowhere"))?
+-            .to_owned();
+-         if !allowed(&next) {
+-            return Err(failed("came from an unexpected place"));
+-         }
+-         url = next;
+-         continue;
+-      }
+-      if !(200..300).contains(&head.status) {
+-         return Err(failed(&format!("answered {}", head.status)));
++      if loaded == pin.size {
++         break;
+       }
+-      writer
+-         .flush()
+-         .map_err(|err| failed(&format!("could not be saved: {err}")))?;
+-      drop(writer);
+-      if loaded != pin.size || phoenix_runtime::hex(&hash.finalize()) != pin.sha256 {
+-         return Err(failed("is not the pinned version"));
++      idle = if loaded > furthest { 0 } else { idle + 1 };
++      furthest = furthest.max(loaded);
++      if idle > RETRIES {
++         return Err(failed(&cut.map_or_else(
++            || "stopped before its end".to_owned(),
++            |message| format!("could not be downloaded: {message}"),
++         )));
+       }
+-      if let Err(err) = fs::rename(partial, path) {
+-         log::warn!("rebuild: could not keep {}: {err}", path.display());
++      thread::sleep(pause);
++   }
++   writer
++      .flush()
++      .map_err(|err| failed(&format!("could not be saved: {err}")))?;
++   drop(writer);
++   if phoenix_runtime::hex(&hash.finalize()) != pin.sha256 {
++      return Err(failed("is not the pinned version"));
++   }
++   if let Err(err) = fs::rename(partial, path) {
++      log::warn!("rebuild: could not keep {}: {err}", path.display());
++   }
++   Ok(file)
++}
++
++/// GETs Discord's `split` from Google Play from byte `from`, following at most
++/// [`HOPS`] https redirects among its known hosts, and hands the body to
++/// `chunk`.
++fn stream_split(
++   version_code: u64,
++   split: &str,
++   from: u64,
++   chunk: &mut dyn FnMut(&Head, &[u8]) -> ControlFlow<String>,
++) -> Result<ControlFlow<String, Head>, FetchError> {
++   let mut url = format!("{TRACKER}/{version_code}/{split}");
++   for _ in 0..=HOPS {
++      let head = match fetch::stream(&url, from, chunk)? {
++         ControlFlow::Continue(head) if (300..400).contains(&head.status) => head,
++         flow => return Ok(flow),
++      };
++      let Some(next) = head.header("location") else {
++         return Ok(ControlFlow::Break("was redirected nowhere".to_owned()));
++      };
++      if !allowed(next) {
++         return Ok(ControlFlow::Break(
++            "came from an unexpected place".to_owned(),
++         ));
+       }
+-      return Ok(file);
++      next.clone_into(&mut url);
+    }
+-   Err(failed("was redirected too many times"))
++   Ok(ControlFlow::Break(
++      "was redirected too many times".to_owned(),
++   ))
+ }
+ 
+ /// Whether `url` is https on Google Play's tracker or download hosts.
+@@ -680,11 +869,13 @@ fn allowed(url: &str) -> bool {
+          .is_some_and(|sub| sub.split('.').all(label))
+ }
+ 
+-/// Deletes an update Android's installer has had its chance at, since it is
+-/// as large as the app.
++/// Deletes the updates that another build or other bundled JavaScript plugins
++/// made, since each is as large as the app, and any APK that was not written in
++/// full. After an update that changes the build or a bundled plugin installs,
++/// its APK is one of them.
+ pub fn forget() {
+    if let Some(files) = crate::install::files_dir() {
+-      let _ = fs::remove_file(files.join(UPDATE_APK));
++      remove_updates(&files, &update_prefix(&phoenix_runtime::bundled_plugins()));
+       // A runtime that kept splits under `files` leaves them there if Android
+       // stops it during a rebuild.
+       let _ = fs::remove_dir_all(files.join(SPLITS_DIR));
+@@ -846,17 +1037,30 @@ mod tests {
+    use std::{
+       collections::BTreeMap,
+       fs,
++      ops::ControlFlow,
+       path::PathBuf,
++      time::Duration,
++   };
++
++   use phoenix_runtime::fetch::{
++      FetchError,
++      Head,
++      RETRIES,
+    };
+ 
+    use super::{
+       Discord,
+       Pin,
++      Plan,
+       Progress,
+       allowed,
+       kept,
+       prune,
++      remove_updates,
++      save_split,
+       secret_base64,
++      update_name,
++      update_prefix,
+    };
+ 
+    const SPLIT: &[u8] = b"split bytes";
+@@ -924,6 +1128,206 @@ mod tests {
+       fs::remove_dir_all(dir).expect("fixture cleanup");
+    }
+ 
++   #[test]
++   fn an_update_is_named_by_its_pins_and_plugins_and_not_by_the_session() {
++      let plan = |sha256: char, url: &str, token: &str| {
++         serde_json::from_value::<Plan>(serde_json::json!({
++            "files": { "libphoenix-x86_64.so": "a".repeat(64) },
++            "notices": { "LICENSE": "b".repeat(64) },
++            "discord": {
++               "versionCode": 1,
++               "splits": { "base": { "size": 1, "sha256": "c".repeat(64) } },
++            },
++            "plugin": { "name": "rayward", "url": url, "sha256": sha256.to_string().repeat(64) },
++            "key": { "url": "https://example.invalid/key", "token": token },
++         }))
++         .expect("plan")
++      };
++      let bundled = |source: &str| BTreeMap::from([("spoiler-mode".to_owned(), source.to_owned())]);
++      let one = "https://example.invalid/one/rayward.js";
++      let name = update_name(&plan('d', one, "one"), &bundled("a"));
++      assert!(name.starts_with(&format!("phoenix-update-{}-", env!("RAYWARD_BUILD"))));
++      let two = "https://example.invalid/two/rayward.js";
++      assert_eq!(update_name(&plan('d', two, "two"), &bundled("a")), name);
++      assert_ne!(update_name(&plan('e', one, "one"), &bundled("a")), name);
++      assert_ne!(update_name(&plan('d', one, "one"), &bundled("b")), name);
++      assert_ne!(update_name(&plan('d', one, "one"), &BTreeMap::new()), name);
++   }
++
++   #[test]
++   fn a_start_keeps_only_the_finished_updates_of_this_build() {
++      let (dir, _) = fixture("phoenix-updates");
++      let current = format!("{}0123456789abcdef.apk", update_prefix(&BTreeMap::new()));
++      for name in [
++         current.as_str(),
++         &current.replace(".apk", ".part"),
++         "phoenix-update.apk",
++         "phoenix-update-000000000000-0123456789abcdef-0123456789abcdef.apk",
++         "phoenix-update-notes.txt",
++         "notes.txt",
++      ] {
++         fs::write(dir.join(name), SPLIT).expect("fixture file");
++      }
++      remove_updates(&dir, &update_prefix(&BTreeMap::new()));
++      let mut left = fs::read_dir(&dir)
++         .expect("fixture folder")
++         .map(|entry| entry.expect("entry").file_name())
++         .collect::<Vec<_>>();
++      left.sort();
++      assert_eq!(left, [
++         "notes.txt",
++         current.as_str(),
++         "phoenix-update-notes.txt"
++      ]);
++      fs::remove_dir_all(dir).expect("fixture cleanup");
++   }
++
++   #[test]
++   fn a_start_after_a_plugin_only_update_deletes_the_installed_apk() {
++      let (dir, _) = fixture("phoenix-installed");
++      let before = BTreeMap::from([("rayward".to_owned(), "0.4.11".to_owned())]);
++      let after = BTreeMap::from([("rayward".to_owned(), "0.4.12".to_owned())]);
++      let installed = format!("{}0123456789abcdef.apk", update_prefix(&before));
++      let kept = format!("{}fedcba9876543210.apk", update_prefix(&after));
++      for name in [&installed, &kept] {
++         fs::write(dir.join(name), SPLIT).expect("fixture file");
++      }
++      remove_updates(&dir, &update_prefix(&after));
++      let left = fs::read_dir(&dir)
++         .expect("fixture folder")
++         .map(|entry| entry.expect("entry").file_name())
++         .collect::<Vec<_>>();
++      assert_eq!(left, [kept.as_str()]);
++      fs::remove_dir_all(dir).expect("fixture cleanup");
++   }
++
++   /// What a server does for one GET of the split from `from`.
++   enum Answer {
++      /// A 206 from `from`, cut on the network after `sent` bytes.
++      Cut { sent: usize },
++      /// A 206 from `from` that ends cleanly after `sent` bytes.
++      Short { sent: usize },
++      /// A 206 from `from` to the end.
++      Rest,
++      /// A 206 from `first` to the end, whatever byte the GET asked for.
++      Elsewhere { first: usize },
++      /// A 200 with the whole split, which ignores the range.
++      Whole,
++   }
++
++   /// Saves `SPLIT` through a server that answers each GET as `answers`
++   /// lists, and returns the result with the offset of each GET.
++   fn save(name: &str, answers: Vec<Answer>) -> (Result<Vec<u8>, String>, Vec<u64>) {
++      let (dir, pin) = fixture(name);
++      let path = dir.join("split.apk");
++      let mut answers = answers.into_iter();
++      let mut froms = Vec::new();
++      let saved = save_split(
++         "base",
++         &pin,
++         &dir.join("split.part"),
++         &path,
++         Duration::ZERO,
++         &mut |_| {},
++         &mut |from, chunk| {
++            froms.push(from);
++            let start = usize::try_from(from).expect("an offset in the split");
++            let answer = answers.next().expect("an answer for each GET");
++            let (status, first, body) = match answer {
++               Answer::Cut { sent } | Answer::Short { sent } => {
++                  (206, start, &SPLIT[start..start + sent])
++               },
++               Answer::Rest => (206, start, &SPLIT[start..]),
++               Answer::Elsewhere { first } => (206, first, &SPLIT[first..]),
++               Answer::Whole => (200, 0, SPLIT),
++            };
++            let last = match answer {
++               Answer::Short { .. } => first + body.len() - 1,
++               _ => SPLIT.len() - 1,
++            };
++            let headers = if status == 206 {
++               vec![(
++                  "content-range".to_owned(),
++                  format!("bytes {first}-{last}/{}", SPLIT.len()),
++               )]
++            } else {
++               Vec::new()
++            };
++            let head = Head { status, headers };
++            for piece in body.chunks(2) {
++               if let ControlFlow::Break(reason) = chunk(&head, piece) {
++                  return Ok(ControlFlow::Break(reason));
++               }
++            }
++            if let Answer::Cut { .. } = answer {
++               return Err(FetchError::Platform {
++                  url:     "https://play.googleapis.com/download/by-token/x".to_owned(),
++                  message: "java.net.SocketTimeoutException: Read timed out".to_owned(),
++               });
++            }
++            Ok(ControlFlow::Continue(head))
++         },
++      )
++      .map(|_| fs::read(&path).expect("saved split"));
++      fs::remove_dir_all(dir).expect("fixture cleanup");
++      (saved, froms)
++   }
++
++   #[test]
++   fn a_cut_split_download_continues_where_it_stopped() {
++      let (saved, froms) = save("phoenix-cut", vec![Answer::Cut { sent: 4 }, Answer::Rest]);
++      assert_eq!(saved.as_deref(), Ok(SPLIT));
++      assert_eq!(froms, [0, 4]);
++   }
++
++   #[test]
++   fn a_split_download_that_ends_early_continues_where_it_stopped() {
++      let (saved, froms) = save("phoenix-short", vec![
++         Answer::Short { sent: 4 },
++         Answer::Short { sent: 3 },
++         Answer::Rest,
++      ]);
++      assert_eq!(saved.as_deref(), Ok(SPLIT));
++      assert_eq!(froms, [0, 4, 7]);
++   }
++
++   #[test]
++   fn a_split_download_starts_again_when_the_server_ignores_the_range() {
++      let (saved, froms) = save("phoenix-whole", vec![
++         Answer::Cut { sent: 4 },
++         Answer::Whole,
++      ]);
++      assert_eq!(saved.as_deref(), Ok(SPLIT));
++      assert_eq!(froms, [0, 4]);
++   }
++
++   #[test]
++   fn a_split_download_cut_after_its_last_byte_is_kept() {
++      let (saved, froms) = save("phoenix-last", vec![Answer::Cut { sent: SPLIT.len() }]);
++      assert_eq!(saved.as_deref(), Ok(SPLIT));
++      assert_eq!(froms, [0]);
++   }
++
++   #[test]
++   fn a_split_download_gives_up_after_cuts_that_add_nothing() {
++      let (saved, froms) = save(
++         "phoenix-stuck",
++         (0..=RETRIES).map(|_| Answer::Cut { sent: 0 }).collect(),
++      );
++      assert!(saved.is_err());
++      assert_eq!(froms, (0..=RETRIES).map(|_| 0).collect::<Vec<u64>>());
++   }
++
++   #[test]
++   fn a_split_download_refuses_an_answer_from_another_byte() {
++      let (saved, froms) = save("phoenix-elsewhere", vec![
++         Answer::Cut { sent: 4 },
++         Answer::Elsewhere { first: 2 },
++      ]);
++      assert!(saved.is_err_and(|err| err.contains("did not continue where it stopped")));
++      assert_eq!(froms, [0, 4]);
++   }
++
+    #[test]
+    fn downloads_stay_on_https_play_hosts() {
+       for url in [
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 46af372..125023d 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1157,12 +1157,14 @@ declare namespace Phoenix {
+     /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google
+     /// Play or the last rebuild's copies, the runtime files, the notice files and the plugin from
+     /// their URLs, each checked against its pin, merged under this install's package and signed
+-    /// with the account's key. The update bundles every plugin this install bundles. `plugin`
++    /// with the account's key. The update keeps this install's bundled JavaScript plugins. `plugin`
+     /// replaces the bundled plugin with the same name, or is added. The splits stay in the app's
+     /// cache for the next rebuild, and Android can delete them when it needs space. Settles once
+     /// Android's installer is open on the update, which waits until the app is in the foreground,
+-    /// and rejects with what failed. One runs at a time, and the key is never saved. Present with
+-    /// `hooks`.
++    /// and rejects with what failed. The signed update stays until another update starts or the
++    /// running build or bundled JavaScript plugins change. A rebuild with the same running build,
++    /// pins and bundled JavaScript plugins opens the installer on it again. One runs at a time, and
++    /// the key is never saved. Present with `hooks`.
+     rebuild?(options: RebuildOptions): Promise<void>;
+     /// The app's theme. Ash, Dark and Onyx are all `"dark"`. On desktop it is present only
+     /// when the theme detour is installed.
+diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
+index d548821..22b9b13 100644
+--- a/crates/runtime/src/fetch.rs
++++ b/crates/runtime/src/fetch.rs
+@@ -10,9 +10,9 @@ use std::{
+ /// the rebuild's runtime files and notices can have.
+ pub const LIMIT: usize = 64 << 20;
+ pub const TIMEOUT_MS: i32 = 15_000;
+-/// Failed attempts in a row, after the first, that add nothing to the most
+-/// bytes the download has had before [`resume`] gives up.
+-const RETRIES: u32 = 3;
++/// Failed attempts in a row, after the first, that do not pass the furthest
++/// byte the download reached before it gives up.
++pub const RETRIES: u32 = 3;
+ 
+ #[derive(Debug, flub::Error)]
+ pub enum FetchError {
+@@ -249,7 +249,8 @@ pub fn resume(
+ }
+ 
+ /// Where a 2xx answer's body starts in the file.
+-fn offset(head: &Head) -> Option<usize> {
++#[must_use]
++pub fn offset(head: &Head) -> Option<usize> {
+    if head.status != 206 {
+       return Some(0);
+    }
+-- 
+2.56.1
+

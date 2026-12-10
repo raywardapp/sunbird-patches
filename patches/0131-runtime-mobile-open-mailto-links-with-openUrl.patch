@@ -1,0 +1,96 @@
+From e9e542464bd80d5978f9ba311a90c181611502a4 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:50:36 +0000
+Subject: [PATCH 131/132] runtime-mobile: open mailto links with openUrl
+
+On mobile, phoenix.ui.openUrl took only https URLs, so it threw for a
+mailto link.
+
+openUrl now also takes a mailto link and gives it to the system. A
+plugin still gets openUrl only with the http permission. A mailto link
+can carry an address, a subject and a body. Thus the log line for a URL
+that does not open no longer shows the URL. The openUrl documentation
+now describes mailto links on desktop and on mobile.
+---
+ crates/runtime-mobile/src/js/ui.rs  |  7 +++++--
+ crates/runtime-mobile/src/lib.rs    |  2 +-
+ crates/runtime-mobile/src/picker.rs |  3 ++-
+ crates/runtime/phoenix.d.ts         | 17 ++++++++++-------
+ 4 files changed, 18 insertions(+), 11 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
+index 529b8c5..e2cd4a4 100644
+--- a/crates/runtime-mobile/src/js/ui.rs
++++ b/crates/runtime-mobile/src/js/ui.rs
+@@ -512,8 +512,11 @@ pub fn ui_object<'js>(
+       ui.set(
+          "openUrl",
+          Function::new(ctx.clone(), |ctx: Ctx<'js>, url: String| {
+-            if !url.starts_with("https://") {
+-               return Err(Exception::throw_type(&ctx, "openUrl takes an https:// URL"));
++            if !url.starts_with("https://") && !url.starts_with("mailto:") {
++               return Err(Exception::throw_type(
++                  &ctx,
++                  "openUrl takes an https:// or mailto: URL",
++               ));
+             }
+             crate::picker::open_url(&url).map_err(|err| Exception::throw_message(&ctx, &err))
+          })?,
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 8c0abcd..9ca817c 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -367,7 +367,7 @@ impl Platform for Mobile {
+ 
+    fn open_url(&self, url: &str) -> Result<(), UiRefusal> {
+       picker::open(url).map_err(|err| {
+-         log::warn!("open {url}: {err}");
++         log::warn!("open url: {err}");
+          UiRefusal::Failed
+       })
+    }
+diff --git a/crates/runtime-mobile/src/picker.rs b/crates/runtime-mobile/src/picker.rs
+index db1d3ed..7941f71 100644
+--- a/crates/runtime-mobile/src/picker.rs
++++ b/crates/runtime-mobile/src/picker.rs
+@@ -137,7 +137,8 @@ fn on_discord(url: &str) -> bool {
+          .is_some_and(|host| host.eq_ignore_ascii_case("discord.com"))
+ }
+ 
+-/// Opens `url` in the browser over Phoenix's activity.
++/// Opens `url` in the app that the system picks for its scheme, over
++/// Phoenix's activity.
+ pub fn open(url: &str) -> Result<(), String> {
+    host::send(
+       Method::LinkingOpenUrl,
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 44d609b..46af372 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -2112,13 +2112,16 @@ declare namespace Phoenix {
+     /// Copies `text` to the device clipboard.
+     copy(text: string): void;
+     /// Opens a link. On desktop, a `https://discord.com/users/<id>` link opens the profile in this
+-    /// app, another `https://`, `http://` or `discord://` link opens in the default browser,
+-    /// anything else throws, and links off Discord need `http`. On mobile, only an
+-    /// `https://` URL opens, and the function is present with `http`. Android first offers a
+-    /// `discord.com` link such as `https://discord.com/users/<id>` to this app, and the system
+-    /// opens any URL that this app does not take in the app that takes it, or in the browser.
+-    /// Mobile throws for a URL that does not start with `https://`, or if the runtime cannot give
+-    /// the URL to the system. The system can still fail to open it after that.
++    /// app. Another `https://` or `http://` link opens in the default browser, a `discord://` link
++    /// opens in the app registered for it, and a `mailto:` link opens in the default mail app.
++    /// Desktop throws for any other URL, and links off Discord need `http`.
++    ///
++    /// On mobile, the function is present with `http` and opens only `https://` and `mailto:`
++    /// URLs. Android first offers a `discord.com` link such as `https://discord.com/users/<id>` to
++    /// this app, and gives an `https://` URL that this app does not take to the app that takes it,
++    /// or to the browser. A `mailto:` link opens in the mail app. Mobile throws for any other URL,
++    /// or if the runtime cannot give the URL to the system. The system can still fail to open it
++    /// after that.
+     openUrl?(url: string): void;
+     /// A short message at the bottom of the screen, or in a banner at the top on iOS. Desktop
+     /// draws it at the bottom as Android does, in a pill with the app icon and at most two lines.
+-- 
+2.56.1
+
