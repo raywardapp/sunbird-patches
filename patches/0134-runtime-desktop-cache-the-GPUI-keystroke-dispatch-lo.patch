@@ -1,0 +1,166 @@
+From ed2a10edd38c5f243d8cbb5d6afea66832429ba9 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 01:41:54 +0000
+Subject: [PATCH 134/135] runtime-desktop: cache the GPUI keystroke dispatch
+ locator
+
+gpui_shortcuts::install called the keystroke dispatch locator directly.
+Thus each start on a target with this hook indexed the full Discord
+binary, even when locators.json had the results of all other locators.
+
+The runtime now saves the result in locators.json as
+gpui::keystroke_dispatch. A start that finds it there skips indexing
+for this locator. The saved form is a copy of KeyDown in
+runtime-desktop. The type in crates/sigs gets no serde derive, because
+that changes the patcher sources and gives installed builds a
+different patcher digest.
+---
+ crates/runtime-desktop/src/gpui_shortcuts.rs | 91 +++++++++++++++++++-
+ crates/runtime-desktop/src/located.rs        | 17 ++++
+ 2 files changed, 106 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
+index 53910183..027f0100 100644
+--- a/crates/runtime-desktop/src/gpui_shortcuts.rs
++++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
+@@ -6,7 +6,14 @@ use std::{
+ };
+ 
+ use phoenix_hook::image::Image;
+-use phoenix_sigs::locate::gpui::KeyDown;
++use phoenix_sigs::{
++   Found,
++   locate::gpui::KeyDown,
++};
++use serde::{
++   Deserialize,
++   Serialize,
++};
+ 
+ use crate::shortcuts::{self, Modifiers};
+ 
+@@ -17,8 +24,43 @@ static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
+ static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
+ static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
+ 
++#[derive(Deserialize, Serialize)]
++#[serde(remote = "KeyDown")]
++struct KeyDownDef {
++   tag:      u32,
++   key:      usize,
++   key_char: usize,
++   control:  usize,
++   alt:      usize,
++   shift:    usize,
++   platform: usize,
++   held:     usize,
++}
++
++#[derive(Deserialize, Serialize)]
++struct SavedDispatch {
++   dispatch:   usize,
++   drop_event: usize,
++   #[serde(with = "KeyDownDef")]
++   key_down:   KeyDown,
++}
++
++/// The dispatch `locate` finds, saved in `locators.json` so a later start
++/// does not index the binary for it.
++fn lookup(locate: impl FnOnce() -> Found<SavedDispatch>) -> Found<SavedDispatch> {
++   crate::located::get("gpui::keystroke_dispatch", locate)
++}
++
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+-   let found = match phoenix_sigs::locate::gpui::keystroke_dispatch(ix) {
++   let found = match lookup(|| {
++      phoenix_sigs::locate::gpui::keystroke_dispatch(ix).map(|found| {
++         SavedDispatch {
++            dispatch:   found.dispatch,
++            drop_event: found.drop_event,
++            key_down:   found.key_down,
++         }
++      })
++   }) {
+       Ok(found) => found,
+       Err(err) => {
+          log::warn!("gpui shortcuts: {err}");
+@@ -151,3 +193,48 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
+    // SAFETY: forwards the host's live window, owned event, and app unchanged.
+    unsafe { original(window, event, app) }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::*;
++
++   #[test]
++   fn a_second_lookup_reuses_the_saved_dispatch() {
++      let key_down = KeyDown {
++         tag:      7,
++         key:      8,
++         key_char: 32,
++         control:  56,
++         alt:      57,
++         shift:    58,
++         platform: 59,
++         held:     64,
++      };
++      crate::located::start_empty();
++      let first = lookup(|| {
++         Ok(SavedDispatch {
++            dispatch: 0x1_4000_1000,
++            drop_event: 0x1_4000_2000,
++            key_down,
++         })
++      })
++      .unwrap();
++      let second = lookup(|| panic!("the saved dispatch was not reused")).unwrap();
++      assert_eq!(second.dispatch, first.dispatch);
++      assert_eq!(second.drop_event, first.drop_event);
++      let KeyDown {
++         tag,
++         key,
++         key_char,
++         control,
++         alt,
++         shift,
++         platform,
++         held,
++      } = second.key_down;
++      assert_eq!(
++         (tag, key, key_char, control, alt, shift, platform, held),
++         (7, 8, 32, 56, 57, 58, 59, 64)
++      );
++   }
++}
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index 183db4bf..25db1ec6 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -515,6 +515,23 @@ pub fn load(image: &Image<'_>, home: &Path) {
+    });
+ }
+ 
++/// An empty cache, as the first start on a build has.
++#[cfg(test)]
++pub fn start_empty() {
++   *cache() = Some(Cache {
++      path:    PathBuf::new(),
++      saved:   Saved {
++         key:     String::new(),
++         base:    0,
++         end:     0,
++         results: Map::new(),
++      },
++      changed: false,
++      reused:  0,
++      found:   0,
++   });
++}
++
+ /// What `locate` finds, saved under `name`: the saved result when there is
+ /// one for this build, else `locate`'s, which is saved for the next start.
+ /// A miss is saved too, so a locator this build does not match is not run
+-- 
+2.56.0
+

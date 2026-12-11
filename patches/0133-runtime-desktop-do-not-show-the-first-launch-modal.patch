@@ -1,0 +1,574 @@
+From f9dfc045bacce7b427fcc5def854c526c3e49cbc Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 11:04:43 +0000
+Subject: [PATCH 133/135] runtime-desktop: do not show the first-launch modal
+
+On the first start after sign-in, the desktop runtime showed upstream's
+"Welcome to Sunbird" modal. Its two switches set auto_start and
+auto_update in launcher.conf, and closing it wrote the login entry.
+
+In Rayward for Discord the launcher updates only from the signed
+Rayward index, so the modal's text about Sunbird's own loader is wrong.
+The modal also adds a start at login that the user did not request.
+
+The runtime no longer shows the modal. The same switches stay in
+User Settings -> Sunbird -> General, and a start at login is off until
+the user turns it on there. A launcher.conf that already has
+auto_start=true keeps it. The auto_update switch there now says that
+it downloads Rayward updates. The onboarded key, the page modal's
+Switch section and discord::signed_in are removed, because only the
+modal used them.
+
+The modal was also the check for a modal hook that installs but does
+not draw. This check now runs on the first modal that opens while the
+window draws, so a start minimized to the tray does not trigger it.
+After 5 seconds, the runtime checks whether any modal reached a frame.
+If none did and that modal is still on screen, the runtime closes it
+if it can be dismissed. It records the "modal" patch as failed and
+shows the recovery alert. If that modal closed or another replaced it,
+the next modal that opens while the window draws is checked.
+
+The dev scripts no longer say that reset shows the modal again, and
+the -ResetOnboarding switch of dev.ps1 is now -Reset.
+---
+ crates/runtime-desktop/src/config.rs       |  20 +--
+ crates/runtime-desktop/src/gpui/general.rs |   4 +-
+ crates/runtime-desktop/src/lib.rs          |   7 +-
+ crates/runtime-desktop/src/modal.rs        | 100 +++++++-------
+ crates/runtime-desktop/src/onboarding.rs   | 147 ---------------------
+ crates/runtime/src/discord.rs              |   9 --
+ scripts/dev-linux.sh                       |   4 +-
+ scripts/dev-macos.sh                       |   2 +-
+ scripts/dev.nu                             |   2 +-
+ scripts/dev.ps1                            |   4 +-
+ 10 files changed, 70 insertions(+), 229 deletions(-)
+ delete mode 100644 crates/runtime-desktop/src/onboarding.rs
+
+diff --git a/crates/runtime-desktop/src/config.rs b/crates/runtime-desktop/src/config.rs
+index 5c33cce2..f99cb1b8 100644
+--- a/crates/runtime-desktop/src/config.rs
++++ b/crates/runtime-desktop/src/config.rs
+@@ -20,8 +20,6 @@ use phoenix_ui_desktop::Autostart;
+    reason = "the config's keys are all flags"
+ )]
+ pub struct LauncherConfig {
+-   /// The first-launch modal was answered or dismissed.
+-   pub onboarded:          bool,
+    /// The OS starts Sunbird's launcher at login.
+    pub auto_start:         bool,
+    /// Windows opens Discord in the tray at login.
+@@ -36,8 +34,7 @@ pub struct LauncherConfig {
+ impl Default for LauncherConfig {
+    fn default() -> Self {
+       Self {
+-         onboarded:          false,
+-         auto_start:         true,
++         auto_start:         false,
+          start_minimized:    false,
+          auto_update:        true,
+          patch_build_expiry: true,
+@@ -60,7 +57,6 @@ impl LauncherConfig {
+             _ => continue,
+          };
+          match key.trim() {
+-            "onboarded" => config.onboarded = value,
+             "auto_start" => config.auto_start = value,
+             "start_minimized" => config.start_minimized = value,
+             "auto_update" => config.auto_update = value,
+@@ -74,12 +70,8 @@ impl LauncherConfig {
+    #[must_use]
+    pub fn render(self) -> String {
+       format!(
+-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\n",
+-         self.onboarded,
+-         self.auto_start,
+-         self.start_minimized,
+-         self.auto_update,
+-         self.patch_build_expiry
++         "auto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\n",
++         self.auto_start, self.start_minimized, self.auto_update, self.patch_build_expiry
+       )
+    }
+ 
+@@ -183,8 +175,7 @@ mod tests {
+       assert_eq!(LauncherConfig::parse(""), LauncherConfig::default());
+       let defaults = LauncherConfig::default();
+       assert!(
+-         !defaults.onboarded
+-            && defaults.auto_start
++         !defaults.auto_start
+             && !defaults.start_minimized
+             && defaults.auto_update
+             && defaults.patch_build_expiry
+@@ -194,8 +185,7 @@ mod tests {
+    #[test]
+    fn round_trips_and_skips_junk() {
+       let config = LauncherConfig {
+-         onboarded:          true,
+-         auto_start:         false,
++         auto_start:         true,
+          start_minimized:    true,
+          auto_update:        false,
+          patch_build_expiry: false,
+diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
+index 708b9622..74a0408b 100644
+--- a/crates/runtime-desktop/src/gpui/general.rs
++++ b/crates/runtime-desktop/src/gpui/general.rs
+@@ -133,8 +133,8 @@ fn startup_card(b: &Builder) -> RawDiv {
+       start_card,
+       b.switch_row(
+          "sunbird-auto-update",
+-         "Auto-update Sunbird on launch",
+-         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
++         "Auto-update on launch",
++         Some("Download Rayward updates each time the launcher starts Discord."),
+          config.auto_update,
+          Action::SetStartupSetting(Setter(|config, on| config.auto_update = on)),
+       ),
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 45439bef..992c82ee 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -58,7 +58,6 @@ mod message_fade;
+ mod modal;
+ mod notices;
+ mod observers;
+-mod onboarding;
+ mod os;
+ mod pill_cache;
+ mod reactions;
+@@ -261,8 +260,8 @@ struct DialogAnswer {
+    index: i32,
+ }
+ 
+-/// `GET /health`: what each patch came to, and whether the first-launch
+-/// modal's watchdog saw Discord draw.
++/// `GET /health`: what each patch came to, whether Discord's window drew, and
++/// whether a modal reached a frame.
+ #[derive(serde::Serialize)]
+ struct HealthReply {
+    patches:        Vec<health::Patch>,
+@@ -1298,8 +1297,6 @@ impl Platform for Desktop {
+       }
+       if !health::snapshot().critical_failures().is_empty() {
+          recovery::start();
+-      } else if !config.onboarded {
+-         onboarding::start();
+       }
+    }
+ 
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index fe520815..5d927926 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -191,15 +191,6 @@ pub enum ModalSection {
+       monospace: bool,
+       highlight: bool,
+    },
+-   /// A Mana `Switch` row. The page is rebuilt from its spec every frame, so
+-   /// `on_toggle` replaces the page with `checked` flipped to show the change.
+-   Switch {
+-      id:          String,
+-      label:       String,
+-      description: Option<String>,
+-      checked:     bool,
+-      on_toggle:   Arc<dyn Fn(bool) + Send + Sync>,
+-   },
+    /// A native text box holding `initial` when the page opens, whose text
+    /// goes to `on_change` on a worker thread each time it changes. Its `id`
+    /// keeps the same box across frames.
+@@ -2509,24 +2500,66 @@ pub fn hooked() -> bool {
+    ORIG_OVERLAY_RENDER.get().is_some()
+ }
+ 
+-/// Set once `Workspace::render_overlays` runs: Discord's window is drawing.
+-static WINDOW_SEEN: AtomicBool = AtomicBool::new(false);
+ /// Set once a modal was built into a frame.
+ static MODAL_RENDERED: AtomicBool = AtomicBool::new(false);
+ 
+ pub fn window_seen() -> bool {
+-   WINDOW_SEEN.load(Ordering::Acquire)
++   DRAWN_AT.load(Ordering::Acquire) != 0
+ }
+ 
+ pub fn rendered() -> bool {
+    MODAL_RENDERED.load(Ordering::Acquire)
+ }
+ 
++/// How long the checked modal may take to reach a frame.
++const RENDER_WAIT: Duration = Duration::from_secs(5);
++/// A window whose overlays drew within this many milliseconds is on screen.
++const DRAWING_MS: u64 = 1000;
++/// When `Workspace::render_overlays` last ran, in [`gpui::now_ms`], and 0
++/// until the first frame.
++static DRAWN_AT: AtomicU64 = AtomicU64::new(0);
++static RENDER_CHECKED: AtomicBool = AtomicBool::new(false);
++
+ fn set_active(modal: ActiveModal) {
+    let mut guard = active_modal();
+    guard.open(modal, Instant::now());
++   let showing = guard.showing;
+    drop(guard);
+    refresh_overlays();
++   check_first_render(showing);
++}
++
++/// Starts the render check for the first modal that opens while the window
++/// draws. A window minimized at start draws nothing, so its modals wait, and
++/// a modal that opens in an idle window leaves the check to a later one.
++fn check_first_render(showing: u64) {
++   let drawn = DRAWN_AT.load(Ordering::Acquire);
++   if drawn == 0
++      || gpui::now_ms().saturating_sub(drawn) >= DRAWING_MS
++      || RENDER_CHECKED.swap(true, Ordering::AcqRel)
++   {
++      return;
++   }
++   std::thread::spawn(move || check_render(showing));
++}
++
++/// A modal hook that installs but never draws fails silently. If the checked
++/// modal is still on screen and no modal reached a frame, it closes and hands
++/// over to [`crate::recovery`].
++fn check_render(showing: u64) {
++   std::thread::sleep(RENDER_WAIT);
++   if rendered() {
++      return;
++   }
++   let guard = active_modal();
++   if guard.showing == showing && guard.active.is_some() {
++      close_shown(guard);
++      crate::health::critical("modal", Err("hook installed but did not render".to_owned()));
++      crate::recovery::start();
++   } else {
++      drop(guard);
++      RENDER_CHECKED.store(false, Ordering::Release);
++   }
+ }
+ 
+ /// Opens a native choose or sheet dialog and returns what it will answer.
+@@ -2670,8 +2703,12 @@ pub fn close_page(id: u64) {
+ /// dialog or an editor on screen, the sheet waits until that dialog or editor
+ /// closes.
+ pub fn open_sheet(sheet: Arc<Sheet>) {
+-   active_modal().open_sheet(sheet, Instant::now());
++   let mut guard = active_modal();
++   guard.open_sheet(sheet, Instant::now());
++   let showing = guard.showing;
++   drop(guard);
+    force_redraw();
++   check_first_render(showing);
+ }
+ 
+ pub fn sheet(id: u32) -> Option<Arc<Sheet>> {
+@@ -3424,7 +3461,7 @@ unsafe extern "C" fn overlay_render_detour(
+    };
+    // SAFETY: always render Discord's own overlay stack first.
+    let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
+-   WINDOW_SEEN.store(true, Ordering::Release);
++   DRAWN_AT.store(gpui::now_ms().max(1), Ordering::Release);
+    if !holds_vec(sret) {
+       if !NOT_A_VEC.swap(true, Ordering::AcqRel) {
+          log::warn!(
+@@ -4144,26 +4181,6 @@ fn build_page_body(
+             }
+             body = gpui::push_div(body, block);
+          },
+-         ModalSection::Switch {
+-            id,
+-            label,
+-            description,
+-            checked,
+-            on_toggle,
+-         } => {
+-            let on_toggle = Arc::clone(on_toggle);
+-            let action = page_action(
+-               kept,
+-               ModalAction::Switch(Flip {
+-                  id:        id.clone(),
+-                  checked:   *checked,
+-                  on_toggle: Arc::new(move |on, _press| on_toggle(on)),
+-               }),
+-            );
+-            if let Some(row) = modal_switch(id, label, description.as_deref(), *checked, action) {
+-               body = gpui::push_div(body, row);
+-            }
+-         },
+          ModalSection::Field {
+             id,
+             label,
+@@ -4291,7 +4308,7 @@ impl Tree<'_> {
+                   }),
+                }),
+             );
+-            modal_switch(&id, label, None, *on, action)
++            modal_switch(&id, label, *on, action)
+          },
+          PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
+             let path = crate::icons::path(icon)?;
+@@ -4739,16 +4756,9 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
+    crate::focus::push_ring(row, ring);
+ }
+ 
+-/// A switch labeled `label` over its `description`, with the element id `id`.
+-fn modal_switch(
+-   id: &str,
+-   label: &str,
+-   description: Option<&str>,
+-   checked: bool,
+-   action: u64,
+-) -> Option<RawDiv> {
+-   let text = gpui::push_div(gpui::v_stack(2.0)?, row_title(label, false)?);
+-   let start = row_start(None, row_description(text, description)?)?;
++/// A switch labeled `label`, with the element id `id`.
++fn modal_switch(id: &str, label: &str, checked: bool, action: u64) -> Option<RawDiv> {
++   let start = row_start(None, row_title(label, false)?)?;
+    switch_row(id, start, checked, action)
+ }
+ 
+diff --git a/crates/runtime-desktop/src/onboarding.rs b/crates/runtime-desktop/src/onboarding.rs
+deleted file mode 100644
+index e0e180bd..00000000
+--- a/crates/runtime-desktop/src/onboarding.rs
++++ /dev/null
+@@ -1,147 +0,0 @@
+-//! The first-launch modal: how the launcher starts Sunbird, saved to
+-//! `launcher.conf` however it is closed. A modal hook that installed but never
+-//! draws is a silent failure only this notices, so a modal that stays undrawn
+-//! hands over to [`crate::recovery`].
+-
+-use std::{
+-   sync::{
+-      Arc,
+-      atomic::{
+-         AtomicBool,
+-         AtomicU64,
+-         Ordering,
+-      },
+-   },
+-   thread,
+-   time::{
+-      Duration,
+-      Instant,
+-   },
+-};
+-
+-use phoenix_runtime::discord;
+-
+-use crate::{
+-   config::{
+-      self,
+-      LauncherConfig,
+-   },
+-   modal::{
+-      self,
+-      ModalButton,
+-      ModalSection,
+-      PageModalSpec,
+-   },
+-};
+-
+-/// How long Discord's window may take to draw its first frame after sign-in.
+-const WINDOW_WAIT: Duration = Duration::from_secs(12);
+-/// How long an opened modal may take to reach a frame.
+-const RENDER_WAIT: Duration = Duration::from_secs(5);
+-
+-static PAGE: AtomicU64 = AtomicU64::new(0);
+-static ANSWERED: AtomicBool = AtomicBool::new(false);
+-
+-/// Shows the modal once Discord draws, on a thread of its own.
+-pub fn start() {
+-   let _ = thread::Builder::new()
+-      .name("sunbird-onboarding".to_owned())
+-      .spawn(run);
+-}
+-
+-fn run() {
+-   // Without the overlay hook the macOS panel fallback draws it, and nothing
+-   // would ever mark the window seen. The sign-in screen draws no workspace,
+-   // so the window wait starts once Discord has a session.
+-   if modal::hooked() {
+-      while !discord::signed_in() {
+-         thread::sleep(Duration::from_millis(250));
+-      }
+-      let deadline = Instant::now() + WINDOW_WAIT;
+-      while !modal::window_seen() && Instant::now() < deadline {
+-         thread::sleep(Duration::from_millis(100));
+-      }
+-   }
+-   open();
+-   thread::sleep(RENDER_WAIT);
+-   if modal::rendered() || ANSWERED.load(Ordering::Acquire) {
+-      return;
+-   }
+-   modal::close_page(PAGE.load(Ordering::Acquire));
+-   crate::health::critical("modal", Err("hook installed but did not render".to_owned()));
+-   crate::recovery::start();
+-}
+-
+-fn open() {
+-   let id = modal::open_page_closing(spec(), Some(Arc::new(finish)));
+-   PAGE.store(id, Ordering::Release);
+-}
+-
+-fn spec() -> PageModalSpec {
+-   let config = config::load();
+-   let switch =
+-      |id: &str, label: &str, description: &str, checked, set: fn(&mut LauncherConfig, bool)| {
+-         ModalSection::Switch {
+-            id: id.to_owned(),
+-            label: label.to_owned(),
+-            description: Some(description.to_owned()),
+-            checked,
+-            on_toggle: Arc::new(move |on| toggle(|config| set(config, on))),
+-         }
+-      };
+-   PageModalSpec {
+-      title:    "Welcome to Sunbird".to_owned(),
+-      sections: vec![
+-         ModalSection::Text {
+-            title: None,
+-            text:  "Sunbird is running inside Discord. Choose how it starts; you can change this \
+-                    any time in User Settings -> Sunbird -> General."
+-               .to_owned(),
+-         },
+-         switch(
+-            "sunbird-onboard-auto-start",
+-            "Start Sunbird on login",
+-            "Open Discord with Sunbird when you sign in to your computer.",
+-            config.auto_start,
+-            |config, on| config.auto_start = on,
+-         ),
+-         switch(
+-            "sunbird-onboard-auto-update",
+-            "Auto-update Sunbird on launch",
+-            "Download the newest Sunbird loader each time the launcher starts Discord.",
+-            config.auto_update,
+-            |config, on| config.auto_update = on,
+-         ),
+-         ModalSection::Buttons {
+-            title:   None,
+-            buttons: vec![ModalButton {
+-               label:    "Save & Continue".to_owned(),
+-               danger:   false,
+-               primary:  true,
+-               on_press: Arc::new(|| {
+-                  modal::close_page(PAGE.load(Ordering::Acquire));
+-                  finish();
+-               }),
+-            }],
+-         },
+-      ],
+-      back:     None,
+-   }
+-}
+-
+-fn toggle(change: impl FnOnce(&mut LauncherConfig)) {
+-   config::update(change);
+-   if !modal::replace_page(PAGE.load(Ordering::Acquire), spec()) {
+-      // An `AppKit` panel can't be rebuilt in place, so it is reopened with
+-      // the new state; closing the old one saves it, which is harmless.
+-      modal::close_page(PAGE.load(Ordering::Acquire));
+-      open();
+-   }
+-}
+-
+-/// Saves the toggles with `onboarded` set, so the modal never returns.
+-fn finish() {
+-   ANSWERED.store(true, Ordering::Release);
+-   config::update(|config| config.onboarded = true);
+-   config::save_or_report();
+-}
+diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
+index 0897932a..ee72976c 100644
+--- a/crates/runtime/src/discord.rs
++++ b/crates/runtime/src/discord.rs
+@@ -439,15 +439,6 @@ fn record_session(url: &str, headers: &[(String, String)]) {
+    });
+ }
+ 
+-/// Whether one of Discord's own API requests has carried a session yet.
+-#[must_use]
+-pub fn signed_in() -> bool {
+-   SESSION
+-      .lock()
+-      .unwrap_or_else(PoisonError::into_inner)
+-      .is_some()
+-}
+-
+ /// Keeps the session of one of Discord's own API requests and runs matching
+ /// `phoenix.discord.onRequest` hooks on it, filtered here so other requests
+ /// never enter `QuickJS`. Session headers never reach JS.
+diff --git a/scripts/dev-linux.sh b/scripts/dev-linux.sh
+index 3bd05f9b..be6fc284 100755
+--- a/scripts/dev-linux.sh
++++ b/scripts/dev-linux.sh
+@@ -1,7 +1,7 @@
+ #!/bin/sh
+ # Fast local dev loop for Desktop Phoenix on Linux: build, relaunch with
+ # LD_PRELOAD and SUNBIRD_DEVTOOLS=1, inspect /health and /logs, reset the
+-# first-launch modal, and run host tests.
++# launcher settings, and run host tests.
+ set -eu
+ 
+ REPO=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+@@ -112,7 +112,7 @@ Usage: $0 <command>
+   run               Build dev-fast and relaunch Discord (default)
+   release           Build release and relaunch Discord
+   launch [profile]  Relaunch without rebuilding (default: dev-fast)
+-  reset [profile]   Delete launcher.conf (re-triggers onboarding) and relaunch
++  reset [profile]   Delete launcher.conf and relaunch
+   health            Show GET /health JSON
+   logs [n]          Show last n runtime log lines (default: 40)
+   status            Show running PIDs, launcher.conf, and autostart entry
+diff --git a/scripts/dev-macos.sh b/scripts/dev-macos.sh
+index 4c0bdeba..845866e0 100755
+--- a/scripts/dev-macos.sh
++++ b/scripts/dev-macos.sh
+@@ -140,7 +140,7 @@ Usage: $0 <command>
+   health            GET /health
+   clear             Empty the debug shell's buffers
+   stream            Follow phoenix: lines in the unified log
+-  reset [profile]   Delete launcher.conf (re-triggers onboarding) and relaunch
++  reset [profile]   Delete launcher.conf and relaunch
+   sigscan <args>    sigscan against Discord Phoenix (check, strings, refs, dis, ...)
+   test              Run Rust unit tests
+   install-launcher  Install Sunbird.app from the local installer
+diff --git a/scripts/dev.nu b/scripts/dev.nu
+index 15fe090c..7d9c5baa 100644
+--- a/scripts/dev.nu
++++ b/scripts/dev.nu
+@@ -146,7 +146,7 @@ def "main hot-reload" [plugin: string] {
+    print $"Hot-reloaded ($plugin): ($resp | to json -r)"
+ }
+ 
+-# Delete launcher.conf so the first-launch modal shows again.
++# Delete launcher.conf, which resets the launcher settings.
+ def "main reset" [] {
+    let conf = home | path join launcher.conf
+    rm -f $conf
+diff --git a/scripts/dev.ps1 b/scripts/dev.ps1
+index 7aa6dd54..b06b83ad 100644
+--- a/scripts/dev.ps1
++++ b/scripts/dev.ps1
+@@ -33,7 +33,7 @@ param(
+    [string]$Eval,
+    [switch]$Logs,
+    [switch]$Health,
+-   [switch]$ResetOnboarding,
++   [switch]$Reset,
+    [switch]$Ops,
+    [switch]$Events,
+    [switch]$Tree,
+@@ -118,7 +118,7 @@ if ($Health) {
+    Invoke-DebugGet "/health" | ConvertTo-Json -Depth 6
+    exit 0
+ }
+-if ($ResetOnboarding) {
++if ($Reset) {
+    $conf = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\launcher.conf"
+    Remove-Item $conf -ErrorAction SilentlyContinue
+    Write-Host "Removed $conf"
+-- 
+2.56.0
+

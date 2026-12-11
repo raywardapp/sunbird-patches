@@ -1,0 +1,363 @@
+From 2aa2319a10488844b48afa8ea8789f0ebf650510 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 09:38:12 +0000
+Subject: [PATCH 135/135] runtime-desktop: count a clean quit on Linux as a
+ clean exit
+
+Discord on Linux quits through _exit(0), which skips atexit. Safe mode
+cleared its bad-session streak only from an atexit handler, so each quit
+in the first minute counted as a crash. Two such quits in a row turned
+plugins off on the next start.
+
+At exit on Linux, safe mode now clears the streak only when the process
+that holds the run lock ends with status 0. The _exit hook removes the
+streak file with async-signal-safe calls, and a missing file reads as
+zero. An on_exit handler does the same when the process calls exit. A
+forked child that exits, another launch on the same profile that quits,
+or an exit with another status keeps the streak. The other platforms
+keep the atexit handler.
+
+When the runtime restarts Discord, recovery::restart calls exit(0). The
+launcher then starts Discord again. This exit does not call the
+exported _exit hook, so the run mark stayed, and the next start said
+that Discord closed unexpectedly. An on_exit handler now removes the
+mark after a clean exit.
+---
+ crates/runtime-desktop/src/crash.rs     | 194 +++++++++++++++++++-----
+ crates/runtime-desktop/src/lib.rs       |   2 +
+ crates/runtime-desktop/src/safe_mode.rs |  56 ++++++-
+ 3 files changed, 214 insertions(+), 38 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/crash.rs b/crates/runtime-desktop/src/crash.rs
+index 36665c13..f329fd99 100644
+--- a/crates/runtime-desktop/src/crash.rs
++++ b/crates/runtime-desktop/src/crash.rs
+@@ -152,6 +152,8 @@ pub mod running {
+       let path = CString::new(marker.as_os_str().as_bytes()).expect("a path has no NUL");
+       // SAFETY: `getpid` has no preconditions.
+       let _ = MARKER.set((unsafe { libc::getpid() }, path));
++      // SAFETY: `exited` ignores its argument and only unlinks one file.
++      unsafe { on_exit(exited, std::ptr::null_mut()) };
+       match fs::File::create_new(&marker) {
+          Ok(_) => return,
+          Err(err) if err.kind() == ErrorKind::AlreadyExists => {},
+@@ -180,11 +182,29 @@ pub mod running {
+    }
+ 
+    /// Discord quits through `_exit(0)`, which skips `atexit`, and a crash
+-   /// re-raises its signal instead, so only a clean quit removes the mark.
++   /// re-raises its signal instead, so only a clean quit removes the mark and
++   /// clears the safe mode streak.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn _exit(status: libc::c_int) -> ! {
+-      // SAFETY: `getpid`, `unlink` and `exit_group` are async-signal-safe, and
+-      // the path is a NUL-terminated string that lives as long as the process.
++      remove_mark(status);
++      crate::safe_mode::quit::ended(status);
++      // SAFETY: `exit_group` is async-signal-safe and takes no pointers.
++      unsafe { libc::syscall(libc::SYS_exit_group, status) };
++      unreachable!("exit_group returned")
++   }
++
++   /// When the runtime restarts Discord, `recovery::restart` calls `exit(0)`.
++   /// glibc then ends the process with its own `_exit`, which the hook above
++   /// does not see.
++   extern "C" fn exited(status: libc::c_int, _: *mut libc::c_void) {
++      remove_mark(status);
++   }
++
++   /// Removes the mark when the process that marked the run ends with status
++   /// 0.
++   fn remove_mark(status: libc::c_int) {
++      // SAFETY: `getpid` and `unlink` are async-signal-safe, and the path is a
++      // NUL-terminated string that lives as long as the process.
+       unsafe {
+          if status == 0
+             && let Some((pid, marker)) = MARKER.get()
+@@ -192,51 +212,151 @@ pub mod running {
+          {
+             libc::unlink(marker.as_ptr());
+          }
+-         libc::syscall(libc::SYS_exit_group, status);
+       }
+-      unreachable!("exit_group returned")
++   }
++
++   unsafe extern "C" {
++      /// glibc's `atexit` that also gets the exit status.
++      pub fn on_exit(
++         callback: extern "C" fn(libc::c_int, *mut libc::c_void),
++         arg: *mut libc::c_void,
++      ) -> libc::c_int;
+    }
+ 
+    #[cfg(test)]
+    mod tests {
+-      use std::path::Path;
++      use std::path::{
++         Path,
++         PathBuf,
++      };
+ 
+-      /// Forks a child that runs `child` and then calls `_exit(status)`, and
+-      /// returns whether the mark in `dir` is still there after the child
+-      /// exits.
+-      fn mark_after_child_exits(dir: &Path, child: impl FnOnce(), status: libc::c_int) -> bool {
+-         // SAFETY: the child takes no lock but malloc's, which glibc resets in
+-         // the child after `fork`, and then exits.
+-         let pid = unsafe { libc::fork() };
+-         if pid == 0 {
+-            child();
+-            // SAFETY: `_exit` resolves to the hook above and ends the child.
+-            unsafe { libc::_exit(status) };
++      const CASE: &str = "SUNBIRD_EXIT_CASE";
++      const DIR: &str = "SUNBIRD_EXIT_DIR";
++
++      /// Runs [`exit_case`] for `case` in a new test process, which has no
++      /// mark, streak or exit handler from other tests. Returns the exit
++      /// status, whether the mark is still there, and the streak.
++      fn run_case(case: &str) -> (i32, bool, Option<String>) {
++         let dir = case_dir(case);
++         let status = case_command(case, &dir).status().unwrap();
++         let marked = dir.join(super::RUNNING).exists();
++         let streak = std::fs::read_to_string(dir.join(crate::safe_mode::STREAK_FILE)).ok();
++         std::fs::remove_dir_all(&dir).unwrap();
++         (status.code().unwrap(), marked, streak)
++      }
++
++      fn case_dir(case: &str) -> PathBuf {
++         let dir = std::env::temp_dir().join(format!("sunbird-exit-{case}-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&dir);
++         std::fs::create_dir_all(&dir).unwrap();
++         dir
++      }
++
++      /// Waits up to 10 seconds for `file`, which the other process of a case
++      /// writes.
++      fn wait_for(file: &Path) {
++         for _ in 0..500 {
++            if file.exists() {
++               return;
++            }
++            std::thread::sleep(std::time::Duration::from_millis(20));
+          }
+-         assert!(pid > 0);
+-         let mut wait = 0;
+-         // SAFETY: `pid` is this process's child.
+-         assert_eq!(unsafe { libc::waitpid(pid, &raw mut wait, 0) }, pid);
+-         assert!(libc::WIFEXITED(wait) && libc::WEXITSTATUS(wait) == status);
+-         dir.join(super::RUNNING).exists()
++         panic!("{} did not appear", file.display());
++      }
++
++      fn case_command(case: &str, dir: &Path) -> std::process::Command {
++         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
++         command
++            .args([
++               "--exact",
++               "crash::running::tests::exit_case",
++               "--test-threads=1",
++            ])
++            .env(CASE, case)
++            .env(DIR, dir)
++            .stdout(std::process::Stdio::null());
++         command
+       }
+ 
++      /// Counts the start, then marks the run and registers the exit cleanup
++      /// if it takes the run lock, as Discord's start does. Then it ends as
++      /// `SUNBIRD_EXIT_CASE` says. Without it, this test does nothing.
+       #[test]
+-      fn only_a_clean_exit_by_the_marking_process_removes_the_mark() {
+-         let root = std::env::temp_dir().join(format!("sunbird-mark-{}", std::process::id()));
+-         let [clean, crashed, forked] = ["clean", "crashed", "forked"].map(|name| root.join(name));
+-         for dir in [&clean, &crashed, &forked] {
+-            std::fs::create_dir_all(dir).unwrap();
++      fn exit_case() {
++         let Ok(case) = std::env::var(CASE) else {
++            return;
++         };
++         let dir = PathBuf::from(std::env::var(DIR).unwrap());
++         crate::safe_mode::begin(&dir);
++         if crate::crash::take_run_lock(&dir.join(phoenix_runtime::crash::LOGS)) {
++            super::mark(&dir);
++            crate::safe_mode::quit::register(&dir);
++         }
++         if case == "owner" {
++            std::fs::write(dir.join("ready"), "").unwrap();
++            wait_for(&dir.join("done"));
+          }
+-         assert!(!mark_after_child_exits(&clean, || super::mark(&clean), 0));
+-         assert!(mark_after_child_exits(
+-            &crashed,
+-            || super::mark(&crashed),
+-            1
+-         ));
+-         super::mark(&forked);
+-         assert!(mark_after_child_exits(&forked, || {}, 0));
+-         std::fs::remove_dir_all(&root).unwrap();
++         // SAFETY: each call ends this process.
++         unsafe {
++            match case.as_str() {
++               "quit" | "second" => libc::_exit(0),
++               "owner" => libc::_exit(3),
++               "crash" => libc::_exit(1),
++               "restart" => libc::exit(0),
++               "fail" => libc::exit(1),
++               "children" => {
++                  for exit in [libc::_exit, libc::exit] {
++                     // SAFETY: the other threads are the test harness's main
++                     // thread, which waits on a channel, and the safe mode
++                     // watch, which sleeps. Neither holds a lock that the
++                     // child takes. The child only runs the exit handlers,
++                     // which make async-signal-safe calls.
++                     let pid = libc::fork();
++                     if pid == 0 {
++                        exit(0);
++                     }
++                     assert!(pid > 0);
++                     let mut wait = 0;
++                     assert_eq!(libc::waitpid(pid, &raw mut wait, 0), pid);
++                     assert!(libc::WIFEXITED(wait) && libc::WEXITSTATUS(wait) == 0);
++                  }
++                  libc::_exit(3)
++               },
++               _ => unreachable!("no case {case}"),
++            }
++         }
++      }
++
++      #[test]
++      fn a_clean_exit_removes_the_mark_and_clears_the_streak() {
++         assert_eq!(run_case("quit"), (0, false, None));
++         assert_eq!(run_case("restart"), (0, false, None));
++      }
++
++      #[test]
++      fn a_failed_exit_keeps_the_mark_and_the_streak() {
++         let kept = Some("1".to_owned());
++         assert_eq!(run_case("crash"), (1, true, kept.clone()));
++         assert_eq!(run_case("fail"), (1, true, kept));
++      }
++
++      #[test]
++      fn a_second_launch_that_quits_keeps_the_streak() {
++         let dir = case_dir("second");
++         let mut owner = case_command("owner", &dir).spawn().unwrap();
++         wait_for(&dir.join("ready"));
++         let second = case_command("second", &dir).status().unwrap();
++         let streak = std::fs::read_to_string(dir.join(crate::safe_mode::STREAK_FILE)).ok();
++         std::fs::write(dir.join("done"), "").unwrap();
++         assert_eq!(owner.wait().unwrap().code(), Some(3));
++         std::fs::remove_dir_all(&dir).unwrap();
++         assert_eq!(second.code(), Some(0));
++         assert_eq!(streak.as_deref(), Some("2"));
++      }
++
++      #[test]
++      fn a_forked_child_that_exits_keeps_the_mark_and_the_streak() {
++         assert_eq!(run_case("children"), (3, true, Some("1".to_owned())));
+       }
+    }
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 992c82ee..c99763a7 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1317,6 +1317,8 @@ impl Platform for Desktop {
+          phoenix_runtime::crash::keep_log(home);
+          #[cfg(target_os = "linux")]
+          crash::running::mark(home);
++         #[cfg(target_os = "linux")]
++         safe_mode::quit::register(home);
+          #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+          screens::start(&logs);
+       } else {
+diff --git a/crates/runtime-desktop/src/safe_mode.rs b/crates/runtime-desktop/src/safe_mode.rs
+index 1d86a037..853964e4 100644
+--- a/crates/runtime-desktop/src/safe_mode.rs
++++ b/crates/runtime-desktop/src/safe_mode.rs
+@@ -31,7 +31,7 @@ const POLL: Duration = Duration::from_secs(5);
+ const HUNG_POLLS: u32 = 2;
+ 
+ /// Sessions in a row that ended badly, as the last one left it.
+-const STREAK_FILE: &str = "unclean-starts";
++pub const STREAK_FILE: &str = "unclean-starts";
+ 
+ /// Left by the tray's restart without plugins.
+ const ASKED_FILE: &str = "safe-mode-next";
+@@ -68,6 +68,7 @@ pub fn begin(home: &Path) {
+       phoenix_runtime::set_safe_mode(true);
+    }
+    write_streak(streak.saturating_add(1));
++   #[cfg(not(target_os = "linux"))]
+    // SAFETY: `clean_exit` takes no locks and only writes a file.
+    unsafe { atexit(clean_exit) };
+    let _ = std::thread::Builder::new()
+@@ -126,10 +127,63 @@ fn write_streak(streak: u32) {
+ }
+ 
+ /// A process that exits on its own ended well, however early.
++#[cfg(not(target_os = "linux"))]
+ extern "C" fn clean_exit() {
+    write_streak(0);
+ }
+ 
++#[cfg(not(target_os = "linux"))]
+ unsafe extern "C" {
+    fn atexit(callback: extern "C" fn()) -> i32;
+ }
++
++/// Discord on Linux quits through `_exit`, which skips `atexit`. The streak
++/// is cleared from the `_exit` hook in [`crate::crash`], and from an
++/// `on_exit` handler when the process calls `exit`. Only the launch that holds
++/// the run lock registers, so another launch on the same profile that quits
++/// leaves the streak.
++#[cfg(target_os = "linux")]
++pub mod quit {
++   use std::{
++      ffi::CString,
++      os::unix::ffi::OsStrExt as _,
++      path::Path,
++      sync::OnceLock,
++   };
++
++   /// The process that counted this start and its streak file, so a forked
++   /// child that exits leaves the streak.
++   static COUNTED: OnceLock<(libc::pid_t, CString)> = OnceLock::new();
++
++   pub fn register(home: &Path) {
++      let streak = home.join(super::STREAK_FILE);
++      let path = CString::new(streak.as_os_str().as_bytes()).expect("a path has no NUL");
++      // SAFETY: `getpid` has no preconditions.
++      let _ = COUNTED.set((unsafe { libc::getpid() }, path));
++      // SAFETY: `exited` ignores its argument and makes only async-signal-safe
++      // calls.
++      unsafe { crate::crash::running::on_exit(exited, std::ptr::null_mut()) };
++   }
++
++   /// Clears the streak when the process that counted this start ends with
++   /// status 0. A missing streak file reads as zero. The `_exit` hook runs
++   /// this, so it makes only async-signal-safe calls.
++   pub fn ended(status: libc::c_int) {
++      if status != 0 {
++         return;
++      }
++      // SAFETY: `getpid` and `unlink` are async-signal-safe, and the path is a
++      // NUL-terminated string that lives as long as the process.
++      unsafe {
++         if let Some((pid, path)) = COUNTED.get()
++            && *pid == libc::getpid()
++         {
++            libc::unlink(path.as_ptr());
++         }
++      }
++   }
++
++   extern "C" fn exited(status: libc::c_int, _: *mut libc::c_void) {
++      ended(status);
++   }
++}
+-- 
+2.56.0
+
