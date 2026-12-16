@@ -1,7 +1,7 @@
-From 792484ccbbbe25ed9f9c19f65fbbaaf998e627dd Mon Sep 17 00:00:00 2001
+From e532c65d8582477dd96a64f8394f1733fe129a1d Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 20:39:55 +0000
-Subject: [PATCH 045/128] runtime: author accessories draw after the name in
+Subject: [PATCH 045/137] runtime: author accessories draw after the name in
  desktop message headers
 
 On Desktop Phoenix for Linux x86_64, addMessageAccessory with placement
@@ -22,33 +22,20 @@ request or after a removal. A render that throws or rejects removes its
 pill. A press on a pill does nothing. Builds that cannot draw the pill
 draw only the text of an author accessory under the content.
 ---
- crates/runtime-desktop/src/gpui.rs    |  24 +-
- crates/runtime-desktop/src/headers.rs | 428 ++++++++++++++++++++++++--
+ crates/runtime-desktop/src/gpui.rs    |   2 +-
+ crates/runtime-desktop/src/headers.rs | 439 ++++++++++++++++++++++++--
  crates/runtime-desktop/src/js/mod.rs  |   3 +-
- crates/runtime-desktop/src/js/ui.rs   | 193 ++++++++++--
+ crates/runtime-desktop/src/js/ui.rs   | 193 +++++++++--
  crates/runtime/phoenix.d.ts           |   5 +-
- crates/sigs/src/locate/header.rs      | 233 ++++++++++++++
+ crates/sigs/src/locate/header.rs      | 254 +++++++++++++++
  crates/sigscan/src/main.rs            |  19 ++
- 7 files changed, 855 insertions(+), 50 deletions(-)
+ 7 files changed, 870 insertions(+), 45 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 73fa1c4f..83a81720 100644
+index ec20aa57..7bbca947 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -867,10 +867,20 @@ pub struct Style {
- }
- 
- impl Style {
-+   /// The `StyleRefinement` at `ptr`.
-+   ///
-+   /// # Safety
-+   ///
-+   /// `ptr` is a live `StyleRefinement` laid out as `at`, writable for
-+   /// `at.bytes` bytes for as long as the result is used.
-+   pub const unsafe fn from_raw(ptr: *mut u8, at: &'static StyleOffsets) -> Self {
-+      Self { ptr, at }
-+   }
-+
+@@ -1061,7 +1061,7 @@ impl Style {
     fn put<T>(&self, field: usize, value: T) {
        if field + size_of::<T>() <= self.at.bytes {
           // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
@@ -57,34 +44,8 @@ index 73fa1c4f..83a81720 100644
           unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
        }
     }
-@@ -957,10 +967,8 @@ impl Builder {
-       // SAFETY: `div_style_mut` returns `Div`'s boxed `StyleRefinement`.
-       let ptr = unsafe { (self.sym.div_style_mut)(&raw mut *div) };
-       if !ptr.is_null() {
--         f(&Style {
--            ptr,
--            at: &self.sym.layout.style,
--         });
-+         // SAFETY: as above, laid out as the decoded GPUI layout.
-+         f(&unsafe { Style::from_raw(ptr, &self.sym.layout.style) });
-       }
-    }
- 
-@@ -2169,10 +2177,8 @@ fn svg_icon(
-          .read_unaligned()
-    };
-    if !style.is_null() {
--      let s = Style {
--         ptr: style,
--         at:  &b.sym.layout.style,
--      };
-+      // SAFETY: as above.
-+      let s = unsafe { Style::from_raw(style, &b.sym.layout.style) };
-       s.lengths(&s.at.size, size);
-       s.float(s.at.flex_shrink, 0.0);
-       s.hsla(s.at.text_color, color);
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 395cc9a4..3875b9bd 100644
+index 0626e07a..96e2167e 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -12,6 +12,11 @@
@@ -111,15 +72,15 @@ index 395cc9a4..3875b9bd 100644
        mpsc,
     },
  };
-@@ -29,6 +39,7 @@ use std::{
- use phoenix_hook::image::Image;
+@@ -30,6 +40,7 @@ use phoenix_hook::image::Image;
+ use phoenix_runtime::Decoration;
  use phoenix_sigs::locate::{
     Frame,
 +   gpui_layout::StyleOffsets,
     header,
  };
  
-@@ -39,6 +50,13 @@ use crate::{
+@@ -40,6 +51,13 @@ use crate::{
        redraw,
     },
     cache::BoundedCache,
@@ -133,8 +94,8 @@ index 395cc9a4..3875b9bd 100644
     members::{
        HEADERS,
        MIN_SNOWFLAKE,
-@@ -63,15 +81,29 @@ type TypographyFn = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
- type ScaleFn = unsafe extern "C" fn(f32) -> f32;
+@@ -68,9 +86,15 @@ type SkipFn = unsafe extern "C" fn() -> bool;
+ type ReadFn = unsafe extern "C" fn(*const c_void) -> f32;
  /// `line_height(node, px) -> node`.
  type LineHeightFn = unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void;
 +/// `style_mut(&mut node) -> &mut StyleRefinement`.
@@ -149,9 +110,10 @@ index 395cc9a4..3875b9bd 100644
 +/// Room for a node leaf. The SVG leaf is 0x38 bytes and the image leaf 0x90
 +/// on builds so far, and a larger one turns off the feature that needs it.
  const LEAF_WORDS: usize = 32;
- /// The box each header icon gets, in px. Plugins place the shape inside it
- /// with their SVG's viewBox.
- const ICON_SIZE: f32 = 24.0;
+ /// The box each header icon gets, in px, where the name's line height
+ /// ([`header::NameStyle::height`]) is unknown. Icons get the line height
+@@ -83,11 +107,21 @@ const LEAF_WORDS: usize = 32;
+ const ICON_SIZE: f32 = 22.0;
  /// One detour per header builder.
  const SITES: usize = header::MAX_HEADER_BUILDERS;
 +/// The pill's image size, in px.
@@ -164,16 +126,19 @@ index 395cc9a4..3875b9bd 100644
 +const ALIGN_CENTER: u8 = 4;
  
  pub struct Symbols {
-    child_node: ChildNodeFn,
-@@ -82,6 +114,19 @@ pub struct Symbols {
-    text:       Option<TextFns>,
+    nodes: Nodes,
     /// `[frame+slot]` holds the message id at each site.
-    slots:      Vec<usize>,
+    slots: Vec<usize>,
 +   /// What author accessories are built with, when this build has them.
-+   nodes:      Option<Nodes>,
-+}
-+
-+struct Nodes {
++   pills: Option<PillNodes>,
+ }
+ 
+ /// Discord's node builders that decorations are drawn with.
+@@ -100,6 +134,17 @@ struct Nodes {
+    text:       Option<TextFns>,
+ }
+ 
++struct PillNodes {
 +   node_new:   NodeNewFn,
 +   push_text:  PushTextFn,
 +   style_mut:  StyleMutFn,
@@ -182,10 +147,12 @@ index 395cc9a4..3875b9bd 100644
 +   style:      &'static StyleOffsets,
 +   image_new:  ImageNewFn,
 +   push_image: PushImageFn,
- }
- 
++}
++
  struct TextFns {
-@@ -157,6 +202,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
+    new:   NodeNewFn,
+    color: TextColorFn,
+@@ -214,6 +259,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
  }
  
  static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -194,17 +161,16 @@ index 395cc9a4..3875b9bd 100644
  
  /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
  /// the color.
-@@ -270,25 +317,29 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -327,6 +374,8 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        return;
     }
     let frame = frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
--   for (site, detour) in sites.into_iter().zip(detours) {
 +   let mut hooked = 0;
 +   let count = sites.len();
-+   for (header::HeaderSite { site, .. }, detour) in sites.into_iter().zip(detours) {
+    for (site, detour) in sites.into_iter().zip(detours) {
        // SAFETY: runs from `prepare` before Discord threads execute; the island
        // only sets the third argument register, which the two-argument
-       // `child_node` does not read, and the detour calls `child_node` itself,
+@@ -334,12 +383,14 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        // stored above.
        match unsafe { image.hook_call(site, &frame, detour) } {
           Ok(target) if target == child_node => {
@@ -219,19 +185,14 @@ index 395cc9a4..3875b9bd 100644
     install_name_tint(image, &tinted);
  }
  
- /// The symbols, the call adding the name in each header builder, what the
- /// detours read the message id from, and the name producers taking a color.
--type Located = (Symbols, Vec<usize>, Frame, Vec<usize>);
-+type Located = (Symbols, Vec<header::HeaderSite>, Frame, Vec<usize>);
- 
- /// Finds [`Located`]. Runs before any hook goes in.
- pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
-@@ -308,10 +359,36 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
-          .inspect_err(|err| log::warn!("desktop headers: {err}, text keeps the default font"))
-          .ok()
-    });
+@@ -357,6 +408,45 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+    if svg.size > LEAF_WORDS * 8 {
+       return Err(format!("the node SVG leaf is {:#x} bytes", svg.size));
+    }
++   let text = text_fns(ix);
 +   // `header_nodes` decodes System V code only.
-+   let nodes = text
++   let pills = text
++      .as_ref()
 +      .filter(|_| phoenix_hook::x86::Abi::of(image) == phoenix_hook::x86::Abi::SysV)
 +      .and_then(|text| {
 +         crate::located::get("header::header_nodes", || header::header_nodes(ix, &found))
@@ -248,49 +209,41 @@ index 395cc9a4..3875b9bd 100644
 +                        nodes.text_color
 +                     )
 +                  })?;
-+               Ok((text, nodes, style))
++               // SAFETY: decoded from Discord's own calls with these
++               // signatures: `style_mut` takes the handle's address,
++               // `image_new` takes `out`, a string, the flag and the float
++               // size, and `push_image` takes the handle and the leaf's
++               // address.
++               Ok(unsafe {
++                  PillNodes {
++                     node_new: text.new,
++                     push_text: text.push,
++                     style_mut: std::mem::transmute::<usize, StyleMutFn>(nodes.style_mut),
++                     style,
++                     image_new: std::mem::transmute::<usize, ImageNewFn>(nodes.image.new),
++                     push_image: std::mem::transmute::<usize, PushImageFn>(nodes.image.push),
++                  }
++               })
 +            })
 +            .inspect_err(|err| log::warn!("desktop headers: {err}, author accessories off"))
 +            .ok()
 +      });
     // SAFETY: decoded from Discord's own calls with these signatures: two
     // handles; `out`, path and the float size; the handle and the leaf's
-    // address; nothing; a handle and a packed color; a handle and the text's
-    // address; a handle and a style index; a float; a handle and a float.
-+   // `style_mut` takes the handle's address, `image_new` takes `out`, a
-+   // string, the flag and the float size, and `push_image` takes the handle
-+   // and the leaf's address.
-    let symbols = unsafe {
-       Symbols {
-          child_node: std::mem::transmute::<usize, ChildNodeFn>(found.child_node),
-@@ -335,15 +412,24 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
-             }
-          }),
-          slots:      found.sites.iter().map(|site| site.slot).collect(),
-+         nodes:      nodes.map(|(text, nodes, style)| {
-+            Nodes {
-+               node_new: std::mem::transmute::<usize, NodeNewFn>(text.new),
-+               push_text: std::mem::transmute::<usize, PushTextFn>(text.push),
-+               style_mut: std::mem::transmute::<usize, StyleMutFn>(nodes.style_mut),
-+               style,
-+               image_new: std::mem::transmute::<usize, ImageNewFn>(nodes.image.new),
-+               push_image: std::mem::transmute::<usize, PushImageFn>(nodes.image.push),
-+            }
-+         }),
+    // address.
+@@ -367,9 +457,10 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+             svg_new:    std::mem::transmute::<usize, SvgNewFn>(svg.new),
+             push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
+             svg_color:  svg.color,
+-            text:       text_fns(ix),
++            text,
+          },
+          slots: found.sites.iter().map(|site| site.slot).collect(),
++         pills,
        }
     };
--   let sites = found.sites.iter().map(|site| site.site).collect();
-    let tinted = crate::located::get("header::name_color", || header::name_color(ix, &found))
-       .inspect_err(|err| log::warn!("desktop headers: {err}, names keep their color"))
-       .map_or_else(|_| Vec::new(), |color| color.producers);
-    Ok((
-       symbols,
--      sites,
-+      found.sites,
-       Frame::of(phoenix_hook::x86::Abi::of(image)),
-       tinted,
-    ))
-@@ -457,15 +543,246 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
+    let sites = found.sites.iter().map(|site| site.site).collect();
+@@ -579,15 +670,246 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
        .collect()
  }
  
@@ -342,7 +295,7 @@ index 395cc9a4..3875b9bd 100644
 +/// Whether the header draws author accessories: every name site is hooked and
 +/// the nodes are located. Otherwise they stay under the content.
 +pub fn author_ready() -> bool {
-+   HOOKED.load(Ordering::Acquire) && SYMBOLS.get().is_some_and(|symbols| symbols.nodes.is_some())
++   HOOKED.load(Ordering::Acquire) && SYMBOLS.get().is_some_and(|symbols| symbols.pills.is_some())
 +}
 +
 +/// Queues `message_id` to ask the author accessories again. Answers to its
@@ -464,19 +417,19 @@ index 395cc9a4..3875b9bd 100644
 +}
 +
 +/// Styles `node` through `style_mut`, which clones it first when shared.
-+fn style(nodes: &Nodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
++fn style(nodes: &PillNodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
 +   // SAFETY: `node` is a live handle and `style_mut` returns its own
 +   // `StyleRefinement`. Its text color's offset matches GPUI's, which shows
 +   // that it is GPUI's `StyleRefinement`, laid out as `nodes.style`.
 +   let ptr = unsafe { (nodes.style_mut)(node) };
 +   if !ptr.is_null() {
 +      // SAFETY: as above.
-+      f(&unsafe { Style::from_raw(ptr, nodes.style) });
++      f(&unsafe { Style::at(ptr, nodes.style) });
 +   }
 +}
 +
 +fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut c_void {
-+   let Some(nodes) = &symbols.nodes else {
++   let Some(nodes) = &symbols.pills else {
 +      return node;
     };
 -   // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
@@ -534,17 +487,17 @@ index 395cc9a4..3875b9bd 100644
 +         wrap = unsafe { (nodes.push_text)(wrap, &raw const text) };
 +      }
 +      // SAFETY: `child_node` moves both handles and returns the row's.
-+      row = unsafe { (symbols.child_node)(row, wrap) };
++      row = unsafe { (symbols.nodes.child_node)(row, wrap) };
 +      if row.is_null() {
 +         return node;
 +      }
 +   }
 +   // SAFETY: `child_node` moves both handles and returns the header's.
-+   unsafe { (symbols.child_node)(node, row) }
++   unsafe { (symbols.nodes.child_node)(node, row) }
  }
  
- fn append_icons(
-@@ -539,8 +856,9 @@ fn append_text(
+ /// Appends `icons` to `node`, each in a `size` px box.
+@@ -663,8 +985,9 @@ fn append_text(
  }
  
  /// `child_node` adding the name wrapper, then the decorations' icons, or
@@ -556,13 +509,13 @@ index 395cc9a4..3875b9bd 100644
  unsafe extern "C" fn name_detour<const SITE: usize>(
     node: *mut c_void,
     child: *mut c_void,
-@@ -550,14 +868,27 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -674,20 +997,33 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
        return node;
     };
     // SAFETY: forwards `child_node`'s own arguments.
--   let node = unsafe { (symbols.child_node)(node, child) };
--   if !HEADERS.active() || node.is_null() || frame.is_null() {
-+   let mut node = unsafe { (symbols.child_node)(node, child) };
+-   let node = unsafe { (symbols.nodes.child_node)(node, child) };
+-   if !active() || node.is_null() || frame.is_null() {
++   let mut node = unsafe { (symbols.nodes.child_node)(node, child) };
 +   if node.is_null() || frame.is_null() {
        return node;
     }
@@ -570,13 +523,25 @@ index 395cc9a4..3875b9bd 100644
 +   let Some(&slot) = symbols.slots.get(SITE) else {
        return node;
     };
--   append_drawn(symbols, node, drawn)
+-   append_drawn(
+-      &symbols.nodes,
+-      node,
+-      drawn,
+-      header_icon_size(&symbols.nodes),
+-      true,
+-   )
 +   // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
 +   let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
-+   if HEADERS.active()
++   if active()
 +      && let Ok(drawn) = std::panic::catch_unwind(|| drawn_for_message(message_id))
 +   {
-+      node = append_drawn(symbols, node, drawn);
++      node = append_drawn(
++         &symbols.nodes,
++         node,
++         drawn,
++         header_icon_size(&symbols.nodes),
++         true,
++      );
 +      if node.is_null() {
 +         return node;
 +      }
@@ -587,8 +552,8 @@ index 395cc9a4..3875b9bd 100644
 +   }
  }
  
- /// Appends `drawn` to `node` as the member list's name builder hook does, or
-@@ -880,4 +1211,63 @@ mod tests {
+ /// The box header icons get: the name's line height, or [`ICON_SIZE`] where
+@@ -1085,4 +1421,63 @@ mod tests {
        let len = usize::from_ne_bytes(cut.0[16..].try_into().unwrap());
        assert_eq!(len, SmolStr::MAX);
     }
@@ -668,7 +633,7 @@ index eee39d8b..8cabf7b7 100644
     }
     drop(list);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 16f18a9c..e23de81e 100644
+index 6708ff44..19667dea 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -33,6 +33,7 @@ use phoenix_runtime::{
@@ -679,7 +644,7 @@ index 16f18a9c..e23de81e 100644
        restart_budget,
     },
     permissions::url_host,
-@@ -71,6 +72,10 @@ use crate::{
+@@ -72,6 +73,10 @@ use crate::{
     double_click,
     emoji,
     forward,
@@ -690,7 +655,7 @@ index 16f18a9c..e23de81e 100644
     holds::{
        self,
        Hold,
-@@ -113,6 +118,16 @@ pub struct DesktopAccessory<'js> {
+@@ -114,6 +119,16 @@ pub struct DesktopAccessory<'js> {
     pub plugin:   String,
     pub priority: i32,
     pub render:   Function<'js>,
@@ -707,7 +672,7 @@ index 16f18a9c..e23de81e 100644
  }
  
  /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
-@@ -266,6 +281,16 @@ fn parse_icons(obj: &Object<'_>) -> Vec<crate::gpui::Icon> {
+@@ -325,6 +340,16 @@ fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon
        .collect()
  }
  
@@ -724,7 +689,7 @@ index 16f18a9c..e23de81e 100644
  fn evaluate_accessories_in_ctx<'js>(
     ctx: &Ctx<'js>,
     message_id: u64,
-@@ -274,7 +299,7 @@ fn evaluate_accessories_in_ctx<'js>(
+@@ -333,7 +358,7 @@ fn evaluate_accessories_in_ctx<'js>(
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return Vec::new();
     };
@@ -733,7 +698,7 @@ index 16f18a9c..e23de81e 100644
     drop(registry);
     if snapshot.is_empty() {
        return Vec::new();
-@@ -333,7 +358,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
+@@ -394,7 +419,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return out;
     };
@@ -742,7 +707,7 @@ index 16f18a9c..e23de81e 100644
     drop(registry);
  
     let id_str = message_id.to_string();
-@@ -365,6 +390,121 @@ pub fn render_accessories(
+@@ -426,6 +451,121 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -864,7 +829,7 @@ index 16f18a9c..e23de81e 100644
  /// The plugin API name registering `place`'s decorations.
  const fn api_name(place: Place) -> &'static str {
     match place {
-@@ -611,9 +751,19 @@ fn add_message_accessory<'js>(
+@@ -680,9 +820,19 @@ fn add_message_accessory<'js>(
  
     let render = options.get::<_, Function<'js>>("render")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
@@ -885,7 +850,7 @@ index 16f18a9c..e23de81e 100644
        let registry = ctx
           .userdata::<Desktop<'js>>()
           .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-@@ -623,34 +773,37 @@ fn add_message_accessory<'js>(
+@@ -692,34 +842,37 @@ fn add_message_accessory<'js>(
           plugin: plugin.to_owned(),
           priority,
           render,
@@ -941,10 +906,10 @@ index 16f18a9c..e23de81e 100644
     Ok(remove)
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index aa55c12f..d4c6cb08 100644
+index fd52fa07..be79ab69 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1770,7 +1770,10 @@ declare namespace Phoenix {
+@@ -1804,7 +1804,10 @@ declare namespace Phoenix {
      /// draws only its icon inline after that mention, and its `name` in place of the one the
      /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
@@ -957,11 +922,11 @@ index aa55c12f..d4c6cb08 100644
        placement?: "content" | "header" | "author" | "reply" | "mention";
        priority?: number;
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index 1b7ed08b..169ee2d0 100644
+index d0a6ad86..3bcd7d35 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -994,3 +994,236 @@ fn styles_name(ix: &Index<'_>, func: usize) -> Option<NameStyle> {
-       })
+@@ -1319,3 +1319,257 @@ fn inlined_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32,
+       ))
     })
  }
 +
@@ -1003,7 +968,7 @@ index 1b7ed08b..169ee2d0 100644
 +   let mut producers = header
 +      .sites
 +      .iter()
-+      .map(|site| site.producer)
++      .filter_map(|site| site.producer)
 +      .collect::<Vec<_>>();
 +   producers.sort_unstable();
 +   producers.dedup();
@@ -1046,6 +1011,27 @@ index 1b7ed08b..169ee2d0 100644
 +      Reg::try_from(base.number()).ok()?,
 +      isize::try_from(insn.memory_displacement64().cast_signed()).ok()?,
 +   ))
++}
++
++/// The calls `func` makes before its first return, a tail jump counting as
++/// the last.
++fn straight_calls(ix: &Index<'_>, func: usize) -> Vec<(usize, usize)> {
++   let Ok(func) = ix.func(func) else {
++      return Vec::new();
++   };
++   let mut calls = Vec::new();
++   for step in func.steps() {
++      match step.op {
++         Op::Call(callee) => calls.push((step.at, callee)),
++         Op::Jump(target) if !(func.start..func.end).contains(&target) => {
++            calls.push((step.at, target));
++            break;
++         },
++         Op::Ret => break,
++         _ => {},
++      }
++   }
++   calls
 +}
 +
 +/// `style_mut` and the text color's offset, from the setter that `name` calls
@@ -1198,32 +1184,32 @@ index 1b7ed08b..169ee2d0 100644
 +   one("header image leaf", &images)
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 7c320c63..a6d2f25c 100644
+index 6068fb84..e6e1bf30 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -442,6 +442,25 @@ fn check(
-                   )
-                }),
-          );
-+         if abi == x86::Abi::SysV {
-+            report(
-+               "message header nodes",
-+               header
-+                  .as_ref()
-+                  .map_err(|_| "needs the message header".to_owned())
-+                  .and_then(|header| locate::header::header_nodes(ix, header))
-+                  .map(|nodes| {
-+                     format!(
-+                        "style_mut {} (text color +{:#x}), image_new {}, push_image {}, leaf {:#x}",
-+                        at(nodes.style_mut),
-+                        nodes.text_color,
-+                        at(nodes.image.new),
-+                        at(nodes.image.push),
-+                        nodes.image.size
-+                     )
-+                  }),
-+            );
-+         }
-       },
-       // Desktop Phoenix built for arm64, on macOS or Linux.
-       Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {
+@@ -683,6 +683,25 @@ fn check(
+                      )
+                   })
+             });
++            if abi == x86::Abi::SysV {
++               checks.report("message header nodes", || {
++                  header
++                     .as_ref()
++                     .map_err(|_| "needs the message header".to_owned())
++                     .and_then(|header| locate::header::header_nodes(ix, header))
++                     .map(|nodes| {
++                        format!(
++                           "style_mut {} (text color +{:#x}), image_new {}, push_image {}, leaf \
++                            {:#x}",
++                           at(nodes.style_mut),
++                           nodes.text_color,
++                           at(nodes.image.new),
++                           at(nodes.image.push),
++                           nodes.image.size
++                        )
++                     })
++               });
++            }
+          },
+          // Desktop Phoenix built for arm64, on macOS or Linux.
+          Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {

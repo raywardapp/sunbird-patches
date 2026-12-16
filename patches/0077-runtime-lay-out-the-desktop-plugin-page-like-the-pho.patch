@@ -1,7 +1,7 @@
-From 05933ac8db2581b1258b67fa6f175495f678acb3 Mon Sep 17 00:00:00 2001
+From 1bf50b985668200966bd8c7d27d26c8ff1fd9f69 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 14:48:33 +0000
-Subject: [PATCH 077/128] runtime: lay out the desktop plugin page like the
+Subject: [PATCH 077/137] runtime: lay out the desktop plugin page like the
  phone's
 
 The desktop plugin page showed the description and an About block, with
@@ -20,12 +20,12 @@ A page row acts only when a press that started on it is released over
 it. A refresh of the page between the press and the release keeps the
 click.
 ---
- .../runtime-desktop/src/gpui/plugin_page.rs   | 320 ++++++++++++------
+ .../runtime-desktop/src/gpui/plugin_page.rs   | 329 ++++++++++++------
  crates/runtime-desktop/src/modal.rs           | 222 +++++++++---
- 2 files changed, 385 insertions(+), 157 deletions(-)
+ 2 files changed, 391 insertions(+), 160 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
-index c48fe74e..48ff1368 100644
+index 6a219fc9..4c326c35 100644
 --- a/crates/runtime-desktop/src/gpui/plugin_page.rs
 +++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
 @@ -1,5 +1,5 @@
@@ -52,7 +52,7 @@ index c48fe74e..48ff1368 100644
     ModalRow,
     ModalSection,
     PageModalSpec,
-@@ -90,7 +90,7 @@ pub(super) fn refresh(name: &str) {
+@@ -94,7 +94,7 @@ pub(super) fn refresh(name: &str) {
  /// Draws the page `pick` chooses in the plugin modal when it shows `name`.
  /// The lock stays held from the choice to the swap, so a refresh never undoes
  /// a page turn. A page that is gone draws the plugin's page. A plugin that is
@@ -61,7 +61,7 @@ index c48fe74e..48ff1368 100644
  /// stays open on that plugin's page.
  fn draw(name: &str, pick: impl FnOnce(&OpenPlugin) -> Option<String>) {
     let mut open = PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
-@@ -154,22 +154,9 @@ fn refresh_open() {
+@@ -158,22 +158,9 @@ fn refresh_open() {
     }
  }
  
@@ -87,7 +87,7 @@ index c48fe74e..48ff1368 100644
  fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec)> {
     let plugin = phoenix_runtime::plugins()
        .into_iter()
-@@ -177,18 +164,37 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
+@@ -181,18 +168,37 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
     if let Some(spec) = page.and_then(|key| settings_page(&plugin, key)) {
        return Some((page.map(str::to_owned), spec));
     }
@@ -137,7 +137,7 @@ index c48fe74e..48ff1368 100644
     let settings = || {
        plugin
           .settings
-@@ -205,6 +211,11 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
+@@ -209,6 +215,11 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
           });
        }
     }
@@ -149,7 +149,7 @@ index c48fe74e..48ff1368 100644
     Some((None, PageModalSpec {
        title: plugin.name,
        sections,
-@@ -212,78 +223,131 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
+@@ -216,81 +227,137 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
     }))
  }
  
@@ -175,7 +175,10 @@ index c48fe74e..48ff1368 100644
 -      DesktopCompat::Full => {},
 -      DesktopCompat::Partial => about.push("Partial desktop support".to_owned()),
 -      DesktopCompat::Unsupported => about.push("Unsupported on this platform".to_owned()),
--      DesktopCompat::Unverified => about.push("Unverified on desktop".to_owned()),
+-   }
+-   let broken = crate::holds::missing(&plugin.name);
+-   if plugin.state.is_on() && !broken.is_empty() {
+-      about.push(format!("Not working on this Discord build: {}", broken.join(", ")));
 -   }
 -   if let Some(err) = plugin.state.error() {
 -      about.push(format!("Error: {err}"));
@@ -314,10 +317,16 @@ index c48fe74e..48ff1368 100644
 +      DesktopCompat::Full => None,
 +      DesktopCompat::Partial => Some("partial support"),
 +      DesktopCompat::Unsupported => Some("unsupported on this platform"),
-+      DesktopCompat::Unverified => Some("unverified"),
 +   };
 +   if let Some(desktop) = desktop {
 +      info.push(value("Desktop", desktop));
++   }
++   let broken = crate::holds::missing(&plugin.name);
++   if plugin.state.is_on() && !broken.is_empty() {
++      info.push(value(
++         "Not working on this Discord build",
++         &broken.join(", "),
++      ));
 +   }
 +   [
 +      ModalSection::Group {
@@ -334,7 +343,7 @@ index c48fe74e..48ff1368 100644
  /// The page that `plugin`'s page setting `key` opens, with a back row to the
  /// plugin's page, while the plugin is on.
  fn settings_page(plugin: &phoenix_runtime::PluginInfo, key: &str) -> Option<PageModalSpec> {
-@@ -351,6 +415,7 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -358,6 +425,7 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
              id: format!("sunbird-set-{plugin}-{key}"),
              label: setting.title.clone(),
              description: setting.description.clone(),
@@ -342,7 +351,7 @@ index c48fe74e..48ff1368 100644
              image,
              checked: *checked,
              on_toggle: Arc::new(move |on| {
-@@ -364,17 +429,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -371,17 +439,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
              .iter()
              .map(|option| {
                 let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
@@ -364,7 +373,7 @@ index c48fe74e..48ff1368 100644
              })
              .collect()
        },
-@@ -383,17 +441,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -390,17 +451,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
              .iter()
              .map(|option| {
                 let (plugin, key, value) = (plugin.clone(), key.clone(), option.value.clone());
@@ -386,7 +395,7 @@ index c48fe74e..48ff1368 100644
              })
              .collect()
        },
-@@ -402,8 +453,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -409,8 +463,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
              label:       setting.title.clone(),
              description: None,
              value:       value.clone(),
@@ -397,7 +406,7 @@ index c48fe74e..48ff1368 100644
              on_press:    pressable.then(|| {
                 Arc::new(move || phoenix_runtime::press(&plugin, &key))
                    as Arc<dyn Fn() + Send + Sync>
-@@ -415,8 +468,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -422,8 +478,10 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
              label:       setting.title.clone(),
              description: None,
              value:       value.clone(),
@@ -408,7 +417,7 @@ index c48fe74e..48ff1368 100644
              on_press:    Some(Arc::new(move || show(&plugin, Some(&key)))),
           }]
        },
-@@ -433,6 +488,21 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+@@ -446,6 +504,21 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
     }
  }
  
@@ -430,7 +439,7 @@ index c48fe74e..48ff1368 100644
  /// Ticks or unticks `value` of `plugin`'s multiselect `key`. A second tick can
  /// land before the page rebuilds, so it reads what the setting holds then.
  fn toggle_choice(plugin: &str, key: &str, value: &str) {
-@@ -508,8 +578,10 @@ fn own_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection
+@@ -521,8 +594,10 @@ fn own_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection
                 label:       setting.title.clone(),
                 description: setting.description.clone(),
                 value:       Some(shown.to_owned()),
@@ -441,7 +450,7 @@ index c48fe74e..48ff1368 100644
                 on_press:    Some(Arc::new(move || {
                    crate::modal::open_setting_editor(field.clone());
                 })),
-@@ -544,6 +616,9 @@ mod tests {
+@@ -634,6 +709,9 @@ mod tests {
  
     use phoenix_runtime::{
        Control,
@@ -451,7 +460,7 @@ index c48fe74e..48ff1368 100644
        Setting,
     };
  
-@@ -661,4 +736,35 @@ mod tests {
+@@ -751,4 +829,35 @@ mod tests {
           pressable: false,
        }));
     }
@@ -488,10 +497,10 @@ index c48fe74e..48ff1368 100644
 +   }
  }
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 33872392..2df387a9 100644
+index cbc36140..b49a7160 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -226,25 +226,29 @@ pub enum ModalSection {
+@@ -255,25 +255,29 @@ pub enum ModalSection {
  /// One row of a [`ModalSection::Group`].
  #[derive(Clone)]
  pub enum ModalRow {
@@ -526,24 +535,24 @@ index 33872392..2df387a9 100644
        on_press:    Option<Arc<dyn Fn() + Send + Sync>>,
     },
     /// A tree drawn like a mounted sheet's, without presses.
-@@ -1302,6 +1306,7 @@ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField>
+@@ -1423,6 +1427,7 @@ pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField>
  enum ModalAction {
     Close,
     PageButton(Arc<dyn Fn() + Send + Sync>),
 +   PageRow(RowPress),
     Switch(Arc<dyn Fn(bool) + Send + Sync>),
-    SaveCode(String),
-    CopyCode,
-@@ -1975,7 +1980,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
+    /// A native `Select`'s options, picked by index.
+    Select(Vec<OnPress>),
+@@ -2151,7 +2156,7 @@ fn run_action(action: ModalAction, app: *mut c_void) {
     match action {
        ModalAction::Close => close_active(),
        ModalAction::PageButton(cb) => page_work(move || cb()),
--      ModalAction::Switch(_) => {},
-+      ModalAction::Switch(_) | ModalAction::PageRow(_) => {},
+-      ModalAction::Switch(_) | ModalAction::Select(_) => {},
++      ModalAction::Switch(_) | ModalAction::Select(_) | ModalAction::PageRow(_) => {},
        ModalAction::CopyCode => {
           if let Some(code) = read_field(app, FieldSlot::Code) {
              match phoenix_ui_desktop::copy(&code) {
-@@ -3623,7 +3628,7 @@ fn build_page_body(
+@@ -3932,7 +3937,7 @@ fn build_page_body(
     let mut body = gpui::v_stack(14.0)?;
     gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
     if let Some((label, on_press)) = &spec.back
@@ -552,7 +561,7 @@ index 33872392..2df387a9 100644
     {
        body = gpui::push_div(body, back);
     }
-@@ -3755,7 +3760,13 @@ fn build_page_body(
+@@ -4083,7 +4088,13 @@ fn build_page_body(
           },
           ModalSection::Group { title, rows } => {
              let rows = rows.iter().enumerate().filter_map(|(row_idx, row)| {
@@ -567,7 +576,7 @@ index 33872392..2df387a9 100644
              });
              body = gpui::push_div(body, card_section(title.as_deref(), rows)?);
           },
-@@ -4037,13 +4048,22 @@ const GROUP_RADIUS: f32 = 10.0;
+@@ -4747,13 +4758,22 @@ const GROUP_RADIUS: f32 = 10.0;
  /// measured on a phone.
  const DIVIDER_INSET: f32 = 56.0;
  
@@ -592,7 +601,7 @@ index 33872392..2df387a9 100644
           image,
           checked,
           on_toggle,
-@@ -4072,10 +4092,10 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+@@ -4782,10 +4802,10 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
              &raw const MODAL_SWITCH_VTBL,
              action,
           )?;
@@ -606,7 +615,7 @@ index 33872392..2df387a9 100644
                 gpui::push_div(line, switch)
              },
              None => switch,
-@@ -4085,12 +4105,14 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+@@ -4795,12 +4815,14 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
           label,
           description,
           value,
@@ -622,7 +631,7 @@ index 33872392..2df387a9 100644
           gpui::style_div(&mut title, |s| {
              if let Some(field) = s.at.font_weight {
                 s.float(field, ROW_LABEL_WEIGHT);
-@@ -4103,6 +4125,11 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+@@ -4813,6 +4835,11 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
              },
              None => title,
           };
@@ -634,7 +643,7 @@ index 33872392..2df387a9 100644
           gpui::style_div(&mut lead, |s| {
              s.float(s.at.flex_shrink, 1.0);
              s.length(s.at.min_size[0], gpui_px(0.0));
-@@ -4110,7 +4137,15 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
+@@ -4820,7 +4847,15 @@ fn group_row(row: &ModalRow, id: &str, kept: bool) -> Option<RawDiv> {
           line = gpui::push_div(line, lead);
           line = gpui::push_div(line, item_end(value.as_deref(), *checked, *opens)?);
           if !kept && let Some(on_press) = on_press {
@@ -651,7 +660,7 @@ index 33872392..2df387a9 100644
           }
           line
        },
-@@ -4162,6 +4197,19 @@ fn item_end(value: Option<&str>, checked: bool, opens: bool) -> Option<RawDiv> {
+@@ -4872,6 +4907,19 @@ fn item_end(value: Option<&str>, checked: bool, opens: bool) -> Option<RawDiv> {
     Some(end)
  }
  
@@ -671,7 +680,7 @@ index 33872392..2df387a9 100644
  /// The height of an image drawn in place of a switch's label, in px.
  const ROW_IMAGE_HEIGHT: f32 = 18.0;
  /// The size of a Mana switch's label in px, which every row's label matches.
-@@ -4169,8 +4217,9 @@ const ROW_LABEL_PX: f32 = 15.0;
+@@ -4879,8 +4927,9 @@ const ROW_LABEL_PX: f32 = 15.0;
  /// The weight of a Mana switch's label, which every row's label matches.
  const ROW_LABEL_WEIGHT: f32 = 500.0;
  
@@ -683,7 +692,7 @@ index 33872392..2df387a9 100644
     let mut row = gpui::h_row(4.0, false)?;
     if let Some(mut svg) = gpui::svg_any(
        "icons/ChevronSmallLeft.svg",
-@@ -4180,47 +4229,71 @@ fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>) -> Option<RawDi
+@@ -4890,47 +4939,71 @@ fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>) -> Option<RawDi
        gpui::push_any(&mut row, &mut svg);
     }
     row = gpui::push_div(row, plain_text_div(label, None, 14.0)?);
@@ -787,7 +796,7 @@ index 33872392..2df387a9 100644
  }
  
  /// What [`page_field`] draws and reports to.
-@@ -4922,9 +4995,14 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+@@ -5644,9 +5717,14 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
  
  #[cfg(test)]
  mod tests {
@@ -803,7 +812,7 @@ index 33872392..2df387a9 100644
        press,
        press_started,
        release,
-@@ -4932,6 +5010,50 @@ mod tests {
+@@ -5654,6 +5732,50 @@ mod tests {
  
     type Pressed = Option<Box<dyn Any + Send>>;
  

@@ -1,7 +1,7 @@
-From c0e4a6789a53f68f6a2b69ab0ae3e8850f84fb8e Mon Sep 17 00:00:00 2001
+From da5502f0679660d6cc03b9537854e0b73506e0a0 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 23:21:36 +0000
-Subject: [PATCH 065/128] runtime: end clamped desktop sheet text with an
+Subject: [PATCH 065/137] runtime: end clamped desktop sheet text with an
  ellipsis
 
 On x86-64 Linux, a sheet `text` clamped by `maxLines` now ends its last
@@ -19,18 +19,31 @@ fails, sheets draw without the ellipsis, and on x86-64 Linux `sigscan
 check` fails. On Windows and on arm64, the runtime does not check that
 printer, so sheets draw without the ellipsis.
 ---
- crates/runtime-desktop/src/gpui.rs    |   8 ++
- crates/runtime-desktop/src/sheet.rs   |  38 ++++++++
- crates/runtime/phoenix.d.ts           |  19 ++--
- crates/sigs/src/locate/gpui_layout.rs | 124 +++++++++++++++++++++++++-
- crates/sigscan/src/main.rs            |  14 +++
- 5 files changed, 195 insertions(+), 8 deletions(-)
+ crates/runtime-desktop/src/elements/layout.rs |   1 +
+ crates/runtime-desktop/src/gpui.rs            |   8 ++
+ crates/runtime-desktop/src/sheet.rs           |  38 ++++++
+ crates/runtime/phoenix.d.ts                   |  19 ++-
+ crates/sigs/src/locate/gpui_layout.rs         | 123 +++++++++++++++++-
+ crates/sigscan/src/main.rs                    |  13 ++
+ 6 files changed, 194 insertions(+), 8 deletions(-)
 
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index 4277bc4f..29376406 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -1077,6 +1077,7 @@ mod tests {
+          strikethrough:   None,
+          text_align:      ELSEWHERE,
+          line_clamp:      None,
++         text_overflow:   None,
+          flex_shrink:     ELSEWHERE,
+          flex_grow:       None,
+          flex_basis:      ELSEWHERE,
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index a689b349..3b0bcac1 100644
+index b6692a09..68d9bab5 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -946,6 +946,14 @@ impl Style {
+@@ -1116,6 +1116,14 @@ impl Style {
        }
     }
  
@@ -46,7 +59,7 @@ index a689b349..3b0bcac1 100644
     pub fn float(&self, field: usize, value: f32) {
        if field + 8 <= self.at.bytes {
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
-index 5b7e2e3e..263b9331 100644
+index 356b83cf..2b035829 100644
 --- a/crates/runtime-desktop/src/sheet.rs
 +++ b/crates/runtime-desktop/src/sheet.rs
 @@ -118,6 +118,14 @@ enum TextAlign {
@@ -72,7 +85,7 @@ index 5b7e2e3e..263b9331 100644
     pub uri:          Option<String>,
     dismissible:      Option<bool>,
     #[serde(default)]
-@@ -646,6 +655,9 @@ fn text(s: &Style, props: &Props) {
+@@ -648,6 +657,9 @@ fn text(s: &Style, props: &Props) {
        s.count(field, lines.get());
        s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
        s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
@@ -82,15 +95,15 @@ index 5b7e2e3e..263b9331 100644
     }
  }
  
-@@ -694,6 +706,7 @@ mod tests {
-       white_space:     0x1E0,
+@@ -701,6 +713,7 @@ mod tests {
+       strikethrough:   None,
        text_align:      0x230,
        line_clamp:      Some(0x1040),
 +      text_overflow:   Some(0x1050),
-       flex_grow:       0x280,
+       flex_grow:       Some(0x280),
        flex_shrink:     0x2D0,
        flex_basis:      0x320,
-@@ -772,6 +785,31 @@ mod tests {
+@@ -780,6 +793,31 @@ mod tests {
        assert!(Props::parse(r#"{"maxLines":1.5}"#).is_err());
     }
  
@@ -123,10 +136,10 @@ index 5b7e2e3e..263b9331 100644
     fn props_take_the_shapes_plugins_pass() {
        let props = Props::parse(
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 5423177f..dba40567 100644
+index 318f6461..4b428748 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2027,13 +2027,18 @@ declare namespace Phoenix {
+@@ -2064,13 +2064,18 @@ declare namespace Phoenix {
      /// `margin`, `radius`, `radiusTopLeft`, `radiusTopRight`, `background`, `borderWidth`,
      /// `borderColor`, `width`, `height`, `minHeight`, `maxWidth`, `flex`, `shrink`, `opacity`,
      /// `clip`, `absolute`, and on a `text`, `text`, `fontSize`, `fontWeight`, `lineHeight`,
@@ -153,7 +166,7 @@ index 5423177f..dba40567 100644
      /// Shows a native Discord in-app notification banner at the top of the screen, or in the
      /// bottom right corner on desktop, under the plugin's name. Desktop shows the three newest at
 diff --git a/crates/sigs/src/locate/gpui_layout.rs b/crates/sigs/src/locate/gpui_layout.rs
-index fdcd78d8..f51e32c8 100644
+index 5e56956e..b41c05e5 100644
 --- a/crates/sigs/src/locate/gpui_layout.rs
 +++ b/crates/sigs/src/locate/gpui_layout.rs
 @@ -2,10 +2,18 @@
@@ -175,15 +188,7 @@ index fdcd78d8..f51e32c8 100644
  use phoenix_hook::arm64::Insn;
  
  use crate::{
-@@ -13,6 +21,7 @@ use crate::{
-    index::{
-       Func,
-       Index,
-+      Isa,
-       Native,
-       Op,
-       Reg,
-@@ -54,6 +63,11 @@ pub struct StyleOffsets {
+@@ -66,6 +74,11 @@ pub struct StyleOffsets {
     /// GPUI's `Option<usize>`, the most lines a text draws. Without it, text
     /// draws unclamped and `sigscan check` fails.
     pub line_clamp:      Option<usize>,
@@ -192,21 +197,21 @@ index fdcd78d8..f51e32c8 100644
 +   /// which only x86-64 Linux checks. Without it, text draws without an
 +   /// ellipsis, and on x86-64 Linux `sigscan check` fails.
 +   pub text_overflow:   Option<usize>,
-    pub flex_grow:       usize,
     pub flex_shrink:     usize,
-    pub flex_basis:      usize,
-@@ -615,6 +629,10 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
-       white_space: get("text.white_space")?,
+    /// `Option<f32>`, which a build that does not print it leaves [`None`].
+    #[serde(default)]
+@@ -891,6 +904,10 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
+       strikethrough: None,
        text_align: get("text.text_align")?,
        line_clamp: fields.get("text.line_clamp").copied(),
 +      text_overflow: fields
 +         .get("text.text_overflow")
 +         .copied()
 +         .filter(|&at| at + 32 <= bytes),
-       flex_grow: get("flex_grow")?,
        flex_shrink: get("flex_shrink")?,
+       flex_grow: fields.get("flex_grow").copied(),
        flex_basis: get("flex_basis")?,
-@@ -835,7 +853,11 @@ pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
+@@ -1120,7 +1137,11 @@ pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
        scale,
     };
  
@@ -219,7 +224,7 @@ index fdcd78d8..f51e32c8 100644
     Ok(GpuiLayout {
        style,
        div,
-@@ -843,3 +865,103 @@ pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
+@@ -1128,3 +1149,103 @@ pub fn gpui_layouts(ix: &Index<'_>, gpui: &Gpui) -> Found<GpuiLayout> {
        button,
     })
  }
@@ -324,27 +329,26 @@ index fdcd78d8..f51e32c8 100644
 +   (!insn.is_invalid()).then_some(insn)
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 9df66d21..b388573f 100644
+index 058d0a64..a3173dc2 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -382,6 +382,20 @@ fn check(
-                   Ok(format!("{:x?}", l.style))
-                }),
-          );
-+         if abi == x86::Abi::SysV {
-+            report(
-+               "text overflow",
-+               locate::gpui_layout::truncate_is_first(ix).and_then(|()| {
-+                  match layouts.as_ref().map(|l| l.style.text_overflow) {
-+                     Ok(Some(at)) => Ok(format!("+{at:#x}, Truncate is variant 0")),
-+                     Ok(None) => {
-+                        Err("StyleRefinement has no text.text_overflow that fits".to_owned())
-+                     },
-+                     Err(_) => Err("needs the layouts".to_owned()),
-+                  }
-+               }),
-+            );
-+         }
-          report(
-             "hover style",
-             gpui.as_ref()
+@@ -630,6 +630,19 @@ fn check(
+                      Ok(format!("{:x?}", l.style))
+                   })
+             });
++            if abi == x86::Abi::SysV {
++               checks.report("text overflow", || {
++                  locate::gpui_layout::truncate_is_first(ix).and_then(|()| {
++                     match layouts.as_ref().map(|l| l.style.text_overflow) {
++                        Ok(Some(at)) => Ok(format!("+{at:#x}, Truncate is variant 0")),
++                        Ok(None) => {
++                           Err("StyleRefinement has no text.text_overflow that fits".to_owned())
++                        },
++                        Err(_) => Err("needs the layouts".to_owned()),
++                     }
++                  })
++               });
++            }
+             checks.report("hover style", || {
+                gpui
+                   .as_ref()

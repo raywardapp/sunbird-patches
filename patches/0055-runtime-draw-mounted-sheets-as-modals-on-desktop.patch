@@ -1,7 +1,7 @@
-From 8cbe7aa8186213d12b3fc564fb7c7941dea84d9b Mon Sep 17 00:00:00 2001
+From 9a141485bcd0f047ec79cd37e643c07cef004762 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 09:57:53 +0000
-Subject: [PATCH 055/128] runtime: draw mounted sheets as modals on desktop
+Subject: [PATCH 055/137] runtime: draw mounted sheets as modals on desktop
 
 phoenix.ui.mount with a sheet at the root now draws on Desktop Phoenix.
 The sheet shows as a centered modal on a scrim. It supports view, stack,
@@ -16,31 +16,47 @@ waits for a root works as it does on a phone.
 A node with flex can shrink below the width of its content, as on a
 phone, so text in a row wraps.
 ---
- crates/runtime-desktop/src/gpui.rs     |  25 +-
- crates/runtime-desktop/src/js/mod.rs   |   8 +-
- crates/runtime-desktop/src/js/mount.rs | 323 ++++++++++
- crates/runtime-desktop/src/js/ui.rs    |  31 +-
- crates/runtime-desktop/src/lib.rs      |   1 +
- crates/runtime-desktop/src/modal.rs    | 119 +++-
- crates/runtime-desktop/src/sheet.rs    | 823 +++++++++++++++++++++++++
- crates/runtime/phoenix.d.ts            |  25 +-
- crates/sigs/src/locate/gpui_layout.rs  |  12 +
- 9 files changed, 1336 insertions(+), 31 deletions(-)
+ crates/runtime-desktop/src/elements/layout.rs |   2 +
+ crates/runtime-desktop/src/gpui.rs            |  25 +-
+ crates/runtime-desktop/src/js/mod.rs          |   8 +-
+ crates/runtime-desktop/src/js/mount.rs        | 323 +++++++
+ crates/runtime-desktop/src/js/ui.rs           |  31 +-
+ crates/runtime-desktop/src/lib.rs             |   1 +
+ crates/runtime-desktop/src/modal.rs           | 119 ++-
+ crates/runtime-desktop/src/sheet.rs           | 827 ++++++++++++++++++
+ crates/runtime/phoenix.d.ts                   |  25 +-
+ crates/sigs/src/locate/gpui_layout.rs         |   8 +
+ 10 files changed, 1338 insertions(+), 31 deletions(-)
  create mode 100644 crates/runtime-desktop/src/js/mount.rs
  create mode 100644 crates/runtime-desktop/src/sheet.rs
 
+diff --git a/crates/runtime-desktop/src/elements/layout.rs b/crates/runtime-desktop/src/elements/layout.rs
+index 6e2b5049..d25a52b2 100644
+--- a/crates/runtime-desktop/src/elements/layout.rs
++++ b/crates/runtime-desktop/src/elements/layout.rs
+@@ -1075,8 +1075,10 @@ mod tests {
+          font_style:      None,
+          underline:       None,
+          strikethrough:   None,
++         text_align:      ELSEWHERE,
+          flex_shrink:     ELSEWHERE,
+          flex_grow:       None,
++         flex_basis:      ELSEWHERE,
+          opacity:         ELSEWHERE,
+          border_color:    ELSEWHERE,
+          overflow_x:      ELSEWHERE,
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index fe550148..a646cd2b 100644
+index 25ba25e9..37f7348d 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -2115,6 +2115,17 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
- /// `radius`, as an `AnyElement`. A source that parses as a URL is fetched by
- /// GPUI's HTTP client, anything else is read through Discord's asset loader.
- pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<RawAnyElement> {
+@@ -2417,6 +2417,17 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
+ 
+ /// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
+ fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
 +   image_styled(source, |s| {
-+      s.length(s.at.size[0], gpui_px(width));
-+      s.length(s.at.size[1], gpui_px(height));
-+      s.lengths(&s.at.corner_radii, gpui_px(radius));
++      s.length(s.at.size[0], width);
++      s.length(s.at.size[1], height);
++      s.lengths(&s.at.corner_radii, radius);
 +      s.float(s.at.flex_shrink, 0.0);
 +   })
 +}
@@ -51,7 +67,7 @@ index fe550148..a646cd2b 100644
     let sym = SYMBOLS.get()?;
     let img = IMG.get()?;
     let mut built = RawImg::zeroed();
-@@ -2134,22 +2145,18 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
+@@ -2436,22 +2447,18 @@ fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<Raw
     // SAFETY: the `Img`'s boxed `StyleRefinement`, at the offset decoded from
     // `Img` style setters, which the locator bounds by the `Img`'s size and
     // `locate_img` by `IMG_CAP`.
@@ -71,9 +87,9 @@ index fe550148..a646cd2b 100644
 +         ptr: boxed,
           at:  &sym.layout.style,
 -      };
--      s.length(s.at.size[0], gpui_px(width));
--      s.length(s.at.size[1], gpui_px(height));
--      s.lengths(&s.at.corner_radii, gpui_px(radius));
+-      s.length(s.at.size[0], width);
+-      s.length(s.at.size[1], height);
+-      s.lengths(&s.at.corner_radii, radius);
 -      s.float(s.at.flex_shrink, 0.0);
 +      });
     }
@@ -448,10 +464,10 @@ index 00000000..068e04fe
 +   });
 +}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 85a4286b..f00ef8a9 100644
+index 81637f65..5aceb46a 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -3164,7 +3164,6 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -3216,7 +3216,6 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
        "addProfileSection",
        "patchProps",
        "onNode",
@@ -459,7 +475,7 @@ index 85a4286b..f00ef8a9 100644
        "dispatch",
        "update",
        "disableHaptics",
-@@ -3180,12 +3179,30 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
+@@ -3232,12 +3231,30 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
           Function::new(ctx.clone(), |ctx: Ctx<'js>| rquickjs::Array::new(ctx))?,
        )?;
     }
@@ -497,10 +513,10 @@ index 85a4286b..f00ef8a9 100644
     ui.set(
        "choose",
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index dccbe5be..4e49e025 100644
+index ef6ab8c1..f94b91a8 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -70,6 +70,7 @@ mod selectable;
+@@ -84,6 +84,7 @@ mod selectable;
  mod server_list;
  mod server_tooltip;
  mod settings;
@@ -509,10 +525,10 @@ index dccbe5be..4e49e025 100644
  mod sidebar;
  mod sound_volume;
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index b912e7e2..f646cdbc 100644
+index 59387f36..dd08bb4b 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -100,6 +100,7 @@ use crate::{
+@@ -109,6 +109,7 @@ use crate::{
        Os,
     },
     sret_wrap,
@@ -520,7 +536,7 @@ index b912e7e2..f646cdbc 100644
  };
  
  const MAX_HIGHLIGHT_LINES: usize = 600;
-@@ -410,6 +411,7 @@ enum ActiveModal {
+@@ -436,6 +437,7 @@ enum ActiveModal {
     },
     CodeEditor(CodeEditorModal),
     InstallUrl(InstallUrlModal),
@@ -528,7 +544,7 @@ index b912e7e2..f646cdbc 100644
  }
  
  /// The active modal copied out of the state lock for one render pass. A choose
-@@ -419,6 +421,7 @@ enum Snapshot {
+@@ -445,6 +447,7 @@ enum Snapshot {
     Choice(PageModalSpec),
     CodeEditor(CodeEditorModal),
     InstallUrl(InstallUrlModal),
@@ -536,7 +552,7 @@ index b912e7e2..f646cdbc 100644
  }
  
  // ---------------------------------------------------------------------------
-@@ -715,6 +718,9 @@ struct ModalState {
+@@ -795,6 +798,9 @@ struct ModalState {
     closing:     Option<ActiveModal>,
     transition:  Option<Transition>,
     instance_id: u64,
@@ -546,7 +562,7 @@ index b912e7e2..f646cdbc 100644
  }
  
  impl ModalState {
-@@ -724,6 +730,7 @@ impl ModalState {
+@@ -804,6 +810,7 @@ impl ModalState {
           closing:     None,
           transition:  None,
           instance_id: 0,
@@ -554,7 +570,7 @@ index b912e7e2..f646cdbc 100644
        }
     }
  
-@@ -760,7 +767,12 @@ impl ModalState {
+@@ -840,7 +847,12 @@ impl ModalState {
        let Some(taken) = self.active.take() else {
           return false;
        };
@@ -568,7 +584,7 @@ index b912e7e2..f646cdbc 100644
           self.active = Some(restored);
           self.closing = None;
        } else {
-@@ -843,6 +855,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
+@@ -923,6 +935,7 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
              under:        None,
           })
        },
@@ -576,7 +592,7 @@ index b912e7e2..f646cdbc 100644
     }
  }
  
-@@ -1930,6 +1943,56 @@ pub fn close_page(id: u64) {
+@@ -2044,6 +2057,56 @@ pub fn close_page(id: u64) {
     }
  }
  
@@ -633,7 +649,7 @@ index b912e7e2..f646cdbc 100644
  /// Opens a native GPUI multiline code editor modal for `plugin`.
  pub fn open_code_editor(plugin: String, initial_source: String) {
     resolve_pending_choice();
-@@ -2010,6 +2073,14 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
+@@ -2124,6 +2187,14 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
  fn close_active() {
     resolve_pending_choice();
     let mut guard = active_modal();
@@ -648,7 +664,7 @@ index b912e7e2..f646cdbc 100644
     if let Some(ActiveModal::Page { id, .. }) = guard.active.as_ref()
        && let Some(on_close) = take_on_close(*id)
     {
-@@ -2861,7 +2932,6 @@ pub fn supports_div_id() -> bool {
+@@ -3103,7 +3174,6 @@ pub fn supports_div_id() -> bool {
  }
  
  /// Assigns a stable GPUI element ID so it can keep interaction state across frames.
@@ -656,7 +672,7 @@ index b912e7e2..f646cdbc 100644
  pub fn set_div_id(div: &mut RawDiv, id: &str) -> bool {
     let Some(symbols) = MODAL_SYM.get() else {
        return false;
-@@ -3847,6 +3917,21 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4452,6 +4522,21 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        Option<RawDiv>,
        Vec<RawButton>,
     ) = match modal_snapshot {
@@ -678,7 +694,7 @@ index b912e7e2..f646cdbc 100644
        Snapshot::Page(spec) => {
           let body = build_page_body(msym, &spec, instance_id, window, app);
           let buttons = spec.sections.iter().filter_map(|section| {
-@@ -4136,16 +4221,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4756,16 +4841,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     };
  
     let alpha = progress.clamp(0.0, 1.0);
@@ -696,7 +712,7 @@ index b912e7e2..f646cdbc 100644
     let mut card = gpui::raw_div()?;
     // Keep ScaleFade mounted at progress 1.0 once settled so layout does not shift.
     let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
-@@ -4174,6 +4250,25 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -4794,6 +4870,25 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     Some(gpui::push_div(scrim, card))
  }
  
@@ -724,10 +740,10 @@ index b912e7e2..f646cdbc 100644
     #[test]
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
 new file mode 100644
-index 00000000..3298a8d4
+index 00000000..f28eb17f
 --- /dev/null
 +++ b/crates/runtime-desktop/src/sheet.rs
-@@ -0,0 +1,823 @@
+@@ -0,0 +1,827 @@
 +//! The `sheet` that `phoenix.ui.mount("root", tree)` draws: its tree, and the
 +//! card [`crate::modal`] shows it as, centered over a scrim like Discord's own
 +//! modals.
@@ -1321,7 +1337,9 @@ index 00000000..3298a8d4
 +      s.length(s.at.min_size[1], gpui_px(height));
 +   }
 +   if let Some(flex) = props.flex {
-+      s.float(s.at.flex_grow, flex);
++      if let Some(field) = s.at.flex_grow {
++         s.float(field, flex);
++      }
 +      s.float(s.at.flex_shrink, 1.0);
 +      s.length(s.at.flex_basis, gpui_px(0.0));
 +      s.length(s.at.min_size[0], gpui_px(0.0));
@@ -1381,7 +1399,9 @@ index 00000000..3298a8d4
 +/// Takes the height the card gives it, as a sheet's body takes the screen's
 +/// on a phone, where its own heights are capped at the screen.
 +fn fill(s: &Style) {
-+   s.float(s.at.flex_grow, 1.0);
++   if let Some(field) = s.at.flex_grow {
++      s.float(field, 1.0);
++   }
 +   s.float(s.at.flex_shrink, 1.0);
 +   s.length(s.at.min_size[1], gpui_px(0.0));
 +}
@@ -1552,10 +1572,10 @@ index 00000000..3298a8d4
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 3c0f11e4..4f5ff938 100644
+index ee6cb556..1b4a8e8f 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1999,10 +1999,33 @@ declare namespace Phoenix {
+@@ -2036,10 +2036,33 @@ declare namespace Phoenix {
      findDown(root: number, match: NodeMatch, maxDepth?: number): number | null;
      /// Reads live tree metadata for `id` from Phoenix's mirrored view tree.
      node(id: number): NodeInfo | null;
@@ -1591,59 +1611,53 @@ index 3c0f11e4..4f5ff938 100644
      /// Shows a native Discord in-app notification banner at the top of the screen, or in the
      /// bottom right corner on desktop, under the plugin's name. Desktop shows the three newest at
 diff --git a/crates/sigs/src/locate/gpui_layout.rs b/crates/sigs/src/locate/gpui_layout.rs
-index 4fe67015..dc89706b 100644
+index 5a6cedd8..542a6358 100644
 --- a/crates/sigs/src/locate/gpui_layout.rs
 +++ b/crates/sigs/src/locate/gpui_layout.rs
-@@ -50,7 +50,10 @@ pub struct StyleOffsets {
-    pub font_weight:     Option<usize>,
-    pub text_color:      usize,
-    pub white_space:     usize,
+@@ -62,10 +62,12 @@ pub struct StyleOffsets {
+    /// `Option<StrikethroughStyle>`, where it and its fields sit.
+    #[serde(default)]
+    pub strikethrough:   Option<TextLine>,
 +   pub text_align:      usize,
-+   pub flex_grow:       usize,
     pub flex_shrink:     usize,
+    /// `Option<f32>`, which a build that does not print it leaves [`None`].
+    #[serde(default)]
+    pub flex_grow:       Option<usize>,
 +   pub flex_basis:      usize,
     pub opacity:         usize,
     pub background:      usize,
     pub border_color:    usize,
-@@ -69,6 +72,7 @@ pub struct StyleOffsets {
-    pub border_widths:   [usize; 4],
-    pub corner_radii:    [usize; 4],
-    pub padding:         [usize; 4],
-+   pub margin:          [usize; 4],
-    pub inset:           [usize; 4],
-    pub gap:             [usize; 2],
-    pub size:            [usize; 2],
-@@ -605,7 +609,10 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
-       font_weight: fields.get("text.font_weight").copied(),
-       text_color: get("text.color")?,
-       white_space: get("text.white_space")?,
+@@ -863,6 +865,7 @@ pub(crate) fn sides<const N: usize>(
+ 
+ /// [`StyleOffsets`] from `StyleRefinement`'s fields by name, checked against
+ /// its size.
++#[expect(clippy::too_many_lines, reason = "one line per style field")]
+ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<StyleOffsets> {
+    let get = |name: &str| -> Found<usize> {
+       fields
+@@ -883,8 +886,10 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
+       font_style: fields.get("text.font_style").copied(),
+       underline: None,
+       strikethrough: None,
 +      text_align: get("text.text_align")?,
-+      flex_grow: get("flex_grow")?,
        flex_shrink: get("flex_shrink")?,
+       flex_grow: fields.get("flex_grow").copied(),
 +      flex_basis: get("flex_basis")?,
        opacity: get("opacity")?,
        background: get("background")?,
        border_color: get("border_color")?,
-@@ -626,6 +633,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
-          get("corner_radii.bottom_left")?,
-       ],
-       padding: edges("padding")?,
-+      margin: edges("margin")?,
-       inset: edges("inset")?,
-       gap: axes("gap")?,
-       size: axes("size")?,
-@@ -641,7 +649,10 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
-       (style.font_weight.unwrap_or_default(), 8),
+@@ -924,8 +929,10 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
        (style.text_color, 20),
        (style.white_space, 1),
+       (style.font_style.unwrap_or_default(), 1),
 +      (style.text_align, 1),
-+      (style.flex_grow, 8),
        (style.flex_shrink, 8),
+       (style.flex_grow.unwrap_or_default(), 8),
 +      (style.flex_basis, 8),
        (style.opacity, 8),
        (style.background, 0x48),
        (style.border_color, 20),
-@@ -659,6 +670,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
+@@ -945,6 +952,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
        &style.border_widths[..],
        &style.corner_radii,
        &style.padding,

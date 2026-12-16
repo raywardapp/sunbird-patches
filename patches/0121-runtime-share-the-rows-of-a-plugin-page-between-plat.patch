@@ -1,7 +1,7 @@
-From e2bb041534725c59cec79d194e75c88833025b1f Mon Sep 17 00:00:00 2001
+From 376213efc0e6dbd3daeb47c76cf01f40f0f4c777 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 01:56:56 +0000
-Subject: [PATCH 121/128] runtime: share the rows of a plugin page between
+Subject: [PATCH 121/137] runtime: share the rows of a plugin page between
  platforms
 
 Mobile and desktop each made the rows of a plugin page: the Edit code,
@@ -9,18 +9,18 @@ Reload and Uninstall actions, the Permissions card and the Info card.
 The runtime now makes these rows in `plugin_page.rs`, and each platform
 draws them with its own widgets and icons.
 
-Desktop still hides Edit code for a wasm plugin and adds its Desktop
-row to the Info card.
+Both platforms hide Edit code for a wasm plugin. Desktop adds its
+Desktop row to the Info card.
 ---
- .../runtime-desktop/src/gpui/plugin_page.rs   | 162 ++++++++----------
- crates/runtime-mobile/src/settings/plugin.rs  | 102 +++++------
+ .../runtime-desktop/src/gpui/plugin_page.rs   | 160 ++++++++----------
+ crates/runtime-mobile/src/settings/plugin.rs  |  92 ++++------
  crates/runtime/src/lib.rs                     |   1 +
- crates/runtime/src/plugin_page.rs             | 128 ++++++++++++++
- 4 files changed, 245 insertions(+), 148 deletions(-)
+ crates/runtime/src/plugin_page.rs             | 132 +++++++++++++++
+ 4 files changed, 241 insertions(+), 144 deletions(-)
  create mode 100644 crates/runtime/src/plugin_page.rs
 
 diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
-index 45c5e2d5..37d33b9c 100644
+index cf89ff33..61508047 100644
 --- a/crates/runtime-desktop/src/gpui/plugin_page.rs
 +++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
 @@ -18,8 +18,11 @@ use std::{
@@ -36,7 +36,7 @@ index 45c5e2d5..37d33b9c 100644
  };
  
  use super::{
-@@ -227,69 +230,67 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
+@@ -231,69 +234,65 @@ fn page(name: &str, page: Option<&str>) -> Option<(Option<String>, PageModalSpec
  /// The plugin page's Edit code, Reload and, for an installed plugin,
  /// Uninstall rows.
  fn action_rows(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalRow> {
@@ -105,8 +105,6 @@ index 45c5e2d5..37d33b9c 100644
 -   actions
 +   page::actions(plugin)
 +      .into_iter()
-+      // A wasm plugin has no JS source to edit.
-+      .filter(|&action| action != PageAction::EditCode || !phoenix_runtime::runs_wasm(&plugin.name))
 +      .map(|action| {
 +         let owned = plugin.name.clone();
 +         let (id, icon, on_press): (_, _, Arc<dyn Fn() + Send + Sync>) = match action {
@@ -167,7 +165,7 @@ index 45c5e2d5..37d33b9c 100644
  }
  
  /// The plugin page's Permissions and Info cards.
-@@ -307,31 +308,14 @@ fn about_sections(plugin: &phoenix_runtime::PluginInfo) -> [ModalSection; 2] {
+@@ -311,31 +310,14 @@ fn about_sections(plugin: &phoenix_runtime::PluginInfo) -> [ModalSection; 2] {
           on_press:    None,
        }
     };
@@ -208,7 +206,7 @@ index 45c5e2d5..37d33b9c 100644
        DesktopCompat::Full => None,
        DesktopCompat::Partial => Some("partial support"),
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 531617f8..91d90835 100644
+index 747a622f..ada7feb7 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
 @@ -6,6 +6,10 @@ use phoenix_runtime::{
@@ -220,9 +218,17 @@ index 531617f8..91d90835 100644
 +      Action,
 +   },
  };
- use phoenix_ui_mobile::Prop;
- use phoenix_wire::Value;
-@@ -42,11 +46,9 @@ use crate::{
+ 
+ use crate::{
+@@ -31,7 +35,6 @@ use crate::{
+          value_row,
+          view_row,
+       },
+-      theme::Color,
+       tree::{
+          Key,
+          Tree,
+@@ -41,11 +44,9 @@ use crate::{
  
  pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
     let name = &plugin.name;
@@ -237,16 +243,20 @@ index 531617f8..91d90835 100644
     };
     let switch = if plugin.state.supported() {
        switch_row(
-@@ -62,64 +64,46 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+@@ -61,60 +62,41 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
     };
     let mut sections = vec![section("", vec![switch])];
     sections.extend(setting_sections(plugin, None));
--   let mut actions = vec![button_row(
--      "Edit code",
--      ICON_CONSOLE,
--      Some(Press::EditCode(name.clone())),
--      true,
--   )];
+-   // A wasm plugin is a compiled binary, with no source to edit.
+-   let mut actions = Vec::new();
+-   if !phoenix_runtime::runs_wasm(&plugin.name) {
+-      actions.push(button_row(
+-         "Edit code",
+-         ICON_CONSOLE,
+-         Some(Press::EditCode(name.clone())),
+-         true,
+-      ));
+-   }
 -   if plugin.state.supported() {
 -      actions.push(button_row(
 -         "Reload",
@@ -256,19 +266,13 @@ index 531617f8..91d90835 100644
 -      ));
 -   }
 -   if plugin.installed {
--      let mut uninstall = button_row(
+-      actions.push(danger(button_row(
 -         "Uninstall",
 -         ICON_UNINSTALL,
 -         Some(Press::Uninstall(name.clone())),
 -         false,
--      );
--      // `root > row > [icon, label]`, both in the danger color.
--      if let Some(row) = uninstall.kids.first_mut() {
--         if let Some(icon) = row.kids.get_mut(0) {
--            icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
--         }
--         if let Some(label) = row.kids.get_mut(1) {
--            label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
+-      )));
+-   }
 +   let actions = plugin_page::actions(plugin)
 +      .into_iter()
 +      .map(|action| {
@@ -277,30 +281,22 @@ index 531617f8..91d90835 100644
 +            Action::Reload => (ICON_RELOAD, Press::Reload(name.clone())),
 +            Action::Uninstall => (ICON_UNINSTALL, Press::Uninstall(name.clone())),
 +         };
-+         let mut row = button_row(
++         let row = button_row(
 +            action.label(),
 +            icon,
 +            Some(press),
 +            action == Action::EditCode,
 +         );
-+         // `root > row > [icon, label]`, both in the danger color.
-+         if action == Action::Uninstall
-+            && let Some(row) = row.kids.first_mut()
-+         {
-+            if let Some(icon) = row.kids.get_mut(0) {
-+               icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
-+            }
-+            if let Some(label) = row.kids.get_mut(1) {
-+               label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
-+            }
-          }
--      }
--      actions.push(uninstall);
--   }
-+         row
++         if action == Action::Uninstall {
++            danger(row)
++         } else {
++            row
++         }
 +      })
-+      .collect();
-    sections.push(section("", actions));
++      .collect::<Vec<_>>();
+    if !actions.is_empty() {
+       sections.push(section("", actions));
+    }
 -   let mut info = vec![value_row("Name", &plugin.name, None)];
 -   for (label, value) in [
 -      ("Version", &plugin.header.version),
@@ -339,23 +335,23 @@ index 531617f8..91d90835 100644
  }
  
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 5b30e6cc..38d7fecb 100644
+index 470294b0..1fd20d30 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -54,6 +54,7 @@ pub mod located;
+@@ -62,6 +62,7 @@ pub mod markup;
  pub mod native;
  pub mod permissions;
  mod platform;
 +pub mod plugin_page;
  mod plugin_platform;
+ pub mod presence;
  pub mod remote;
- pub mod store;
 diff --git a/crates/runtime/src/plugin_page.rs b/crates/runtime/src/plugin_page.rs
 new file mode 100644
-index 00000000..bb7d5b8e
+index 00000000..c5abda57
 --- /dev/null
 +++ b/crates/runtime/src/plugin_page.rs
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,132 @@
 +//! The rows a plugin's page shows on every platform, which each platform draws
 +//! in its own widgets.
 +
@@ -387,7 +383,11 @@ index 00000000..bb7d5b8e
 +/// What the actions card holds for `plugin`.
 +#[must_use]
 +pub fn actions(plugin: &PluginInfo) -> Vec<Action> {
-+   let mut actions = vec![Action::EditCode];
++   let mut actions = Vec::new();
++   // A wasm plugin is a compiled binary, with no source to edit.
++   if !crate::runs_wasm(&plugin.name) {
++      actions.push(Action::EditCode);
++   }
 +   if plugin.state.supported() {
 +      actions.push(Action::Reload);
 +   }

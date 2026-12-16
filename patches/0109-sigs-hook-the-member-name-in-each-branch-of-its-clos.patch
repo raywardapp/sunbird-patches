@@ -1,7 +1,7 @@
-From 288450d241a676396b4cd890a3d73ec6a3fa8249 Mon Sep 17 00:00:00 2001
+From 5fd9bedeaf69b9142b470e6fc250a979a05a3f7e Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 09:19:52 +0000
-Subject: [PATCH 109/128] sigs: hook the member name in each branch of its
+Subject: [PATCH 109/137] sigs: hook the member name in each branch of its
  closure
 
 The member name closure of Desktop Phoenix adds the name to a Div in
@@ -28,13 +28,13 @@ uses to append the pills. sigscan gives the locator the same Div push
 and layout as the runtime. The runtime keeps the original function of
 each call site that it hooks.
 ---
- crates/runtime-desktop/src/members.rs |  44 ++-
- crates/sigs/src/locate.rs             |   7 +-
- crates/sigs/src/locate/rows.rs        | 370 +++++++++++++++++++++++---
- 3 files changed, 368 insertions(+), 53 deletions(-)
+ crates/runtime-desktop/src/members.rs |  45 +++-
+ crates/sigs/src/locate.rs             |  12 +-
+ crates/sigs/src/locate/rows.rs        | 371 +++++++++++++++++++++++---
+ 3 files changed, 374 insertions(+), 54 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
-index dd430ce5..54dd1cfc 100644
+index bcc11370..b78e6382 100644
 --- a/crates/runtime-desktop/src/members.rs
 +++ b/crates/runtime-desktop/src/members.rs
 @@ -33,6 +33,7 @@ use phoenix_sigs::locate::{
@@ -45,7 +45,7 @@ index dd430ce5..54dd1cfc 100644
        ProfileName,
        Recipient,
     },
-@@ -350,7 +351,12 @@ impl Decorations {
+@@ -355,7 +356,12 @@ impl Decorations {
     }
  }
  
@@ -59,9 +59,11 @@ index dd430ce5..54dd1cfc 100644
  /// Where the name detour finds the closure's environment: `[frame+slot]`, or
  /// the frame itself with [`ENV_IS_FRAME`].
  static CLOSURE_SLOT: AtomicUsize = AtomicUsize::new(ENV_IS_FRAME);
-@@ -360,7 +366,13 @@ static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
+@@ -364,8 +370,15 @@ static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
+ 
  /// Locates the member row and hooks the calls adding its name, from
  /// `DllMain`.
++#[expect(clippy::too_many_lines, reason = "one hook per row kind")]
  pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 -   let member = crate::located::get("rows::member_row", || rows::member_row(ix));
 +   let member = crate::located::get("rows::member_row", || {
@@ -74,7 +76,7 @@ index dd430ce5..54dd1cfc 100644
     // Node rows draw through the header hooks' node primitives, not GPUI's.
     #[cfg(arm64_desktop)]
     if let Ok(MemberRow {
-@@ -670,18 +682,27 @@ fn install_name(
+@@ -693,18 +706,27 @@ fn install_name(
     CLOSURE_SLOT.store(closure_slot.unwrap_or(ENV_IS_FRAME), Ordering::Release);
     ENV_USER_ID.store(env, Ordering::Release);
     let island = frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
@@ -108,7 +110,7 @@ index dd430ce5..54dd1cfc 100644
           Ok(_) => {
              users::set_hooked(image, users::Kind::User);
              log::info!("desktop members: hooked the member name @ {site:#x}");
-@@ -817,16 +838,17 @@ unsafe extern "C" fn builder_detour(
+@@ -899,16 +921,17 @@ unsafe extern "C" fn builder_detour(
     unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
  }
  
@@ -130,10 +132,10 @@ index dd430ce5..54dd1cfc 100644
     if !(MEMBERS.active() || users::USERS.active()) || row.is_null() || frame.is_null() {
        return row;
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 37d0808f..4fea284f 100644
+index e36e4e51..4f085590 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -815,7 +815,12 @@ pub const LOCATORS: &[Locator] = &[
+@@ -1108,14 +1108,22 @@ pub const LOCATORS: &[Locator] = &[
     Locator {
        name:     "member row",
        families: DESKTOP,
@@ -147,8 +149,19 @@ index 37d0808f..4fea284f 100644
     },
     #[cfg(desktop_locators)]
     Locator {
+       name:     "member node row",
+       families: DESKTOP,
+       run:      |ix| {
+-         match rows::member_row(ix)? {
++         let gpui = gpui::gpui(ix)?;
++         let push = gpui.div_push_any.ok_or("no div_push_any")?;
++         let layout = gpui_layout::gpui_layouts(ix, &gpui)?;
++         match rows::member_row(ix, push, layout.div.children)? {
+             rows::MemberRow {
+                func,
+                name: rows::MemberName::Calls { .. },
 diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
-index dab0fd4b..ac26af49 100644
+index 922ac407..b1ba0f20 100644
 --- a/crates/sigs/src/locate/rows.rs
 +++ b/crates/sigs/src/locate/rows.rs
 @@ -38,6 +38,9 @@ use crate::{
@@ -160,8 +173,8 @@ index dab0fd4b..ac26af49 100644
 +pub const NAME_CHILDREN: usize = 2;
  const DM_NAME_BOX: &[u8] = b"dm-name-bounds";
  const DM_STATUS: &[u8] = b"dm-status";
- const PROFILE_NAME: &[u8] = b"profile-name-text";
-@@ -138,7 +141,10 @@ impl Code {
+ /// Discord's text style for member and author names, which `header::name_style`
+@@ -155,7 +158,10 @@ impl Code {
  /// Locates [`MemberRow`]: the row stores the address of the id slot it
  /// formats `member-{}-{}` from in the environment of the closure adding the
  /// name.
@@ -173,7 +186,7 @@ index dab0fd4b..ac26af49 100644
     let isa = ix.isa;
     let (Some(env_arg), Some(id_arg)) = (isa.slot_arg(1), isa.slot_arg(2)) else {
        return Err("no argument registers".to_owned());
-@@ -147,7 +153,7 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
+@@ -164,7 +170,7 @@ pub fn member_row(ix: &Index<'_>) -> Found<MemberRow> {
     // Other views format the same id, but only the list's row hands it to the
     // closure adding the name.
     crate::locate::one_decoded("member row", loaders(ix, &anchors), |func| {
@@ -182,7 +195,7 @@ index dab0fd4b..ac26af49 100644
     })
     .or_else(|err| name_builder(ix, &anchors).map_err(|_| err))
  }
-@@ -313,6 +319,7 @@ fn member_row_in(
+@@ -400,6 +406,7 @@ fn member_row_in(
     anchors: &[usize],
     env_arg: Reg,
     id_arg: Reg,
@@ -190,7 +203,7 @@ index dab0fd4b..ac26af49 100644
  ) -> Found<MemberRow> {
     let isa = ix.isa;
     let code = Code::new(ix, func.flat_steps());
-@@ -352,37 +359,39 @@ fn member_row_in(
+@@ -439,37 +446,39 @@ fn member_row_in(
     }
     found.sort_unstable();
     found.dedup();
@@ -258,7 +271,7 @@ index dab0fd4b..ac26af49 100644
     let isa = ix.isa;
     let env_arg = isa.slot_arg(1).ok_or("no argument registers")?;
     let (frame_reg, frame) = x86_frame(win64);
-@@ -422,16 +431,35 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<
+@@ -509,16 +518,35 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<
           copied(0) && copied(16)
        })
        .collect::<Vec<_>>();
@@ -301,7 +314,7 @@ index dab0fd4b..ac26af49 100644
     let &last = sites.last().ok_or("member name calls not found")?;
     if let Some(reg) = held {
        let between = code
-@@ -450,6 +478,73 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<
+@@ -537,6 +565,73 @@ fn name_calls(ix: &Index<'_>, closure: usize, win64: bool, env: usize) -> Found<
     })
  }
  
@@ -375,7 +388,7 @@ index dab0fd4b..ac26af49 100644
  /// Whether `closure`, of 100 instructions or more, reads the user id behind
  /// `[x1+env]`.
  fn reads_user(ix: &Index<'_>, closure: usize, env: usize) -> bool {
-@@ -908,12 +1003,12 @@ fn returned_into(
+@@ -1164,12 +1259,12 @@ fn returned_into(
           let (load, source) = (from..index).rev().find_map(|earlier| {
              match vector(ix, &code.steps[earlier])? {
                 (true, loaded, base, offset) if loaded == vreg => {
@@ -390,7 +403,7 @@ index dab0fd4b..ac26af49 100644
        }
        if let Op::Store {
           value,
-@@ -932,12 +1027,12 @@ fn returned_into(
+@@ -1188,12 +1283,12 @@ fn returned_into(
           let (copy, source) = (from..index).rev().find_map(|earlier| {
              match load(&code.steps[earlier])? {
                 (loaded, base, offset) if loaded == held => {
@@ -405,7 +418,7 @@ index dab0fd4b..ac26af49 100644
        }
     }
     None
-@@ -1104,3 +1199,196 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
+@@ -1360,3 +1455,197 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
        _ => None,
     }
  }
@@ -551,6 +564,7 @@ index dab0fd4b..ac26af49 100644
 +         eh_frame_hdr:    None,
 +         arm_exidx:       None,
 +         pdata:           None,
++         guard_dispatch:  None,
 +         pointer_width:   8,
 +         function_starts: Some(FunctionStarts::new(0x3000, STARTS.len(), 0x800)),
 +         data_hits:       DataHits::default(),

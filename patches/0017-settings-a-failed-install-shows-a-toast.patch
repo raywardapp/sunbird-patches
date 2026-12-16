@@ -1,37 +1,34 @@
-From dbfcaae6a9087a42ece337e1924cc93a18f307a0 Mon Sep 17 00:00:00 2001
+From 54cefdc60e0acae138cce612bba0d81829a03f0b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 04:04:28 +0000
-Subject: [PATCH 017/128] settings: a failed install shows a toast
+Subject: [PATCH 017/137] settings: a failed install shows a toast
 
 When a listed plugin fails to install, a toast shows the reason because
 the install page shows the result below its long list.
 ---
- crates/runtime-mobile/src/settings/actions.rs | 22 +++++++++++++++----
- 1 file changed, 18 insertions(+), 4 deletions(-)
+ crates/runtime-mobile/src/settings/actions.rs | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
 
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index dc8475ba..46e5267a 100644
+index f61e5dba..627a5ede 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
-@@ -194,10 +194,13 @@ fn listed(index: usize) {
-       .cloned();
-    match present {
-       None => {
--         installed(
--            phoenix_runtime::update::install_listed(plugin),
--            &plugin.name,
--         );
-+         let result = phoenix_runtime::update::install_listed(plugin);
-+         if let Err(err) = &result
-+            && let Err(toast) = crate::picker::toast(&refusal(&plugin.title, err))
-+         {
-+            log::warn!("toast: {toast}");
-+         }
-+         installed(result, &plugin.name);
-       },
-       Some(info) if !info.installed => {
-          phoenix_runtime::set_enabled(&info.name, !info.state.is_on());
-@@ -223,6 +226,17 @@ fn uninstalled(name: &str, outcome: phoenix_runtime::Uninstalled) -> String {
+@@ -323,7 +323,13 @@ fn listed(index: usize) {
+          // Off the worker, so the page shows the download while it runs and
+          // a second tap finds it underway.
+          std::thread::spawn(move || {
+-            installed(phoenix_runtime::update::install_listed(&plugin), &name);
++            let result = phoenix_runtime::update::install_listed(&plugin);
++            if let Err(err) = &result
++               && let Err(toast) = crate::picker::toast(&refusal(&plugin.title, err))
++            {
++               log::warn!("toast: {toast}");
++            }
++            installed(result, &name);
+             settings().installing.retain(|other| *other != name);
+             if let Some(worker) = WORKER.get() {
+                let _ = worker.send(Job::Refresh);
+@@ -352,6 +358,17 @@ fn uninstalled(name: &str, outcome: phoenix_runtime::Uninstalled) -> String {
     }
  }
  

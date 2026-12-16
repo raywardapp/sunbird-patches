@@ -1,7 +1,7 @@
-From b2c16009e5a26d3cdf8166c7138eee747693364c Mon Sep 17 00:00:00 2001
+From ff2dcda2c193f5bf3cde8825f5321a8636f9909b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:16:33 +0000
-Subject: [PATCH 008/128] runtime: add an accessory after the display name in a
+Subject: [PATCH 008/137] runtime: add an accessory after the display name in a
  profile header
 
 phoenix.ui.addProfileNameAccessory draws text or a pill after the
@@ -19,7 +19,7 @@ works when the debug shell is off.
  5 files changed, 74 insertions(+), 12 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 969118c9..43720a3e 100644
+index 6f12cefa..ea141f21 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -334,7 +334,7 @@ pub fn remover<'js>(
@@ -39,7 +39,7 @@ index 969118c9..43720a3e 100644
        ("addProfileSection", Target::Profile),
        ("addProfileTab", Target::Tab),
        ("addMemberDecoration", Target::Member),
-@@ -631,7 +632,8 @@ fn add_contribution<'js>(
+@@ -633,7 +634,8 @@ fn add_contribution<'js>(
        | Target::Timestamp
        | Target::Member
        | Target::Author
@@ -50,7 +50,7 @@ index 969118c9..43720a3e 100644
           (label.is_some() && evaluate.is_some(), "title and render")
        },
 diff --git a/crates/runtime-mobile/src/patches/aids.rs b/crates/runtime-mobile/src/patches/aids.rs
-index f9679182..732c9c4a 100644
+index fe425a31..94302cc6 100644
 --- a/crates/runtime-mobile/src/patches/aids.rs
 +++ b/crates/runtime-mobile/src/patches/aids.rs
 @@ -9,6 +9,7 @@ pub const MESSAGE_ROW: &str = "message-row";
@@ -60,9 +60,9 @@ index f9679182..732c9c4a 100644
 +pub const PROFILE_SCROLL: &str = "profile-scroll";
  /// The emoji picker under the message box. Reactions open a sheet of their own.
  pub const EMOJI_SHEET: &str = "xp-sheet";
- pub const MESSAGE_ROW_PREFIX: &str = "message.actions.";
+ /// The expression sheet's search field, one node every tab shares.
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index f7c2cf49..3169b4f3 100644
+index f3990e4a..db5d75f2 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
 @@ -46,6 +46,8 @@ pub enum Target {
@@ -74,12 +74,12 @@ index f7c2cf49..3169b4f3 100644
     /// The message long-press menu, above Delete.
     Action,
     /// The end of a profile's main tab.
-@@ -62,12 +64,13 @@ pub enum Target {
+@@ -64,12 +66,13 @@ pub enum Target {
  }
  
  impl Target {
 -   pub const ALL: [Self; 11] = [
-+   pub const ALL: [Self; 12] = [
++   pub const ALL: [Self; 13] = [
        Self::Header,
        Self::Composer,
        Self::Content,
@@ -89,7 +89,7 @@ index f7c2cf49..3169b4f3 100644
        Self::Action,
        Self::Profile,
        Self::Tab,
-@@ -91,6 +94,7 @@ impl Target {
+@@ -94,6 +97,7 @@ impl Target {
           Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
           Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
           Self::AuthorName => matches!(message_part(aid), Some((MessagePart::Author, _))),
@@ -97,7 +97,7 @@ index f7c2cf49..3169b4f3 100644
           Self::Action => aid == aids::MESSAGE_ACTIONS,
           Self::Profile | Self::Tab | Self::TabPage => aid == aids::PROFILE_TAB_PAGES,
           Self::Member => {
-@@ -128,6 +132,13 @@ impl Target {
+@@ -132,6 +136,13 @@ impl Target {
           Self::AuthorName | Self::Author => {
              after(mirror, id, Place::Message(message_part(aid)?.1.to_owned()))
           },
@@ -111,7 +111,7 @@ index f7c2cf49..3169b4f3 100644
           Self::Action => {
              let groups = *mirror.kids(id).last()?;
              let delete = mirror.kids(groups).iter().copied().find(|group| {
-@@ -188,6 +199,7 @@ impl Target {
+@@ -199,6 +210,7 @@ impl Target {
           Self::Content
              | Self::Timestamp
              | Self::AuthorName
@@ -119,7 +119,7 @@ index f7c2cf49..3169b4f3 100644
              | Self::Profile
              | Self::TabPage
              | Self::Member
-@@ -241,6 +253,43 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
+@@ -252,6 +264,43 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
     })
  }
  
@@ -163,16 +163,16 @@ index f7c2cf49..3169b4f3 100644
  /// A tab's label: its text, under an inner view on 356207 (`tab > inner >
  /// text`) and right under the tab on 358200 (`tab > text`).
  pub fn tab_label(tab: &Node) -> Option<&Node> {
-@@ -536,7 +585,7 @@ impl Templates {
-       match target {
-          Target::Header => Self::icon_buttons(self.header.as_ref(), contributions, place),
+@@ -549,7 +598,7 @@ impl Templates {
+             Self::icon_buttons(self.header.as_ref(), contributions, place)
+          },
           Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
 -         Target::Content | Target::Timestamp | Target::AuthorName => {
 +         Target::Content | Target::Timestamp | Target::AuthorName | Target::ProfileName => {
              contributions
                 .iter()
                 .filter_map(|contribution| {
-@@ -547,7 +596,11 @@ impl Templates {
+@@ -560,7 +609,11 @@ impl Templates {
                       return None;
                    }
                    if rendered.background.is_some() || rendered.icon.is_some() {
@@ -186,10 +186,10 @@ index f7c2cf49..3169b4f3 100644
                    let mut node = text(&self.accessory_props(), &rendered);
                    if target == Target::Content {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 92afd534..4bd622e4 100644
+index 0ac1d5d7..e4fa8d03 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1467,8 +1467,8 @@ declare namespace Phoenix {
+@@ -1501,8 +1501,8 @@ declare namespace Phoenix {
      | false;
  
    /// Undoes a registration. `update` draws it again, asking the plugin anew; for a message
@@ -200,7 +200,7 @@ index 92afd534..4bd622e4 100644
    interface Remover {
      (): void;
      update?(id?: string): void;
-@@ -1674,6 +1674,12 @@ declare namespace Phoenix {
+@@ -1710,6 +1710,12 @@ declare namespace Phoenix {
      /// from before it, and a no-op where the server list could not be hooked. `update` changes the
      /// label (only `label` is read).
      addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;

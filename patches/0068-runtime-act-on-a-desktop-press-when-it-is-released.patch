@@ -1,7 +1,7 @@
-From 712a97a101cd86c6b6b31a9f5d2d33411589f054 Mon Sep 17 00:00:00 2001
+From ddeb0358f66f7c00ba1aa2f89a04e240513a9f46 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 04:15:49 +0000
-Subject: [PATCH 068/128] runtime: act on a desktop press when it is released
+Subject: [PATCH 068/137] runtime: act on a desktop press when it is released
 
 The icon buttons and the plugin filter menu now act on a click, as
 Discord's controls do. A left press starts the click, and a left release
@@ -29,12 +29,12 @@ The scrim and the sheet rows still act on the press.
  crates/sigs/src/locate.rs                  |   3 +-
  crates/sigs/src/locate/mouse_up.rs         | 272 ++++++++++++++++++
  crates/sigs/src/locate/scroll.rs           |   4 +-
- crates/sigscan/src/main.rs                 |  34 ++-
- 11 files changed, 665 insertions(+), 67 deletions(-)
+ crates/sigscan/src/main.rs                 |  18 ++
+ 11 files changed, 661 insertions(+), 55 deletions(-)
  create mode 100644 crates/sigs/src/locate/mouse_up.rs
 
 diff --git a/crates/runtime-desktop/src/double_click.rs b/crates/runtime-desktop/src/double_click.rs
-index 1f36d618..ad7fa02e 100644
+index c1746f6c..7bce2a34 100644
 --- a/crates/runtime-desktop/src/double_click.rs
 +++ b/crates/runtime-desktop/src/double_click.rs
 @@ -39,7 +39,7 @@ use crate::{
@@ -47,12 +47,12 @@ index 1f36d618..ad7fa02e 100644
  const PRESS_WINDOW: Duration = Duration::from_secs(2);
  
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index d36ae397..921d8da5 100644
+index ecf15e0e..358d66a9 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -301,32 +301,25 @@ pub fn fraction(f: f32) -> u64 {
- /// `CursorStyle::PointingHand`.
- const CURSOR_POINTING_HAND: u8 = 5;
+@@ -440,32 +440,25 @@ const CURSOR_POINTING_HAND: u8 = 5;
+ /// `Position::Absolute`.
+ const POSITION_ABSOLUTE: u8 = 1;
  
 -/// A press on a plain element made clickable by [`Builder::clickable`]. It is
 -/// zero-sized, so the action's id plus one rides in its data pointer, which
@@ -99,7 +99,7 @@ index d36ae397..921d8da5 100644
  type DivNewFn = unsafe extern "C" fn(*mut RawDiv, *const c_void) -> *mut RawDiv;
  type DivMutFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv) -> *mut RawDiv;
  type DivStyleMutFn = unsafe extern "C" fn(*mut RawDiv) -> *mut u8;
-@@ -504,7 +497,7 @@ fn set_all_plugins(on: bool) {
+@@ -652,7 +645,7 @@ fn set_all_plugins(on: bool) {
     crate::modal::force_redraw();
  }
  
@@ -108,8 +108,8 @@ index d36ae397..921d8da5 100644
  enum Action {
     SetTab(Tab),
     SetFilter(PluginFilter),
-@@ -513,7 +506,7 @@ enum Action {
-    ToggleCatalogFilterMenu,
+@@ -663,7 +656,7 @@ enum Action {
+    SetCatalogInstalled(Installed),
     OpenPlugin(String),
     ToggleStaff,
 -   SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
@@ -117,7 +117,7 @@ index d36ae397..921d8da5 100644
     ReloadAll,
     SetAllPlugins(bool),
     OpenDevTools,
-@@ -539,6 +532,16 @@ enum Action {
+@@ -693,6 +686,16 @@ enum Action {
     Choose(Vec<Self>),
  }
  
@@ -134,7 +134,7 @@ index d36ae397..921d8da5 100644
  static ACTIONS: LazyLock<Mutex<Vec<Action>>> = LazyLock::new(|| Mutex::new(Vec::new()));
  
  fn register_action(action: Action) -> u64 {
-@@ -576,7 +579,7 @@ unsafe fn switch_callback(
+@@ -730,7 +733,7 @@ unsafe fn switch_callback(
        };
        match action {
           Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
@@ -143,7 +143,7 @@ index d36ae397..921d8da5 100644
              crate::config::update(|config| set(config, on));
              // The login entry is the registry or a file, so it is written off
              // Discord's UI thread.
-@@ -1204,12 +1207,11 @@ impl Builder {
+@@ -1416,12 +1419,11 @@ impl Builder {
        true
     }
  
@@ -158,16 +158,16 @@ index d36ae397..921d8da5 100644
        div
     }
  
-@@ -1279,7 +1281,7 @@ impl Builder {
+@@ -1491,7 +1493,7 @@ impl Builder {
     }
  
     /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
 -   /// be drawn, running `action` when pressed.
 +   /// be drawn, running `action` when clicked.
     fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-       let color = self.theme.muted;
-       let mut button = chain(self.sym.div_flex, self.raw_div());
-@@ -2675,8 +2677,37 @@ fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
+       self.tinted_icon_button(svg, fallback, self.theme.muted, action)
+    }
+@@ -2994,8 +2996,37 @@ fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
  
  #[cfg(test)]
  mod tests {
@@ -206,7 +206,7 @@ index d36ae397..921d8da5 100644
     fn search_ignores_dashes_and_word_order() {
        let desc = Some("Keeps deleted messages and edit history");
 diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
-index 01b78875..197db71b 100644
+index 1bd889ca..7653f465 100644
 --- a/crates/runtime-desktop/src/gpui/general.rs
 +++ b/crates/runtime-desktop/src/gpui/general.rs
 @@ -8,6 +8,7 @@ use super::{
@@ -216,7 +216,7 @@ index 01b78875..197db71b 100644
 +   Setter,
  };
  
- pub(super) const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+ pub(super) const SERVER_INVITE: &str = "https://discord.gg/HuJbSbZctZ";
 @@ -98,7 +99,7 @@ fn startup_card(b: &Builder) -> RawDiv {
           "Start Sunbird on login",
           Some("Open Discord with Sunbird when you sign in to your computer."),
@@ -245,11 +245,11 @@ index 01b78875..197db71b 100644
     );
     let failed = crate::health::snapshot().feature_failures();
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index adae52eb..7d50681f 100644
+index 8c15f4f8..23841a3b 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -412,6 +412,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
-    feature("gpui_shortcuts", || gpui_shortcuts::install(&image, &ix));
+@@ -485,6 +485,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("ctrl_enter", || ctrl_enter::install(&image, &ix));
     feature("modal_dismiss", || modal::install_dismiss(&ix));
     if X86_CODE {
 +      feature("mouse_up", || modal::install_mouse_up(&ix));
@@ -257,21 +257,24 @@ index adae52eb..7d50681f 100644
        edge_scroll::install(&ix);
     }
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index ea83f42b..07671850 100644
+index 0dd1bdb5..0db6aa3b 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -8,8 +8,10 @@
+@@ -8,11 +8,13 @@
  //! overlays.
  
  use std::{
 +   any::Any,
-    collections::HashMap,
+    collections::{
+       BTreeSet,
+       HashMap,
+    },
     ffi::c_void,
 +   marker::PhantomData,
     mem::MaybeUninit,
     ops::{
        Deref,
-@@ -56,11 +58,7 @@ use phoenix_runtime::{
+@@ -62,11 +64,7 @@ use phoenix_runtime::{
     },
     js::At,
  };
@@ -284,15 +287,15 @@ index ea83f42b..07671850 100644
  use phoenix_sigs::{
     layout,
     locate::{
-@@ -68,6 +66,7 @@ use phoenix_sigs::{
-          FieldLayout,
+@@ -75,6 +73,7 @@ use phoenix_sigs::{
           Placeholders,
+          ValueArg,
        },
 +      gpui_layout::DivLayout,
        modal::{
           Dismiss,
-          ModalLayout,
-@@ -551,10 +550,19 @@ struct DismissSymbols {
+          ListenerPush,
+@@ -630,10 +629,19 @@ struct DismissSymbols {
     is_hovered:           IsHoveredFn,
     /// `Div` offset of its `Box<Interactivity>`.
     interactivity:        usize,
@@ -303,7 +306,7 @@ index ea83f42b..07671850 100644
  
 +/// Where a `Div`'s mouse-up listeners go, for [`listen_click`].
 +struct MouseUpSymbols {
-+   push:      ListenerPushFn,
++   push:      ListenerPusher,
 +   listeners: usize,
 +   /// `MouseUpEvent::button`.
 +   button:    usize,
@@ -312,7 +315,7 @@ index ea83f42b..07671850 100644
  /// `build(out, name, len, kind, closure)` of a dismiss stack entry's config.
  type DismissBuildFn = unsafe extern "C" fn(*mut u8, *const u8, usize, u8, *const u8);
  /// `register(config, window, cx)`, which takes the config.
-@@ -623,6 +631,7 @@ static RECHECK: AtomicBool = AtomicBool::new(false);
+@@ -706,6 +714,7 @@ static RECHECK: AtomicBool = AtomicBool::new(false);
  static MODAL_SYM: OnceLock<ModalSymbols> = OnceLock::new();
  static FIELD_SYM: OnceLock<TextFieldSymbols> = OnceLock::new();
  static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
@@ -320,7 +323,7 @@ index ea83f42b..07671850 100644
  static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
  static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
  static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
-@@ -1575,22 +1584,240 @@ unsafe fn push_mouse_down(
+@@ -1715,18 +1724,38 @@ unsafe fn push_mouse_down(
     vtbl: &'static RcFnVtbl,
     data: impl FnOnce() -> Option<*mut u8>,
  ) -> bool {
@@ -329,7 +332,7 @@ index ea83f42b..07671850 100644
 +      return false;
 +   };
 +   // SAFETY: the caller's contract, for the mouse-down listeners.
-+   unsafe { push_listener(div, sym.mouse_down_listeners, sym.push, vtbl, data) }
++   unsafe { push_listener(div, sym.mouse_down_listeners, &sym.push, vtbl, data) }
 +}
 +
 +/// Adds the listener that `vtbl` describes to the listener `Vec` at
@@ -341,7 +344,7 @@ index ea83f42b..07671850 100644
 +unsafe fn push_listener(
 +   div: &mut RawDiv,
 +   list: usize,
-+   push: ListenerPushFn,
++   push: &ListenerPusher,
 +   vtbl: &'static RcFnVtbl,
 +   data: impl FnOnce() -> Option<*mut u8>,
 +) -> bool {
@@ -351,13 +354,22 @@ index ea83f42b..07671850 100644
     let Some(data) = data() else {
        return false;
     };
-    // SAFETY: `interactivity` is the div's live `Interactivity`, and `push` is
--   // Discord's own `Vec<Box<dyn ..>>::push` for its mouse-down listeners.
-+   // Discord's own `Vec<Box<dyn ..>>::push` for the listeners at `list`.
-+   unsafe { push(interactivity.add(list).cast::<c_void>(), data, vtbl) };
-+   true
-+}
-+
+    // SAFETY: `interactivity` is the div's live `Interactivity`, and `push`
+-   // appends to its mouse-down listeners' `Vec<Box<dyn ..>>` the way Discord
++   // appends to the listeners' `Vec<Box<dyn ..>>` at `list` the way Discord
+    // does.
+    unsafe {
+-      let listeners = interactivity.add(sym.mouse_down_listeners).cast::<c_void>();
+-      match sym.push {
++      let listeners = interactivity.add(list).cast::<c_void>();
++      match push {
+          ListenerPusher::Call(push) => push(listeners, data, vtbl),
+          ListenerPusher::Inline(pusher) => {
+             let mut boxed = [data as usize, ptr::from_ref(vtbl) as usize];
+@@ -1737,6 +1766,212 @@ unsafe fn push_mouse_down(
+    true
+ }
+ 
 +/// An element that [`listen_click`] makes clickable by its id.
 +pub trait Click: 'static {
 +   /// What the element with `id` acts for. A release clicks only when its
@@ -390,17 +402,12 @@ index ea83f42b..07671850 100644
 +   };
 +   // SAFETY: zero-sized mouse-down and mouse-up listeners, which take the same
 +   // arguments, and `id + 1` is never 0.
-    unsafe {
--      (sym.push)(
--         interactivity.add(sym.mouse_down_listeners).cast::<c_void>(),
--         data,
--         vtbl,
--      );
++   unsafe {
 +      listen_mouse_down(div, data, const { &click_vtbl(click_down::<C> as _) })
 +         && push_listener(
 +            div,
 +            up.listeners,
-+            up.push,
++            &up.push,
 +            const { &click_vtbl(click_up::<C> as _) },
 +            || Some(data),
 +         )
@@ -558,18 +565,21 @@ index ea83f42b..07671850 100644
 +         log::info!("desktop mouse_up: resolved {found:x?}");
 +         // SAFETY: resolved and shape-checked against Discord by `sigs`.
 +         let _ = MOUSE_UP_SYM.set(MouseUpSymbols {
-+            push:      unsafe { std::mem::transmute::<usize, ListenerPushFn>(found.push) },
++            push:      ListenerPusher::Call(unsafe {
++               std::mem::transmute::<usize, ListenerPushFn>(found.push)
++            }),
 +            listeners: found.listeners,
 +            button:    found.button,
 +         });
 +      },
 +      Err(err) => log::warn!("desktop mouse_up: {err}, clicks act on the press"),
-    }
--   true
- }
- 
++   }
++}
++
  /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
-@@ -2239,15 +2466,16 @@ pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
+ /// click event argument.
+ unsafe extern "C" fn modal_close_callback(
+@@ -2412,11 +2647,11 @@ pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
  // Installation (`DllMain` / `crate::prepare`)
  // ---------------------------------------------------------------------------
  
@@ -578,10 +588,17 @@ index ea83f42b..07671850 100644
     // SAFETY: resolved and shape-checked against Discord by `sigs`.
     let _ = DISMISS_SYM.set(unsafe {
        DismissSymbols {
--         push: std::mem::transmute::<usize, ListenerPushFn>(found.listener_push),
+-         push: match found.listener_push {
++         push:                 match found.listener_push {
+             ListenerPush::Call(push) => {
+                ListenerPusher::Call(std::mem::transmute::<usize, ListenerPushFn>(push))
+             },
+@@ -2427,10 +2662,11 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
+                }))
+             },
+          },
 -         is_hovered: std::mem::transmute::<usize, IsHoveredFn>(found.hitbox_is_hovered),
 -         interactivity,
-+         push:                 std::mem::transmute::<usize, ListenerPushFn>(found.listener_push),
 +         is_hovered:           std::mem::transmute::<usize, IsHoveredFn>(found.hitbox_is_hovered),
 +         interactivity:        div.interactivity,
 +         interactivity_size:   div.interactivity_size,
@@ -591,7 +608,7 @@ index ea83f42b..07671850 100644
        }
     });
  }
-@@ -2258,7 +2486,7 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
+@@ -2441,7 +2677,7 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
  fn install_mouse_down_fallback(ix: &LazyIndex<'_>, div: &DivLayout) {
     match crate::located::get("modal::dismiss", || modal::dismiss(ix, div)) {
        Ok(found) => {
@@ -600,7 +617,7 @@ index ea83f42b..07671850 100644
           log::info!("desktop mouse_down: resolved {found:x?}");
        },
        Err(err) => log::warn!("desktop mouse_down: {err}, rowDoubleTap disabled"),
-@@ -2287,7 +2515,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+@@ -2470,7 +2706,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
           return;
        },
     };
@@ -609,7 +626,7 @@ index ea83f42b..07671850 100644
  
     let modal_sym = match (|| -> Result<ModalSymbols, &'static str> {
        let modal_new = sret_wrap(found.modal_new)?;
-@@ -4500,6 +4728,52 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+@@ -5206,6 +5442,52 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
  
  #[cfg(test)]
  mod tests {
@@ -663,11 +680,12 @@ index ea83f42b..07671850 100644
     fn coalesce_folds_whitespace_and_same_colors() {
        let tokens = [
 diff --git a/crates/runtime/src/plugin_platform.rs b/crates/runtime/src/plugin_platform.rs
-index 25c47270..4ab6c12a 100644
+index 804e6f5e..041b2a3c 100644
 --- a/crates/runtime/src/plugin_platform.rs
 +++ b/crates/runtime/src/plugin_platform.rs
-@@ -1,6 +1,6 @@
- //! The host targets declared in a plugin manifest or catalog entry.
+@@ -10,7 +10,7 @@ use crate::{
+    platform,
+ };
  
 -#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 +#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -675,7 +693,7 @@ index 25c47270..4ab6c12a 100644
  pub enum PluginPlatform {
     /// Older plugins omit the field and can run everywhere.
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 0cd6e7cc..344f0d9d 100644
+index e130db01..5aa69ee6 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -80,7 +80,7 @@ impl Update {
@@ -688,10 +706,10 @@ index 0cd6e7cc..344f0d9d 100644
     pub name:        String,
     pub title:       String,
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 0b62116e..e3905967 100644
+index 73ef9127..4aa320e8 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -51,13 +51,14 @@ pub mod image;
+@@ -65,13 +65,14 @@ pub mod image;
  pub mod macos;
  #[cfg(desktop_locators)]
  pub mod media_viewer;
@@ -705,7 +723,7 @@ index 0b62116e..e3905967 100644
 -pub mod menu;
 +#[cfg(desktop_locators)] pub mod mouse_up;
  #[cfg(desktop_locators)]
- pub mod profile_roles;
+ pub mod pending;
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
 new file mode 100644
@@ -986,10 +1004,10 @@ index 00000000..82fd340c
 +   }
 +}
 diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
-index 721d8508..402d2c52 100644
+index cbbe0d14..2861e825 100644
 --- a/crates/sigs/src/locate/scroll.rs
 +++ b/crates/sigs/src/locate/scroll.rs
-@@ -37,7 +37,7 @@ const SOURCE: &str = "elements/div.rs";
+@@ -41,7 +41,7 @@ const SOURCE: &str = "elements/div.rs";
  const SHORT: usize = 0x100;
  
  /// Where `Interactivity` keeps its listener `Vec`s.
@@ -998,7 +1016,7 @@ index 721d8508..402d2c52 100644
  
  /// A `RefCell` borrow taken this many steps after the load of its `Rc`.
  const BORROW_REACH: usize = 8;
-@@ -94,7 +94,7 @@ fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
+@@ -98,7 +98,7 @@ fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
        .ok_or_else(|| format!("no argument register {index}"))
  }
  
@@ -1008,51 +1026,31 @@ index 721d8508..402d2c52 100644
        Ok(())
     } else {
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index b388573f..977abc78 100644
+index a3173dc2..464a0ecf 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -420,18 +420,36 @@ fn check(
-             "icon names",
-             locate::menu::icon_names(image).map(|names| format!("{} names", names.len())),
-          );
-+         let modal = gpui
-+            .as_ref()
-+            .map_err(|_| "needs the builders".to_owned())
-+            .and_then(|gpui| {
-+               let layouts = layouts
+@@ -677,6 +677,24 @@ fn check(
+                   })
+                   .map(|found| modal_line(&found))
+             });
++            checks.report("mouse up", || {
++               gpui
 +                  .as_ref()
-+                  .map_err(|_| "needs the layouts".to_owned())?;
-+               locate::modal::modal(ix, gpui.div_into_any, &layouts.div).map(|m| (m, layouts.div))
++                  .map_err(|_| "needs the builders".to_owned())
++                  .and_then(|gpui| {
++                     let layout = layouts
++                        .as_ref()
++                        .map_err(|_| "needs the layouts".to_owned())?;
++                     let modal = locate::modal::modal(ix, gpui.div_into_any, &layout.div)?;
++                     locate::mouse_up::mouse_up(
++                        ix,
++                        modal.dismiss.hitbox_is_hovered,
++                        modal.dismiss.mouse_down_listeners,
++                        layout.div.interactivity_size,
++                     )
++                  })
++                  .map(|found| format!("{found:x?}"))
 +            });
-          report(
-             "native modal",
--            gpui
-+            modal
-                .as_ref()
--               .map_err(|_| "needs the builders".to_owned())
--               .and_then(|gpui| {
--                  let layouts = layouts
--                     .as_ref()
--                     .map_err(|_| "needs the layouts".to_owned())?;
--                  locate::modal::modal(ix, gpui.div_into_any, &layouts.div)
-+               .map_err(Clone::clone)
-+               .map(|(m, _)| modal_line(m)),
-+         );
-+         report(
-+            "mouse up",
-+            modal
-+               .as_ref()
-+               .map_err(Clone::clone)
-+               .and_then(|(m, div)| {
-+                  locate::mouse_up::mouse_up(
-+                     ix,
-+                     m.dismiss.hitbox_is_hovered,
-+                     m.dismiss.mouse_down_listeners,
-+                     div.interactivity_size,
-+                  )
-                })
--               .map(|found| modal_line(&found)),
-+               .map(|found| format!("{found:x?}")),
-          );
-          let header = locate::header::message_header(ix);
-          report(
+             checks.report("header name style", || {
+                header
+                   .as_ref()

@@ -1,7 +1,7 @@
-From e3f07e7d41b1600ee43227f56218d8507dc1da51 Mon Sep 17 00:00:00 2001
+From 0688207bf88a0b6cd0dfb7a54cc02efb134fb8e2 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 16:50:51 +0000
-Subject: [PATCH 101/128] runtime-desktop: draw modals over Discord's popouts
+Subject: [PATCH 101/137] runtime-desktop: draw modals over Discord's popouts
 
 From build 2383, Discord draws each overlay layer as a GPUI Deferred
 element. The layers draw in order of priority, after the rest of the
@@ -25,22 +25,22 @@ sigs cannot find the two functions, modals draw as before.
  5 files changed, 299 insertions(+), 9 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 935fd331..834d50ee 100644
+index 8674982a..fa16ab4f 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -420,6 +420,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -493,6 +493,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     #[cfg(any(x86_desktop, target_os = "macos"))]
-    feature("gpui_shortcuts", || gpui_shortcuts::install(&image, &ix));
+    feature("ctrl_enter", || ctrl_enter::install(&image, &ix));
     feature("modal_dismiss", || modal::install_dismiss(&ix));
 +   feature("modal_layers", || modal::install_layers(&ix));
     if X86_CODE {
        feature("mouse_up", || modal::install_mouse_up(&ix));
        feature("scroll_wheel", || modal::install_scroll_wheel(&ix));
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index 5bfe3535..afdaae77 100644
+index 691c9f51..4561dc37 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -115,6 +115,7 @@ use phoenix_sigs::{
+@@ -123,6 +123,7 @@ use phoenix_sigs::{
        },
        modal::{
           self,
@@ -48,16 +48,16 @@ index 5bfe3535..afdaae77 100644
           Modal,
        },
        rail::{
-@@ -338,6 +339,7 @@ pub static SELECTABLE: Locator<Selectable> =
-    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+@@ -416,6 +417,7 @@ pub static SELECTION_COPY: Locator<usize> =
+    Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
  pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
  pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
 +pub static LAYERS: Locator<Layers> = Locator::new("modal::layers", |ix| modal::layers(ix));
  pub static DISMISS_STACK: Locator<DismissStack> =
     Locator::new("dismiss_stack::dismiss_stack", |ix| {
        dismiss_stack::dismiss_stack(ix)
-@@ -418,6 +420,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
-       &SELECTABLE,
+@@ -521,6 +523,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &SELECTION_COPY,
        &RAIL_ITEM,
        &DISMISS_STACK,
 +      &LAYERS,
@@ -65,10 +65,10 @@ index 5bfe3535..afdaae77 100644
        &STREAM_QUALITY,
        &SERVER_TOOLTIP,
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 321e917c..48a5d31b 100644
+index c24663e5..ce9230c6 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -600,6 +600,27 @@ struct DismissStack {
+@@ -679,6 +679,27 @@ struct DismissStack {
     ours:     &'static RcFnVtbl,
  }
  
@@ -96,7 +96,7 @@ index 321e917c..48a5d31b 100644
  struct TextFieldSymbols {
     cx_new_single:       CxNewFieldFn,
     cx_new_multiline:    CxNewFieldFn,
-@@ -653,6 +674,7 @@ static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
+@@ -736,6 +757,7 @@ static DISMISS_SYM: OnceLock<DismissSymbols> = OnceLock::new();
  static MOUSE_UP_SYM: OnceLock<MouseUpSymbols> = OnceLock::new();
  static WHEEL_SYM: OnceLock<WheelSymbols> = OnceLock::new();
  static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
@@ -104,7 +104,7 @@ index 321e917c..48a5d31b 100644
  static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
  static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
  static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
-@@ -1521,6 +1543,40 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
+@@ -1648,6 +1670,40 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
     unsafe { (stack.register)(config.as_mut_ptr(), window, app) };
  }
  
@@ -145,7 +145,7 @@ index 321e917c..48a5d31b 100644
  /// Locates mana's dismiss stack registration for [`register_dismiss`].
  pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
     let found = crate::located::DISMISS_STACK.get(ix);
-@@ -3327,7 +3383,7 @@ unsafe extern "C" fn overlay_render_detour(
+@@ -3646,7 +3702,7 @@ unsafe extern "C" fn overlay_render_detour(
        if !sret.is_null() {
           let _ = std::panic::catch_unwind(|| {
              if let Some(notices) = crate::notices::build() {
@@ -154,7 +154,7 @@ index 321e917c..48a5d31b 100644
              }
           });
        }
-@@ -3364,6 +3420,28 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
+@@ -3685,6 +3741,28 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
     }
  }
  
@@ -168,22 +168,22 @@ index 321e917c..48a5d31b 100644
 +   let mut deferred = MaybeUninit::<RawDeferred>::uninit();
 +   let mut any = MaybeUninit::<RawAnyElement>::uninit();
 +   // SAFETY: `write_any` fills the child, `deferred_into_any` moves the
-+   // filled `Deferred` into `any`, and `vec_push_any` is Discord's own
-+   // `Vec::<AnyElement>::push`.
++   // filled `Deferred` into `any`, and `vec_push_any` appends to Discord's
++   // `Vec<AnyElement>` the way its own builders do.
 +   unsafe {
 +      let raw = deferred.as_mut_ptr();
 +      gpui::write_any(div, &raw mut (*raw).child);
 +      (&raw mut (*raw).priority).write(layers.modal);
 +      (layers.deferred_into_any)(any.as_mut_ptr(), raw);
 +      let mut any = any.assume_init();
-+      (msym.vec_push_any)(sret, &raw mut any);
++      msym.vec_push_any.push(sret.cast(), (&raw mut any).cast());
 +   }
 +}
 +
  /// Whether Settings drew within [`SETTINGS_RECENT_MS`], drawing the overlays
  /// over itself. Redraws once that passes, in case it closed.
  fn settings_drawn_recently() -> bool {
-@@ -3405,7 +3483,7 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
+@@ -3726,7 +3804,7 @@ fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
        // SAFETY: `[cx]` is `*mut App` inside `Context<Workspace>`.
        let app = unsafe { *(cx.cast::<*mut c_void>()) };
        if let Some(scrim) = build_overlay(window, app) {
@@ -193,11 +193,11 @@ index 321e917c..48a5d31b 100644
           MODAL_RENDERED.store(true, Ordering::Release);
        }
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 69666f3b..37d0808f 100644
+index 7ed12e6d..e36e4e51 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -631,6 +631,12 @@ pub const LOCATORS: &[Locator] = &[
-       run:      |ix| dismiss_stack::dismiss_stack(ix).map(|found| format!("{found:x?}")),
+@@ -782,6 +782,12 @@ pub const LOCATORS: &[Locator] = &[
+       run:      |ix| hosted::badge::text_badge(ix).map(|found| hosted::shown(found.as_ref())),
     },
     #[cfg(desktop_locators)]
 +   Locator {
@@ -210,11 +210,11 @@ index 69666f3b..37d0808f 100644
        name:     "mana select",
        families: DESKTOP,
 diff --git a/crates/sigs/src/locate/modal.rs b/crates/sigs/src/locate/modal.rs
-index b2d4ae80..0a7cf942 100644
+index 23ce5d30..1b43efa3 100644
 --- a/crates/sigs/src/locate/modal.rs
 +++ b/crates/sigs/src/locate/modal.rs
-@@ -74,6 +74,17 @@ pub struct ModalLayout {
-    pub scale:    usize,
+@@ -94,6 +94,17 @@ pub struct Scope {
+    pub value: u8,
  }
  
 +/// GPUI's `Deferred`, in which the overlay list draws each overlay so that
@@ -231,7 +231,7 @@ index b2d4ae80..0a7cf942 100644
  /// What the overlay `backdrop` uses to close on a press outside the dialog.
  #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
  pub struct Dismiss {
-@@ -265,14 +276,9 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize)> {
+@@ -314,14 +325,9 @@ fn overlay_render<'ix>(ix: &'ix Index<'ix>) -> Found<(Func<'ix>, usize, Option<S
     const THUNK: usize = 0x40;
     let draw = overlay_draw(ix)?;
     let arity = |func: &Func<'_>| stack_arity(ix, func).unwrap_or(5);
@@ -241,14 +241,14 @@ index b2d4ae80..0a7cf942 100644
 -      .filter(|caller| caller.loads().iter().any(|target| dialogs.contains(target)));
 -   if lists.is_empty() {
 +   let Some(list) = overlay_list(ix, &draw)? else {
-       return Ok((draw, arity(&draw)));
+       return Ok((draw, arity(&draw), None));
 -   }
 -   let list = lists.one("overlay list render")?;
 +   };
     let thunk = list
        .callers()
        .filter(|caller| caller.size() <= THUNK)
-@@ -309,6 +315,120 @@ fn shifted_args(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
+@@ -385,6 +391,120 @@ fn shifted_args(ix: &Index<'_>, thunk: &Func<'_>) -> Option<usize> {
     (shifted.len() == high - low + 1).then_some(high + 1 - sret)
  }
  
@@ -369,7 +369,7 @@ index b2d4ae80..0a7cf942 100644
  /// The one loader of `nav-overlay-popout-layer`, which draws an overlay and its
  /// `backdrop`.
  fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
-@@ -927,3 +1047,85 @@ pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
+@@ -1090,3 +1210,85 @@ pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
     };
     boxes && steps.iter().any(indirect)
  }

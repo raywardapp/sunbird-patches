@@ -1,7 +1,7 @@
-From ea089a4b5568ff9b528ceb08d6a9875b9a4242db Mon Sep 17 00:00:00 2001
+From 30788f260da338d59ecd1045eb72397bb53b81aa Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 10:37:29 +0000
-Subject: [PATCH 132/132] runtime-mobile: keep a built update and resume split
+Subject: [PATCH 132/137] runtime-mobile: keep a built update and resume split
  downloads
 
 An in-app rebuild opens Android's installer only while the app is in the
@@ -45,7 +45,7 @@ makes RETRIES and fetch::offset public.
  3 files changed, 498 insertions(+), 91 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
-index 22e3f0a..0f8bf20 100644
+index d849908e..59c5bd80 100644
 --- a/crates/runtime-mobile/src/rebuild.rs
 +++ b/crates/runtime-mobile/src/rebuild.rs
 @@ -5,9 +5,12 @@
@@ -87,9 +87,9 @@ index 22e3f0a..0f8bf20 100644
  use patcher::{
 +   Apk,
     Bundled,
+    Gate,
     Library,
-    PackageName,
-@@ -52,7 +54,11 @@ use patcher::{
+@@ -53,7 +55,11 @@ use patcher::{
  use phoenix_runtime::{
     fetch::{
        FetchError,
@@ -101,7 +101,7 @@ index 22e3f0a..0f8bf20 100644
        resume,
     },
     js::background::{
-@@ -86,9 +92,11 @@ use crate::{
+@@ -87,9 +93,11 @@ use crate::{
  /// Google Play's split download, which redirects to its download hosts.
  const TRACKER: &str = "https://tracker.vendetta.rocks/tracker/download";
  const HOPS: usize = 5;
@@ -116,7 +116,7 @@ index 22e3f0a..0f8bf20 100644
  /// Verified splits, named by their SHA-256 and kept for the next rebuild in the
  /// app's cache, so Android can reclaim them when it needs the space.
  const SPLITS_DIR: &str = "phoenix-rebuild";
-@@ -98,8 +106,7 @@ const STEP_STARTS: [&str; 3] = ["added ", "manifest:", "signing"];
+@@ -99,8 +107,7 @@ const STEP_STARTS: [&str; 3] = ["added ", "manifest:", "signing"];
  /// Hashing a kept split outpaces any download, so its progress is reported by
  /// time rather than per MiB.
  const CHECK_REPORT_INTERVAL: Duration = Duration::from_millis(100);
@@ -126,7 +126,7 @@ index 22e3f0a..0f8bf20 100644
  const RETRY_PAUSE: Duration = Duration::from_secs(2);
  /// Bytes of a Rayward file between two progress reports, after the first.
  const FETCH_REPORT_BYTES: u64 = 256 << 10;
-@@ -197,15 +204,19 @@ struct Key {
+@@ -198,15 +205,19 @@ struct Key {
     certificate: String,
  }
  
@@ -151,7 +151,7 @@ index 22e3f0a..0f8bf20 100644
        return Err(serde::de::Error::custom(
           "a split's sha256 is not 64 lowercase hex digits",
        ));
-@@ -241,8 +252,9 @@ enum Progress {
+@@ -242,8 +253,9 @@ enum Progress {
     Install,
  }
  
@@ -163,7 +163,7 @@ index 22e3f0a..0f8bf20 100644
  fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
     let files = crate::install::files_dir()
        .ok_or_else(|| "Discord's files directory could not be found.".to_owned())?;
-@@ -250,14 +262,14 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+@@ -251,14 +263,14 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
        .ok_or_else(|| "Discord's cache directory could not be found.".to_owned())?
        .join(SPLITS_DIR);
     prune(&splits_dir, &plan.discord);
@@ -185,7 +185,7 @@ index 22e3f0a..0f8bf20 100644
     wait_for_foreground()?;
     // Through Android 13, Android's installer first copies the APK with a plain
     // write, which does not make Android clear app caches, and its session then
-@@ -278,7 +290,6 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+@@ -279,7 +291,6 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
        short = allocate()?;
     }
     if short > 0 {
@@ -193,7 +193,7 @@ index 22e3f0a..0f8bf20 100644
        return Err(format!(
           "Free up at least {} MB on this phone, then update again.",
           short.div_ceil(1_000_000)
-@@ -290,13 +301,23 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
+@@ -291,13 +302,23 @@ fn run(plan: &Plan, progress: &mut dyn FnMut(Progress)) -> Result<(), String> {
     crate::install::open(&apk).map_err(|err| format!("Android's installer did not open: {err}"))
  }
  
@@ -220,7 +220,7 @@ index 22e3f0a..0f8bf20 100644
     let package = current_package()?;
     let mut fetched = 0_u64;
     let mut fetch_file = |url: &str, sha256: &str| {
-@@ -328,7 +349,7 @@ fn build(
+@@ -329,7 +350,7 @@ fn build(
     }
     let source = fetch_file(&plan.plugin.url, &plan.plugin.sha256)?;
     let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
@@ -229,7 +229,7 @@ index 22e3f0a..0f8bf20 100644
        .into_iter()
        .map(|(name, source)| (name, Bundled::Js(source)))
        .collect::<BTreeMap<_, _>>();
-@@ -374,7 +395,9 @@ fn build(
+@@ -376,7 +397,9 @@ fn build(
           progress(Progress::Patch { step });
        }
     };
@@ -240,7 +240,7 @@ index 22e3f0a..0f8bf20 100644
        &mut mapped,
        &prepared,
        &package,
-@@ -384,19 +407,113 @@ fn build(
+@@ -386,19 +409,113 @@ fn build(
     )
     .map_err(|err| format!("Patching failed: {err}"))?;
     drop(key);
@@ -361,7 +361,7 @@ index 22e3f0a..0f8bf20 100644
  }
  
  /// The account's key from Rayward's API, once its certificate is the one this
-@@ -478,7 +595,12 @@ fn fetch_pinned(url: &str, sha256: &str, progress: &mut dyn FnMut(u64)) -> Resul
+@@ -480,7 +597,12 @@ fn fetch_pinned(url: &str, sha256: &str, progress: &mut dyn FnMut(u64)) -> Resul
              progress(loaded);
           }
        },
@@ -375,7 +375,7 @@ index 22e3f0a..0f8bf20 100644
     )?;
     if phoenix_runtime::sha256_hex(&body) != sha256 {
        return Err(format!("{url} is not the pinned file."));
-@@ -570,25 +692,45 @@ fn download_split(
+@@ -572,25 +694,45 @@ fn download_split(
     progress: &mut dyn FnMut(Progress),
  ) -> Result<File, String> {
     let partial = path.with_extension("part");
@@ -426,7 +426,7 @@ index 22e3f0a..0f8bf20 100644
     let file = File::options()
        .read(true)
        .write(true)
-@@ -600,8 +742,27 @@ fn save_split(
+@@ -602,8 +744,27 @@ fn save_split(
     let mut hash = Sha256::new();
     let mut loaded = 0_u64;
     let mut reported = 0_u64;
@@ -456,7 +456,7 @@ index 22e3f0a..0f8bf20 100644
           loaded += chunk.len() as u64;
           if loaded > pin.size {
              return ControlFlow::Break("is larger than the pinned version".to_owned());
-@@ -619,45 +780,73 @@ fn save_split(
+@@ -621,45 +782,73 @@ fn save_split(
              });
           }
           ControlFlow::Continue(())
@@ -564,7 +564,7 @@ index 22e3f0a..0f8bf20 100644
  }
  
  /// Whether `url` is https on Google Play's tracker or download hosts.
-@@ -680,11 +869,13 @@ fn allowed(url: &str) -> bool {
+@@ -682,11 +871,13 @@ fn allowed(url: &str) -> bool {
           .is_some_and(|sub| sub.split('.').all(label))
  }
  
@@ -581,7 +581,7 @@ index 22e3f0a..0f8bf20 100644
        // A runtime that kept splits under `files` leaves them there if Android
        // stops it during a rebuild.
        let _ = fs::remove_dir_all(files.join(SPLITS_DIR));
-@@ -846,17 +1037,30 @@ mod tests {
+@@ -848,17 +1039,30 @@ mod tests {
     use std::{
        collections::BTreeMap,
        fs,
@@ -612,7 +612,7 @@ index 22e3f0a..0f8bf20 100644
     };
  
     const SPLIT: &[u8] = b"split bytes";
-@@ -924,6 +1128,206 @@ mod tests {
+@@ -926,6 +1130,206 @@ mod tests {
        fs::remove_dir_all(dir).expect("fixture cleanup");
     }
  
@@ -820,10 +820,10 @@ index 22e3f0a..0f8bf20 100644
     fn downloads_stay_on_https_play_hosts() {
        for url in [
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 46af372..125023d 100644
+index bb02bf22..2a12b66b 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1157,12 +1157,14 @@ declare namespace Phoenix {
+@@ -1171,12 +1171,14 @@ declare namespace Phoenix {
      /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google
      /// Play or the last rebuild's copies, the runtime files, the notice files and the plugin from
      /// their URLs, each checked against its pin, merged under this install's package and signed
@@ -842,7 +842,7 @@ index 46af372..125023d 100644
      /// The app's theme. Ash, Dark and Onyx are all `"dark"`. On desktop it is present only
      /// when the theme detour is installed.
 diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
-index d548821..22b9b13 100644
+index d5488210..22b9b132 100644
 --- a/crates/runtime/src/fetch.rs
 +++ b/crates/runtime/src/fetch.rs
 @@ -10,9 +10,9 @@ use std::{
@@ -868,6 +868,3 @@ index d548821..22b9b13 100644
     if head.status != 206 {
        return Some(0);
     }
--- 
-2.56.1
-

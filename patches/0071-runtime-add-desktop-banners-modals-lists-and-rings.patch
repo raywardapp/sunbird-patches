@@ -1,7 +1,7 @@
-From 21f217fe85d1ea118a3797ddde6ab5976e2972ba Mon Sep 17 00:00:00 2001
+From e8117563f1779c9e7de84b87a8718a1c8a71b35a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 06:53:25 +0000
-Subject: [PATCH 071/128] runtime: add desktop banners, modals, lists and rings
+Subject: [PATCH 071/137] runtime: add desktop banners, modals, lists and rings
 
 Desktop now draws more of the view kinds that the phone draws. A plugin
 can mount a banner or a modal at the root, as it can mount a sheet. A
@@ -26,9 +26,9 @@ setting shows nothing, because these kinds draw only at the root.
  crates/runtime-desktop/src/js/mount.rs |  88 +++--
  crates/runtime-desktop/src/lib.rs      |   1 +
  crates/runtime-desktop/src/modal.rs    |  28 +-
- crates/runtime-desktop/src/sheet.rs    | 467 +++++++++++++++++++++----
+ crates/runtime-desktop/src/sheet.rs    | 473 +++++++++++++++++++++----
  crates/runtime/phoenix.d.ts            |  67 ++--
- 6 files changed, 607 insertions(+), 126 deletions(-)
+ 6 files changed, 611 insertions(+), 128 deletions(-)
  create mode 100644 crates/runtime-desktop/src/banner.rs
 
 diff --git a/crates/runtime-desktop/src/banner.rs b/crates/runtime-desktop/src/banner.rs
@@ -346,22 +346,22 @@ index ebec57e1..434ad5d8 100644
        });
     }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 9ecba381..7674d519 100644
+index 7a844295..5decf70d 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -7,6 +7,7 @@
- mod accessories;
+@@ -8,6 +8,7 @@ mod accessories;
  mod avatar_viewer;
+ mod backdrop;
  mod badges;
 +mod banner;
+ mod builtins;
  mod cache;
  mod call_buttons;
- mod call_idle;
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 82e5ae25..5a403791 100644
+index 47199f5d..2ccdecac 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -2989,10 +2989,19 @@ unsafe extern "C" fn overlay_render_detour(
+@@ -3292,10 +3292,19 @@ unsafe extern "C" fn overlay_render_detour(
        return out;
     }
     gpui::with_app(app, || {
@@ -384,7 +384,7 @@ index 82e5ae25..5a403791 100644
        if !sret.is_null() {
           let _ = std::panic::catch_unwind(|| {
              if let Some(notices) = crate::notices::build() {
-@@ -3116,7 +3125,7 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3421,7 +3430,7 @@ unsafe extern "C" fn settings_layer_detour(
        IN_SETTINGS.store(true, Ordering::Release);
     }
     let _ = std::panic::catch_unwind(|| {
@@ -393,7 +393,7 @@ index 82e5ae25..5a403791 100644
           let scrim = if modal {
              build_overlay(window, app)
           } else {
-@@ -3125,11 +3134,13 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3430,11 +3439,13 @@ unsafe extern "C" fn settings_layer_detour(
           if scrim.is_some() {
              register_dismiss("sunbird-modal-over-settings", window, app);
           }
@@ -410,7 +410,7 @@ index 82e5ae25..5a403791 100644
           return;
        }
        if scrim.is_some() {
-@@ -3151,7 +3162,7 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -3456,7 +3467,7 @@ unsafe extern "C" fn settings_layer_detour(
           unsafe { ptr::write(sret, settings) };
           return;
        }
@@ -419,7 +419,7 @@ index 82e5ae25..5a403791 100644
           over = gpui::push_div(over, layer);
        }
        gpui::write_any(over, sret);
-@@ -4372,6 +4383,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -5071,6 +5082,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
           let mut card = crate::sheet::card(&sheet, interactive)?;
           let alpha = progress.clamp(0.0, 1.0);
           let mut scrim = scrim(sheet.scrim(SCRIM), alpha)?;
@@ -428,7 +428,7 @@ index 82e5ae25..5a403791 100644
              gpui::style_div(&mut card, |s| {
                 s.float(s.at.opacity, alpha * sheet.opacity());
 diff --git a/crates/runtime-desktop/src/sheet.rs b/crates/runtime-desktop/src/sheet.rs
-index 66509fd2..9a3220cc 100644
+index 136d9958..ec8c711a 100644
 --- a/crates/runtime-desktop/src/sheet.rs
 +++ b/crates/runtime-desktop/src/sheet.rs
 @@ -1,6 +1,6 @@
@@ -829,7 +829,7 @@ index 66509fd2..9a3220cc 100644
        crate::modal::set_div_id(&mut div, &scroll_id(id, node.id));
     }
     pressable(&mut div, node.press, mount, interactive);
-@@ -509,7 +649,61 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
+@@ -509,7 +649,65 @@ fn node(node: &Node, mount: u32, id: &str, interactive: bool) -> Option<RawDiv>
  /// `node`'s tree with element ids under `id`, without presses, as a view
  /// setting draws it.
  pub fn view(node: &Node, id: &str) -> Option<RawDiv> {
@@ -873,7 +873,11 @@ index 66509fd2..9a3220cc 100644
 +               s.length(s.at.flex_basis, height.gpui());
 +            }
 +         },
-+         None => s.float(s.at.flex_grow, 1.0),
++         None => {
++            if let Some(field) = s.at.flex_grow {
++               s.float(field, 1.0);
++            }
++         },
 +      }
 +   }
 +   let Some(axis) = kind.scroll_axis() else {
@@ -892,7 +896,7 @@ index 66509fd2..9a3220cc 100644
  }
  
  /// A row when `row`, a column otherwise.
-@@ -622,10 +816,7 @@ fn layout(s: &Style, props: &Props, sized: bool) {
+@@ -624,10 +822,7 @@ fn layout(s: &Style, props: &Props, sized: bool) {
        s.length(s.at.min_size[0], gpui_px(0.0));
     }
     if let Some(shrink) = props.shrink {
@@ -904,7 +908,7 @@ index 66509fd2..9a3220cc 100644
        s.float(s.at.flex_shrink, factor);
        if factor > 0.0 {
           s.length(s.at.min_size[0], gpui_px(0.0));
-@@ -638,6 +829,10 @@ fn layout(s: &Style, props: &Props, sized: bool) {
+@@ -640,6 +835,10 @@ fn layout(s: &Style, props: &Props, sized: bool) {
        s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
        s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
     }
@@ -915,14 +919,16 @@ index 66509fd2..9a3220cc 100644
     if props.absolute {
        s.set(s.at.position, POSITION_ABSOLUTE);
        s.length(s.at.inset[0], gpui_px(0.0));
-@@ -685,14 +880,6 @@ fn spinner(s: &Style, props: &Props) {
+@@ -687,16 +886,6 @@ fn spinner(s: &Style, props: &Props) {
     }
  }
  
 -/// Takes the height the card gives it, as a sheet's body takes the screen's
 -/// on a phone, where its own heights are capped at the screen.
 -fn fill(s: &Style) {
--   s.float(s.at.flex_grow, 1.0);
+-   if let Some(field) = s.at.flex_grow {
+-      s.float(field, 1.0);
+-   }
 -   s.float(s.at.flex_shrink, 1.0);
 -   s.length(s.at.min_size[1], gpui_px(0.0));
 -}
@@ -930,7 +936,7 @@ index 66509fd2..9a3220cc 100644
  #[cfg(test)]
  mod tests {
     use phoenix_sigs::locate::gpui_layout::StyleOffsets;
-@@ -755,7 +942,7 @@ mod tests {
+@@ -763,7 +952,7 @@ mod tests {
  
     // A byte that `apply` does not write stays `0xFF`, so an unset word reads
     // as `u64::MAX`.
@@ -939,7 +945,7 @@ index 66509fd2..9a3220cc 100644
        let mut raw = vec![0xFF_u8; AT.bytes];
        // SAFETY: `Style` only writes, unaligned and inside `AT.bytes`, so `raw`
        // can stand in for a `StyleRefinement`, and it outlives the style.
-@@ -981,4 +1168,146 @@ mod tests {
+@@ -989,4 +1178,146 @@ mod tests {
           (u32::MAX - 1, u32::MAX)
        );
     }
@@ -963,7 +969,7 @@ index 66509fd2..9a3220cc 100644
 +         let card = styled(json, |s, p| style(s, kind, p, true, false));
 +         assert_eq!(word(&card, AT.size[1]), gpui_px(120.0), "{kind:?}");
 +         assert_eq!(word(&card, AT.min_size[1]), gpui_px(0.0), "{kind:?}");
-+         assert_eq!(word(&card, AT.flex_grow), u64::MAX, "{kind:?}");
++         assert_eq!(word(&card, AT.flex_grow.unwrap()), u64::MAX, "{kind:?}");
 +         assert_eq!(word(&card, AT.flex_shrink), float(1.0), "{kind:?}");
 +         let in_row = styled(json, |s, p| style(s, kind, p, true, true));
 +         assert_eq!(word(&in_row, AT.size[1]), gpui_px(120.0), "{kind:?}");
@@ -972,11 +978,11 @@ index 66509fd2..9a3220cc 100644
 +         let flexed = styled(r#"{"height":120,"flex":1}"#, |s, p| {
 +            style(s, kind, p, true, false);
 +         });
-+         assert_eq!(word(&flexed, AT.flex_grow), float(1.0), "{kind:?}");
++         assert_eq!(word(&flexed, AT.flex_grow.unwrap()), float(1.0), "{kind:?}");
 +         assert_eq!(word(&flexed, AT.flex_basis), gpui_px(120.0), "{kind:?}");
 +         let open = styled(r#"{"minHeight":40}"#, |s, p| style(s, kind, p, true, false));
 +         assert_eq!(word(&open, AT.size[1]), u64::MAX, "{kind:?}");
-+         assert_eq!(word(&open, AT.flex_grow), float(1.0), "{kind:?}");
++         assert_eq!(word(&open, AT.flex_grow.unwrap()), float(1.0), "{kind:?}");
 +      }
 +   }
 +
@@ -1087,10 +1093,10 @@ index 66509fd2..9a3220cc 100644
 +   }
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index f6701304..6acdec26 100644
+index 6ca970db..73343d08 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1490,7 +1490,8 @@ declare namespace Phoenix {
+@@ -1513,7 +1513,8 @@ declare namespace Phoenix {
  
    /// A view setting's tree: a `MountNode` without callbacks. `settings.define` throws for a
    /// node with a callback or a kind Phoenix does not know. On desktop, a tree with a kind that
@@ -1100,7 +1106,7 @@ index f6701304..6acdec26 100644
    interface SettingViewNode {
      kind?: string;
      props?: Record<string, unknown>;
-@@ -2014,31 +2015,45 @@ declare namespace Phoenix {
+@@ -2051,31 +2052,45 @@ declare namespace Phoenix {
      /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
      /// function that unmounts and deletes all created nodes.
      ///

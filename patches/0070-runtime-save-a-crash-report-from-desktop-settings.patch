@@ -1,7 +1,7 @@
-From fb3a9cdf51afcc5715e0648ad77e097e10efd1cd Mon Sep 17 00:00:00 2001
+From 66c245e072d32e1d7b9ec2905f236e9e16a708ce Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:33:27 +0000
-Subject: [PATCH 070/128] runtime: save a crash report from desktop settings
+Subject: [PATCH 070/137] runtime: save a crash report from desktop settings
 
 The Sunbird page on desktop now has a Share Crash Report row. Its button
 saves the crash report in the Sunbird folder and opens that folder,
@@ -107,18 +107,18 @@ index 00000000..deac44cd
 +   Ok(())
 +}
 diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
-index 4a9b308b..ba5ab1ef 100644
+index 80d67293..a86a0e4e 100644
 --- a/crates/runtime-desktop/src/discord_version.rs
 +++ b/crates/runtime-desktop/src/discord_version.rs
-@@ -3,7 +3,6 @@
- /// The `AppImage`'s version, from the desktop entry its runtime mounts at
- /// `APPDIR`.
+@@ -4,7 +4,6 @@
+ /// `APPDIR`, or the one a distribution's package sets in
+ /// `SUNBIRD_DISCORD_VERSION`.
  #[cfg(target_os = "linux")]
 -#[expect(dead_code, reason = "the desktop crash report reads it")]
  pub fn installed() -> Option<String> {
-    let dir = std::env::var_os("APPDIR")?;
-    std::fs::read_dir(dir)
-@@ -24,7 +23,6 @@ pub fn installed() -> Option<String> {
+    appimage_version().or_else(|| {
+       std::env::var("SUNBIRD_DISCORD_VERSION")
+@@ -34,7 +33,6 @@ fn appimage_version() -> Option<String> {
  
  /// The exe's version, from its version resource's `FileVersion` string.
  #[cfg(windows)]
@@ -126,7 +126,7 @@ index 4a9b308b..ba5ab1ef 100644
  pub fn installed() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     crate::version_info::of(&exe).map(|version| crate::version_info::display(&version))
-@@ -32,7 +30,6 @@ pub fn installed() -> Option<String> {
+@@ -42,7 +40,6 @@ pub fn installed() -> Option<String> {
  
  /// Phoenix stores the release and build number in its app bundle.
  #[cfg(target_os = "macos")]
@@ -135,10 +135,10 @@ index 4a9b308b..ba5ab1ef 100644
     #[derive(serde::Deserialize)]
     struct Bundle {
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 921d8da5..94e2b194 100644
+index 358d66a9..74082687 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -509,6 +509,7 @@ enum Action {
+@@ -659,6 +659,7 @@ enum Action {
     SetStartupSetting(Setter),
     ReloadAll,
     SetAllPlugins(bool),
@@ -146,7 +146,7 @@ index 921d8da5..94e2b194 100644
     OpenDevTools,
     JoinServer,
     CheckUpdates,
-@@ -665,6 +666,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+@@ -836,6 +837,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
           Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
           Action::ReloadAll => phoenix_runtime::reload_all(),
           Action::SetAllPlugins(on) => set_all_plugins(on),
@@ -155,7 +155,7 @@ index 921d8da5..94e2b194 100644
           Action::JoinServer => {
              if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
 diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
-index 197db71b..708b9622 100644
+index 7653f465..bc51b1e9 100644
 --- a/crates/runtime-desktop/src/gpui/general.rs
 +++ b/crates/runtime-desktop/src/gpui/general.rs
 @@ -29,7 +29,7 @@ fn heading(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
@@ -189,18 +189,18 @@ index 197db71b..708b9622 100644
  
  /// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 32733dbf..9ecba381 100644
+index 13f54f64..7a844295 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -18,6 +18,7 @@ mod composer;
+@@ -21,6 +21,7 @@ mod composer;
  mod config;
  mod context_menu;
  mod counts;
 +mod crash;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod ctrl_enter;
  mod discord;
- mod discord_version;
- mod edge_scroll;
-@@ -1294,6 +1295,12 @@ impl Platform for Desktop {
+@@ -1453,6 +1454,12 @@ impl Platform for Desktop {
        settings::refresh();
     }
  
@@ -214,7 +214,7 @@ index 32733dbf..9ecba381 100644
        phoenix_ui_desktop::toast(message);
     }
 diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index 8d2fcb0b..30d58d60 100644
+index 805486d2..56eef6f9 100644
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
 @@ -47,8 +47,7 @@ pub trait DesktopOs {
@@ -376,18 +376,18 @@ index b48b2d47..a3b346ac 100644
  /// `ActivityManager.getHistoricalProcessExitReasons`, or `None` before
  /// Android 11.
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index e96060ec..e1284ec0 100644
+index 2f13d7f6..693ff569 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -190,7 +190,7 @@ impl Platform for Mobile {
+@@ -200,7 +200,7 @@ impl Platform for Mobile {
  
     #[cfg(target_os = "android")]
     fn before_plugins(&self, home: &Path) {
 -      crash::keep_log(home);
 +      phoenix_runtime::crash::keep_log(home);
-    }
- 
-    #[cfg(target_os = "ios")]
+       // Still inside the loader's constructor, before the guest renders.
+       if let Some(state) = phoenix_runtime::state() {
+          themes::start(&state.image, home);
 diff --git a/crates/runtime/src/atomic_file.rs b/crates/runtime/src/atomic_file.rs
 index 95f18f98..a9c81546 100644
 --- a/crates/runtime/src/atomic_file.rs
@@ -399,10 +399,10 @@ index 95f18f98..a9c81546 100644
  use std::{
     fs::{
 diff --git a/crates/runtime/src/console.rs b/crates/runtime/src/console.rs
-index 5fc650a9..dd1f96a7 100644
+index fdd030c4..51c72df7 100644
 --- a/crates/runtime/src/console.rs
 +++ b/crates/runtime/src/console.rs
-@@ -72,7 +72,14 @@ static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
+@@ -73,7 +73,14 @@ static FILE: Mutex<Option<(File, u64)>> = Mutex::new(None);
  pub fn persist(dir: &Path) {
     let _ = fs::create_dir_all(dir);
     let _ = fs::rename(dir.join(LOG_FILE), dir.join(PREVIOUS_LOG_FILE));

@@ -1,7 +1,7 @@
-From f239cf13377ec6b54bc92016bfe1e7c89fb75411 Mon Sep 17 00:00:00 2001
+From 3e0e76fd0b5ed1a9a199a69e6dee2dc564d2caa4 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 16:21:55 +0000
-Subject: [PATCH 041/128] runtime: a tagless DM row's accessory sits right
+Subject: [PATCH 041/137] runtime: a tagless DM row's accessory sits right
  after the name
 
 In a DM row without tags, Phoenix draws the name with flex 1, so the
@@ -20,16 +20,16 @@ decorations used before, so the decorations keep the margins they have
 on other rows.
 ---
  crates/runtime-mobile/src/patches/mod.rs     |  11 +-
- crates/runtime-mobile/src/patches/sink.rs    | 279 ++++++++++++++++---
+ crates/runtime-mobile/src/patches/sink.rs    | 273 ++++++++++++++++---
  crates/runtime-mobile/src/patches/slots.rs   | 132 +++++----
  crates/runtime-mobile/src/patches/targets.rs |   8 +-
- 4 files changed, 330 insertions(+), 100 deletions(-)
+ 4 files changed, 325 insertions(+), 99 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 979f0f90..079f7dc3 100644
+index 5da4015d..17d8a188 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -452,6 +452,12 @@ struct Slot {
+@@ -459,6 +459,12 @@ struct Slot {
     all:    Vec<i32>,
  }
  
@@ -42,7 +42,7 @@ index 979f0f90..079f7dc3 100644
  #[derive(Default)]
  struct Patches {
     mirror:         Mirror,
-@@ -492,8 +498,9 @@ struct Patches {
+@@ -499,8 +505,9 @@ struct Patches {
     /// The user a member or header decoration's place is about, once the
     /// worker read it from Phoenix's cache.
     users:          HashMap<Place, Option<String>>,
@@ -55,23 +55,23 @@ index 979f0f90..079f7dc3 100644
     late:           Vec<Op>,
     /// Message text color plugins asked for, by message id.
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 38c716e4..09cc022e 100644
+index d329f011..8213b087 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
-@@ -759,10 +759,40 @@ impl Patches {
-             matches!(op, Op::Create { id, props, .. } | Op::Update { id, props }
-                if self.patched_lists.contains_key(id) && get_prop(props, Prop::ON).is_some())
-          });
--      unhides_hidden || updates_list_on || rewrites_children || recolors || tabbed
+@@ -766,15 +766,41 @@ impl Patches {
+          .slots
+          .iter()
+          .any(|slot| slot.kind == SlotKind::Target(Target::GifPicker));
 +      let resizes_spaced_name = ops.iter().any(|op| {
 +         matches!(op, Op::Update { id, props } if self.has_spacer(*id)
 +            && props.iter().any(|(key, _)| *key == prop!("flex") || *key == prop!("shrink")))
 +      });
-+      unhides_hidden
-+         || updates_list_on
-+         || rewrites_children
-+         || recolors
-+         || tabbed
+       unhides_hidden
+          || updates_list_on
+          || rewrites_children
+          || recolors
+          || tabbed
+          || switches_expressions
 +         || resizes_spaced_name
 +   }
 +
@@ -100,7 +100,7 @@ index 38c716e4..09cc022e 100644
        match op {
           Op::Create {
              id,
-@@ -1204,7 +1234,11 @@ mod tests {
+@@ -1216,7 +1242,11 @@ mod tests {
           next_id: 100,
           ..Patches::default()
        };
@@ -113,7 +113,7 @@ index 38c716e4..09cc022e 100644
        patches.rewrite(
           vec![
              node(1, ViewKind::View, Some("dm.row:5")),
-@@ -1220,13 +1254,15 @@ mod tests {
+@@ -1232,13 +1262,15 @@ mod tests {
           false,
        );
        assert_eq!(patches.slots.len(), 1);
@@ -133,7 +133,7 @@ index 38c716e4..09cc022e 100644
     }
  
     fn dm_name_replaced() -> Patches {
-@@ -1242,13 +1278,15 @@ mod tests {
+@@ -1254,13 +1286,15 @@ mod tests {
        patches
     }
  
@@ -154,7 +154,7 @@ index 38c716e4..09cc022e 100644
        let kids = ops
           .iter()
           .rev()
-@@ -1552,6 +1590,167 @@ mod tests {
+@@ -1564,6 +1598,167 @@ mod tests {
        assert!(!patches.marks.contains_key("111"));
     }
  
@@ -322,7 +322,7 @@ index 38c716e4..09cc022e 100644
     #[test]
     fn a_dm_row_that_loses_its_id_gives_its_name_back_its_room() {
        let mut patches = dm_row();
-@@ -1565,8 +1764,8 @@ mod tests {
+@@ -1577,8 +1772,8 @@ mod tests {
           )
           .expect("the batch is rewritten");
        assert!(patches.slots.is_empty());
@@ -333,7 +333,7 @@ index 38c716e4..09cc022e 100644
     }
  
     #[test]
-@@ -1579,8 +1778,8 @@ mod tests {
+@@ -1591,8 +1786,8 @@ mod tests {
           )
           .expect("the batch is rewritten");
        assert!(patches.slots.is_empty());
@@ -344,7 +344,7 @@ index 38c716e4..09cc022e 100644
     }
  
     #[test]
-@@ -1590,7 +1789,7 @@ mod tests {
+@@ -1602,7 +1797,7 @@ mod tests {
           vec![Op::Delete { ids: vec![6] }, children(4, Vec::new())],
           false,
        );
@@ -353,7 +353,7 @@ index 38c716e4..09cc022e 100644
        let ops = patches
           .rewrite(
              vec![Op::Update {
-@@ -1606,12 +1805,17 @@ mod tests {
+@@ -1618,12 +1813,17 @@ mod tests {
     #[test]
     fn a_dm_name_leaf_replaced_under_its_wrapper_stops_growing_when_the_row_shows_another_dm() {
        let mut patches = dm_name_replaced();
@@ -374,7 +374,7 @@ index 38c716e4..09cc022e 100644
     }
  
     #[test]
-@@ -1620,9 +1824,9 @@ mod tests {
+@@ -1632,9 +1832,9 @@ mod tests {
        let ops = patches
           .rewrite(vec![named(1, "dm.row:5")], false)
           .expect("the batch is rewritten");
@@ -387,7 +387,7 @@ index 38c716e4..09cc022e 100644
     }
  
     #[test]
-@@ -1634,8 +1838,8 @@ mod tests {
+@@ -1646,8 +1846,8 @@ mod tests {
           Outcome::Text(Some(flag(None))),
        );
        let ops = patches.refresh(Target::Member);
@@ -398,7 +398,7 @@ index 38c716e4..09cc022e 100644
        let created = ops
           .iter()
           .filter_map(|op| {
-@@ -1660,8 +1864,8 @@ mod tests {
+@@ -1672,8 +1872,8 @@ mod tests {
           Outcome::Text(Some(flag(None))),
           super::super::generation(),
        );
@@ -409,7 +409,7 @@ index 38c716e4..09cc022e 100644
     }
  
     #[test]
-@@ -1910,9 +2114,10 @@ mod tests {
+@@ -1922,9 +2122,10 @@ mod tests {
           1
        );
        assert_eq!(kids(&ops, 3), vec![7, 9]);
@@ -421,7 +421,7 @@ index 38c716e4..09cc022e 100644
        );
  
        // row > [avatar, column > [name, preview > [text]]]
-@@ -1938,23 +2143,8 @@ mod tests {
+@@ -1950,23 +2151,8 @@ mod tests {
        );
     }
  
@@ -446,7 +446,7 @@ index 38c716e4..09cc022e 100644
        assert_eq!(patches.slots[0].parent, 4);
        patches
     }
-@@ -1983,9 +2173,10 @@ mod tests {
+@@ -1995,9 +2181,10 @@ mod tests {
        let [_] = slot.roots[..] else {
           panic!("one pill");
        };
@@ -673,10 +673,10 @@ index 9e1ed190..60948de6 100644
     }
  
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index 31d55112..a27ab309 100644
+index 75bb3cd7..61a2d853 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
-@@ -258,7 +258,8 @@ impl Target {
+@@ -269,7 +269,8 @@ impl Target {
     }
  
     /// The name in DM row `id` when it stretches across its row, as it does
@@ -686,7 +686,7 @@ index 31d55112..a27ab309 100644
     pub fn stretched_name(mirror: &Mirror, id: i32, aid: &str) -> Option<i32> {
        aids::snowflake(aid, aids::DM_ROW_PREFIX)?;
        match member_name(mirror, id)? {
-@@ -267,6 +268,11 @@ impl Target {
+@@ -278,6 +279,11 @@ impl Target {
        }
     }
  

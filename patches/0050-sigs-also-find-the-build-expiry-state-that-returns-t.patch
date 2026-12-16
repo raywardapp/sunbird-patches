@@ -1,7 +1,7 @@
-From 9b43ea370080c90a75a88ea35a5bc9f254bce914 Mon Sep 17 00:00:00 2001
+From 50ab662cc19385935fea66dd798f6127c57acb33 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 16:23:21 +0000
-Subject: [PATCH 050/128] sigs: also find the build expiry state that returns
+Subject: [PATCH 050/137] sigs: also find the build expiry state that returns
  through memory on Linux Desktop Phoenix
 
 On Linux Desktop Phoenix, build_expiry has a second state function
@@ -26,14 +26,14 @@ build.
  crates/runtime-desktop/src/lib.rs      |  36 ++++++--
  crates/runtime-desktop/src/located.rs  |   7 ++
  crates/sigs/src/locate.rs              |  12 +++
- crates/sigs/src/locate/build_expiry.rs | 123 +++++++++++++++++++++++--
- 4 files changed, 161 insertions(+), 17 deletions(-)
+ crates/sigs/src/locate/build_expiry.rs | 112 +++++++++++++++++++++++--
+ 4 files changed, 153 insertions(+), 14 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 6ffa69f4..d8331490 100644
+index bd9e9b2f..0ce3b5ed 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -672,28 +672,46 @@ fn route_direct_calls(image: &Image<'static>) {
+@@ -786,28 +786,46 @@ fn route_direct_calls(image: &Image<'static>) {
     );
  }
  
@@ -90,10 +90,10 @@ index 6ffa69f4..d8331490 100644
  }
  
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index 84b4c5f4..3fb1941c 100644
+index b7eede69..ad1af3af 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -247,6 +247,11 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
+@@ -255,6 +255,11 @@ pub static ACCESS_GATE: Locator<usize> = Locator::new("locate::access_gate", |ix
  });
  pub static BUILD_EXPIRY: Locator<BuildExpiry> =
     Locator::new("build_expiry::state", |ix| build_expiry::state(ix));
@@ -105,20 +105,20 @@ index 84b4c5f4..3fb1941c 100644
  pub static GPUI: Locator<Gpui> = Locator::new("locate::gpui::gpui", |ix| gpui::gpui(ix));
  #[cfg(any(x86_desktop, arm64_desktop))]
  pub static COMPOSER_INPUT: Locator<gpui::composer_input::ComposerInput> =
-@@ -381,6 +386,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -473,6 +478,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &WAYLAND_FRAME,
        &SUBMENU,
        &BUILD_EXPIRY,
 +      #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 +      &BUILD_EXPIRY_MEMORY,
        &MANA_THEME,
-       &COMMANDS,
-       &GUILD_AFK,
+       &MARK_READ,
+       &BUILTIN_TABLE,
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 3222a1cd..15336f54 100644
+index 4b6921f7..942af2f8 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -527,6 +527,18 @@ pub const LOCATORS: &[Locator] = &[
+@@ -588,6 +588,18 @@ pub const LOCATORS: &[Locator] = &[
        families: DESKTOP,
        run:      |ix| build_expiry::state(ix).map(|found| format!("{found:x?}")),
     },
@@ -138,10 +138,10 @@ index 3222a1cd..15336f54 100644
        name:     "media fetch",
        families: DESKTOP,
 diff --git a/crates/sigs/src/locate/build_expiry.rs b/crates/sigs/src/locate/build_expiry.rs
-index 4c93dfb1..3843f77c 100644
+index 495094dd..91f15d71 100644
 --- a/crates/sigs/src/locate/build_expiry.rs
 +++ b/crates/sigs/src/locate/build_expiry.rs
-@@ -78,6 +78,31 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
+@@ -86,6 +86,31 @@ pub fn state(ix: &Index<'_>) -> Found<BuildExpiry> {
     crate::one("build expiry state", &found)
  }
  
@@ -160,7 +160,7 @@ index 4c93dfb1..3843f77c 100644
 +      .iter()
 +      .filter_map(|func| {
 +         let steps = func.steps();
-+         if !dates(&steps) {
++         if !holds(&steps, EXPIRY) || !holds(&steps, NAG) {
 +            return None;
 +         }
 +         let (state, tail, len) = shared_tail(&steps, ix.isa.slot()?)?;
@@ -173,32 +173,7 @@ index 4c93dfb1..3843f77c 100644
  /// A one-byte load of the channel, then a compare on it, or a compare of
  /// the channel in place.
  fn opens(head: &[Step]) -> bool {
-@@ -96,8 +121,8 @@ fn opens(head: &[Step]) -> bool {
-       .any(|step| matches!(step.op, Op::Cmp { .. }))
- }
- 
--fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
--   let steps = func.steps();
-+/// Whether `steps` hold the 14- and 7-day constants.
-+fn dates(steps: &[Step]) -> bool {
-    // x86 adds the 14 days to a register and compares with the 7; arm64 builds
-    // both with `mov` and `movk`.
-    let holds = |want: u64| {
-@@ -109,7 +134,12 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
-          }
-       })
-    };
--   if !holds(EXPIRY) || !holds(NAG) {
-+   holds(EXPIRY) && holds(NAG)
-+}
-+
-+fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
-+   let steps = func.steps();
-+   if !dates(&steps) {
-       return None;
-    }
-    let slot = ix.isa.slot()?;
-@@ -171,12 +201,42 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
+@@ -180,12 +205,42 @@ fn expiry(ix: &Index<'_>, func: &Func<'_>) -> Option<BuildExpiry> {
     })
  }
  
@@ -246,7 +221,7 @@ index 4c93dfb1..3843f77c 100644
  fn tail(
     steps: &[Step],
     at: usize,
-@@ -213,3 +273,50 @@ fn tail(
+@@ -222,3 +277,50 @@ fn tail(
     let end = after[ret].at + usize::from(after[ret].len);
     Some((site, steps[start].at, end - steps[start].at))
  }

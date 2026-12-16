@@ -1,7 +1,7 @@
-From 3bcb07d6d69489286b2bc02a691966b5a627cf38 Mon Sep 17 00:00:00 2001
+From 0d093d8b50ab476beac893442eb72efec03339da Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 20:42:58 +0000
-Subject: [PATCH 078/128] runtime: show a desktop sheet over the plugin page
+Subject: [PATCH 078/137] runtime: show a desktop sheet over the plugin page
 
 On desktop, a sheet that a plugin mounted while its settings page was
 open did not show until the page closed. Thus Changelog and View guide
@@ -12,15 +12,15 @@ closes. If a dialog or editor is open, the sheet waits until the dialog
 or editor closes. Then it shows over the page that was under the dialog
 or editor.
 ---
- crates/runtime-desktop/src/modal.rs | 528 ++++++++++++++++++++--------
+ crates/runtime-desktop/src/modal.rs | 532 ++++++++++++++++++++--------
  crates/runtime/phoenix.d.ts         |  21 +-
- 2 files changed, 395 insertions(+), 154 deletions(-)
+ 2 files changed, 399 insertions(+), 154 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 2df387a9..637d3f93 100644
+index b49a7160..70dbf752 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -433,7 +433,11 @@ enum ActiveModal {
+@@ -462,7 +462,11 @@ enum ActiveModal {
     },
     CodeEditor(CodeEditorModal),
     InstallUrl(InstallUrlModal),
@@ -33,7 +33,7 @@ index 2df387a9..637d3f93 100644
  }
  
  /// The active modal copied out of the state lock for one render pass. A choose
-@@ -443,7 +447,7 @@ enum Snapshot {
+@@ -472,7 +476,7 @@ enum Snapshot {
     Choice(PageModalSpec),
     CodeEditor(CodeEditorModal),
     InstallUrl(InstallUrlModal),
@@ -42,7 +42,7 @@ index 2df387a9..637d3f93 100644
  }
  
  // ---------------------------------------------------------------------------
-@@ -764,8 +768,8 @@ struct ModalState {
+@@ -847,8 +851,8 @@ struct ModalState {
     /// The root page while a subpage shows, with its instance, kept rendered
     /// out of sight so Back shows it at the scroll it had.
     root:        Option<(u64, PageModalSpec)>,
@@ -53,7 +53,7 @@ index 2df387a9..637d3f93 100644
     sheets:      Vec<Arc<Sheet>>,
  }
  
-@@ -785,12 +789,16 @@ impl ModalState {
+@@ -868,12 +872,16 @@ impl ModalState {
        self.active.is_some() || self.closing.is_some()
     }
  
@@ -75,7 +75,7 @@ index 2df387a9..637d3f93 100644
        let slot = match self.active.as_mut() {
           Some(
              ActiveModal::Page { id: cur, spec }
-@@ -805,7 +813,11 @@ impl ModalState {
+@@ -888,7 +896,11 @@ impl ModalState {
              | ActiveModal::CodeEditor(CodeEditorModal {
                 under: Some((cur, spec)),
                 ..
@@ -88,7 +88,7 @@ index 2df387a9..637d3f93 100644
           ) if *cur == id => spec,
           _ => return false,
        };
-@@ -825,6 +837,15 @@ impl ModalState {
+@@ -908,6 +920,15 @@ impl ModalState {
        true
     }
  
@@ -104,7 +104,7 @@ index 2df387a9..637d3f93 100644
     fn sample_current(&self, now: Instant) -> (f32, f32) {
        match self.transition {
           Some(tr) => {
-@@ -846,18 +867,37 @@ impl ModalState {
+@@ -929,18 +950,37 @@ impl ModalState {
              self.transition = Some(Transition::open(now));
           }
        }
@@ -147,7 +147,7 @@ index 2df387a9..637d3f93 100644
           Some(
              ActiveModal::Choice { under, .. }
              | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
-@@ -875,12 +915,18 @@ impl ModalState {
+@@ -958,12 +998,18 @@ impl ModalState {
        let Some(taken) = self.active.take() else {
           return false;
        };
@@ -172,7 +172,7 @@ index 2df387a9..637d3f93 100644
           self.active = Some(restored);
           self.closing = None;
        } else {
-@@ -888,28 +934,33 @@ impl ModalState {
+@@ -971,28 +1017,33 @@ impl ModalState {
           self.closing = Some(taken);
           self.transition = Some(Transition::close_from(pos, vel, now));
        }
@@ -213,7 +213,7 @@ index 2df387a9..637d3f93 100644
           self.close(now);
        }
     }
-@@ -917,7 +968,7 @@ impl ModalState {
+@@ -1000,7 +1051,7 @@ impl ModalState {
     /// Closes the active modal and unmounts it if it is a sheet. A sheet that
     /// is not dismissible stays.
     fn dismiss(&mut self, now: Instant) -> Dismissed {
@@ -222,7 +222,7 @@ index 2df387a9..637d3f93 100644
           return if self.close(now) {
              Dismissed::Modal
           } else {
-@@ -1012,7 +1063,12 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
+@@ -1095,7 +1146,12 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
              under:        None,
           })
        },
@@ -236,17 +236,18 @@ index 2df387a9..637d3f93 100644
     }
  }
  
-@@ -1158,14 +1214,24 @@ struct PageFieldState {
-    /// The value written into the field's pending slot, kept until the field
-    /// displays it so the first read can tell the write from a user edit.
+@@ -1244,8 +1300,6 @@ struct PageFieldState {
+    refill: bool,
+    /// The value last set, so the first read can tell it from a user edit.
     written: Option<String>,
 -   /// The empty text box the kept root page draws in this field's place.
 -   kept:    Option<RawEntity>,
  }
  
  /// Page text boxes by section id, kept while Discord runs.
- static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+@@ -1290,6 +1344,18 @@ pub fn recycle_sliders(page: u64) {
+    drop(sliders);
+ }
  
 +/// The text box an inert page draws in a field's place, which never takes
 +/// focus.
@@ -263,7 +264,7 @@ index 2df387a9..637d3f93 100644
  type PageJob = Box<dyn FnOnce() + Send>;
  
  /// Runs page text box edits and presses on one thread in the order the frames
-@@ -1229,7 +1295,6 @@ fn ensure_page_field(
+@@ -1353,7 +1419,6 @@ fn ensure_page_field(
           seen: String::new(),
           refill: true,
           written: None,
@@ -271,7 +272,7 @@ index 2df387a9..637d3f93 100644
        });
     }
     Some(entity)
-@@ -2133,15 +2198,7 @@ pub fn open_choice(
+@@ -2314,15 +2379,7 @@ pub fn open_choice(
        return choice;
     }
     resolve_pending_choice();
@@ -288,7 +289,7 @@ index 2df387a9..637d3f93 100644
  
     let mut sections = Vec::with_capacity(2);
     if let Some(body) = body {
-@@ -2223,32 +2280,19 @@ fn resolve_pending_choice() {
+@@ -2404,32 +2461,19 @@ fn resolve_pending_choice() {
     }
  }
  
@@ -331,7 +332,7 @@ index 2df387a9..637d3f93 100644
  pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
     swap_page(id, spec, false)
  }
-@@ -2276,8 +2320,9 @@ pub fn close_page(id: u64) {
+@@ -2457,8 +2501,9 @@ pub fn close_page(id: u64) {
     }
  }
  
@@ -343,7 +344,7 @@ index 2df387a9..637d3f93 100644
  pub fn open_sheet(sheet: Arc<Sheet>) {
     active_modal().open_sheet(sheet, Instant::now());
     force_redraw();
-@@ -2299,7 +2344,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+@@ -2480,7 +2525,7 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
        return false;
     };
     *slot = Arc::clone(&sheet);
@@ -352,7 +353,7 @@ index 2df387a9..637d3f93 100644
        && shown.id == sheet.id
     {
        *shown = sheet;
-@@ -2309,8 +2354,8 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
+@@ -2490,8 +2535,8 @@ pub fn update_sheet(sheet: Arc<Sheet>) -> bool {
     true
  }
  
@@ -363,7 +364,7 @@ index 2df387a9..637d3f93 100644
  pub fn close_sheet(id: u32) {
     active_modal().close_sheet(id, Instant::now());
     force_redraw();
-@@ -2319,7 +2364,7 @@ pub fn close_sheet(id: u32) {
+@@ -2500,7 +2545,7 @@ pub fn close_sheet(id: u32) {
  /// Opens a native GPUI multiline code editor modal for `plugin`.
  pub fn open_code_editor(plugin: String, initial_source: String) {
     resolve_pending_choice();
@@ -372,7 +373,7 @@ index 2df387a9..637d3f93 100644
     set_active(ActiveModal::CodeEditor(CodeEditorModal {
        plugin,
        pending_init: Some(initial_source),
-@@ -2344,7 +2389,7 @@ pub fn open_install_url() {
+@@ -2525,7 +2570,7 @@ pub fn open_install_url() {
  /// Opens the one-line field on a plugin's secret setting.
  pub fn open_setting_editor(field: SettingField) {
     resolve_pending_choice();
@@ -381,7 +382,7 @@ index 2df387a9..637d3f93 100644
     set_active(ActiveModal::InstallUrl(InstallUrlModal {
        pending_init: Some(String::new()),
        target: FieldTarget::Setting(field),
-@@ -2353,14 +2398,6 @@ pub fn open_setting_editor(field: SettingField) {
+@@ -2534,14 +2579,6 @@ pub fn open_setting_editor(field: SettingField) {
     }));
  }
  
@@ -396,7 +397,7 @@ index 2df387a9..637d3f93 100644
  /// Opens the one-line field for `prompt`, which gets the text when it is
  /// submitted.
  pub fn open_prompt(prompt: Prompt) {
-@@ -3291,7 +3328,8 @@ fn make_modal_button(
+@@ -3600,7 +3637,8 @@ fn make_modal_button(
     )
  }
  
@@ -406,7 +407,7 @@ index 2df387a9..637d3f93 100644
  const KEPT_ACTION: u64 = u64::MAX;
  
  fn page_action(kept: bool, action: ModalAction) -> u64 {
-@@ -3628,7 +3666,7 @@ fn build_page_body(
+@@ -3937,7 +3975,7 @@ fn build_page_body(
     let mut body = gpui::v_stack(14.0)?;
     gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
     if let Some((label, on_press)) = &spec.back
@@ -415,7 +416,7 @@ index 2df387a9..637d3f93 100644
     {
        body = gpui::push_div(body, back);
     }
-@@ -3717,7 +3755,11 @@ fn build_page_body(
+@@ -4026,7 +4064,11 @@ fn build_page_body(
              let mut block = titled_block(6.0, None, title.as_deref())?;
              let id = format!("sunbird-code-{sec_idx}");
              if let Some(code_box) = build_code_box(msym, &id, text, *monospace, *highlight) {
@@ -428,7 +429,7 @@ index 2df387a9..637d3f93 100644
              }
              body = gpui::push_div(body, block);
           },
-@@ -3779,6 +3821,7 @@ fn build_page_body(
+@@ -4107,6 +4149,7 @@ fn build_page_body(
                 msym,
                 page: *page,
                 on_event,
@@ -436,7 +437,7 @@ index 2df387a9..637d3f93 100644
                 window,
                 app,
              };
-@@ -3796,6 +3839,8 @@ struct Tree<'a> {
+@@ -4257,6 +4300,8 @@ struct Tree<'a> {
     msym:     &'a ModalSymbols,
     page:     u64,
     on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
@@ -445,7 +446,7 @@ index 2df387a9..637d3f93 100644
     window:   *mut c_void,
     app:      *mut c_void,
  }
-@@ -3879,9 +3924,12 @@ impl Tree<'_> {
+@@ -4340,9 +4385,12 @@ impl Tree<'_> {
           PageKind::Toggle { label, on } => {
              let on_event = Arc::clone(self.on_event);
              let key = node.key;
@@ -461,7 +462,7 @@ index 2df387a9..637d3f93 100644
              gpui::build_raw_switch(
                 &self.id(node),
                 label,
-@@ -3928,11 +3976,14 @@ impl Tree<'_> {
+@@ -4638,11 +4686,14 @@ impl Tree<'_> {
        };
        let key = node.key;
        let on_event = Arc::clone(self.on_event);
@@ -481,7 +482,7 @@ index 2df387a9..637d3f93 100644
        let wrap = gpui::raw_div()?;
        Some(
           match make_modal_button(&self.id(node), label, variant, BtnSize::Small, action) {
-@@ -3962,9 +4013,13 @@ impl Tree<'_> {
+@@ -4672,9 +4723,13 @@ impl Tree<'_> {
           multiline,
           on_change: &on_change,
        };
@@ -498,7 +499,7 @@ index 2df387a9..637d3f93 100644
        let mut wrap = gpui::raw_div()?;
        gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
        gpui::push_any(&mut wrap, &mut element).then_some(wrap)
-@@ -4219,7 +4274,12 @@ const ROW_LABEL_WEIGHT: f32 = 500.0;
+@@ -4929,7 +4984,12 @@ const ROW_LABEL_WEIGHT: f32 = 500.0;
  
  /// The row above the sections of page `page` that runs `on_press`, labeled
  /// `label`.
@@ -512,7 +513,7 @@ index 2df387a9..637d3f93 100644
     let mut row = gpui::h_row(4.0, false)?;
     if let Some(mut svg) = gpui::svg_any(
        "icons/ChevronSmallLeft.svg",
-@@ -4229,6 +4289,9 @@ fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>, page: u64) -> O
+@@ -4939,6 +4999,9 @@ fn back_row(label: &str, on_press: &Arc<dyn Fn() + Send + Sync>, page: u64) -> O
        gpui::push_any(&mut row, &mut svg);
     }
     row = gpui::push_div(row, plain_text_div(label, None, 14.0)?);
@@ -522,7 +523,7 @@ index 2df387a9..637d3f93 100644
     pressable_row(
        &mut row,
        RowId {
-@@ -4347,34 +4410,44 @@ fn field_block(
+@@ -5057,34 +5120,48 @@ fn field_block(
     Some(block)
  }
  
@@ -575,17 +576,21 @@ index 2df387a9..637d3f93 100644
 +   let kept = kept_fields
 +      .get_mut(field.id)
 +      .expect("the kept field is in the map");
-+   // SAFETY: `app` is live and `kept.entity` is its field.
-+   if kept.shown != text && unsafe { write_field_pending(tf, field_ptr(app, &kept.entity), &text) }
-+   {
-+      kept.shown = text;
-+   }
 +   let entity = kept.entity;
++   let stale = kept.shown != text;
++   if stale {
++      kept.shown.clone_from(&text);
++   }
 +   drop(kept_fields);
++   if stale {
++      // SAFETY: the render's live `app` and `window`, with `KEPT_FIELDS`
++      // released above, and nothing leases the kept field.
++      unsafe { set_field_text(app, window, &entity, &text) };
++   }
     // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,
     // and `multiline` matches the field's section shape.
     Some(unsafe {
-@@ -4555,21 +4628,28 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -5262,21 +5339,28 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     };
  
     let parts: ModalParts = match modal_snapshot {
@@ -619,7 +624,7 @@ index 2df387a9..637d3f93 100644
        },
        Snapshot::Page(spec) => page_parts(msym, &spec, instance_id, false, window, app),
        Snapshot::Choice(spec) => {
-@@ -4795,12 +4875,44 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -5500,12 +5584,44 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
        on_mouse_down(&mut card, &CARD_PRESS_VTBL);
     }
@@ -669,7 +674,7 @@ index 2df387a9..637d3f93 100644
  }
  
  type ModalParts = (String, Option<String>, u8, Option<RawDiv>, Vec<RawButton>);
-@@ -4944,8 +5056,7 @@ const fn card_slot(instance_id: u64, root_page: bool) -> u64 {
+@@ -5666,8 +5782,7 @@ const fn card_slot(instance_id: u64, root_page: bool) -> u64 {
  }
  
  /// Laid out one window to the right, where nothing draws, so GPUI keeps the
@@ -679,7 +684,7 @@ index 2df387a9..637d3f93 100644
  fn hidden_page(
     msym: &ModalSymbols,
     spec: &PageModalSpec,
-@@ -4953,13 +5064,13 @@ fn hidden_page(
+@@ -5675,13 +5790,13 @@ fn hidden_page(
     window: *mut c_void,
     app: *mut c_void,
  ) -> Option<RawDiv> {
@@ -697,7 +702,7 @@ index 2df387a9..637d3f93 100644
     )?;
     let mut holder = gpui::raw_div()?;
     gpui::style_div(&mut holder, |s| {
-@@ -5214,14 +5325,9 @@ mod tests {
+@@ -5936,14 +6051,9 @@ mod tests {
        ]
     }
  
@@ -713,7 +718,7 @@ index 2df387a9..637d3f93 100644
           _ => None,
        }
     }
-@@ -5288,6 +5394,37 @@ mod tests {
+@@ -6010,6 +6120,37 @@ mod tests {
        assert!(state.root.is_none());
     }
  
@@ -751,7 +756,7 @@ index 2df387a9..637d3f93 100644
     #[test]
     fn a_turn_under_a_dialog_keeps_the_dialog_instance_and_no_root() {
        let now = std::time::Instant::now();
-@@ -5393,9 +5530,9 @@ mod tests {
+@@ -6115,9 +6256,9 @@ mod tests {
     }
  
     #[test]
@@ -763,7 +768,7 @@ index 2df387a9..637d3f93 100644
           let mut state = super::ModalState::empty();
           state.open(cover, now);
           state.open_sheet(sheet(7, None, "{}"), now);
-@@ -5407,7 +5544,7 @@ mod tests {
+@@ -6129,7 +6270,7 @@ mod tests {
     }
  
     #[test]
@@ -772,7 +777,7 @@ index 2df387a9..637d3f93 100644
        let now = std::time::Instant::now();
        let mut state = super::ModalState::empty();
        state.open(
-@@ -5420,12 +5557,113 @@ mod tests {
+@@ -6142,12 +6283,113 @@ mod tests {
        );
        state.open_sheet(sheet(7, None, "{}"), now);
        assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
@@ -796,7 +801,7 @@ index 2df387a9..637d3f93 100644
           state.active,
 -         Some(super::ActiveModal::Page { .. })
 +         Some(super::ActiveModal::Page { id: 1, .. })
-+      ));
+       ));
 +      assert!(state.closing.is_none());
 +   }
 +
@@ -811,7 +816,7 @@ index 2df387a9..637d3f93 100644
 +      assert!(matches!(
 +         &state.active,
 +         Some(super::ActiveModal::Page { id: 1, spec }) if spec.back.is_some()
-       ));
++      ));
 +   }
 +
 +   #[test]
@@ -888,7 +893,7 @@ index 2df387a9..637d3f93 100644
     }
  
     #[test]
-@@ -5441,10 +5679,11 @@ mod tests {
+@@ -6163,10 +6405,11 @@ mod tests {
     }
  
     #[test]
@@ -902,7 +907,7 @@ index 2df387a9..637d3f93 100644
        state.open_sheet(sheet(1, None, "{}"), now);
        state.open_sheet(sheet(2, None, "{}"), now);
        assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
-@@ -5469,12 +5708,13 @@ mod tests {
+@@ -6191,12 +6434,13 @@ mod tests {
     fn a_sheet_closed_while_it_waits_never_shows() {
        let now = std::time::Instant::now();
        let mut state = super::ModalState::empty();
@@ -919,10 +924,10 @@ index 2df387a9..637d3f93 100644
        assert!(state.closing.is_none());
        assert!(matches!(state.dismiss(now), super::Dismissed::Modal));
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 6acdec26..1a9c80b2 100644
+index 73343d08..23617f85 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2020,16 +2020,17 @@ declare namespace Phoenix {
+@@ -2057,16 +2057,17 @@ declare namespace Phoenix {
      /// scrim or Escape closes it and runs its `onDismiss`, unless `dismissible` is `false`. It is
      /// 480px wide, at most 90% of the window on each axis, and that tall when `expanded`. Its
      /// `radiusTopLeft` and `radiusTopRight` round the bottom corners too. The newest sheet shows,

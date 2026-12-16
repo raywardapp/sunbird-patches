@@ -1,22 +1,20 @@
-From 6b6928efcd40265e7fffa4fdb1070a21c4a79a49 Mon Sep 17 00:00:00 2001
+From 97ac07f83996889eac8ef662353cb2eed5895ea1 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 21:06:52 +0000
-Subject: [PATCH 046/128] runtime: on desktop, phoenix.stores.sql sees commits
- that are still in the WAL
+Subject: [PATCH 046/137] runtime: on desktop, phoenix.stores.sql keeps the
+ file locks of Phoenix
 
-On Linux and macOS, phoenix.stores.sql opened Phoenix's database as
-immutable. That open misses every transaction that is still in the WAL.
-A plugin could then read an empty or old row until the next checkpoint.
-The query now runs on an in-memory copy of the database with the
-committed WAL frames laid over it. Windows already reads the WAL through
-its read-only open and does not change. This patch does not change
-mobile.
+On Linux and macOS, phoenix.stores.sql opened Phoenix's database for
+each query and closed it after. Closing a descriptor on the file
+releases the POSIX locks of Phoenix's own connection, because these
+locks belong to the process. The query now runs on an in-memory copy of
+the database with the committed WAL frames laid over it, so a plugin
+still sees the transactions that Phoenix has not checkpointed. Windows
+does not change. This patch does not change mobile.
 
 The copy comes from plain reads of the database file and its WAL. It
 never opens the -shm file, takes no locks and writes nothing. The
 runtime reads the database file through a descriptor that stays open.
-Closing a descriptor on the file releases the POSIX locks of Phoenix's
-own connection.
 
 Queries run one at a time on one read-only connection to the copy. That
 connection allows only reads, so a plugin cannot write a file through it
@@ -36,8 +34,8 @@ With a 7.5 MB database and a 5.8 MB WAL, a query with no new commit took
  crates/runtime-desktop/Cargo.toml |   2 +-
  crates/runtime-desktop/src/lib.rs |   5 +-
  crates/runtime/Cargo.toml         |   3 +-
- crates/runtime/src/store.rs       | 703 ++++++++++++++++++++++++++++++
- 4 files changed, 710 insertions(+), 3 deletions(-)
+ crates/runtime/src/store.rs       | 700 ++++++++++++++++++++++++++++++
+ 4 files changed, 707 insertions(+), 3 deletions(-)
 
 diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
 index 38a99b85..f605dfd7 100644
@@ -53,10 +51,10 @@ index 38a99b85..f605dfd7 100644
  phoenix-themes     = { workspace = true }
  phoenix-ui-desktop = { workspace = true }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index b87d0f48..d7b75c15 100644
+index e0d3c7f2..faaecc9d 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -701,7 +701,10 @@ impl Platform for Desktop {
+@@ -815,7 +815,10 @@ impl Platform for Desktop {
     }
  
     fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
@@ -69,10 +67,10 @@ index b87d0f48..d7b75c15 100644
  
     fn discord(
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
-index b1ccf770..fd5554a5 100644
+index 7e823259..90e10540 100644
 --- a/crates/runtime/Cargo.toml
 +++ b/crates/runtime/Cargo.toml
-@@ -30,7 +30,8 @@ rquickjs = { features = [ "bindgen" ], workspace = true }
+@@ -31,7 +31,8 @@ rquickjs = { features = [ "bindgen" ], workspace = true }
  libc = { workspace = true }
  
  [features]
@@ -83,10 +81,10 @@ index b1ccf770..fd5554a5 100644
  [lints]
  workspace = true
 diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
-index cfec8068..cbcf3f58 100644
+index 768f54c8..0ee5dd21 100644
 --- a/crates/runtime/src/store.rs
 +++ b/crates/runtime/src/store.rs
-@@ -15,7 +15,27 @@ use std::{
+@@ -16,7 +16,27 @@ use std::{
        PoisonError,
     },
  };
@@ -114,7 +112,7 @@ index cfec8068..cbcf3f58 100644
  #[cfg(feature = "sqlite")]
  use rusqlite::{
     Connection,
-@@ -246,6 +266,338 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
+@@ -321,6 +341,339 @@ fn open(database: &Path) -> rusqlite::Result<Connection> {
  pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
     let conn = open(database)?;
     let _ = conn.busy_timeout(Duration::from_secs(3));
@@ -123,8 +121,9 @@ index cfec8068..cbcf3f58 100644
 +
 +/// [`query`] over an in-memory copy of Phoenix's database and its WAL.
 +///
-+/// [`open`] opens the database as immutable on these platforms and misses the
-+/// transactions that Phoenix has committed to its WAL and not checkpointed.
++/// [`open`] opens the database for each query and closes it after. Closing a
++/// descriptor on the file releases the POSIX locks of Phoenix's own
++/// connection, because these locks belong to the process.
 +///
 +/// The copy comes from plain reads of the database and WAL files. It never
 +/// opens the `-shm`, takes no locks and writes nothing. The copy is kept
@@ -453,7 +452,7 @@ index cfec8068..cbcf3f58 100644
     let mut stmt = conn.prepare(sql)?;
     let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
     let col_count = columns.len();
-@@ -282,6 +634,8 @@ impl From<rusqlite::Error> for StoreError {
+@@ -357,6 +710,8 @@ impl From<rusqlite::Error> for StoreError {
  
  #[cfg(test)]
  mod tests {
@@ -462,7 +461,7 @@ index cfec8068..cbcf3f58 100644
     use std::time::{
        Duration,
        SystemTime,
-@@ -289,6 +643,355 @@ mod tests {
+@@ -364,6 +719,351 @@ mod tests {
  
     use super::*;
  
@@ -505,10 +504,6 @@ index cfec8068..cbcf3f58 100644
 +         .unwrap();
 +      let sql = "SELECT v FROM meta WHERE k = 'me'";
 +
-+      assert_eq!(
-+         value(&sqlite(&path, sql, &[]).unwrap()).as_deref(),
-+         Some("checkpointed")
-+      );
 +      assert_eq!(
 +         value(&snapshot(&path, sql, &[]).unwrap()).as_deref(),
 +         Some("in the WAL")
@@ -816,5 +811,5 @@ index cfec8068..cbcf3f58 100644
 +   }
 +
     #[test]
-    fn database_prefers_the_main_account() {
+    fn database_prefers_the_account_in_front() {
        let files = std::env::temp_dir().join(format!("phoenix-store-{}", std::process::id()));

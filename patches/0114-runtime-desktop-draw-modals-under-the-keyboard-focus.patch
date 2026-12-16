@@ -1,7 +1,7 @@
-From c541b7ea586a15fc8d562521f976a08ad3e08a5a Mon Sep 17 00:00:00 2001
+From 2b34854fc504c9dce6dd3d8e6899adac5a0f762c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 12:45:09 +0000
-Subject: [PATCH 114/128] runtime-desktop: draw modals under the keyboard focus
+Subject: [PATCH 114/137] runtime-desktop: draw modals under the keyboard focus
  ring
 
 Desktop Phoenix draws the keyboard focus ring in a Deferred at a
@@ -22,16 +22,15 @@ priority of the modal layer, as before.
 ---
  crates/runtime-desktop/src/located.rs |   4 +
  crates/runtime-desktop/src/modal.rs   |  27 ++++--
- crates/sigs/src/locate.rs             |  53 ++++++++++
+ crates/sigs/src/locate.rs             |  54 +++++++++++
  crates/sigs/src/locate/modal.rs       | 133 +++++++++++++++++++++++---
- crates/sigs/src/locate/rows.rs        |  45 +--------
- 5 files changed, 199 insertions(+), 63 deletions(-)
+ 4 files changed, 196 insertions(+), 22 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index afdaae77..183db4bf 100644
+index 4561dc37..c6ce8efb 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -340,6 +340,8 @@ pub static SELECTABLE: Locator<Selectable> =
+@@ -418,6 +418,8 @@ pub static SELECTION_COPY: Locator<usize> =
  pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
  pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
  pub static LAYERS: Locator<Layers> = Locator::new("modal::layers", |ix| modal::layers(ix));
@@ -40,7 +39,7 @@ index afdaae77..183db4bf 100644
  pub static DISMISS_STACK: Locator<DismissStack> =
     Locator::new("dismiss_stack::dismiss_stack", |ix| {
        dismiss_stack::dismiss_stack(ix)
-@@ -421,6 +423,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -524,6 +526,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &RAIL_ITEM,
        &DISMISS_STACK,
        &LAYERS,
@@ -50,10 +49,10 @@ index afdaae77..183db4bf 100644
        &STREAM_QUALITY,
        &SERVER_TOOLTIP,
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 8ebabea7..75140529 100644
+index 75a4d890..0b318cf7 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -635,7 +635,8 @@ struct RawDeferred {
+@@ -714,7 +714,8 @@ struct RawDeferred {
  /// [`phoenix_sigs::locate::modal::layers`].
  struct Layers {
     deferred_into_any: DeferredIntoAnyFn,
@@ -63,7 +62,7 @@ index 8ebabea7..75140529 100644
     modal:             usize,
  }
  
-@@ -1642,14 +1643,22 @@ pub fn install_layers(ix: &crate::located::LazyIndex<'_>) {
+@@ -1769,14 +1770,22 @@ pub fn install_layers(ix: &crate::located::LazyIndex<'_>) {
        );
        return;
     };
@@ -95,10 +94,10 @@ index 8ebabea7..75140529 100644
     log::info!(
        "desktop modal: modals draw at layer priority {:#x}",
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index c3a1f3cd..19fc64c6 100644
+index 4f085590..24242c11 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -637,6 +637,18 @@ pub const LOCATORS: &[Locator] = &[
+@@ -788,6 +788,18 @@ pub const LOCATORS: &[Locator] = &[
        run:      |ix| modal::layers(ix).map(|found| format!("{found:x?}")),
     },
     #[cfg(desktop_locators)]
@@ -117,14 +116,14 @@ index c3a1f3cd..19fc64c6 100644
     Locator {
        name:     "mana select",
        families: DESKTOP,
-@@ -2774,3 +2786,44 @@ mod tests {
+@@ -3710,3 +3722,45 @@ mod tests {
        assert!(x11_pick([(0x1000, two)], RDI).is_err());
     }
  }
 +
 +/// An ELF image of x86 `code` at 0x1000, its functions at the ULEB128 deltas
 +/// in `starts` from 0x800.
-+#[cfg(test)]
++#[cfg(all(test, desktop_locators))]
 +pub(crate) fn code_image(
 +   code: Vec<u8>,
 +   starts: &'static [u8],
@@ -157,13 +156,14 @@ index c3a1f3cd..19fc64c6 100644
 +      eh_frame_hdr:    None,
 +      arm_exidx:       None,
 +      pdata:           None,
++      guard_dispatch:  None,
 +      pointer_width:   8,
 +      function_starts: Some(FunctionStarts::new(0x3000, starts.len(), 0x800)),
 +      data_hits:       DataHits::default(),
 +   }
 +}
 diff --git a/crates/sigs/src/locate/modal.rs b/crates/sigs/src/locate/modal.rs
-index 0a7cf942..903d29ab 100644
+index 1b43efa3..738fdc72 100644
 --- a/crates/sigs/src/locate/modal.rs
 +++ b/crates/sigs/src/locate/modal.rs
 @@ -1,10 +1,13 @@
@@ -185,7 +185,7 @@ index 0a7cf942..903d29ab 100644
  };
  
  use iced_x86::{
-@@ -40,6 +43,9 @@ use crate::{
+@@ -49,6 +52,9 @@ use crate::{
     one,
  };
  
@@ -195,7 +195,7 @@ index 0a7cf942..903d29ab 100644
  const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
  
  /// What the native modal overlay builds and hooks.
-@@ -369,6 +375,53 @@ pub fn layers(ix: &Index<'_>) -> Found<Layers> {
+@@ -445,6 +451,53 @@ pub fn layers(ix: &Index<'_>) -> Found<Layers> {
     })
  }
  
@@ -249,7 +249,7 @@ index 0a7cf942..903d29ab 100644
  /// `(into_any, priority)` for each call in `steps` that `erases` and that gets,
  /// in `deferred_arg`, a `Deferred` whose priority the call before it returned
  /// and nothing changed in between.
-@@ -1050,14 +1103,21 @@ pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
+@@ -1213,14 +1266,21 @@ pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
  
  #[cfg(test)]
  mod tests {
@@ -279,7 +279,7 @@ index 0a7cf942..903d29ab 100644
     };
  
     const ISA: Isa = Isa::X86_64 { win64: false };
-@@ -1128,4 +1188,51 @@ mod tests {
+@@ -1291,4 +1351,51 @@ mod tests {
        });
        assert!(found.is_empty());
     }
@@ -331,88 +331,3 @@ index 0a7cf942..903d29ab 100644
 +      assert!(focus_ring_of(rings(0x1000_03FD, 0x405), &[OTHER]).is_err());
 +   }
  }
-diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
-index b53750c4..a5c34d56 100644
---- a/crates/sigs/src/locate/rows.rs
-+++ b/crates/sigs/src/locate/rows.rs
-@@ -1382,16 +1382,6 @@ const fn store(step: &Step) -> Option<(Reg, Reg, isize)> {
- 
- #[cfg(test)]
- mod tests {
--   use std::borrow::Cow;
--
--   use phoenix_hook::image::{
--      DataHits,
--      Format,
--      FunctionStarts,
--      Image,
--      Segment,
--   };
--
-    use super::{
-       MemberListRow,
-       MemberName,
-@@ -1406,6 +1396,7 @@ mod tests {
-          Index,
-          Isa,
-       },
-+      locate::code_image,
-    };
- 
-    fn add(at: usize, child: usize, from: Option<usize>) -> NameAdd {
-@@ -1501,36 +1492,8 @@ mod tests {
-       0x80, 0x10, 0xB8, 0x01, 0x01, 0x0E, 0x1B, 0x02, 0x06, 0x06, 0x00,
-    ];
- 
--   fn image_of(code: Vec<u8>, starts: &'static [u8]) -> Image<'static> {
--      Image {
--         path:            String::new(),
--         format:          Format::Elf,
--         build_id:        None,
--         segments:        vec![
--            Segment {
--               addr:       CLOSURE,
--               bytes:      Cow::Owned(code),
--               executable: true,
--               writable:   false,
--            },
--            Segment {
--               addr:       0x3000,
--               bytes:      Cow::Borrowed(starts),
--               executable: false,
--               writable:   false,
--            },
--         ],
--         eh_frame_hdr:    None,
--         arm_exidx:       None,
--         pdata:           None,
--         pointer_width:   8,
--         function_starts: Some(FunctionStarts::new(0x3000, starts.len(), 0x800)),
--         data_hits:       DataHits::default(),
--      }
--   }
--
-    fn name_calls_in(code: Vec<u8>, div: (usize, usize)) -> Found<Vec<usize>> {
--      let image = image_of(code, &STARTS);
-+      let image = code_image(code, &STARTS);
-       let ix = Index::new(&image, Isa::X86_64 { win64: false });
-       match name_calls(&ix, CLOSURE, false, 0x10, div)? {
-          MemberName::Calls { sites, .. } => Ok(sites),
-@@ -1605,7 +1568,7 @@ mod tests {
- 
-    #[test]
-    fn the_member_list_hook_is_on_the_member_branch() {
--      let image = image_of(LIST_ROW.to_vec(), &LIST_STARTS);
-+      let image = code_image(LIST_ROW.to_vec(), &LIST_STARTS);
-       let ix = Index::new(&image, Isa::X86_64 { win64: false });
-       let row = ix
-          .func(CLOSURE)
-@@ -1626,7 +1589,7 @@ mod tests {
-    fn list_row_with(at: usize, bytes: &[u8]) -> Found<MemberListRow> {
-       let mut code = LIST_ROW.to_vec();
-       code[at..at + bytes.len()].copy_from_slice(bytes);
--      let image = image_of(code, &LIST_STARTS);
-+      let image = code_image(code, &LIST_STARTS);
-       let ix = Index::new(&image, Isa::X86_64 { win64: false });
-       ix.func(CLOSURE)
-          .and_then(|func| member_list_row_in(&ix, func))

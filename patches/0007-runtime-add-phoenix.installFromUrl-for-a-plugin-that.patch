@@ -1,7 +1,7 @@
-From 5aedf8485c611cbd7a4f0d01716163ae82008a5f Mon Sep 17 00:00:00 2001
+From b9e6f15a18d71b8f749642d863ecf818d4125710 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:15:14 +0000
-Subject: [PATCH 007/128] runtime: add phoenix.installFromUrl for a plugin that
+Subject: [PATCH 007/137] runtime: add phoenix.installFromUrl for a plugin that
  updates itself
 
 A plugin can download a new version of its own code from an https URL.
@@ -28,10 +28,10 @@ and the old copy loads again.
  5 files changed, 125 insertions(+), 6 deletions(-)
 
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 0c76cd8e..92afd534 100644
+index e6dc566f..0ac1d5d7 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1070,6 +1070,15 @@ declare namespace Phoenix {
+@@ -1084,6 +1084,15 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;
@@ -48,7 +48,7 @@ index 0c76cd8e..92afd534 100644
      readonly theme?: Theme;
    }
 diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
-index bd6bf6be..0fb66ef1 100644
+index c11db6aa..f99d390f 100644
 --- a/crates/runtime/src/js/background.rs
 +++ b/crates/runtime/src/js/background.rs
 @@ -66,7 +66,10 @@ impl Engine {
@@ -63,19 +63,19 @@ index bd6bf6be..0fb66ef1 100644
              Settlement::Text(Ok(text)) => {
                 rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
              },
-@@ -112,6 +115,7 @@ pub enum Settlement {
+@@ -106,6 +109,7 @@ pub enum Settlement {
+    Int(Result<i32, String>),
+    Rows(Result<store::Rows, store::StoreError>),
     Json(Result<Option<String>, store::StoreError>),
-    /// A command's `ok` value as JSON.
-    Command(Result<String, discord::DiscordError>),
 +   Done(Result<(), String>),
  }
  
  /// Runs `work` on its own thread and returns a promise it settles. The
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index af3bad43..c2526255 100644
+index c4ad0633..051e23ca 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -536,7 +536,7 @@ impl Engine {
+@@ -538,7 +538,7 @@ impl Engine {
              let permissions = Arc::new(permissions);
              self.with(|ctx| {
                 let run = || -> rquickjs::Result<()> {
@@ -84,7 +84,7 @@ index af3bad43..c2526255 100644
                    compile(&ctx, source)?.call((phoenix,))
                 };
                 run()
-@@ -793,7 +793,7 @@ impl Engine {
+@@ -819,7 +819,7 @@ impl Engine {
        let result = self.console.with(|ctx| {
           let run = || -> rquickjs::Result<String> {
              if !ctx.globals().contains_key("phoenix")? {
@@ -93,7 +93,7 @@ index af3bad43..c2526255 100644
                 if let Some(platform) = crate::platform() {
                    platform.console(&ctx, &phoenix)?;
                 }
-@@ -962,11 +962,43 @@ fn camel_case(name: &str) -> String {
+@@ -989,11 +989,43 @@ fn camel_case(name: &str) -> String {
        .collect()
  }
  
@@ -137,7 +137,7 @@ index af3bad43..c2526255 100644
     permissions: &Arc<Permissions>,
  ) -> rquickjs::Result<Object<'js>> {
     ctx.userdata::<Registry<'js>>()
-@@ -1018,6 +1050,10 @@ fn api<'js>(
+@@ -1059,6 +1091,10 @@ fn api<'js>(
        api.set("stores", stores_object(ctx, plugin)?)?;
     }
     api.set("discord", discord_object(ctx, plugin, permissions)?)?;
@@ -149,10 +149,10 @@ index af3bad43..c2526255 100644
     let owner = plugin.to_owned();
     api.set(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 13068058..ffd0193b 100644
+index 125cdf41..48ad46b5 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -180,6 +180,12 @@ pub enum Error {
+@@ -192,6 +192,12 @@ pub enum Error {
        expected: String,
        actual:   String,
     },
@@ -165,7 +165,7 @@ index 13068058..ffd0193b 100644
  }
  
  pub struct State {
-@@ -863,6 +869,70 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+@@ -977,6 +983,70 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
     add(name, bytes, &download, None)
  }
  
@@ -237,10 +237,10 @@ index 13068058..ffd0193b 100644
  pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, Error> {
     let name = installer::name_of(file, &[file], None).map_err(|err| {
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index fb8a2779..28ab36e9 100644
+index 860ba2fa..ae73fccc 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
-@@ -104,7 +104,7 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
+@@ -141,7 +141,7 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
  static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
  
  /// How far a plugin update got.
@@ -249,7 +249,7 @@ index fb8a2779..28ab36e9 100644
     Installed,
     /// The user kept the running copy over an update that adds these.
     Declined(Vec<Permission>),
-@@ -545,7 +545,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -631,7 +631,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
  }
  
  /// A plugin as the site ships it.
@@ -258,7 +258,7 @@ index fb8a2779..28ab36e9 100644
     Js(String),
     Wasm(Vec<u8>),
  }
-@@ -570,7 +570,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
+@@ -656,7 +656,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
  
  /// Installs `fetched` as plugin `name`, asking `allow` first when it reaches
  /// past what the user agreed to.

@@ -1,7 +1,7 @@
-From d23895cb4022044b39dd750c9c49afda8bcd9107 Mon Sep 17 00:00:00 2001
+From e73ed041350b0b4bd8861efc0e8506d73431b6ee Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 03:15:14 +0000
-Subject: [PATCH 106/128] runtime-desktop: read the Discord build from the
+Subject: [PATCH 106/137] runtime-desktop: read the Discord build from the
  executable on Linux
 
 The runtime read the Discord version from the desktop entry that the
@@ -16,15 +16,15 @@ memory.
 ---
  Cargo.lock                                    |  1 +
  crates/runtime-desktop/Cargo.toml             |  3 +
- crates/runtime-desktop/src/discord_version.rs | 65 ++++++++++++++-----
+ crates/runtime-desktop/src/discord_version.rs | 77 +++++++++++++------
  crates/runtime/phoenix.d.ts                   |  4 +-
- 4 files changed, 53 insertions(+), 20 deletions(-)
+ 4 files changed, 58 insertions(+), 27 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 27fe7ae5..f14398b7 100644
+index c05004d2..e93ae1eb 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1324,6 +1324,7 @@ version = "0.7.2"
+@@ -1363,6 +1363,7 @@ version = "0.8.4"
  dependencies = [
   "libc",
   "log",
@@ -46,7 +46,7 @@ index 67c5da56..acb0983d 100644
  [lints]
  workspace = true
 diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
-index dffa2653..253b2cfc 100644
+index 5bb57f07..cec5b1f3 100644
 --- a/crates/runtime-desktop/src/discord_version.rs
 +++ b/crates/runtime-desktop/src/discord_version.rs
 @@ -3,7 +3,7 @@
@@ -58,17 +58,36 @@ index dffa2653..253b2cfc 100644
  pub fn unchecked(
     flag: Option<&OsStr>,
     installed: impl FnOnce() -> Option<String>,
-@@ -15,25 +15,41 @@ pub fn unchecked(
+@@ -15,35 +15,49 @@ pub fn unchecked(
     }
  }
  
 -/// The `AppImage`'s version, from the desktop entry its runtime mounts at
--/// `APPDIR`.
+-/// `APPDIR`, or the one a distribution's package sets in
+-/// `SUNBIRD_DISCORD_VERSION`.
 +/// The build that Phoenix names in its executable, such as
-+/// `0.1.0-dev.20261202182935.gd033504`. Discord's Linux packages carry no
++/// `0.1.0-dev.20261202182935.gd033504`, or the one a distribution's package
++/// sets in `SUNBIRD_DISCORD_VERSION`. Discord's Linux packages carry no
 +/// version file, so this reads the executable in pieces.
  #[cfg(target_os = "linux")]
  pub fn installed() -> Option<String> {
+-   appimage_version().or_else(|| {
+-      std::env::var("SUNBIRD_DISCORD_VERSION")
+-         .ok()
+-         .filter(|version| !version.is_empty())
+-   })
++   std::fs::File::open("/proc/self/exe")
++      .ok()
++      .and_then(build_in)
++      .or_else(|| {
++         std::env::var("SUNBIRD_DISCORD_VERSION")
++            .ok()
++            .filter(|version| !version.is_empty())
++      })
+ }
+ 
+ #[cfg(target_os = "linux")]
+-fn appimage_version() -> Option<String> {
 -   let dir = std::env::var_os("APPDIR")?;
 -   std::fs::read_dir(dir)
 -      .ok()?
@@ -84,10 +103,6 @@ index dffa2653..253b2cfc 100644
 -                  .map(|version| version.trim().to_owned())
 -            })
 -      })
-+   build_in(std::fs::File::open("/proc/self/exe").ok()?)
-+}
-+
-+#[cfg(target_os = "linux")]
 +fn build_in(mut exe: impl std::io::Read) -> Option<String> {
 +   const MARK: &[u8] = b"phoenix_desktop";
 +   const LONGEST: usize = 64;
@@ -117,7 +132,7 @@ index dffa2653..253b2cfc 100644
  }
  
  /// The exe's version, from its version resource's `FileVersion` string.
-@@ -80,6 +96,19 @@ mod tests {
+@@ -90,6 +104,19 @@ mod tests {
  
     use super::unchecked;
  
@@ -138,10 +153,10 @@ index dffa2653..253b2cfc 100644
     fn unchecked_needs_the_launcher_flag() {
        let installed = || Some("0.1.0.2383".to_owned());
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 9301d75d..934d091c 100644
+index 9ff2fafc..4f3b8c6c 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1130,8 +1130,8 @@ declare namespace Phoenix {
+@@ -1144,8 +1144,8 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;

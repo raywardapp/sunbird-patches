@@ -1,7 +1,7 @@
-From 5a3cfc0350a60bcf7fea937002987e121d3f849e Mon Sep 17 00:00:00 2001
+From f8d7b79e862a6453d9b2694959010b8796ea82f5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 14:47:07 +0000
-Subject: [PATCH 015/128] runtime: plugin answers are asked anew when Discord
+Subject: [PATCH 015/137] runtime: plugin answers are asked anew when Discord
  signs in another account
 
 On mobile, a gateway READY names the account for its session. Changing
@@ -26,7 +26,7 @@ runtime logs the error and phoenix.discord.me() returns null.
  9 files changed, 246 insertions(+), 65 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index bcecd9b0..3b76c824 100644
+index 5b4a162e..830556b0 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -70,6 +70,7 @@ pub fn ui_evaluate(
@@ -68,10 +68,10 @@ index bcecd9b0..3b76c824 100644
           let then = promise.then()?;
           then.call::<_, ()>((rquickjs::function::This(promise.clone()), ok?, err?))
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 9899488a..8fc9f914 100644
+index 470145a7..a54cd997 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -512,6 +512,9 @@ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new()
+@@ -519,6 +519,9 @@ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new()
  static GUARDING: AtomicBool = AtomicBool::new(false);
  const ORIGINALS_CAP: usize = 256;
  const USERNAMES_CAP: usize = 512;
@@ -81,7 +81,7 @@ index 9899488a..8fc9f914 100644
  
  /// Remembers that a plugin hook turned your message `original` into `shown`.
  pub fn remember_original(shown: String, original: String) {
-@@ -602,7 +605,7 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+@@ -609,7 +612,7 @@ pub fn update(id: ContributionId, place: Option<Place>) {
     let mut state = patches();
     if let Some(place) = place {
        if state.pending.insert((id, place.clone())) {
@@ -90,7 +90,7 @@ index 9899488a..8fc9f914 100644
        }
        return;
     }
-@@ -662,23 +665,30 @@ pub fn update_user(id: ContributionId, user: &str) {
+@@ -669,23 +672,30 @@ pub fn update_user(id: ContributionId, user: &str) {
        .into_iter()
        .filter(|place| pending.insert((id, place.clone())))
        .collect::<Vec<_>>();
@@ -126,7 +126,7 @@ index 9899488a..8fc9f914 100644
     queue(Job::Theme(dark));
     for target in targets {
        queue(Job::Refresh(target));
-@@ -720,6 +730,19 @@ pub fn profile_fetched(username: String, id: String) {
+@@ -727,6 +737,19 @@ pub fn profile_fetched(username: String, id: String) {
     }
  }
  
@@ -146,7 +146,7 @@ index 9899488a..8fc9f914 100644
  /// What [`update_button`] does to a button's tint.
  #[derive(Clone, Copy)]
  pub enum TintChange {
-@@ -773,8 +796,13 @@ pub fn with_tree<R>(
+@@ -780,8 +803,13 @@ pub fn with_tree<R>(
  }
  
  /// A plugin settled a `render` or `visible` it returned as a promise.
@@ -192,10 +192,10 @@ index b04bfeae..9693c5fd 100644
        self.pending.remove(&key);
        let Some(target) = self
 diff --git a/crates/runtime-mobile/src/patches/tree.rs b/crates/runtime-mobile/src/patches/tree.rs
-index bc7e511d..c90a3191 100644
+index d04a6875..51210849 100644
 --- a/crates/runtime-mobile/src/patches/tree.rs
 +++ b/crates/runtime-mobile/src/patches/tree.rs
-@@ -100,19 +100,29 @@ pub fn show_tab(tab: ContributionId, user: u64, id: u64, page: &PageSpec) {
+@@ -108,19 +108,29 @@ pub fn show_tab(tab: ContributionId, user: u64, id: u64, page: &PageSpec) {
        id,
        tab: Some((tab, place.clone())),
     });
@@ -233,7 +233,7 @@ index bc7e511d..c90a3191 100644
        },
        Some((phone, None)) => {
           queue(Job::ReplaceTree {
-@@ -132,7 +142,14 @@ pub fn close(id: u64) {
+@@ -140,7 +150,14 @@ pub fn close(id: u64) {
     pages.remove(&phone);
     match tab {
        Some(shown) if pages.values().any(|other| other.tab.as_ref() == Some(&shown)) => {},
@@ -250,7 +250,7 @@ index bc7e511d..c90a3191 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 8977de9c..fde1f89d 100644
+index 2efd6277..79d84021 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -1,18 +1,25 @@
@@ -489,18 +489,18 @@ index 8631035a..37143432 100644
                 .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))
                 .flatten();
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index a47718c2..82f3aace 100644
+index 06c1c3b4..c7571058 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
-@@ -12,6 +12,7 @@ use std::{
-       HashMap,
+@@ -13,6 +13,7 @@ use std::{
        VecDeque,
     },
+    mem,
 +   path::Path,
     sync::{
        Arc,
        Condvar,
-@@ -41,6 +42,10 @@ use crate::{
+@@ -42,6 +43,10 @@ use crate::{
        Permission,
        Permissions,
     },
@@ -511,7 +511,7 @@ index a47718c2..82f3aace 100644
  };
  
  pub const TIMEOUT: Duration = Duration::from_secs(30);
-@@ -832,6 +837,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+@@ -884,6 +889,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
        .authorize(request)
  }
  
@@ -586,9 +586,9 @@ index a47718c2..82f3aace 100644
  #[cfg(test)]
  mod tests {
     use super::*;
-@@ -880,4 +953,13 @@ mod tests {
-       assert!(!filter.matches("POST", "/users/@me/badges"));
-       assert!(!filter.matches("GET", "/users/@me/profile"));
+@@ -1078,4 +1151,13 @@ mod tests {
+       remove_request_hook(id);
+       remove_response_hook(id);
     }
 +
 +   #[test]
@@ -601,7 +601,7 @@ index a47718c2..82f3aace 100644
 +   }
  }
 diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
-index 563dd8d8..b036c2d3 100644
+index d2ddc614..e7e49677 100644
 --- a/crates/runtime/src/js/http.rs
 +++ b/crates/runtime/src/js/http.rs
 @@ -26,7 +26,6 @@ use crate::{
@@ -612,7 +612,7 @@ index 563dd8d8..b036c2d3 100644
  };
  
  /// `{status, ok, headers, text(), json()}`, a subset of the web's `Response`.
-@@ -260,7 +259,7 @@ pub fn discord_object<'js>(
+@@ -229,7 +228,7 @@ pub fn discord_object<'js>(
           allow(&ctx, &granted, "GET", "/users/@me")?;
           let files = state().files_dir();
           in_background(&ctx, &owner, move || {
@@ -622,10 +622,10 @@ index 563dd8d8..b036c2d3 100644
        })?,
     )?;
 diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
-index 83414aa9..cfec8068 100644
+index ae6f9699..768f54c8 100644
 --- a/crates/runtime/src/store.rs
 +++ b/crates/runtime/src/store.rs
-@@ -121,15 +121,23 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
+@@ -123,15 +123,23 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
     {
        return Ok(path);
     }
@@ -652,4 +652,4 @@ index 83414aa9..cfec8068 100644
 +   caches.into_iter().map(|(_, path)| path).collect()
  }
  
- /// Desktop's `desktop.main_account`, the account switched to last.
+ /// The account Desktop runs, `session.json`'s user.

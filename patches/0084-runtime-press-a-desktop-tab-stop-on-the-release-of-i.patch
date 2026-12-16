@@ -1,7 +1,7 @@
-From 33354e31160dfce8337267eeaa23cb954c2f3112 Mon Sep 17 00:00:00 2001
+From 0d885f3b590af2274cc266fd3bb1e7e24741627c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 21:54:37 +0000
-Subject: [PATCH 084/128] runtime: press a desktop tab stop on the release of
+Subject: [PATCH 084/137] runtime: press a desktop tab stop on the release of
  its key
 
 Enter and Space pressed the focused stop on each key-down. X11 sends
@@ -25,8 +25,8 @@ starts in the event, from the copy of the event that the function makes.
  crates/runtime-desktop/src/focus.rs          | 258 ++++++++++--
  crates/runtime-desktop/src/gpui_shortcuts.rs |   5 +
  crates/sigs/src/locate.rs                    |   1 +
- crates/sigs/src/locate/focus.rs              | 399 ++++++++++++++++++-
- 4 files changed, 627 insertions(+), 36 deletions(-)
+ crates/sigs/src/locate/focus.rs              | 400 ++++++++++++++++++-
+ 4 files changed, 628 insertions(+), 36 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
 index 479b5680..2267dcc6 100644
@@ -366,10 +366,10 @@ index 479b5680..2267dcc6 100644
     fn tab_runs_from_the_header_through_the_stops_to_the_footer() {
        assert_eq!(ids(&page(), &paint()), [2, 10, 21, 30, 3]);
 diff --git a/crates/runtime-desktop/src/gpui_shortcuts.rs b/crates/runtime-desktop/src/gpui_shortcuts.rs
-index 11866999..53910183 100644
+index 61b60569..3a7a1cf6 100644
 --- a/crates/runtime-desktop/src/gpui_shortcuts.rs
 +++ b/crates/runtime-desktop/src/gpui_shortcuts.rs
-@@ -38,6 +38,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -46,6 +46,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
        )
     } {
        let _ = ORIGINAL.set(original);
@@ -377,10 +377,10 @@ index 11866999..53910183 100644
        log::info!("gpui shortcuts: installed translated dispatch");
     }
  }
-@@ -94,6 +95,10 @@ fn alt_gr() -> bool {
- unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
+@@ -110,6 +111,10 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
     let original = *ORIGINAL.wait();
     let layout = KEY_DOWN.wait();
+    let mut copy = false;
 +   if !event.is_null() {
 +      // SAFETY: GPUI's live event for `window`, before it dispatches it.
 +      unsafe { crate::focus::on_dispatch(window, event.cast()) };
@@ -389,10 +389,10 @@ index 11866999..53910183 100644
     if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
        // SAFETY: key-down owns the string and five modifier bytes at these offsets.
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index f5f84586..2028d099 100644
+index e81a8870..7c17c1f1 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -864,6 +864,7 @@ pub const LOCATORS: &[Locator] = &[
+@@ -1168,6 +1168,7 @@ pub const LOCATORS: &[Locator] = &[
                 found.tab_listener,
                 found.insert,
                 found.lock_step,
@@ -401,7 +401,7 @@ index f5f84586..2028d099 100644
              ] {
                 hookable(ix, func)?;
 diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
-index b4a2271c..eb5aca37 100644
+index b4a2271c..92f70b4a 100644
 --- a/crates/sigs/src/locate/focus.rs
 +++ b/crates/sigs/src/locate/focus.rs
 @@ -12,10 +12,22 @@
@@ -670,7 +670,7 @@ index b4a2271c..eb5aca37 100644
     };
  
     const ISA: Isa = Isa::X86_64 { win64: false };
-@@ -702,6 +903,200 @@ mod tests {
+@@ -702,6 +903,201 @@ mod tests {
        ]
     }
  
@@ -734,6 +734,7 @@ index b4a2271c..eb5aca37 100644
 +         eh_frame_hdr:    None,
 +         arm_exidx:       None,
 +         pdata:           None,
++         guard_dispatch:  None,
 +         pointer_width:   8,
 +         function_starts: None,
 +         data_hits:       DataHits::default(),

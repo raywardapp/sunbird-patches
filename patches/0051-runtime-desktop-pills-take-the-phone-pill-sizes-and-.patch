@@ -1,7 +1,7 @@
-From d02e3067773524a36f88e3d48084b61bb6f78867 Mon Sep 17 00:00:00 2001
+From 2d1a0431356b39d03b71511ffb9b549fd2a9d6d5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 09:39:05 +0000
-Subject: [PATCH 051/128] runtime: desktop pills take the phone pill sizes and
+Subject: [PATCH 051/137] runtime: desktop pills take the phone pill sizes and
  draw detail
 
 Desktop pills use the sizes of the phone pill. The text is 11 px at
@@ -27,10 +27,10 @@ left out. The code did not check these nodes before.
  5 files changed, 121 insertions(+), 26 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 65a6ea6b..824c9d55 100644
+index bb7e6006..f851c614 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -2200,32 +2200,60 @@ pub struct Pill {
+@@ -2504,32 +2504,60 @@ pub struct Pill {
     pub background: Option<u32>,
     /// An image URL the plugin may draw.
     pub icon:       Option<String>,
@@ -103,7 +103,7 @@ index 65a6ea6b..824c9d55 100644
  pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
     let Some(sym) = SYMBOLS.get() else {
        return;
-@@ -2235,7 +2263,15 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
+@@ -2539,7 +2567,15 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
     };
     let mut pills = pills
        .iter()
@@ -120,7 +120,7 @@ index 65a6ea6b..824c9d55 100644
        .peekable();
     if div.is_null() || pills.peek().is_none() {
        return;
-@@ -2264,6 +2300,20 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
+@@ -2568,6 +2604,20 @@ pub fn append_pills(div: *mut c_void, pills: &[Pill], lead: f32) {
        {
           b.push_any(&mut wrap, &mut text);
        }
@@ -142,10 +142,10 @@ index 65a6ea6b..824c9d55 100644
     }
     let mut any = MaybeUninit::<RawAnyElement>::uninit();
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 1d9b98a7..9a7151cd 100644
+index d9a97a08..50c17514 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
-@@ -56,6 +56,7 @@ use crate::{
+@@ -57,6 +57,7 @@ use crate::{
     cache::BoundedCache,
     gpui::{
        self,
@@ -153,7 +153,7 @@ index 1d9b98a7..9a7151cd 100644
        PILL_ICON,
        Pill,
        SharedString,
-@@ -718,6 +719,7 @@ pub fn set_pill(key: Key, ask: u64, id: u64, priority: i32, pill: Option<Pill>)
+@@ -845,6 +846,7 @@ pub fn set_pill(key: Key, ask: u64, id: u64, priority: i32, pill: Option<Pill>)
                 text:       String::new(),
                 color:      None,
                 background: None,
@@ -161,7 +161,7 @@ index 1d9b98a7..9a7151cd 100644
              })
           })
        },
-@@ -848,6 +850,9 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -975,6 +977,9 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
        });
        if let Some(icon) = &pill.icon {
           wrap = push_icon(nodes, wrap, icon);
@@ -171,7 +171,7 @@ index 1d9b98a7..9a7151cd 100644
        }
        if !pill.text.is_empty() {
           let text = SmolStr::new(&pill.text);
-@@ -855,6 +860,21 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -982,6 +987,21 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           // nothing.
           wrap = unsafe { (nodes.push_text)(wrap, &raw const text) };
        }
@@ -184,22 +184,22 @@ index 1d9b98a7..9a7151cd 100644
 +         let child = detail_node(nodes, detail);
 +         if !child.is_null() {
 +            // SAFETY: `child_node` moves both handles and returns the pill's.
-+            wrap = unsafe { (symbols.child_node)(wrap, child) };
++            wrap = unsafe { (symbols.nodes.child_node)(wrap, child) };
 +            if wrap.is_null() {
 +               break;
 +            }
 +         }
 +      }
        // SAFETY: `child_node` moves both handles and returns the row's.
-       row = unsafe { (symbols.child_node)(row, wrap) };
+       row = unsafe { (symbols.nodes.child_node)(row, wrap) };
        if row.is_null() {
-@@ -865,6 +885,25 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
-    unsafe { (symbols.child_node)(node, row) }
+@@ -992,6 +1012,25 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+    unsafe { (symbols.nodes.child_node)(node, row) }
  }
  
 +/// A node holding `detail` in the detail's weight, or null when Discord makes
 +/// none.
-+fn detail_node(nodes: &Nodes, detail: &str) -> *mut c_void {
++fn detail_node(nodes: &PillNodes, detail: &str) -> *mut c_void {
 +   // SAFETY: Discord's constructor of an empty node.
 +   let mut node = unsafe { (nodes.node_new)() };
 +   if node.is_null() {
@@ -216,10 +216,10 @@ index 1d9b98a7..9a7151cd 100644
 +   unsafe { (nodes.push_text)(node, &raw const text) }
 +}
 +
+ /// Appends `icons` to `node`, each in a `size` px box.
  fn append_icons(
     mut node: *mut c_void,
-    svg_new: SvgNewFn,
-@@ -1334,6 +1373,7 @@ mod tests {
+@@ -1544,6 +1583,7 @@ mod tests {
           color:      None,
           background: None,
           icon:       None,
@@ -228,10 +228,10 @@ index 1d9b98a7..9a7151cd 100644
     }
  
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index e71437ff..1b68d562 100644
+index 54070dbe..2cd979aa 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -404,6 +404,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
+@@ -465,6 +465,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
           color: None,
           background: None,
           icon: None,
@@ -239,7 +239,7 @@ index e71437ff..1b68d562 100644
        });
     }
     let obj = value.as_object()?;
-@@ -433,6 +434,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
+@@ -494,6 +495,7 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, api: &str, value: &Value<'_>) -> Opti
           color: argb("color"),
           background: argb("background"),
           icon,
@@ -260,10 +260,10 @@ index 338eea62..eda8825d 100644
     }
  
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index d73bcd9d..2b6e3e74 100644
+index c94637be..2f57ae69 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1770,12 +1770,13 @@ declare namespace Phoenix {
+@@ -1804,12 +1804,13 @@ declare namespace Phoenix {
      /// draws only its icon inline after that mention, and its `name` in place of the one the
      /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
@@ -283,7 +283,7 @@ index d73bcd9d..2b6e3e74 100644
      addMessageAccessory(options: {
        placement?: "content" | "header" | "author" | "reply" | "mention";
        priority?: number;
-@@ -1839,13 +1840,14 @@ declare namespace Phoenix {
+@@ -1875,13 +1876,14 @@ declare namespace Phoenix {
      /// draws only its icon, its text becomes the accessibility label unless `label` is set, and one
      /// without an icon is not drawn. `ctx.userId` is the row's user, or for a DM or a message
      /// request the user it is with, and is absent for a group DM. `ctx.channelId` is the channel

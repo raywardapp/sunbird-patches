@@ -1,7 +1,7 @@
-From 07f69f723a6c0f2dcda50a20f8f0b53219e67a97 Mon Sep 17 00:00:00 2001
+From 1693e5d079747cc77144e18d25a398d023cbe2a4 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 10:51:50 +0000
-Subject: [PATCH 057/128] runtime: force desktop redraws on X11
+Subject: [PATCH 057/137] runtime: force desktop redraws on X11
 
 Desktop plugin UI forces a redraw when it changes, for example when a
 sheet opens. On Linux, this worked only on Wayland. On X11, an idle GPUI
@@ -27,10 +27,10 @@ Linux arm64 X11 redraws do not change.
  3 files changed, 202 insertions(+)
 
 diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
-index 3fb1941c..9a1c0b4a 100644
+index ad1af3af..49ef03f3 100644
 --- a/crates/runtime-desktop/src/located.rs
 +++ b/crates/runtime-desktop/src/located.rs
-@@ -295,6 +295,9 @@ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
+@@ -309,6 +309,9 @@ pub static PRIMARY_DISPLAY: Locator<locate::LinuxPrimaryDisplay> =
  #[cfg(target_os = "linux")]
  pub static WAYLAND_FRAME: Locator<locate::WaylandFrame> =
     Locator::new("locate::wayland_frame", |ix| locate::wayland_frame(ix));
@@ -40,7 +40,7 @@ index 3fb1941c..9a1c0b4a 100644
  pub static SUBMENU: Locator<SubmenuLayout> = Locator::new("menu::submenu", |ix| menu::submenu(ix));
  pub static MANA_THEME: Locator<ManaTheme> =
     Locator::new("mana_theme::mana_theme", |ix| mana_theme::mana_theme(ix));
-@@ -384,6 +387,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+@@ -476,6 +479,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
        &PRIMARY_DISPLAY,
        #[cfg(target_os = "linux")]
        &WAYLAND_FRAME,
@@ -50,7 +50,7 @@ index 3fb1941c..9a1c0b4a 100644
        &BUILD_EXPIRY,
        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index affb5fa7..8d2fcb0b 100644
+index eca03202..805486d2 100644
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
 @@ -291,6 +291,15 @@ mod linux {
@@ -149,9 +149,9 @@ index affb5fa7..8d2fcb0b 100644
     /// Builds clip pipelines without `vapostproc`, whose frames fail on some VA
     /// drivers and freeze the clip.
     fn skip_va_scaler(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-@@ -701,6 +766,10 @@ mod linux {
-          allow_avdec_h264(image, ix);
-          offer_system_frames();
+@@ -753,6 +818,10 @@ mod linux {
+          #[cfg(target_arch = "x86_64")]
+          check_http_video_source(image, ix);
           install_primary_display(image, ix);
 +         // `x11_refresh` reads only x86-64 code.
 +         if crate::X86_CODE {
@@ -160,7 +160,7 @@ index affb5fa7..8d2fcb0b 100644
           let found = crate::located::WAYLAND_FRAME.get(ix);
           let found = match found {
              Ok(found) => found,
-@@ -731,6 +800,13 @@ mod linux {
+@@ -783,6 +852,13 @@ mod linux {
        }
  
        fn force_redraw(_validation_offset: usize) {
@@ -175,10 +175,10 @@ index affb5fa7..8d2fcb0b 100644
           Self::request_frames();
        }
 diff --git a/crates/runtime-desktop/src/shortcuts.rs b/crates/runtime-desktop/src/shortcuts.rs
-index cf0b6aee..6f0cf3a9 100644
+index 940fe1a0..c84b48be 100644
 --- a/crates/runtime-desktop/src/shortcuts.rs
 +++ b/crates/runtime-desktop/src/shortcuts.rs
-@@ -151,6 +151,7 @@ pub mod linux {
+@@ -182,6 +182,7 @@ pub mod linux {
           CStr,
           c_char,
           c_int,
@@ -186,7 +186,7 @@ index cf0b6aee..6f0cf3a9 100644
           c_void,
        },
        ptr::{
-@@ -181,6 +182,30 @@ pub mod linux {
+@@ -212,6 +213,30 @@ pub mod linux {
        unsafe extern "C" fn(*mut c_void, Dispatcher, *const c_void, *mut c_void) -> c_int;
     type GetClass = unsafe extern "C" fn(*mut c_void) -> *const c_char;
     type NextEvent = unsafe extern "C" fn(*mut c_void) -> *mut u8;
@@ -217,7 +217,7 @@ index cf0b6aee..6f0cf3a9 100644
  
     /// The same bits in `X11` key state and in a Wayland keymap's modifier
     /// mask, whose first indices xkbcommon fixes as Shift, Lock, Control and
-@@ -189,6 +214,8 @@ pub mod linux {
+@@ -220,6 +245,8 @@ pub mod linux {
     const CONTROL: u32 = 1 << 2;
     const ALT: u32 = 1 << 3;
     const KEY_F1: u32 = 59;
@@ -226,7 +226,7 @@ index cf0b6aee..6f0cf3a9 100644
  
     static ADD_DISPATCHER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
     static POLL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-@@ -198,6 +225,8 @@ pub mod linux {
+@@ -229,6 +256,8 @@ pub mod linux {
     static MODIFIERS: AtomicU32 = AtomicU32::new(0);
     /// The evdev code of the taken key still held down, 0 for none.
     static HELD: AtomicU32 = AtomicU32::new(0);
@@ -235,7 +235,7 @@ index cf0b6aee..6f0cf3a9 100644
  
     pub fn tap_modifiers() -> phoenix_runtime::TapModifiers {
        let state = MODIFIERS.load(Ordering::Relaxed);
-@@ -214,6 +243,24 @@ pub mod linux {
+@@ -245,6 +274,24 @@ pub mod linux {
        if let Some(xcb) = open(c"libxcb.so.1") {
           attach(xcb, c"xcb_poll_for_event", poll_detour as *const (), &POLL);
           attach(xcb, c"xcb_wait_for_event", wait_detour as *const (), &WAIT);
@@ -260,7 +260,7 @@ index cf0b6aee..6f0cf3a9 100644
        }
        let Some(wayland) = open(c"libwayland-client.so.0") else {
           log::info!("shortcuts: no libwayland-client, X11 keys only");
-@@ -256,6 +303,72 @@ pub mod linux {
+@@ -287,6 +334,72 @@ pub mod linux {
        }
     }
  
@@ -333,7 +333,7 @@ index cf0b6aee..6f0cf3a9 100644
     /// Whether Discord loses the key with evdev `code`. Releases and repeats of
     /// a taken key go with it, so GPUI never sees half a key.
     fn filter(code: u32, pressed: bool, mods: u32) -> bool {
-@@ -308,6 +421,7 @@ pub mod linux {
+@@ -339,6 +452,7 @@ pub mod linux {
     fn next_event(connection: *mut c_void, slot: &AtomicPtr<c_void>) -> *mut u8 {
        const KEY_PRESS: u8 = 2;
        const KEY_RELEASE: u8 = 3;
@@ -341,7 +341,7 @@ index cf0b6aee..6f0cf3a9 100644
        const EVDEV: u32 = 8;
  
        // SAFETY: sunhook filled `slot` with the original before hooking.
-@@ -328,6 +442,13 @@ pub mod linux {
+@@ -359,6 +473,13 @@ pub mod linux {
                 u32::from(event.add(28).cast::<u16>().read_unaligned()),
              )
           };

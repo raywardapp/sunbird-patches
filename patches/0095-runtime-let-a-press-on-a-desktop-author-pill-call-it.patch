@@ -1,7 +1,7 @@
-From dc40fbb9ed136a0c512715975b8bb9dff378b477 Mon Sep 17 00:00:00 2001
+From 3cd46453158c88821865a5f620e5949030c89a9c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 08:18:31 +0000
-Subject: [PATCH 095/128] runtime: let a press on a desktop author pill call
+Subject: [PATCH 095/137] runtime: let a press on a desktop author pill call
  its onPress
 
 On desktop, a press on the pill of an author accessory now calls the
@@ -24,9 +24,9 @@ find it, the pill ignores a press.
  crates/runtime-desktop/src/lib.rs          |   4 +
  crates/runtime/phoenix.d.ts                |   9 +-
  crates/sigs/src/locate.rs                  |   1 +
- crates/sigs/src/locate/message_press.rs    | 314 +++++++++++++++++++++
- crates/sigscan/src/main.rs                 |  16 ++
- 9 files changed, 569 insertions(+), 9 deletions(-)
+ crates/sigs/src/locate/message_press.rs    | 318 +++++++++++++++++++++
+ crates/sigscan/src/main.rs                 |  15 +
+ 9 files changed, 572 insertions(+), 9 deletions(-)
  create mode 100644 crates/runtime-desktop/src/author_press.rs
  create mode 100644 crates/sigs/src/locate/message_press.rs
 
@@ -216,23 +216,23 @@ index 00000000..dfdbd835
 +   let _ = worker.send(pill);
 +}
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 7aacc131..a065b690 100644
+index 43b18f1b..2e70e623 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -299,7 +299,7 @@ pub fn fraction(f: f32) -> u64 {
+@@ -436,7 +436,7 @@ pub fn fraction(f: f32) -> u64 {
  }
  
  /// `CursorStyle::PointingHand`.
 -const CURSOR_POINTING_HAND: u8 = 5;
 +pub const CURSOR_POINTING_HAND: u8 = 5;
- 
- pub const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
+ /// `Position::Absolute`.
+ const POSITION_ABSOLUTE: u8 = 1;
  
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index ce4b0f98..ef1d1837 100644
+index 6f9ddef3..f101ebe8 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
-@@ -53,9 +53,11 @@ use crate::{
+@@ -54,9 +54,11 @@ use crate::{
        RenderedAccessory,
        redraw,
     },
@@ -244,7 +244,7 @@ index ce4b0f98..ef1d1837 100644
        PILL_DETAIL_WEIGHT,
        PILL_ICON,
        Pill,
-@@ -822,7 +824,12 @@ fn push_icon(nodes: &Nodes, node: *mut c_void, icon: &str) -> *mut c_void {
+@@ -949,7 +951,12 @@ fn push_icon(nodes: &PillNodes, node: *mut c_void, icon: &str) -> *mut c_void {
     }
  }
  
@@ -255,10 +255,10 @@ index ce4b0f98..ef1d1837 100644
 +   message_id: u64,
 +   pills: Vec<Pill>,
 +) -> *mut c_void {
-    let Some(nodes) = &symbols.nodes else {
+    let Some(nodes) = &symbols.pills else {
        return node;
     };
-@@ -850,6 +857,17 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -977,6 +984,17 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           s.lengths(&s.at.gap, gpui_px(4.0));
           pill_style(s, &pill);
        });
@@ -276,7 +276,7 @@ index ce4b0f98..ef1d1837 100644
        if let Some(icon) = &pill.icon {
           wrap = push_icon(nodes, wrap, icon);
           if wrap.is_null() {
-@@ -1007,7 +1025,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -1142,7 +1160,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
        }
     }
     match std::panic::catch_unwind(|| pills_for((message_id, Spot::Author))) {
@@ -286,10 +286,10 @@ index ce4b0f98..ef1d1837 100644
     }
  }
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 510fcf0b..df6df9dc 100644
+index c130aa23..9bab151b 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -123,6 +123,8 @@ pub struct DesktopAccessory<'js> {
+@@ -124,6 +124,8 @@ pub struct DesktopAccessory<'js> {
     pub priority:  i32,
     pub render:    Function<'js>,
     pub placement: Placement,
@@ -298,7 +298,7 @@ index 510fcf0b..df6df9dc 100644
  }
  
  /// Where a message accessory draws.
-@@ -483,6 +485,7 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -544,6 +546,7 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
     };
     for acc in snapshot {
        let (id, priority) = (acc.id, acc.priority);
@@ -306,7 +306,7 @@ index 510fcf0b..df6df9dc 100644
        restart_budget(ctx);
        match acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx) {
           Ok(val) if val.is_promise() => {
-@@ -496,7 +499,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -557,7 +560,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
                    ask,
                    id,
                    priority,
@@ -316,7 +316,7 @@ index 510fcf0b..df6df9dc 100644
                 );
              });
              let plugin = acc.plugin.clone();
-@@ -516,7 +520,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -577,7 +581,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
                 ask,
                 id,
                 priority,
@@ -326,7 +326,7 @@ index 510fcf0b..df6df9dc 100644
              );
           },
           Err(err) => {
-@@ -745,6 +750,26 @@ pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u
+@@ -806,6 +811,26 @@ pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u
     });
  }
  
@@ -353,7 +353,7 @@ index 510fcf0b..df6df9dc 100644
  /// Evaluates every user accessory for `user_id` while it still waits for
  /// them.
  pub fn render_users(engine: &Engine, user_id: u64) {
-@@ -1073,6 +1098,7 @@ fn add_message_accessory<'js>(
+@@ -1142,6 +1167,7 @@ fn add_message_accessory<'js>(
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
  
     let render = options.get::<_, Function<'js>>("render")?;
@@ -361,7 +361,7 @@ index 510fcf0b..df6df9dc 100644
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
     let placement = match options.get::<_, Option<String>>("placement")?.as_deref() {
        Some("author") if headers::ready(Spot::Author) => Placement::Header(Spot::Author),
-@@ -1101,6 +1127,7 @@ fn add_message_accessory<'js>(
+@@ -1170,6 +1196,7 @@ fn add_message_accessory<'js>(
           priority,
           render,
           placement,
@@ -370,7 +370,7 @@ index 510fcf0b..df6df9dc 100644
        count_accessories(&list);
     }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 905085cb..5560a0bd 100644
+index 40b113a2..e3fad917 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
 @@ -5,6 +5,7 @@
@@ -379,23 +379,23 @@ index 905085cb..5560a0bd 100644
  mod accessories;
 +mod author_press;
  mod avatar_viewer;
+ mod backdrop;
  mod badges;
- mod banner;
-@@ -444,6 +445,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -521,6 +522,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     feature("channels", || channels::install(&image, &ix));
     if let Some(header) = header {
        feature("headers", || headers::install(&image, header));
 +      if headers::ready(headers::Spot::Author) {
 +         feature("author_press", || author_press::install(&image, &ix));
 +      }
-       feature("message", || message::install(&ix));
     } else {
        #[cfg(arm64_desktop)]
+       feature("headers", || headers::arm64::install(&image, &ix));
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index fe37f3cc..b5a5f23b 100644
+index b84df055..a875b0a8 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1774,10 +1774,11 @@ declare namespace Phoenix {
+@@ -1808,10 +1808,11 @@ declare namespace Phoenix {
      /// accessory's `onPress` is never called. On Desktop Phoenix for Linux x86_64, an author
      /// accessory with a background or an icon draws its text, `detail`, icon and background as a
      /// pill sized like the phone pill, and one with neither draws its text alone. The pill ignores
@@ -412,10 +412,10 @@ index fe37f3cc..b5a5f23b 100644
      /// the pill, the reply icon or the mention icon draws the accessory's text under the content,
      /// and calls a mention accessory once per message without `mention`.
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 30553567..69666f3b 100644
+index 3377b7a3..7ed12e6d 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -55,6 +55,7 @@ pub mod media_viewer;
+@@ -69,6 +69,7 @@ pub mod media_viewer;
  pub mod menu;
  #[cfg(desktop_locators)]
  pub mod message;
@@ -425,10 +425,10 @@ index 30553567..69666f3b 100644
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/message_press.rs b/crates/sigs/src/locate/message_press.rs
 new file mode 100644
-index 00000000..9596b682
+index 00000000..01b18948
 --- /dev/null
 +++ b/crates/sigs/src/locate/message_press.rs
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,318 @@
 +//! The press Discord's message rows give a node, and the function that runs a
 +//! pressed node's command.
 +//!
@@ -489,7 +489,11 @@ index 00000000..9596b682
 +   if ix.isa != (Isa::X86_64 { win64: false }) {
 +      return Err("the message press is decoded in System V code only".to_owned());
 +   }
-+   let producers = header.sites.iter().map(|site| site.producer).collect();
++   let producers = header
++      .sites
++      .iter()
++      .filter_map(|site| site.producer)
++      .collect();
 +   let producer = only(producers, "header name producer")?;
 +   let (vtable, alloc, attach, store) = setter(ix, producer)?;
 +   let dispatch = dispatch(ix, vtable)?;
@@ -744,29 +748,28 @@ index 00000000..9596b682
 +   }
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 544150a2..e5cba8cb 100644
+index e2b7cdf5..b6dd6cc1 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -523,6 +523,22 @@ fn check(
-                      )
-                   }),
-             );
-+            report(
-+               "message press",
-+               header
-+                  .as_ref()
-+                  .map_err(|_| "needs the message header".to_owned())
-+                  .and_then(|header| locate::message_press::message_press(ix, header))
-+                  .map(|press| {
-+                     format!(
-+                        "alloc {}, attach {} (store {}), dispatch {}",
-+                        at(press.alloc),
-+                        at(press.attach),
-+                        at(press.store),
-+                        at(press.dispatch)
-+                     )
-+                  }),
-+            );
-          }
-       },
-       // Desktop Phoenix built for arm64, on macOS or Linux.
+@@ -753,6 +753,21 @@ fn check(
+                   locate::header::reply_name(ix)
+                      .map(|reply| format!("{} [rsp+{:#x}]", at(reply.site), reply.slot))
+                });
++               checks.report("message press", || {
++                  header
++                     .as_ref()
++                     .map_err(|_| "needs the message header".to_owned())
++                     .and_then(|header| locate::message_press::message_press(ix, header))
++                     .map(|press| {
++                        format!(
++                           "alloc {}, attach {} (store {}), dispatch {}",
++                           at(press.alloc),
++                           at(press.attach),
++                           at(press.store),
++                           at(press.dispatch)
++                        )
++                     })
++               });
+                checks.report("message header nodes", || {
+                   header
+                      .as_ref()

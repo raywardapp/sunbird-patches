@@ -1,0 +1,603 @@
+From 57040c796ee0e9affbd745d23c9abdd68f00aca1 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 14:14:30 +0000
+Subject: [PATCH 137/137] runtime-mobile: tell plugins about screenshots on
+ Android
+
+A plugin could not know when the user took a screenshot of the app.
+Phoenix has a BugReporter host module for this. BugReporter.watch
+registers a screen capture callback on Android 14 and later, through the
+DETECT_SCREEN_CAPTURE permission in Discord's manifest. On earlier
+versions it watches the media store, which works only when the app can
+already read the user's images.
+
+phoenix.screen.onCapture(handler) now runs the handler after each
+screenshot. The first handler turns watching on, and the runtime turns
+it off when the last handler goes, unless the guest watches too. A guest
+call that turns watching off while a plugin watches keeps it on. A
+handler that a plugin adds before the host names are read or the bridge
+is up starts watching when both are ready. When Android recreates the
+activity, the runtime turns watching on again for the new activity.
+
+For each capture, the host saves a JPEG of the window in the app's cache
+and sends a @screenshot event. The guest gets this event only while it
+watches. For an event that the guest does not get, the runtime releases
+the JPEG through MediaPicker.release, which deletes it.
+---
+ crates/runtime-mobile/src/bridge/jni.rs     |   1 +
+ crates/runtime-mobile/src/bridge/mod.rs     |  12 +-
+ crates/runtime-mobile/src/host.rs           |  50 +++++-
+ crates/runtime-mobile/src/js/mod.rs         |   5 +
+ crates/runtime-mobile/src/js/screen.rs      |  92 +++++++++++
+ crates/runtime-mobile/src/lib.rs            |   9 +-
+ crates/runtime-mobile/src/patches/mod.rs    |  28 ++++
+ crates/runtime-mobile/src/patches/worker.rs |  16 ++
+ crates/runtime-mobile/src/screen.rs         | 174 ++++++++++++++++++++
+ crates/runtime/phoenix.d.ts                 |   9 +
+ 10 files changed, 391 insertions(+), 5 deletions(-)
+ create mode 100644 crates/runtime-mobile/src/js/screen.rs
+ create mode 100644 crates/runtime-mobile/src/screen.rs
+
+diff --git a/crates/runtime-mobile/src/bridge/jni.rs b/crates/runtime-mobile/src/bridge/jni.rs
+index 17ebc367..0cfec21c 100644
+--- a/crates/runtime-mobile/src/bridge/jni.rs
++++ b/crates/runtime-mobile/src/bridge/jni.rs
+@@ -592,6 +592,7 @@ unsafe fn remember_guest_host(env: *mut JNIEnv, obj: jobject, method: jmethodID)
+    } else {
+       log::info!("bridge: GuestHost replaced after the activity was recreated");
+    }
++   crate::patches::resume_capture();
+ }
+ 
+ unsafe extern "system" fn native_dispatch(
+diff --git a/crates/runtime-mobile/src/bridge/mod.rs b/crates/runtime-mobile/src/bridge/mod.rs
+index 54c1d8e7..a5281245 100644
+--- a/crates/runtime-mobile/src/bridge/mod.rs
++++ b/crates/runtime-mobile/src/bridge/mod.rs
+@@ -140,7 +140,7 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
+ }
+ 
+ /// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
+-/// which only Discord's requests and theme need.
++/// which only Discord's requests, the theme and `BugReporter.watch` need.
+ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
+    if phoenix_runtime::remote::enabled()
+       && let Some((module, method)) = phoenix_wire::HostCall::target(head)
+@@ -164,6 +164,10 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
+          },
+       };
+    }
++   #[cfg(target_os = "android")]
++   if crate::screen::wants(head) {
++      return crate::screen::guest_watch(&frame());
++   }
+    if discord::wants(head) {
+       discord::intercept_call(&frame())
+    } else {
+@@ -196,6 +200,12 @@ fn dispatched(payload: &[u8]) -> Action {
+       Action::Pass => {},
+       Action::Replace(rest) => replaced = Some(rest),
+    }
++   #[cfg(target_os = "android")]
++   match crate::screen::filter(replaced.as_deref().unwrap_or(payload)) {
++      Action::Drop => return Action::Drop,
++      Action::Pass => {},
++      Action::Replace(rest) => replaced = Some(rest),
++   }
+    if watching() {
+       match consult(replaced.as_deref().unwrap_or(payload), |sink, frame| {
+          sink.dispatch(frame)
+diff --git a/crates/runtime-mobile/src/host.rs b/crates/runtime-mobile/src/host.rs
+index d04d6ff3..f8149cea 100644
+--- a/crates/runtime-mobile/src/host.rs
++++ b/crates/runtime-mobile/src/host.rs
+@@ -47,8 +47,8 @@ use crate::bridge::{
+ };
+ 
+ /// The numbers, laid out as the module and method of each [`Method`], then
+-/// each [`Event`], then each [`Field`], then each [`Module`], `None` where the
+-/// build lacks the name.
++/// each [`Event`], then each [`Field`], then each [`Module`], then on Android
++/// each [`Capture`], `None` where the build lacks the name.
+ pub struct Table(Vec<Option<u16>>);
+ 
+ impl Table {
+@@ -69,6 +69,49 @@ impl Table {
+    pub fn module(&self, module: Module) -> Option<u16> {
+       self.0[2 * Method::ALL.len() + Event::ALL.len() + Field::ALL.len() + module as usize]
+    }
++
++   #[cfg(target_os = "android")]
++   pub fn capture(&self, name: Capture) -> Option<u16> {
++      self.0[2 * Method::ALL.len()
++         + Event::ALL.len()
++         + Field::ALL.len()
++         + Module::ALL.len()
++         + name as usize]
++   }
++}
++
++/// The names [`crate::screen`] reads, after the names in
++/// [`phoenix_wire::names`]. The patcher does not use them, so they are not
++/// in that crate.
++#[cfg(target_os = "android")]
++#[derive(Clone, Copy)]
++pub enum Capture {
++   Module,
++   Watch,
++   Screenshot,
++   On,
++   File,
++}
++
++#[cfg(target_os = "android")]
++impl Capture {
++   pub const ALL: [Self; 5] = [
++      Self::Module,
++      Self::Watch,
++      Self::Screenshot,
++      Self::On,
++      Self::File,
++   ];
++
++   pub const fn name(self) -> &'static str {
++      match self {
++         Self::Module => "BugReporter",
++         Self::Watch => "BugReporter.watch",
++         Self::Screenshot => "@screenshot",
++         Self::On => "on",
++         Self::File => "file",
++      }
++   }
+ }
+ 
+ #[derive(Debug, flub::Error)]
+@@ -103,7 +146,8 @@ pub fn table() -> Option<&'static Table> {
+ #[cfg(target_os = "android")]
+ pub fn load() -> Result<(), LoadError> {
+    let path = base_apk()?;
+-   let names = phoenix_wire::names::all();
++   let mut names = phoenix_wire::names::all();
++   names.extend(Capture::ALL.map(Capture::name));
+    // The loader ships inside the APK, so a stamp that still matches means the
+    // same Discord and the same names.
+    let saved = phoenix_runtime::state()
+diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
+index a5a7ebad..493f9aca 100644
+--- a/crates/runtime-mobile/src/js/mod.rs
++++ b/crates/runtime-mobile/src/js/mod.rs
+@@ -5,6 +5,7 @@ pub mod bridge;
+ pub mod messages;
+ pub mod mount;
+ pub mod page;
++#[cfg(target_os = "android")] pub mod screen;
+ pub mod themes;
+ pub mod ui;
+ pub mod view;
+@@ -69,6 +70,8 @@ pub struct Mobile<'js> {
+    /// The plugin that started the running `phoenix.rebuild`, and its
+    /// `onProgress`.
+    pub rebuild:       RefCell<Option<(String, Function<'js>)>>,
++   /// `phoenix.screen.onCapture` handlers in registration order, by id.
++   pub captures:      RefCell<Vec<(u64, String, Function<'js>)>>,
+ }
+ 
+ // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+@@ -118,6 +121,8 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+    for id in take_owned(&registry.mounts, name) {
+       patches::mount::unmount(id);
+    }
++   #[cfg(target_os = "android")]
++   screen::forget(&registry, |(_, plugin, _)| plugin == name);
+    crate::bridge::forget_haptics(name);
+    patches::forget(name);
+ }
+diff --git a/crates/runtime-mobile/src/js/screen.rs b/crates/runtime-mobile/src/js/screen.rs
+new file mode 100644
+index 00000000..88ec932b
+--- /dev/null
++++ b/crates/runtime-mobile/src/js/screen.rs
+@@ -0,0 +1,92 @@
++//! `phoenix.screen` on Android.
++
++use std::sync::atomic::{
++   AtomicU64,
++   Ordering,
++};
++
++use phoenix_runtime::js::{
++   Engine,
++   restart_budget,
++};
++use rquickjs::{
++   CatchResultExt,
++   Ctx,
++   Exception,
++   Function,
++   Object,
++   Value,
++};
++
++use crate::js::{
++   Mobile,
++   ui::remover,
++};
++
++pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
++   static NEXT: AtomicU64 = AtomicU64::new(0);
++
++   let object = Object::new(ctx.clone())?;
++   let plugin = plugin.to_owned();
++   object.set(
++      "onCapture",
++      Function::new(
++         ctx.clone(),
++         move |ctx: Ctx<'js>, function: Function<'js>| {
++            let id = NEXT.fetch_add(1, Ordering::Relaxed);
++            let registry = ctx
++               .userdata::<Mobile<'js>>()
++               .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?;
++            let mut watchers = registry.captures.borrow_mut();
++            watchers.push((id, plugin.clone(), function));
++            if watchers.len() == 1 {
++               crate::screen::set_watching(true);
++            }
++            drop(watchers);
++            drop(registry);
++            remover(
++               &ctx,
++               move |ctx| {
++                  if let Some(registry) = ctx.userdata::<Mobile<'js>>() {
++                     forget(&registry, |(held, ..)| *held == id);
++                  }
++               },
++               None,
++            )
++         },
++      )?,
++   )?;
++   Ok(object)
++}
++
++/// Removes the handlers `gone` picks, and stops watching after the last.
++pub fn forget<'js>(registry: &Mobile<'js>, gone: impl Fn(&(u64, String, Function<'js>)) -> bool) {
++   let mut watchers = registry.captures.borrow_mut();
++   let before = watchers.len();
++   watchers.retain(|watcher| !gone(watcher));
++   if before > 0 && watchers.is_empty() {
++      crate::screen::set_watching(false);
++   }
++}
++
++/// Runs every `onCapture` handler, each on a budget of its own.
++pub fn captured(engine: &Engine) {
++   engine.with(|ctx| {
++      let Some(registry) = ctx.userdata::<Mobile<'_>>() else {
++         return;
++      };
++      let handlers = registry
++         .captures
++         .borrow()
++         .iter()
++         .map(|(_, plugin, function)| (plugin.clone(), function.clone()))
++         .collect::<Vec<_>>();
++      drop(registry);
++      for (plugin, function) in handlers {
++         restart_budget(&ctx);
++         if let Err(err) = function.call::<_, Value<'_>>(()).catch(&ctx) {
++            log::error!("[{plugin}] screen.onCapture: {err}");
++         }
++      }
++   });
++}
+diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
+index 98dabd1f..c119398e 100644
+--- a/crates/runtime-mobile/src/lib.rs
++++ b/crates/runtime-mobile/src/lib.rs
+@@ -27,6 +27,7 @@ mod js;
+ mod patches;
+ mod picker;
+ #[cfg(target_os = "android")] mod rebuild;
++#[cfg(target_os = "android")] mod screen;
+ mod settings;
+ mod socket;
+ #[cfg(target_os = "android")] mod staff;
+@@ -177,6 +178,8 @@ impl Platform for Mobile {
+       if permissions.allows(Permission::Hooks) {
+          api.set("bridge", js::bridge::bridge_object(ctx)?)?;
+       }
++      #[cfg(target_os = "android")]
++      api.set("screen", js::screen::object(ctx, plugin)?)?;
+       Ok(())
+    }
+ 
+@@ -234,7 +237,11 @@ impl Platform for Mobile {
+       }
+       std::thread::spawn(|| {
+          match host::load() {
+-            Ok(()) => themes::names_loaded(),
++            Ok(()) => {
++               themes::names_loaded();
++               #[cfg(target_os = "android")]
++               patches::resume_capture();
++            },
+             Err(err) => log::error!("host names: {err}"),
+          }
+       });
+diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
+index c34c817f..ac051048 100644
+--- a/crates/runtime-mobile/src/patches/mod.rs
++++ b/crates/runtime-mobile/src/patches/mod.rs
+@@ -802,6 +802,18 @@ pub fn theme_changed(dark: bool) {
+    }
+ }
+ 
++/// Tells plugins about a screenshot, after the host deletes the JPEG of
++/// `handle`.
++#[cfg(target_os = "android")]
++pub fn captured(handle: Option<String>) {
++   queue(Job::Screenshot(handle));
++}
++
++#[cfg(target_os = "android")]
++pub fn resume_capture() {
++   queue(Job::ResumeCapture);
++}
++
+ /// Phoenix fetched the profile of user `id`. A profile on screen with this
+ /// username and no id of its own is that user's, and draws for them, even
+ /// when an older answer gave the username to someone else.
+@@ -1046,3 +1058,19 @@ fn number(value: &Value) -> Option<f64> {
+ }
+ 
+ const BACKGROUND: Prop = Prop::named("background");
++
++#[cfg(all(test, target_os = "android"))]
++mod tests {
++   use super::{
++      Job,
++      resume_capture,
++      take_jobs,
++   };
++
++   #[test]
++   fn resume_capture_runs_on_the_worker() {
++      let jobs = take_jobs().expect("no test starts the worker");
++      resume_capture();
++      assert!(jobs.try_iter().any(|job| matches!(job, Job::ResumeCapture)));
++   }
++}
+diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
+index 629b97f2..a18069d2 100644
+--- a/crates/runtime-mobile/src/patches/worker.rs
++++ b/crates/runtime-mobile/src/patches/worker.rs
+@@ -87,6 +87,13 @@ pub enum Job {
+    Refresh(Target),
+    /// The app switched to a dark theme (`true`) or the light one.
+    Theme(bool),
++   /// The user took a screenshot. The guest does not get the JPEG of a
++   /// capture with a handle.
++   #[cfg(target_os = "android")]
++   Screenshot(Option<String>),
++   /// Watching for screenshots starts again for the plugins that watch.
++   #[cfg(target_os = "android")]
++   ResumeCapture,
+    Evaluate(ContributionId, Place, u64),
+    Evaluated(ContributionId, Place, Outcome, u64),
+    Press(ContributionId, Place),
+@@ -295,6 +302,15 @@ pub fn run(job: Job) {
+    match job {
+       Job::Refresh(target) => draw(|state| state.redraw(target)),
+       Job::Theme(dark) => callback(|engine| theme::changed(engine, || dark)),
++      #[cfg(target_os = "android")]
++      Job::Screenshot(handle) => {
++         if let Some(handle) = handle {
++            crate::screen::release(handle);
++         }
++         callback(crate::js::screen::captured);
++      },
++      #[cfg(target_os = "android")]
++      Job::ResumeCapture => crate::screen::resume(),
+       Job::Select {
+          pager,
+          contribution,
+diff --git a/crates/runtime-mobile/src/screen.rs b/crates/runtime-mobile/src/screen.rs
+new file mode 100644
+index 00000000..805b934c
+--- /dev/null
++++ b/crates/runtime-mobile/src/screen.rs
+@@ -0,0 +1,174 @@
++//! Screen captures for `phoenix.screen`, through Phoenix's own
++//! `BugReporter.watch`. On Android 14 and later the host registers a screen
++//! capture callback. Before that it watches the media store, and sees a
++//! capture only when the app can already read the user's images.
++//!
++//! Phoenix's guest can watch too, so the guest gets a `@screenshot` event only
++//! while it watches, and the host keeps watching while a plugin does.
++
++use std::sync::atomic::{
++   AtomicBool,
++   Ordering,
++};
++
++use phoenix_wire::{
++   DispatchEvent,
++   HostCall,
++   Key,
++   Value,
++   decode_dispatch,
++   edit_frames,
++};
++
++use crate::{
++   bridge::{
++      self,
++      Action,
++   },
++   host::{
++      self,
++      Capture,
++      Field,
++      Method,
++   },
++   patches,
++};
++
++/// Whether the guest's last `BugReporter.watch` turned watching on.
++static GUEST: AtomicBool = AtomicBool::new(false);
++/// Whether a plugin holds an `onCapture` handler.
++static PLUGINS: AtomicBool = AtomicBool::new(false);
++
++/// Whether a guest call starting with `head` is `BugReporter.watch`.
++pub fn wants(head: &[u8]) -> bool {
++   host::table()
++      .and_then(|table| {
++         Some((
++            table.capture(Capture::Module)?,
++            table.capture(Capture::Watch)?,
++         ))
++      })
++      .is_some_and(|target| HostCall::target(head) == Some(target))
++}
++
++/// Keeps what the guest's `BugReporter.watch` asks for. A call that turns
++/// watching off while a plugin watches reaches the host as a call that keeps
++/// it on.
++pub fn guest_watch(frame: &[u8]) -> Action {
++   let (Ok(mut call), Some(on_key)) = (
++      HostCall::decode(frame),
++      host::table()
++         .and_then(|table| table.capture(Capture::On))
++         .map(Key::new),
++   ) else {
++      return Action::Pass;
++   };
++   let Some(&Value::Bool(on)) = call.args.field(on_key) else {
++      return Action::Pass;
++   };
++   GUEST.store(on, Ordering::Release);
++   if on || !PLUGINS.load(Ordering::Acquire) {
++      return Action::Pass;
++   }
++   call.args = Value::Obj(vec![(on_key, Value::Bool(true))]);
++   Action::Replace(call.encode())
++}
++
++/// Starts or stops watching for plugins. The host stops only when the guest
++/// does not watch either. Before the host names are read and the bridge is up,
++/// [`resume`] starts watching later. Never call it on the main thread.
++pub fn set_watching(on: bool) {
++   PLUGINS.store(on, Ordering::Release);
++   if !on && GUEST.load(Ordering::Acquire) {
++      return;
++   }
++   let Some(table) = host::table().filter(|_| bridge::ready()) else {
++      return;
++   };
++   let (Some(module), Some(method), Some(on_key)) = (
++      table.capture(Capture::Module),
++      table.capture(Capture::Watch),
++      table.capture(Capture::On),
++   ) else {
++      log::warn!("screen: this Discord build has no BugReporter.watch");
++      return;
++   };
++   let call = HostCall {
++      module,
++      method,
++      args: Value::Obj(vec![(Key::new(on_key), Value::Bool(on))]),
++      body: Vec::new(),
++   };
++   if !bridge::invoke(&call.encode()) {
++      log::warn!("screen: could not set BugReporter.watch to {on}");
++   }
++}
++
++/// Starts watching for the plugins that asked before the host names were read
++/// or the bridge was up, or before Android recreated the activity. The worker
++/// runs it, through [`patches::resume_capture`].
++pub fn resume() {
++   if PLUGINS.load(Ordering::Acquire) {
++      set_watching(true);
++   }
++}
++
++/// While a plugin watches, has the worker tell plugins about each capture,
++/// and takes `@screenshot` events out of a dispatch while the guest does not
++/// watch.
++pub fn filter(bytes: &[u8]) -> Action {
++   if !PLUGINS.load(Ordering::Acquire) {
++      return Action::Pass;
++   }
++   let Some(table) = host::table() else {
++      return Action::Pass;
++   };
++   let (Some(screenshot), Some(file_key), Some(handle_key)) = (
++      table.capture(Capture::Screenshot),
++      table.capture(Capture::File).map(Key::new),
++      table.key(Field::Handle),
++   ) else {
++      return Action::Pass;
++   };
++   let Ok(items) = decode_dispatch(bytes) else {
++      return Action::Pass;
++   };
++   let count = items.len();
++   let guest = GUEST.load(Ordering::Acquire);
++   let mut taken = Vec::new();
++   for item in items {
++      let DispatchEvent::Host { event, args, .. } = item.event else {
++         continue;
++      };
++      if event != screenshot {
++         continue;
++      }
++      if guest {
++         patches::captured(None);
++      } else {
++         let handle = args
++            .field(file_key)
++            .and_then(|file| file.field(handle_key))
++            .and_then(Value::as_str)
++            .map(str::to_owned);
++         patches::captured(handle);
++         taken.push((item.offset, None));
++      }
++   }
++   match taken.len() {
++      0 => Action::Pass,
++      len if len == count => Action::Drop,
++      _ => Action::Replace(edit_frames(bytes, &taken)),
++   }
++}
++
++/// Deletes the JPEG the host saved of a capture that the guest does not get.
++pub fn release(handle: String) {
++   if let Err(err) = host::send(
++      Method::MediaPickerRelease,
++      &[(Field::Handles, Value::Arr(vec![Value::Str(handle)]))],
++      Vec::new(),
++   ) {
++      log::warn!("screen: could not delete a capture: {err}");
++   }
++}
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 2a12b66b..530bcd38 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1183,6 +1183,15 @@ declare namespace Phoenix {
+     /// The app's theme. Ash, Dark and Onyx are all `"dark"`. On desktop it is present only
+     /// when the theme detour is installed.
+     readonly theme?: Theme;
++    /// Screenshots of the app, on Android only.
++    readonly screen?: Screen;
++  }
++
++  interface Screen {
++    /// Runs `handler` after each screenshot while the app is open. Android 14 and later detect
++    /// each screenshot. Earlier versions detect one only when the app can already read the
++    /// user's images, and never ask for that permission. Returns a function that removes it.
++    onCapture(handler: () => void): () => void;
+   }
+ 
+   interface Theme {

@@ -1,7 +1,7 @@
-From dff58590eea908297414800ef7218d12ab0e8854 Mon Sep 17 00:00:00 2001
+From 8adea1380287323fcb9b633eceaf102356de7e52 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:46:03 +0000
-Subject: [PATCH 099/128] runtime: let Tab reach the settings icon on a desktop
+Subject: [PATCH 099/137] runtime: let Tab reach the settings icon on a desktop
  plugin card
 
 On desktop, the gear or info icon on each card in Sunbird's plugin
@@ -15,10 +15,10 @@ release of the key, and only when focus is still on the icon. A click
 continues to open the settings.
 ---
  crates/runtime-desktop/src/focus.rs        | 201 ++++++++++++++++++---
- crates/runtime-desktop/src/gpui.rs         |  52 +++++-
+ crates/runtime-desktop/src/gpui.rs         |  22 +++
  crates/runtime-desktop/src/gpui/page.rs    |  11 +-
- crates/runtime-desktop/src/gpui/plugins.rs |  17 +-
- 4 files changed, 249 insertions(+), 32 deletions(-)
+ crates/runtime-desktop/src/gpui/plugins.rs |  29 ++-
+ 4 files changed, 234 insertions(+), 29 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
 index b4ffa61b..62619399 100644
@@ -302,54 +302,10 @@ index b4ffa61b..62619399 100644
     fn a_held_key_presses_once_on_its_release() {
        let mut state = page();
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index a065b690..5d92f1e8 100644
+index 2e70e623..3cf71f73 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1283,8 +1283,17 @@ impl Builder {
-    }
- 
-    /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
--   /// be drawn, running `action` when clicked.
--   fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-+   /// be drawn, running `action` in `window` when clicked. It is the settings
-+   /// tab stop `key`, which Enter and Space press.
-+   fn icon_button(
-+      &self,
-+      svg: &str,
-+      fallback: &str,
-+      action: Action,
-+      key: &str,
-+      window: *mut c_void,
-+      app: *mut c_void,
-+   ) -> Option<RawDiv> {
-       let color = self.theme.muted;
-       let mut button = chain(self.sym.div_flex, self.raw_div());
-       self.style_div(&mut button, |s| {
-@@ -1297,7 +1306,22 @@ impl Builder {
-       } else {
-          button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
-       }
--      Some(self.clickable(button, action))
-+      let mut button = self.clickable(button, action.clone());
-+      let (window, app) = (window as usize, app as usize);
-+      let ring = crate::focus::settings_stop(
-+         &mut button,
-+         key,
-+         app as *mut c_void,
-+         Arc::new(move || {
-+            <ElementClick as crate::modal::Click>::click(
-+               action.clone(),
-+               window as *mut c_void,
-+               app as *mut c_void,
-+            );
-+         }),
-+      );
-+      crate::focus::push_ring(&mut button, ring);
-+      Some(button)
-    }
- 
-    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
-@@ -2608,6 +2632,27 @@ impl DesktopCompat {
+@@ -2927,6 +2927,27 @@ impl DesktopCompat {
     }
  }
  
@@ -377,7 +333,7 @@ index a065b690..5d92f1e8 100644
  /// Draws the Sunbird page into `sret`. `window` and `app` are the settings
  /// section's, which the search box's `TextInput` is built with.
  pub fn render_sunbird_page(
-@@ -2624,6 +2669,7 @@ pub fn render_sunbird_page(
+@@ -2943,6 +2964,7 @@ pub fn render_sunbird_page(
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
        .clear();
@@ -415,19 +371,30 @@ index 1955b045..45cf34e6 100644
        Tab::Catalog => {
           let search = crate::modal::search_field(app, window);
 diff --git a/crates/runtime-desktop/src/gpui/plugins.rs b/crates/runtime-desktop/src/gpui/plugins.rs
-index 2a311458..b62a6a38 100644
+index 53e44a2b..5efa4670 100644
 --- a/crates/runtime-desktop/src/gpui/plugins.rs
 +++ b/crates/runtime-desktop/src/gpui/plugins.rs
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,11 @@
  //! The Plugins tab: one toolbar for search, install and bulk actions, then an
  //! equal-height card grid.
  
-+use std::ffi::c_void;
++use std::{
++   ffi::c_void,
++   sync::Arc,
++};
 +
  use phoenix_runtime::PluginInfo;
  
  use super::{
-@@ -42,6 +44,8 @@ pub(super) fn render_tab(
+@@ -9,6 +14,7 @@ use super::{
+    BtnVariant,
+    Builder,
+    DesktopCompat,
++   ElementClick,
+    PluginFilter,
+    RawDiv,
+    UiState,
+@@ -42,6 +48,8 @@ pub(super) fn render_tab(
     plugins: &[PluginInfo],
     ui: &UiState,
     search: Option<crate::modal::PageField>,
@@ -436,7 +403,7 @@ index 2a311458..b62a6a38 100644
  ) -> RawDiv {
     const FILTERS: [PluginFilter; 3] = [
        PluginFilter::All,
-@@ -71,7 +75,7 @@ pub(super) fn render_tab(
+@@ -71,7 +79,7 @@ pub(super) fn render_tab(
           ui.filter.keeps(plugin)
              && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
        })
@@ -445,7 +412,7 @@ index 2a311458..b62a6a38 100644
        .collect();
     let empty = if plugins.is_empty() {
        "Open Plugin Catalog to install plugins."
-@@ -140,7 +144,7 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
+@@ -143,7 +151,7 @@ const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
  
  /// A plugin's card: its name, description and desktop support on the left,
  /// the gear or info icon and its switch on the right.
@@ -454,19 +421,27 @@ index 2a311458..b62a6a38 100644
     let mut desc = plugin.header.description.clone().unwrap_or_default();
     // The modal shows the whole error; a stack trace would stretch the card.
     if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
-@@ -159,7 +163,14 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
+@@ -167,7 +175,22 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
     } else {
        (INFO_SVG, "i")
     };
 -   if let Some(icon) = b.icon_button(svg, fallback, Action::OpenPlugin(plugin.name.clone())) {
-+   if let Some(icon) = b.icon_button(
-+      svg,
-+      fallback,
-+      Action::OpenPlugin(plugin.name.clone()),
-+      &format!("sunbird-plugin-open-{}", plugin.name),
-+      window,
-+      app,
-+   ) {
++   let open = Action::OpenPlugin(plugin.name.clone());
++   if let Some(mut icon) = b.icon_button(svg, fallback, open.clone()) {
++      let (window, app) = (window as usize, app as usize);
++      let ring = crate::focus::settings_stop(
++         &mut icon,
++         &format!("sunbird-plugin-open-{}", plugin.name),
++         app as *mut c_void,
++         Arc::new(move || {
++            <ElementClick as crate::modal::Click>::click(
++               open.clone(),
++               window as *mut c_void,
++               app as *mut c_void,
++            );
++         }),
++      );
++      crate::focus::push_ring(&mut icon, ring);
        controls = b.push_div(controls, icon);
     }
     // A plugin this platform cannot run has nothing to switch.

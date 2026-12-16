@@ -1,7 +1,7 @@
-From f9dfc045bacce7b427fcc5def854c526c3e49cbc Mon Sep 17 00:00:00 2001
+From f294a473f648533826590356d563e026e7f13a9d Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 11:04:43 +0000
-Subject: [PATCH 133/135] runtime-desktop: do not show the first-launch modal
+Subject: [PATCH 133/137] runtime-desktop: do not show the first-launch modal
 
 On the first start after sign-in, the desktop runtime showed upstream's
 "Welcome to Sunbird" modal. Its two switches set auto_start and
@@ -36,12 +36,12 @@ the -ResetOnboarding switch of dev.ps1 is now -Reset.
  crates/runtime-desktop/src/lib.rs          |   7 +-
  crates/runtime-desktop/src/modal.rs        | 100 +++++++-------
  crates/runtime-desktop/src/onboarding.rs   | 147 ---------------------
- crates/runtime/src/discord.rs              |   9 --
+ crates/runtime/src/discord.rs              |  10 --
  scripts/dev-linux.sh                       |   4 +-
  scripts/dev-macos.sh                       |   2 +-
  scripts/dev.nu                             |   2 +-
  scripts/dev.ps1                            |   4 +-
- 10 files changed, 70 insertions(+), 229 deletions(-)
+ 10 files changed, 70 insertions(+), 230 deletions(-)
  delete mode 100644 crates/runtime-desktop/src/onboarding.rs
 
 diff --git a/crates/runtime-desktop/src/config.rs b/crates/runtime-desktop/src/config.rs
@@ -111,7 +111,7 @@ index 5c33cce2..f99cb1b8 100644
           auto_update:        false,
           patch_build_expiry: false,
 diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
-index 708b9622..74a0408b 100644
+index bc51b1e9..b125f2d0 100644
 --- a/crates/runtime-desktop/src/gpui/general.rs
 +++ b/crates/runtime-desktop/src/gpui/general.rs
 @@ -133,8 +133,8 @@ fn startup_card(b: &Builder) -> RawDiv {
@@ -126,18 +126,18 @@ index 708b9622..74a0408b 100644
           Action::SetStartupSetting(Setter(|config, on| config.auto_update = on)),
        ),
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 45439bef..992c82ee 100644
+index 1e054f29..45caf9bd 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -58,7 +58,6 @@ mod message_fade;
+@@ -69,7 +69,6 @@ mod message_fade;
  mod modal;
  mod notices;
  mod observers;
 -mod onboarding;
  mod os;
+ mod pending_delete;
  mod pill_cache;
- mod reactions;
-@@ -261,8 +260,8 @@ struct DialogAnswer {
+@@ -331,8 +330,8 @@ struct DialogAnswer {
     index: i32,
  }
  
@@ -148,7 +148,7 @@ index 45439bef..992c82ee 100644
  #[derive(serde::Serialize)]
  struct HealthReply {
     patches:        Vec<health::Patch>,
-@@ -1298,8 +1297,6 @@ impl Platform for Desktop {
+@@ -1450,8 +1449,6 @@ impl Platform for Desktop {
        }
        if !health::snapshot().critical_failures().is_empty() {
           recovery::start();
@@ -158,10 +158,10 @@ index 45439bef..992c82ee 100644
     }
  
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index fe520815..5d927926 100644
+index df97044e..10036da0 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -191,15 +191,6 @@ pub enum ModalSection {
+@@ -209,15 +209,6 @@ pub enum ModalSection {
        monospace: bool,
        highlight: bool,
     },
@@ -177,8 +177,8 @@ index fe520815..5d927926 100644
     /// A native text box holding `initial` when the page opens, whose text
     /// goes to `on_change` on a worker thread each time it changes. Its `id`
     /// keeps the same box across frames.
-@@ -2509,24 +2500,66 @@ pub fn hooked() -> bool {
-    ORIG_OVERLAY_RENDER.get().is_some()
+@@ -2728,24 +2719,66 @@ pub fn has_entities() -> bool {
+    FIELD_SYM.get().is_some()
  }
  
 -/// Set once `Workspace::render_overlays` runs: Discord's window is drawing.
@@ -247,7 +247,7 @@ index fe520815..5d927926 100644
  }
  
  /// Opens a native choose or sheet dialog and returns what it will answer.
-@@ -2670,8 +2703,12 @@ pub fn close_page(id: u64) {
+@@ -2889,8 +2922,12 @@ pub fn close_page(id: u64) {
  /// dialog or an editor on screen, the sheet waits until that dialog or editor
  /// closes.
  pub fn open_sheet(sheet: Arc<Sheet>) {
@@ -261,7 +261,7 @@ index fe520815..5d927926 100644
  }
  
  pub fn sheet(id: u32) -> Option<Arc<Sheet>> {
-@@ -3424,7 +3461,7 @@ unsafe extern "C" fn overlay_render_detour(
+@@ -3765,7 +3802,7 @@ unsafe extern "C" fn overlay_render_detour(
     };
     // SAFETY: always render Discord's own overlay stack first.
     let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
@@ -270,7 +270,7 @@ index fe520815..5d927926 100644
     if !holds_vec(sret) {
        if !NOT_A_VEC.swap(true, Ordering::AcqRel) {
           log::warn!(
-@@ -4144,26 +4181,6 @@ fn build_page_body(
+@@ -4491,26 +4528,6 @@ fn build_page_body(
              }
              body = gpui::push_div(body, block);
           },
@@ -294,10 +294,10 @@ index fe520815..5d927926 100644
 -               body = gpui::push_div(body, row);
 -            }
 -         },
-          ModalSection::Field {
-             id,
+          ModalSection::Keybind {
              label,
-@@ -4291,7 +4308,7 @@ impl Tree<'_> {
+             description,
+@@ -4790,7 +4807,7 @@ impl Tree<'_> {
                    }),
                 }),
              );
@@ -306,7 +306,7 @@ index fe520815..5d927926 100644
           },
           PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
              let path = crate::icons::path(icon)?;
-@@ -4739,16 +4756,9 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
+@@ -5487,16 +5504,9 @@ fn pressable_row(row: &mut RawDiv, at: RowId, id: &str, on_press: &Arc<dyn Fn()
     crate::focus::push_ring(row, ring);
  }
  
@@ -480,19 +480,20 @@ index e0e180bd..00000000
 -   config::save_or_report();
 -}
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index 0897932a..ee72976c 100644
+index e20b0a84..bc5d94e4 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
-@@ -439,15 +439,6 @@ fn record_session(url: &str, headers: &[(String, String)]) {
-    });
+@@ -525,16 +525,6 @@ fn record_session(url: &str, headers: &[(String, String)]) {
+    }
  }
  
 -/// Whether one of Discord's own API requests has carried a session yet.
 -#[must_use]
 -pub fn signed_in() -> bool {
--   SESSION
+-   SESSIONS
 -      .lock()
 -      .unwrap_or_else(PoisonError::into_inner)
+-      .latest()
 -      .is_some()
 -}
 -
@@ -535,7 +536,7 @@ index 4c0bdeba..845866e0 100755
    test              Run Rust unit tests
    install-launcher  Install Sunbird.app from the local installer
 diff --git a/scripts/dev.nu b/scripts/dev.nu
-index 15fe090c..7d9c5baa 100644
+index 86af1bce..6cdf9e00 100644
 --- a/scripts/dev.nu
 +++ b/scripts/dev.nu
 @@ -146,7 +146,7 @@ def "main hot-reload" [plugin: string] {
@@ -548,7 +549,7 @@ index 15fe090c..7d9c5baa 100644
     let conf = home | path join launcher.conf
     rm -f $conf
 diff --git a/scripts/dev.ps1 b/scripts/dev.ps1
-index 7aa6dd54..b06b83ad 100644
+index 0d254296..08b18d25 100644
 --- a/scripts/dev.ps1
 +++ b/scripts/dev.ps1
 @@ -33,7 +33,7 @@ param(
@@ -560,7 +561,7 @@ index 7aa6dd54..b06b83ad 100644
     [switch]$Ops,
     [switch]$Events,
     [switch]$Tree,
-@@ -118,7 +118,7 @@ if ($Health) {
+@@ -129,7 +129,7 @@ if ($Health) {
     Invoke-DebugGet "/health" | ConvertTo-Json -Depth 6
     exit 0
  }
@@ -569,6 +570,3 @@ index 7aa6dd54..b06b83ad 100644
     $conf = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\launcher.conf"
     Remove-Item $conf -ErrorAction SilentlyContinue
     Write-Host "Removed $conf"
--- 
-2.56.0
-

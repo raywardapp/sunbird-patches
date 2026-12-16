@@ -1,7 +1,7 @@
-From 2fb4a4e0bf895a25f58739150d1a05a6c46191e8 Mon Sep 17 00:00:00 2001
+From d15870cd1e3ae2d89d28cf272382e18aae29e2e7 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 17:27:18 +0000
-Subject: [PATCH 054/128] runtime: draw mention accessories after user mentions
+Subject: [PATCH 054/137] runtime: draw mention accessories after user mentions
  on desktop
 
 On Desktop Phoenix for Linux x86_64, a mention accessory draws its icon
@@ -23,27 +23,25 @@ use. The runtime draws the icon only when the locator confirms the item
 size, the child size and the URL source tag. It also confirms the
 offsets of the child's URL, id, text offset, icon size and margins. The
 builder does not write the label of a game mention icon, so the runtime
-leaves the label unset. The `SharedString` text reader moves from the
-font hook to `gpui` as `SharedString::text`, for the font hook,
-`shared_str` and the mention reader. The reader no longer refuses text
-over 256 bytes, a limit that only the font hook had.
+leaves the label unset. The mention reader reads names through
+`SharedString::text`, which borrows the text that
+`SharedString::text_at` finds.
 ---
  crates/runtime-desktop/src/accessories.rs |  55 +-
- crates/runtime-desktop/src/gpui.rs        |  40 +-
- crates/runtime-desktop/src/gpui_font.rs   |  28 +-
+ crates/runtime-desktop/src/gpui.rs        |  12 +
  crates/runtime-desktop/src/js/mod.rs      |   1 +
  crates/runtime-desktop/src/js/ui.rs       | 163 +++++-
  crates/runtime-desktop/src/lib.rs         |   4 +
  crates/runtime-desktop/src/mentions.rs    | 611 ++++++++++++++++++++++
  crates/runtime/phoenix.d.ts               |   7 +-
- 8 files changed, 825 insertions(+), 84 deletions(-)
+ 7 files changed, 810 insertions(+), 43 deletions(-)
  create mode 100644 crates/runtime-desktop/src/mentions.rs
 
 diff --git a/crates/runtime-desktop/src/accessories.rs b/crates/runtime-desktop/src/accessories.rs
-index dce5c0ba..699eabf6 100644
+index 12cb0c9d..af834122 100644
 --- a/crates/runtime-desktop/src/accessories.rs
 +++ b/crates/runtime-desktop/src/accessories.rs
-@@ -184,6 +184,12 @@ fn wraps_rows(row: &phoenix_sigs::locate::message::MessageRow) -> bool {
+@@ -260,6 +260,12 @@ fn wraps_rows(row: &phoenix_sigs::locate::message::MessageRow) -> bool {
  /// JS plugins' `addMessageAccessory` registrations.
  static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
  
@@ -56,7 +54,7 @@ index dce5c0ba..699eabf6 100644
  /// Whether any plugin draws message accessories.
  pub fn active() -> bool {
     ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
-@@ -638,26 +644,45 @@ unsafe extern "C" fn build_body_detour(
+@@ -787,26 +793,45 @@ unsafe extern "C" fn build_body_detour(
     let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
        return ptr::null_mut();
     };
@@ -70,8 +68,8 @@ index dce5c0ba..699eabf6 100644
 +   })
  }
  
--/// Runs `build` with the body text colors set to the tint of the message
--/// `msg` views, if it has one.
+-/// Runs `build` with the body text colors plugins asked for the message
+-/// `msg` views, if any.
 +/// The id of the message `msg` views, or 0 without one.
  ///
  /// # Safety
@@ -96,8 +94,8 @@ index dce5c0ba..699eabf6 100644
 +   }
 +}
 +
-+/// Runs `build` with the body text colors set to the tint of message
-+/// `message_id`, if it has one.
++/// Runs `build` with the body text colors plugins asked for message
++/// `message_id`, if any.
 +///
 +/// # Safety
 +///
@@ -111,10 +109,10 @@ index dce5c0ba..699eabf6 100644
 -   // SAFETY: `msg` is Discord's live `&MessageViewData` and `msg_off` was
 -   // decoded from `build_message_body`'s own `message_id` read.
 -   let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
-    let Some(argb) = (message_id != 0)
-       .then(|| cached_tint(message_id))
+    let Some(color) = (message_id != 0)
+       .then(|| cached_body_color(message_id))
        .flatten()
-@@ -995,7 +1020,11 @@ mod arm64 {
+@@ -1233,7 +1258,11 @@ mod arm64 {
     ) -> Returned {
        let orig = *BODY.get().expect("the detour only runs once BODY is set");
        // SAFETY: these are the body builder's own arguments, forwarded verbatim.
@@ -128,18 +126,10 @@ index dce5c0ba..699eabf6 100644
  
     /// The message the row renders, `row.rc -> Rc<Message>`, and its id.
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index d1f0c520..fe550148 100644
+index 2e6602ed..25ba25e9 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -14,7 +14,6 @@ use std::{
-    ffi::c_void,
-    mem::MaybeUninit,
-    ptr,
--   slice,
-    str,
-    sync::{
-       Arc,
-@@ -107,6 +106,30 @@ impl SharedString {
+@@ -132,6 +132,18 @@ impl SharedString {
           len:  s.len(),
        }
     }
@@ -150,94 +140,14 @@ index d1f0c520..fe550148 100644
 +   ///
 +   /// `self` is a live `SharedString`.
 +   pub unsafe fn text(&self) -> Option<&str> {
-+      // Below `STATIC` the tag is the length of text stored inline after it.
-+      let (bytes, len) = match self.tag {
-+         len @ 0..Self::STATIC => {
-+            let inline = ptr::from_ref(self).cast::<u8>().wrapping_add(1);
-+            (inline, len.into())
-+         },
-+         Self::STATIC => (self.ptr, self.len),
-+         // SAFETY: an `Arc<str>`'s bytes follow its two counts.
-+         Self::ARC => (unsafe { self.ptr.add(16) }, self.len),
-+         _ => return None,
-+      };
-+      if bytes.is_null() {
-+         return None;
-+      }
-+      // SAFETY: the string's own bytes, live as long as `self`.
-+      std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
++      // SAFETY: the caller's live `SharedString`, whose text lives with it.
++      let (bytes, len) = unsafe { Self::text_at(ptr::from_ref(self).cast()) }?;
++      // SAFETY: as above.
++      str::from_utf8(unsafe { slice::from_raw_parts(bytes, len) }).ok()
 +   }
  }
  
  /// Process-lifetime strings for element IDs and badge URLs, which Discord
-@@ -1987,19 +2010,8 @@ pub fn native_select(
- /// # Safety
- /// `ss` points to a live `SharedString`.
- pub unsafe fn shared_str(ss: *const SharedString) -> Option<String> {
--   // SAFETY: the caller's `SharedString`, whose tag says where its bytes are.
--   let bytes = unsafe {
--      let ss = &*ss;
--      match ss.tag {
--         SharedString::STATIC => slice::from_raw_parts(ss.ptr, ss.len),
--         SharedString::ARC => slice::from_raw_parts(ss.ptr.add(16), ss.len),
--         len @ 0..SharedString::STATIC => {
--            slice::from_raw_parts(ptr::from_ref(ss).cast::<u8>().add(1), len.into())
--         },
--         _ => return None,
--      }
--   };
--   str::from_utf8(bytes).ok().map(str::to_owned)
-+   // SAFETY: the caller's live `SharedString`.
-+   unsafe { (*ss).text() }.map(str::to_owned)
- }
- 
- /// GPUI's `Img` builders, resolved by [`locate_img`].
-diff --git a/crates/runtime-desktop/src/gpui_font.rs b/crates/runtime-desktop/src/gpui_font.rs
-index 6e66ab8d..8066034e 100644
---- a/crates/runtime-desktop/src/gpui_font.rs
-+++ b/crates/runtime-desktop/src/gpui_font.rs
-@@ -531,32 +531,6 @@ mod hook {
-       }
-    }
- 
--   /// The family's text, borrowed from `family`.
--   ///
--   /// # Safety
--   ///
--   /// `family` is a live `SharedString`.
--   unsafe fn text(family: &SharedString) -> Option<&str> {
--      // `SharedString` tags, as [`SharedString`] documents them. Below `STATIC`
--      // the tag is the length of text stored inline after it.
--      let (bytes, len) = match family.tag {
--         // `gg sans` and its siblings are short enough to sit inline.
--         len @ 0..SharedString::STATIC => {
--            let inline = std::ptr::from_ref(family).cast::<u8>().wrapping_add(1);
--            (inline, len.into())
--         },
--         SharedString::STATIC => (family.ptr, family.len),
--         // SAFETY: an `Arc<str>`'s bytes follow its two counts.
--         SharedString::ARC => (unsafe { family.ptr.add(16) }, family.len),
--         _ => return None,
--      };
--      if bytes.is_null() || len > 256 {
--         return None;
--      }
--      // SAFETY: the string's own bytes, live as long as `family`.
--      std::str::from_utf8(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()
--   }
--
-    /// `resolve_font(self, font)`: rewrites `font.family`, its first field.
-    extern "C" fn on_resolve_font(system: *const u8, family: *mut SharedString) -> usize {
-       let fonts = *FONTS.read().unwrap_or_else(PoisonError::into_inner);
-@@ -567,7 +541,7 @@ mod hook {
-          }
-          // SAFETY: `resolve_font` received a live `&Font` whose `family` starts
-          // it.
--         let Some(role) = (unsafe { text(&*family) }).and_then(Role::of) else {
-+         let Some(role) = (unsafe { (*family).text() }).and_then(Role::of) else {
-             return;
-          };
-          let to = match role {
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
 index d0b5cf5a..ccbba4d5 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
@@ -251,10 +161,10 @@ index d0b5cf5a..ccbba4d5 100644
     }
     drop(list);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index d36ca850..85a4286b 100644
+index f5ba8d02..81637f65 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -91,6 +91,7 @@ use crate::{
+@@ -92,6 +92,7 @@ use crate::{
        },
     },
     members::Place,
@@ -262,7 +172,7 @@ index d36ca850..85a4286b 100644
     modal::{
        self,
        ModalButton,
-@@ -117,21 +118,38 @@ use crate::{
+@@ -118,21 +119,38 @@ use crate::{
  
  #[derive(Clone)]
  pub struct DesktopAccessory<'js> {
@@ -312,7 +222,7 @@ index d36ca850..85a4286b 100644
  }
  
  /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
-@@ -292,7 +310,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
+@@ -351,7 +369,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
        .accessories
        .borrow()
        .iter()
@@ -321,7 +231,7 @@ index d36ca850..85a4286b 100644
        .cloned()
        .collect()
  }
-@@ -453,7 +471,7 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -514,7 +532,7 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
        .accessories
        .borrow()
        .iter()
@@ -330,7 +240,7 @@ index d36ca850..85a4286b 100644
        .cloned()
        .collect::<Vec<_>>();
     drop(registry);
-@@ -509,6 +527,91 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -570,6 +588,91 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
     }
  }
  
@@ -357,7 +267,7 @@ index d36ca850..85a4286b 100644
 +            plugin:   entry.plugin.clone(),
 +            priority: entry.priority,
 +            render:   entry.render.clone(),
-+            end:      false,
++            side:     Side::Start,
 +            on_press: None,
 +         }
 +      })
@@ -422,7 +332,7 @@ index d36ca850..85a4286b 100644
  /// Evaluates every accessory of `key`'s spot for its message, keeping the
  /// answers to `ask`.
  pub fn render_spot(engine: &Engine, key: Key, ask: u64) {
-@@ -945,18 +1048,18 @@ fn add_message_accessory<'js>(
+@@ -1014,18 +1117,18 @@ fn add_message_accessory<'js>(
  
     let render = options.get::<_, Function<'js>>("render")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
@@ -451,7 +361,7 @@ index d36ca850..85a4286b 100644
        }
        accessories::redraw();
     };
-@@ -971,7 +1074,7 @@ fn add_message_accessory<'js>(
+@@ -1040,7 +1143,7 @@ fn add_message_accessory<'js>(
           plugin: plugin.to_owned(),
           priority,
           render,
@@ -460,7 +370,7 @@ index d36ca850..85a4286b 100644
        });
        count_accessories(&list);
     }
-@@ -990,15 +1093,19 @@ fn add_message_accessory<'js>(
+@@ -1059,15 +1162,19 @@ fn add_message_accessory<'js>(
        Function::new(
           ctx.clone(),
           move |ctx: Ctx<'js>, message_id: Opt<Option<String>>| {
@@ -485,18 +395,18 @@ index d36ca850..85a4286b 100644
           },
        )?,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index d8331490..dccbe5be 100644
+index 0ce3b5ed..ef6ab8c1 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -46,6 +46,7 @@ mod located;
- mod looks;
+@@ -57,6 +57,7 @@ mod looks;
  pub mod mana_theme;
+ mod markup;
  mod members;
 +mod mentions;
  mod message;
  #[cfg(x86_desktop)]
  mod message_fade;
-@@ -423,6 +424,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -500,6 +501,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     let header = X86_CODE.then(|| headers::locate(&image, &ix));
     feature("accessories", || accessories::install(&image, &ix));
     feature("profile_roles", || roles::install(&ix));
@@ -1124,10 +1034,10 @@ index 00000000..8dd70dec
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 331b94ba..3c0f11e4 100644
+index b3df36b9..ee6cb556 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1775,8 +1775,11 @@ declare namespace Phoenix {
+@@ -1809,8 +1809,11 @@ declare namespace Phoenix {
      /// the phone pill, and one with neither draws its text alone. The pill ignores `label` and
      /// `onPress`, and leaves the icon untinted. A reply accessory draws only its icon, untinted,
      /// after the name in the reply preview. It ignores `text`, `label` and `onPress`, so one

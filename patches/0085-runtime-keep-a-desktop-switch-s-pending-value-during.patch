@@ -1,7 +1,7 @@
-From 838b34c118a330eeb1900159d3e1271c8f72629c Mon Sep 17 00:00:00 2001
+From d7f00bc41a188ac72a485ccb01fa773dd323498d Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 01:57:55 +0000
-Subject: [PATCH 085/128] runtime: keep a desktop switch's pending value during
+Subject: [PATCH 085/137] runtime: keep a desktop switch's pending value during
  its press
 
 Each new draw of the page data forgot the value that the last key press
@@ -16,14 +16,42 @@ value. When the last press finishes, the runtime asks for a new frame.
 From that frame on, it trusts the drawn value again, whether the plugin
 applied the press or not.
 ---
+ crates/plugin-harness/src/app.rs          |   8 +-
  crates/runtime-desktop/src/focus.rs       | 130 +++++++++++++++++++---
- crates/runtime-desktop/src/lib.rs         |   8 +-
- crates/runtime-desktop/src/modal.rs       |  34 ++++--
+ crates/runtime-desktop/src/gpui/themes.rs |   4 +-
+ crates/runtime-desktop/src/lib.rs         |  10 +-
+ crates/runtime-desktop/src/modal.rs       |  44 +++++---
  crates/runtime-mobile/src/patches/tree.rs |   4 +-
  crates/runtime/src/lib.rs                 |   6 +-
  crates/runtime/src/wasm/pages.rs          |  12 +-
- 6 files changed, 155 insertions(+), 39 deletions(-)
+ 8 files changed, 169 insertions(+), 49 deletions(-)
 
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index d2a4e41c..10dca03a 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -1805,7 +1805,11 @@ impl Page<'_> {
+          .filter(|node| matches!(node.kind, PageKind::Input { .. }))
+          .map(|node| node.key)
+          .collect::<Vec<u32>>();
+-      phoenix_runtime::wasm_page_event(self.id, PageEvent::Typed(keys[input], text.to_owned()));
++      phoenix_runtime::wasm_page_event(
++         self.id,
++         PageEvent::Typed(keys[input], text.to_owned()),
++         None,
++      );
+       self.app.settle();
+    }
+ 
+@@ -1818,7 +1822,7 @@ impl Page<'_> {
+    /// seconds later.
+    pub fn press(&self, button: usize) {
+       let (key, _) = self.buttons_with_keys()[button];
+-      phoenix_runtime::wasm_page_event(self.id, PageEvent::Pressed(key));
++      phoenix_runtime::wasm_page_event(self.id, PageEvent::Pressed(key), None);
+       self.app.settle();
+    }
+ }
 diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
 index 2267dcc6..c8f5267f 100644
 --- a/crates/runtime-desktop/src/focus.rs
@@ -229,11 +257,26 @@ index 2267dcc6..c8f5267f 100644
     #[test]
     fn a_new_frame_drops_the_handles_the_last_one_painted() {
        painted().push(handle(2, true));
+diff --git a/crates/runtime-desktop/src/gpui/themes.rs b/crates/runtime-desktop/src/gpui/themes.rs
+index ea39913e..80b7bd67 100644
+--- a/crates/runtime-desktop/src/gpui/themes.rs
++++ b/crates/runtime-desktop/src/gpui/themes.rs
+@@ -623,8 +623,8 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
+          .push(setting(index * KEYS, param, &param.value(&settings.picked)));
+    }
+    let tree = settings.tree;
+-   let on_event: Arc<dyn Fn(PageEvent) + Send + Sync> =
+-      Arc::new(move |event| change(tree, Some(event)));
++   let on_event: Arc<dyn Fn(PageEvent, Option<crate::focus::PressGuard>) + Send + Sync> =
++      Arc::new(move |event, _press| change(tree, Some(event)));
+    crate::modal::PageModalSpec {
+       title:    settings.title.clone(),
+       sections: vec![
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 71431586..c9272da4 100644
+index a47b5e83..58f785ab 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -213,14 +213,16 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+@@ -244,7 +244,7 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
           danger: false,
           primary: true,
           on_press: Arc::new(move || {
@@ -242,6 +285,7 @@ index 71431586..c9272da4 100644
           }),
        }]));
     }
+@@ -262,7 +262,9 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
     sections.insert(0, modal::ModalSection::Tree {
        page: id,
        root,
@@ -252,20 +296,29 @@ index 71431586..c9272da4 100644
     });
     modal::PageModalSpec {
        title: page.title.clone(),
-@@ -948,7 +950,7 @@ impl Platform for Desktop {
-          return Err(UiRefusal::NotFoundInThisBuild);
-       }
-       let dismissed: Arc<dyn Fn() + Send + Sync> =
--         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
-+         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed, None));
+@@ -289,7 +291,7 @@ fn footer_buttons(id: u64, node: &PageNode, buttons: &mut Vec<modal::ModalButton
+          primary:  (*style == ButtonStyle::Primary || *active) && !disabled,
+          on_press: Arc::new(move || {
+             if !disabled {
+-               phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key));
++               phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key), None);
+             }
+          }),
+       });
+@@ -1070,7 +1072,7 @@ impl Platform for Desktop {
+             .unwrap_or_else(PoisonError::into_inner)
+             .remove(&id);
+          modal::recycle_sliders(id);
+-         phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
++         phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed, None);
+       });
        let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
        PAGES
-          .lock()
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index e959ee14..c1e90f98 100644
+index 7732a295..d8935108 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -77,6 +77,7 @@ use phoenix_sigs::{
+@@ -86,6 +86,7 @@ use phoenix_sigs::{
  };
  
  use crate::{
@@ -273,25 +326,25 @@ index e959ee14..c1e90f98 100644
     gpui::{
        self,
        BtnSize,
-@@ -214,7 +215,7 @@ pub enum ModalSection {
+@@ -232,7 +233,7 @@ pub enum ModalSection {
     Tree {
        page:     u64,
        root:     PageNode,
 -      on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
 +      on_event: Arc<dyn Fn(PageEvent, Option<PressGuard>) + Send + Sync>,
     },
-    /// Rows in one card under `title`, like a settings group on a phone.
-    Group {
-@@ -1397,7 +1398,7 @@ enum ModalAction {
+    /// A keyboard shortcut drawn like Discord's keybind field: `keys` in a box
+    /// with Edit Keybind, or Stop Recording and a red box while `recording`,
+@@ -1518,7 +1519,7 @@ enum ModalAction {
     Close,
     PageButton(Arc<dyn Fn() + Send + Sync>),
     PageRow(RowPress),
 -   Switch(Arc<dyn Fn(bool) + Send + Sync>),
 +   Switch(Arc<dyn Fn(bool, Option<PressGuard>) + Send + Sync>),
+    /// A native `Select`'s options, picked by index.
+    Select(Vec<OnPress>),
     SaveCode(String),
-    CopyCode,
-    TogglePreview,
-@@ -2053,7 +2054,7 @@ unsafe fn modal_switch_callback(
+@@ -2221,7 +2222,7 @@ unsafe fn modal_switch_callback(
        let id = unsafe { *self_ptr };
        if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(id) {
           let on = checked != 0;
@@ -300,7 +353,7 @@ index e959ee14..c1e90f98 100644
        }
     });
  }
-@@ -3861,7 +3862,11 @@ fn build_page_body(
+@@ -4186,7 +4187,11 @@ fn build_page_body(
              checked,
              on_toggle,
           } => {
@@ -313,7 +366,7 @@ index e959ee14..c1e90f98 100644
              if let Some(row) = modal_switch(id, label, description.as_deref(), *checked, action) {
                 body = gpui::push_div(body, row);
              }
-@@ -3922,7 +3927,7 @@ fn build_page_body(
+@@ -4399,7 +4404,7 @@ static OPEN_SELECTS: Mutex<BTreeSet<(u64, u32)>> = Mutex::new(BTreeSet::new());
  struct Tree<'a> {
     msym:     &'a ModalSymbols,
     page:     u64,
@@ -322,7 +375,7 @@ index e959ee14..c1e90f98 100644
     /// Drawn on an inert page, without actions or a live text box.
     kept:     bool,
     window:   *mut c_void,
-@@ -3984,8 +3989,8 @@ impl Tree<'_> {
+@@ -4461,8 +4466,8 @@ impl Tree<'_> {
              let key = node.key;
              let action = page_action(
                 self.kept,
@@ -333,7 +386,45 @@ index e959ee14..c1e90f98 100644
                 })),
              );
              modal_switch(&self.id(node), label, None, *on, action)
-@@ -4067,7 +4072,7 @@ impl Tree<'_> {
+@@ -4519,8 +4524,8 @@ impl Tree<'_> {
+          PageKind::Checkbox { label, checked } => {
+             let on_event = Arc::clone(self.on_event);
+             let key = node.key;
+-            let action = register_modal_action(ModalAction::Switch(Arc::new(move |on| {
+-               on_event(PageEvent::Toggled(key, on));
++            let action = register_modal_action(ModalAction::Switch(Arc::new(move |on, guard| {
++               on_event(PageEvent::Toggled(key, on), guard);
+             })));
+             let mut checkbox = gpui::hosted::checkbox(
+                &self.id(node),
+@@ -4608,7 +4613,7 @@ impl Tree<'_> {
+             slider.seen = dragged;
+             let on_event = Arc::clone(self.on_event);
+             let key = node.key;
+-            page_work(move || on_event(PageEvent::Typed(key, dragged.to_string())));
++            page_work(move || on_event(PageEvent::Typed(key, dragged.to_string()), None));
+          }
+       } else {
+          // SAFETY: as above; these are the state's `f32` fields.
+@@ -4657,7 +4662,7 @@ impl Tree<'_> {
+          .map(|entry| {
+             let on_event = Arc::clone(self.on_event);
+             let (key, value) = (node.key, entry.value.clone());
+-            Arc::new(move || on_event(PageEvent::Typed(key, value.clone()))) as OnPress
++            Arc::new(move || on_event(PageEvent::Typed(key, value.clone()), None)) as OnPress
+          })
+          .collect()
+    }
+@@ -4710,7 +4715,7 @@ impl Tree<'_> {
+             let (key, value) = (node.key, entry.value.clone());
+             let press: OnPress = Arc::new(move || {
+                set_open(false);
+-               on_event(PageEvent::Typed(key, value.clone()));
++               on_event(PageEvent::Typed(key, value.clone()), None);
+             });
+             (entry.label.clone(), selected == Some(entry.value.as_str()), press)
+          })
+@@ -4793,7 +4798,7 @@ impl Tree<'_> {
           self.kept,
           ModalAction::PageButton(Arc::new(move || {
              if !disabled {
@@ -342,7 +433,7 @@ index e959ee14..c1e90f98 100644
              }
           })),
        );
-@@ -4093,7 +4098,7 @@ impl Tree<'_> {
+@@ -4819,7 +4824,7 @@ impl Tree<'_> {
        let on_event = Arc::clone(self.on_event);
        let key = node.key;
        let on_change: Arc<dyn Fn(String) + Send + Sync> =
@@ -351,7 +442,7 @@ index e959ee14..c1e90f98 100644
        let id = self.id(node);
        let field = PageFieldSpec {
           id: &id,
-@@ -4204,7 +4209,11 @@ fn group_row(
+@@ -4930,7 +4935,11 @@ fn group_row(
           checked,
           on_toggle,
        } => {
@@ -364,7 +455,7 @@ index e959ee14..c1e90f98 100644
           let picture = image.as_ref().and_then(|(uri, aspect_ratio)| {
              gpui::image_styled(uri, |s| {
                 s.length(s.at.size[0], gpui_px(ROW_IMAGE_HEIGHT * aspect_ratio));
-@@ -4438,9 +4447,9 @@ fn switch_stop(row: &mut RawDiv, id: &str, checked: bool, action: u64) {
+@@ -5164,9 +5173,9 @@ fn switch_stop(row: &mut RawDiv, id: &str, checked: bool, action: u64) {
        row,
        id,
        checked,
@@ -376,7 +467,7 @@ index e959ee14..c1e90f98 100644
           }
        }),
     );
-@@ -4757,6 +4766,7 @@ unsafe fn field_element(
+@@ -5484,6 +5493,7 @@ unsafe fn field_element(
     reason = "assembles the single active native Mana Modal and scrim overlay"
  )]
  fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
@@ -385,10 +476,10 @@ index e959ee14..c1e90f98 100644
  
     let Some(RenderFrame {
 diff --git a/crates/runtime-mobile/src/patches/tree.rs b/crates/runtime-mobile/src/patches/tree.rs
-index c90a3191..53398afb 100644
+index 51210849..09a24bb4 100644
 --- a/crates/runtime-mobile/src/patches/tree.rs
 +++ b/crates/runtime-mobile/src/patches/tree.rs
-@@ -162,7 +162,7 @@ pub fn closed(page: u32) -> bool {
+@@ -170,7 +170,7 @@ pub fn closed(page: u32) -> bool {
     }
     let shown = pages().remove(&page);
     if let Some(shown) = shown {
@@ -397,7 +488,7 @@ index c90a3191..53398afb 100644
     }
     true
  }
-@@ -171,7 +171,7 @@ pub fn closed(page: u32) -> bool {
+@@ -179,7 +179,7 @@ pub fn closed(page: u32) -> bool {
  pub fn event(page: u32, event: PageEvent) {
     let id = pages().get(&page).map(|shown| shown.id);
     if let Some(id) = id {
@@ -407,10 +498,10 @@ index c90a3191..53398afb 100644
  }
  
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 15df21d8..5b30e6cc 100644
+index 413140f6..470294b0 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -743,8 +743,10 @@ pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option
+@@ -765,8 +765,10 @@ pub fn wasm_voice_join(channel: u64) -> bool {
  }
  
  /// Passes what the user did on wasm page `page` to the plugin that opened it.
@@ -424,10 +515,10 @@ index 15df21d8..5b30e6cc 100644
  
  /// Tells the plugin behind wasm profile tab `tab` that it opened on `user`.
 diff --git a/crates/runtime/src/wasm/pages.rs b/crates/runtime/src/wasm/pages.rs
-index c5aae8f8..69ef6fbd 100644
+index 6816c845..6e5e5e8f 100644
 --- a/crates/runtime/src/wasm/pages.rs
 +++ b/crates/runtime/src/wasm/pages.rs
-@@ -308,8 +308,10 @@ pub(crate) fn close(id: u64) {
+@@ -505,8 +505,10 @@ pub(crate) fn close(id: u64) {
     }
  }
  
@@ -440,10 +531,10 @@ index c5aae8f8..69ef6fbd 100644
     let found = {
        let mut pages = lock(&PAGES);
        let Some(page) = pages.get(&id) else {
-@@ -352,10 +354,12 @@ pub fn event(id: u64, event: PageEvent) {
-    let place = place_here();
-    session.run(Box::new(move |accessor, exports| {
-       Box::pin(async move {
+@@ -566,10 +568,12 @@ pub fn event(id: u64, event: PageEvent) {
+          if let Some(node) = feedback {
+             redraw(&node);
+          }
 -         match exports.ui.as_ref() {
 +         let handled = match exports.ui.as_ref() {
              Some(handler) => handler.call_on_event(accessor, tag, ui_event, place).await,

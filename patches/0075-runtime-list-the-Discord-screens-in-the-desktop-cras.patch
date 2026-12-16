@@ -1,7 +1,7 @@
-From 2e260d9ce0a17ad8e4c702595e1228361e832aa0 Mon Sep 17 00:00:00 2001
+From d480fa4f5a8a23b9b43606375bde2c4941b3a5cd Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 12:13:36 +0000
-Subject: [PATCH 075/128] runtime: list the Discord screens in the desktop
+Subject: [PATCH 075/137] runtime: list the Discord screens in the desktop
  crash report
 
 Desktop's Discord keeps no record of its screens, so the crash report
@@ -23,8 +23,8 @@ or clear the first run's logs, screens or running mark.
  crates/sigs/src/locate.rs             |  23 ++++
  crates/sigs/src/locate/rail.rs        |  23 +---
  crates/sigs/src/locate/screens.rs     | 143 +++++++++++++++++++
- crates/sigscan/src/main.rs            |   4 +
- 9 files changed, 451 insertions(+), 29 deletions(-)
+ crates/sigscan/src/main.rs            |   3 +
+ 9 files changed, 450 insertions(+), 29 deletions(-)
  create mode 100644 crates/runtime-desktop/src/screens.rs
  create mode 100644 crates/sigs/src/locate/screens.rs
 
@@ -135,10 +135,10 @@ index f80b680a..36665c13 100644
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 9d975ee7..994214db 100644
+index b6827cc6..1c717905 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -68,6 +68,8 @@ mod restart;
+@@ -82,6 +82,8 @@ mod restart;
  mod roles;
  mod rows;
  mod safe_mode;
@@ -147,7 +147,7 @@ index 9d975ee7..994214db 100644
  mod selectable;
  mod server_list;
  mod server_tooltip;
-@@ -474,6 +476,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -559,6 +561,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
     feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
     feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
     feature("sound_volume", || sound_volume::install(&image, &ix));
@@ -156,7 +156,7 @@ index 9d975ee7..994214db 100644
     feature("gpui_font", || gpui_font::install(&image, &ix));
     feature("mana_theme", || mana_theme::install(&image, &ix));
     feature("gpui_theme", || gpui_theme::install(&image, &ix));
-@@ -1291,9 +1295,17 @@ impl Platform for Desktop {
+@@ -1448,9 +1452,17 @@ impl Platform for Desktop {
     }
  
     fn before_plugins(&self, home: &Path) {
@@ -405,10 +405,10 @@ index 1a0cfa80..8be562c0 100644
  pub const LOGS: &str = "logs";
  
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index e3905967..80731cb6 100644
+index 4aa320e8..5f7dc8ca 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -67,6 +67,7 @@ pub mod rail;
+@@ -83,6 +83,7 @@ pub mod rail;
  pub mod reactions;
  #[cfg(desktop_locators)]
  pub mod ready;
@@ -416,7 +416,7 @@ index e3905967..80731cb6 100644
  #[cfg(desktop_locators)]
  pub mod rows;
  #[cfg(desktop_locators)]
-@@ -2432,6 +2433,28 @@ fn ready_parse<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+@@ -3281,6 +3282,28 @@ fn ready_parse<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
     ready::ready_parse(ix, registry.entry(id).handler)
  }
  
@@ -446,7 +446,7 @@ index e3905967..80731cb6 100644
  /// arm64 hooks always displace four.
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/rail.rs b/crates/sigs/src/locate/rail.rs
-index 270c1429..85d63f98 100644
+index 0623b902..3e60eb57 100644
 --- a/crates/sigs/src/locate/rail.rs
 +++ b/crates/sigs/src/locate/rail.rs
 @@ -14,7 +14,7 @@ use crate::{
@@ -458,7 +458,7 @@ index 270c1429..85d63f98 100644
     one,
  };
  
-@@ -322,27 +322,6 @@ fn clears(ix: &Index<'_>, steps: &[Step], state: Reg) -> bool {
+@@ -323,27 +323,6 @@ fn clears(ix: &Index<'_>, steps: &[Step], state: Reg) -> bool {
     })
  }
  
@@ -636,17 +636,16 @@ index 00000000..20ad6820
 +   }
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 977abc78..43ad3ed3 100644
+index 464a0ecf..53b0fe6f 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -715,6 +715,10 @@ fn check(
-                ))
-             }),
-          );
-+         report(
-+            "discord screens",
-+            locate::screens::event_gate(ix).and_then(|gate| locate::hookable(ix, gate)),
-+         );
-       }
-       report(
-          "primary display",
+@@ -942,6 +942,9 @@ fn check(
+                   ))
+                })
+             });
++            checks.report("discord screens", || {
++               locate::screens::event_gate(ix).and_then(|gate| locate::hookable(ix, gate))
++            });
+          }
+          checks.report("primary display", || {
+             locate::linux_primary_display(ix).map(|found| format!("{found:x?}"))

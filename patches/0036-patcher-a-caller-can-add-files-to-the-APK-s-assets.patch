@@ -1,7 +1,7 @@
-From 79e3bd4547c53addd181de41df8f0993ad6ded12 Mon Sep 17 00:00:00 2001
+From 0c790170c5581d690e57a0ff6bd8e5b4a76988e9 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:32:20 +0000
-Subject: [PATCH 036/128] patcher: a caller can add files to the APK's assets
+Subject: [PATCH 036/137] patcher: a caller can add files to the APK's assets
 
 The EUPL-1.2 requires a copy of the license and the notices with each
 copy of the runtime. A caller can now give the patcher files for the
@@ -18,27 +18,27 @@ APK's assets. The rebuild fails when the map has no pin for one of these
 files.
 ---
  crates/patcher-web/src/lib.rs        |  8 ++++++
- crates/patcher/src/lib.rs            | 27 ++++++++++++++++++-
- crates/patcher/src/main.rs           |  6 ++++-
- crates/runtime-mobile/src/rebuild.rs | 39 +++++++++++++++++++++-------
- crates/runtime/phoenix.d.ts          | 19 +++++++++-----
+ crates/patcher/src/lib.rs            | 23 ++++++++++++++++
+ crates/patcher/src/main.rs           |  1 +
+ crates/runtime-mobile/src/rebuild.rs | 41 ++++++++++++++++++++--------
+ crates/runtime/phoenix.d.ts          | 19 ++++++++-----
  crates/runtime/src/fetch.rs          |  2 +-
- 6 files changed, 81 insertions(+), 20 deletions(-)
+ 6 files changed, 75 insertions(+), 19 deletions(-)
 
 diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
-index 0ba67c2e..3501589c 100644
+index 4d8cf0b6..0a9b356a 100644
 --- a/crates/patcher-web/src/lib.rs
 +++ b/crates/patcher-web/src/lib.rs
-@@ -61,6 +61,7 @@ pub struct Build {
-    plugins:   BTreeMap<String, Bundled>,
+@@ -63,6 +63,7 @@ pub struct Build {
     scripts:   Vec<(String, String)>,
     frida:     Option<Frida>,
+    gate:      Gate,
 +   assets:    BTreeMap<String, Vec<u8>>,
     prepared:  Option<Prepared>,
  }
  
-@@ -103,6 +104,12 @@ impl Build {
-       self.plugins.insert(name, Bundled::Wasm(bytes));
+@@ -116,6 +117,12 @@ impl Build {
+       self.gate = Gate::Stock;
     }
  
 +   /// A file for the merged APK's `assets/`, such as the runtime's licence.
@@ -50,37 +50,37 @@ index 0ba67c2e..3501589c 100644
     #[wasm_bindgen(js_name = addFridaScript)]
     pub fn add_frida_script(&mut self, name: String, code: String) {
        self.scripts.push((name, code));
-@@ -235,6 +242,7 @@ impl Build {
-       let payload = Payload {
+@@ -249,6 +256,7 @@ impl Build {
           runtime,
           frida: self.frida.take(),
+          gate: self.gate,
 +         assets: std::mem::take(&mut self.assets),
        };
        Ok((package, payload.prepare()?))
     }
 diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
-index 52ac15c7..1e5a2441 100644
+index a3464140..f62cca3d 100644
 --- a/crates/patcher/src/lib.rs
 +++ b/crates/patcher/src/lib.rs
-@@ -6,6 +6,7 @@
- //!   `liblog.so` becomes the loader.
- //! - The loader, the libraries it needs and the plugin bundle land next to the
+@@ -8,6 +8,7 @@
  //!   host library in its ABI split.
+ //! - [`Gate::Stock`] skips the patches above for Discord as it ships, which
+ //!   still installs from one merged APK.
 +//! - Files in [`Payload::assets`] land in `assets/` of the merged APK.
  //! - Output is signed with the caller's [`SigningKey`], either split by split
  //!   for `adb install-multiple` or merged into one APK, which is what a browser
  //!   download can install.
-@@ -305,6 +306,9 @@ impl Frida {
- pub struct Payload {
+@@ -320,6 +321,9 @@ pub struct Payload {
     pub runtime: Option<Runtime>,
     pub frida:   Option<Frida>,
+    pub gate:    Gate,
 +   /// Files that [`merge`] and [`merge_stream`] put in the APK's `assets/`,
 +   /// by name.
 +   pub assets:  BTreeMap<String, Vec<u8>>,
  }
  
  /// An Android package name, which also has to fit the 127 UTF-16 units of a
-@@ -358,6 +362,7 @@ pub struct Prepared {
+@@ -374,6 +378,7 @@ pub struct Prepared {
     bundle:    Option<Vec<u8>>,
     plugins:   Option<Vec<String>>,
     frida:     Option<Frida>,
@@ -88,20 +88,15 @@ index 52ac15c7..1e5a2441 100644
  }
  
  impl Prepared {
-@@ -381,7 +386,11 @@ impl Prepared {
- 
- impl Payload {
-    pub fn prepare(self) -> Result<Prepared, Error> {
--      let Self { runtime, frida } = self;
-+      let Self {
-+         runtime,
-+         frida,
+@@ -401,6 +406,7 @@ impl Payload {
+          runtime,
+          frida,
+          gate,
 +         assets,
-+      } = self;
-       let Some(Runtime {
-          mut libraries,
-          plugins,
-@@ -393,6 +402,7 @@ impl Payload {
+       } = self;
+       if gate == Gate::Stock && (runtime.is_some() || frida.is_some()) {
+          return Err(Error::Input(
+@@ -419,6 +425,7 @@ impl Payload {
              bundle: None,
              plugins: None,
              frida,
@@ -109,7 +104,7 @@ index 52ac15c7..1e5a2441 100644
           });
        };
        if frida.is_some() {
-@@ -409,6 +419,7 @@ impl Payload {
+@@ -436,6 +443,7 @@ impl Payload {
           bundle: (!plugins.is_empty()).then(|| bundle(&plugins)).transpose()?,
           plugins: Some(plugins.into_keys().collect()),
           frida,
@@ -117,7 +112,15 @@ index 52ac15c7..1e5a2441 100644
        })
     }
  }
-@@ -770,6 +781,13 @@ pub fn merge<'a, Split: AsMut<[u8]>>(
+@@ -698,6 +706,7 @@ fn role(records: &[Record]) -> Role {
+ /// It installs as `package` and, with `label`, shows under that name. The
+ /// splits come in any order, told apart by their contents, and may be any
+ /// writable bytes, such as a private file mapping.
++#[expect(clippy::too_many_lines, reason = "one step per part of the APK")]
+ pub fn merge<'a, Split: AsMut<[u8]>>(
+    apks: &'a mut [Split],
+    prepared: &'a Prepared,
+@@ -801,6 +810,13 @@ pub fn merge<'a, Split: AsMut<[u8]>>(
     log(&format!(
        "resources: added {added} file(s) from config splits"
     ));
@@ -131,7 +134,7 @@ index 52ac15c7..1e5a2441 100644
  
     log("signing");
     signed(out, key)
-@@ -932,6 +950,13 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+@@ -964,6 +980,13 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
     log(&format!(
        "resources: added {added} file(s) from config splits"
     ));
@@ -146,24 +149,19 @@ index 52ac15c7..1e5a2441 100644
     log("signing");
     stream.finish()
 diff --git a/crates/patcher/src/main.rs b/crates/patcher/src/main.rs
-index a9c899b9..a7298ea9 100644
+index 71be2107..358be800 100644
 --- a/crates/patcher/src/main.rs
 +++ b/crates/patcher/src/main.rs
-@@ -204,7 +204,11 @@ impl Args {
-             Ok(Frida::new(read(gadget)?, script)?)
-          })
-          .transpose()?;
--      Ok(Payload { runtime, frida })
-+      Ok(Payload {
-+         runtime,
-+         frida,
+@@ -212,6 +212,7 @@ impl Args {
+          runtime,
+          frida,
+          gate: self.gate,
 +         assets: BTreeMap::new(),
-+      })
+       })
     }
  }
- 
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
-index cc9eabe1..931e1a89 100644
+index 122fd98b..1c7693d2 100644
 --- a/crates/runtime-mobile/src/rebuild.rs
 +++ b/crates/runtime-mobile/src/rebuild.rs
 @@ -1,13 +1,13 @@
@@ -189,7 +187,7 @@ index cc9eabe1..931e1a89 100644
  
  use std::{
     collections::BTreeMap,
-@@ -106,6 +106,13 @@ const ABI_SPLIT: &str = if cfg!(target_arch = "x86_64") {
+@@ -107,6 +107,13 @@ const ABI_SPLIT: &str = if cfg!(target_arch = "x86_64") {
  } else {
     "config.arm64_v8a"
  };
@@ -203,7 +201,7 @@ index cc9eabe1..931e1a89 100644
  /// The runtime files the patcher adds, under their APK names.
  const LIBRARIES: &[(&str, &str)] = if cfg!(target_arch = "x86_64") {
     &[("libplm.so", "libphoenix-x86_64.so")]
-@@ -134,6 +141,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
+@@ -135,6 +142,8 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
  struct Plan {
     /// Runtime file names and their SHA-256.
     files:   BTreeMap<String, String>,
@@ -212,7 +210,7 @@ index cc9eabe1..931e1a89 100644
     discord: Discord,
     plugin:  Plugin,
     key:     KeySource,
-@@ -289,6 +298,15 @@ fn build(
+@@ -290,6 +299,15 @@ fn build(
        let bytes = fetch_pinned(&format!("{SITE}runtime/{sha256}/{file}"), sha256)?;
        libraries.push(Library::new(*name, bytes).map_err(|err| format!("{file}: {err}"))?);
     }
@@ -228,21 +226,23 @@ index cc9eabe1..931e1a89 100644
     let source = fetch_pinned(&plan.plugin.url, &plan.plugin.sha256)?;
     let source = String::from_utf8(source).map_err(|_| "The plugin is not text.".to_owned())?;
     let mut plugins = phoenix_runtime::bundled_plugins()
-@@ -320,7 +338,8 @@ fn build(
+@@ -321,8 +339,9 @@ fn build(
  
     let prepared = Payload {
        runtime: Some(Runtime { libraries, plugins }),
 -      frida:   None,
+-      gate:    Gate::Open,
 +      frida: None,
++      gate: Gate::Open,
 +      assets,
     }
     .prepare()
     .map_err(|err| err.to_string())?;
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 533c2e20..9bcf1f4b 100644
+index 54381071..f8c7e746 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1053,6 +1053,10 @@ declare namespace Phoenix {
+@@ -1061,6 +1061,10 @@ declare namespace Phoenix {
      /// Runtime file names and their SHA-256 (hex), read from `runtime/<sha256>/<file>` under this
      /// runtime's public base.
      files: Record<string, string>;
@@ -253,7 +253,7 @@ index 533c2e20..9bcf1f4b 100644
      /// Discord's release on Google Play and its splits by name (`base`, `config.arm64_v8a`, ...).
      /// Each `sha256` is 64 lowercase hex digits.
      discord: { versionCode: number; splits: Record<string, { size: number; sha256: string }> };
-@@ -1133,13 +1137,14 @@ declare namespace Phoenix {
+@@ -1147,13 +1151,14 @@ declare namespace Phoenix {
      /// again.
      installFromUrl(url: string, sha256: string): Promise<void>;
      /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google

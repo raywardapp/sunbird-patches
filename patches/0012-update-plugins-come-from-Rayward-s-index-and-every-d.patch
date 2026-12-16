@@ -1,7 +1,7 @@
-From e5cd14b76ea320bb117e5980d752a293a425d27f Mon Sep 17 00:00:00 2001
+From cd0f0c57df6e6c4e0732de65f6072ca6c270111d Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 17:17:43 +0000
-Subject: [PATCH 012/128] update: plugins come from Rayward's index, and every
+Subject: [PATCH 012/137] update: plugins come from Rayward's index, and every
  download is checked by sha256
 
 The update check and the install page read the plugin list from
@@ -9,70 +9,81 @@ Rayward's index.json, which gives each bundle a title, a path and a
 sha256. The runtime refuses a bundle whose sha256 is not the value in
 the index, and it offers updates only from an index for this runtime. A
 newer runtime needs a new APK, so the update check never applies one.
-Plugin repositories that the user adds are not available, so the desktop
-catalog lists only Rayward's index. Installed wasm plugins no longer get
-updates. An update that adds a permission now asks first, also when the
-running copy declares no permissions. Only the bundled copy can grant
-what an update adds without a prompt.
+Plugin repositories that the user adds and Sunbird's plugin registry are
+not available, so the desktop catalog lists only Rayward's index.
+Installed wasm plugins no longer get updates. An update that adds a
+permission now asks first, also when the running copy declares no
+permissions. Only the bundled copy can grant what an update adds without
+a prompt.
 ---
- Cargo.lock                                    |   2 -
+ Cargo.lock                                    |   3 -
  README.md                                     |   6 +-
  crates/runtime-desktop/Cargo.toml             |   1 -
- crates/runtime-desktop/src/gpui.rs            |  55 +-
- crates/runtime-desktop/src/gpui/catalog.rs    | 202 +----
+ crates/runtime-desktop/src/gpui.rs            |  56 +-
+ crates/runtime-desktop/src/gpui/catalog.rs    | 230 ++----
  crates/runtime-desktop/src/gpui/general.rs    |   2 +-
  crates/runtime-desktop/src/lib.rs             |   2 +-
  crates/runtime-mobile/src/lib.rs              |   2 +-
- crates/runtime-mobile/src/settings/actions.rs |   2 +-
- crates/runtime-mobile/src/settings/pages.rs   |  25 +-
- crates/runtime/Cargo.toml                     |   1 -
+ crates/runtime-mobile/src/settings/actions.rs |   3 +-
+ crates/runtime-mobile/src/settings/pages.rs   |  29 +-
+ crates/runtime/Cargo.toml                     |   2 -
  crates/runtime/build.rs                       |   5 +
  crates/runtime/src/fetch.rs                   |   2 +-
- crates/runtime/src/lib.rs                     |  99 +--
+ crates/runtime/src/lib.rs                     |  96 +--
+ crates/runtime/src/plugin_registry.rs         | 177 ----
  crates/runtime/src/remote.rs                  |  19 +-
- crates/runtime/src/repos.rs                   | 737 ------------------
- crates/runtime/src/update.rs                  | 407 ++++------
- crates/runtime/src/wasm/mod.rs                |  19 +-
- 18 files changed, 259 insertions(+), 1329 deletions(-)
+ crates/runtime/src/repos.rs                   | 753 ------------------
+ crates/runtime/src/update.rs                  | 543 ++++---------
+ crates/runtime/src/wasm/mod.rs                |  43 +-
+ 19 files changed, 278 insertions(+), 1696 deletions(-)
+ delete mode 100644 crates/runtime/src/plugin_registry.rs
  delete mode 100644 crates/runtime/src/repos.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index dfbb71da..3b65d4c6 100644
+index c61c1ed1..7d648d37 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1246,7 +1246,6 @@ dependencies = [
- name = "phoenix-runtime"
- version = "0.7.2"
+@@ -1285,7 +1285,6 @@ name = "phoenix-runtime"
+ version = "0.8.4"
  dependencies = [
+  "base64",
 - "crc32fast",
   "flub",
   "futures",
   "libc",
-@@ -1267,7 +1266,6 @@ dependencies = [
+@@ -1295,7 +1294,6 @@ dependencies = [
+  "regress",
+  "rquickjs",
+  "rusqlite",
+- "semver",
+  "serde",
+  "serde_json",
+  "sha2 0.11.3",
+@@ -1307,7 +1305,6 @@ dependencies = [
  name = "phoenix-runtime-desktop"
- version = "0.7.2"
+ version = "0.8.4"
  dependencies = [
 - "crc32fast",
   "libc",
   "log",
   "phoenix-hook",
 diff --git a/README.md b/README.md
-index ab6f6c3d..a2dd049e 100644
+index e2101add..fdffb431 100644
 --- a/README.md
 +++ b/README.md
 @@ -55,9 +55,9 @@ On mobile, remove the Sunbird app as you would any other app.
  
- Plugins are how Sunbird changes Discord. Each one is a small TypeScript bundle that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
+ Plugins are how Sunbird changes Discord. Bundled plugins are Rust compiled to WebAssembly against `sunbird-sdk`, and custom plugins can also be JavaScript bundles that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
  
--Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first.
-+Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs plugins from Rayward's index and checks each download against the sha256 the index gives. You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first.
+-Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` or `.wasm` file, or an HTTPS link to one, including a GitHub file or a gist (gists support JavaScript plugins only). TypeScript sources need to be bundled to JavaScript first.
++Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs plugins from Rayward's index and checks each download against the sha256 the index gives. You can also install a plugin from a local `.js` or `.wasm` file, or an HTTPS link to one, including a GitHub file or a gist (gists support JavaScript plugins only). TypeScript sources need to be bundled to JavaScript first.
  
--The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and publishes them to the same site, so installed copies can update in place.
-+The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and publishes them to assets.sunbird.tools.
+-The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins into WebAssembly with `plugin-pack` ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts) drives the build) and publishes them to the same site, so installed copies can update in place.
++The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins into WebAssembly with `plugin-pack` ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts) drives the build) and publishes them to assets.sunbird.tools.
  
  <details>
  <summary>Bundled plugins</summary>
-@@ -236,7 +236,7 @@ A few notes from the type file are worth knowing before you start:
+@@ -332,7 +332,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
  - **Signing:** Android builds are signed with an ECDSA P-256 key that the user holds, using APK Signature Scheme v3, so a build installs over an earlier one only when the same key signed both.
@@ -94,10 +105,10 @@ index 3c52b248..38a99b85 100644
  phoenix-hook       = { workspace = true }
  phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index ef683582..73fa1c4f 100644
+index 387293cd..ec20aa57 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -506,11 +506,7 @@ enum Action {
+@@ -666,11 +666,7 @@ enum Action {
     OpenInstallUrl,
     InstallFromFile,
     UninstallPlugin(String),
@@ -110,7 +121,15 @@ index ef683582..73fa1c4f 100644
     ToggleTheme(String),
     ImportThemeFile,
     ImportThemeUrl,
-@@ -657,17 +653,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+@@ -792,7 +788,6 @@ unsafe extern "C" fn button_callback(
+ /// Runs a pressed button's or element's action. `window` and `app` are the
+ /// live GPUI handles from the callback; actions that do not open a page or
+ /// touch GPUI pass null for both.
+-#[expect(clippy::too_many_lines, reason = "one arm per action")]
+ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+    let _ = std::panic::catch_unwind(move || {
+       match action {
+@@ -839,17 +834,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
           Action::RestartWithoutPlugins => {
              std::thread::spawn(crate::safe_mode::restart_without_plugins);
           },
@@ -129,8 +148,8 @@ index ef683582..73fa1c4f 100644
           Action::EditPluginCode(name) => {
              let Some(source) = phoenix_runtime::source(&name) else {
                 phoenix_ui_desktop::toast(&format!("Could not read source for {name}"));
-@@ -706,45 +692,16 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
-          Action::DeleteTheme(file) => themes::delete(file),
+@@ -890,45 +875,16 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+          Action::ThemeSettings(file) => themes::open_settings(file),
           Action::OpenThemesFolder => themes::open_folder(),
           Action::OpenPluginsFolder => plugins::open_folder(),
 -         Action::InstallCatalog(name) => {
@@ -180,7 +199,7 @@ index ef683582..73fa1c4f 100644
  fn announce_install(
     name: &str,
 diff --git a/crates/runtime-desktop/src/gpui/catalog.rs b/crates/runtime-desktop/src/gpui/catalog.rs
-index 07aaf7a7..d5bbc817 100644
+index 8ae86bf5..ea9f543c 100644
 --- a/crates/runtime-desktop/src/gpui/catalog.rs
 +++ b/crates/runtime-desktop/src/gpui/catalog.rs
 @@ -1,19 +1,11 @@
@@ -208,8 +227,8 @@ index 07aaf7a7..d5bbc817 100644
  };
  
  use super::{
-@@ -28,8 +20,8 @@ use super::{
-    matches_query,
+@@ -31,8 +23,8 @@ use super::{
+    register_action,
  };
  
 -/// The filters, the user's repositories, then the site's plugins and theirs
@@ -219,29 +238,34 @@ index 07aaf7a7..d5bbc817 100644
  pub(super) fn render_tab(
     b: &Builder,
     root: RawDiv,
-@@ -58,87 +50,31 @@ pub(super) fn render_tab(
+@@ -61,58 +53,63 @@ pub(super) fn render_tab(
           })
           .collect(),
     };
--   let mut actions = b.h_row(6.0, false);
--   actions = b.push_button(
--      actions,
+-   let mut buttons = b.h_row(6.0, false);
+-   buttons = b.push_button(
+-      buttons,
 -      "sunbird-catalog-add-repo",
 -      "+ Repository",
 -      BtnVariant::Secondary,
 -      BtnSize::Small,
 -      Action::AddRepository,
 -   );
--   actions = b.push_button(
--      actions,
-+   let refresh = b.push_button(
-+      b.h_row(6.0, false),
+-   buttons = b.push_button(
+-      buttons,
++   let mut actions = b.h_row(12.0, false);
++   actions = hide_installed(b, actions, ui.catalog_installed);
++   actions = b.push_button(
++      actions,
        "sunbird-catalog-refresh",
        "Refresh",
        BtnVariant::Secondary,
        BtnSize::Small,
        Action::RefreshCatalog,
     );
+-   let mut actions = b.h_row(12.0, false);
+-   actions = hide_installed(b, actions, ui.catalog_installed);
+-   actions = b.push_div(actions, buttons);
 -   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
 -
 -   repos::fetch_all(false);
@@ -249,7 +273,8 @@ index 07aaf7a7..d5bbc817 100644
 -   if !added.is_empty() {
 -      root = b.push_div(root, repositories(b, &added));
 -   }
--
++   let (root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
+ 
 -   let (root, official) = official_items(b, root);
 -   let listed = added.iter().flat_map(|repo| {
 -      match &repo.state {
@@ -260,72 +285,103 @@ index 07aaf7a7..d5bbc817 100644
 -   let mut items = official.iter().chain(listed).peekable();
 -   if items.peek().is_none() && official.is_empty() {
 -      return root;
--   }
--
++   let catalog = update::catalog();
++   if matches!(catalog, Catalog::Unfetched) {
++      update::fetch_catalog();
+    }
++   let items = match catalog {
++      Catalog::Unfetched | Catalog::Loading => {
++         let mut message = b.card(8.0, 14.0, 8.0, 0.18);
++         message = b.push_div(
++            message,
++            b.text_block(
++               "Fetching catalog...",
++               "Loading plugins from Rayward's catalog.",
++            ),
++         );
++         return b.push_div(root, message);
++      },
++      Catalog::Failed(err) => {
++         let mut message = b.card(8.0, 14.0, 8.0, 0.22);
++         message = b.push_div(
++            message,
++            b.action_row(
++               "sunbird-catalog-retry",
++               "Could not reach catalog",
++               &err,
++               "Retry",
++               BtnVariant::Primary,
++               BtnSize::Small,
++               Action::RefreshCatalog,
++            ),
++         );
++         return b.push_div(root, message);
++      },
++      Catalog::Loaded(items) => items,
++   };
+ 
 -   // A plugin counts as this entry's only when it came from the same
 -   // catalog, so the official card of a plugin installed from a repository
 -   // still offers the official one.
 -   let sources = repos::sources();
--   let cards = items
--      .filter(|item| {
--         ui.catalog_filter
--            .is_none_or(|group| CatalogGroup::of(item) == group)
+    let cards = items
++      .iter()
+       .filter(|item| {
+          ui.catalog_filter
+             .is_none_or(|group| CatalogGroup::of(item) == group)
 -            && matches_query(&item.name, Some(&item.description), &query)
--      })
--      .map(|item| {
++            && (matches_query(&item.title, Some(&item.description), &query)
++               || matches_query(&item.name, None, &query))
+       })
+       .filter_map(|item| {
 -         let ours = installed.contains(&item.name) && sources.get(&item.name) == item.repo.as_ref();
--         item_card(b, item, ours)
--      })
--      .collect();
--   b.push_div(
--      root,
--      super::plugins::grid(
--         b,
--         "Plugin Catalog",
--         cards,
--         "No plugins match the current filters.",
--      ),
--   )
--}
-+   let (root, query) = super::page::toolbar(b, root, search, &dropdown, refresh);
++         let ours = installed.contains(&item.name);
+          (!ours || ui.catalog_installed == Installed::Shown).then(|| item_card(b, item, ours))
+       })
+       .collect();
+@@ -163,131 +160,17 @@ fn hide_installed(b: &Builder, row: RawDiv, installed: Installed) -> RawDiv {
+    )
+ }
  
 -/// The site's plugins, or under `root` a card saying why there are none yet.
 -/// One unreachable catalog leaves the others listed.
 -fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
-    let catalog = update::catalog();
-    if matches!(catalog, Catalog::Unfetched) {
-       update::fetch_catalog();
-    }
+-   let catalog = update::catalog();
+-   if matches!(catalog, Catalog::Unfetched) {
+-      update::fetch_catalog();
+-   }
 -   match catalog {
-+   let items = match catalog {
-       Catalog::Unfetched | Catalog::Loading => {
-          let mut message = b.card(8.0, 14.0, 8.0, 0.18);
-          message = b.push_div(
-             message,
-             b.text_block(
-                "Fetching catalog...",
+-      Catalog::Unfetched | Catalog::Loading => {
+-         let mut message = b.card(8.0, 14.0, 8.0, 0.18);
+-         message = b.push_div(
+-            message,
+-            b.text_block(
+-               "Fetching catalog...",
 -               "Loading official plugins from assets.sunbird.tools.",
-+               "Loading plugins from Rayward's catalog.",
-             ),
-          );
+-            ),
+-         );
 -         (b.push_div(root, message), Vec::new())
-+         return b.push_div(root, message);
-       },
-       Catalog::Failed(err) => {
-          let mut message = b.card(8.0, 14.0, 8.0, 0.22);
-@@ -154,98 +90,43 @@ fn official_items(b: &Builder, root: RawDiv) -> (RawDiv, Vec<Listed>) {
-                Action::RefreshCatalog,
-             ),
-          );
+-      },
+-      Catalog::Failed(err) => {
+-         let mut message = b.card(8.0, 14.0, 8.0, 0.22);
+-         message = b.push_div(
+-            message,
+-            b.action_row(
+-               "sunbird-catalog-retry",
+-               "Could not reach catalog",
+-               &err,
+-               "Retry",
+-               BtnVariant::Primary,
+-               BtnSize::Small,
+-               Action::RefreshCatalog,
+-            ),
+-         );
 -         (b.push_div(root, message), Vec::new())
-+         return b.push_div(root, message);
-       },
+-      },
 -      Catalog::Loaded(items) => (root, items),
 -   }
 -}
-+      Catalog::Loaded(items) => items,
-+   };
- 
+-
 -/// The repositories the user added, each with what its last fetch found and
 -/// a button that removes it.
 -fn repositories(b: &Builder, added: &[Repo]) -> RawDiv {
@@ -335,24 +391,7 @@ index 07aaf7a7..d5bbc817 100644
 -      b.text_block(
 -         "Plugin Repositories",
 -         "Sunbird does not review plugins from these. Install only from people you trust.",
-+   let cards = items
-+      .iter()
-+      .filter(|item| {
-+         ui.catalog_filter
-+            .is_none_or(|group| CatalogGroup::of(item) == group)
-+            && (matches_query(&item.title, Some(&item.description), &query)
-+               || matches_query(&item.name, None, &query))
-+      })
-+      .map(|item| item_card(b, item, installed.contains(&item.name)))
-+      .collect();
-+   b.push_div(
-+      root,
-+      super::plugins::grid(
-+         b,
-+         "Plugin Catalog",
-+         cards,
-+         "No plugins match the current filters.",
-       ),
+-      ),
 -   );
 -   for (index, repo) in added.iter().enumerate() {
 -      let label = repo.label();
@@ -398,9 +437,8 @@ index 07aaf7a7..d5bbc817 100644
 -      card = b.push_div(card, row);
 -   }
 -   card
-+   )
- }
- 
+-}
+-
 -/// A listed plugin's card: its name, description and note, and its install
 -/// button over its desktop support and, for a repository's, a warning that
 -/// it is not official.
@@ -438,7 +476,7 @@ index 07aaf7a7..d5bbc817 100644
  
     let variant = if installed {
        BtnVariant::Secondary
-@@ -261,10 +142,7 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+@@ -303,10 +186,7 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
           if installed { "Reinstall" } else { "Install" },
           variant,
           BtnSize::Small,
@@ -451,7 +489,7 @@ index 07aaf7a7..d5bbc817 100644
     }
     super::plugins::frame(b, text, controls)
 diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
-index 629265f2..01b78875 100644
+index 09ed42dc..1bd889ca 100644
 --- a/crates/runtime-desktop/src/gpui/general.rs
 +++ b/crates/runtime-desktop/src/gpui/general.rs
 @@ -192,7 +192,7 @@ fn update_state() -> (String, &'static str, BtnVariant, Action) {
@@ -464,10 +502,10 @@ index 629265f2..01b78875 100644
           BtnVariant::Primary,
           Action::ApplyUpdates,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index cce2c66e..771c25fd 100644
+index 726ee529..e5b4b51c 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -1285,7 +1285,7 @@ impl Platform for Desktop {
+@@ -1445,7 +1445,7 @@ impl Platform for Desktop {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
@@ -477,10 +515,10 @@ index cce2c66e..771c25fd 100644
           },
           Notice::PluginsUpdated(names) if !names.is_empty() => {
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 2e61078e..5e4a21e2 100644
+index 0dd81c82..225588a9 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -347,7 +347,7 @@ impl Platform for Mobile {
+@@ -392,7 +392,7 @@ impl Platform for Mobile {
           Notice::UpdateAvailable(update) => {
              let body = format!(
                 "Updated plugins: {}, tap to update now",
@@ -490,23 +528,31 @@ index 2e61078e..5e4a21e2 100644
              banners::show_banner(
                 "Plugin updates available".to_owned(),
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index 1d95e094..dc8475ba 100644
+index a49d1f69..f61e5dba 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
-@@ -195,7 +195,7 @@ fn listed(index: usize) {
+@@ -311,6 +311,7 @@ fn listed(index: usize) {
+       .cloned();
     match present {
        None => {
-          installed(
--            phoenix_runtime::update::install_listed(&plugin.name),
-+            phoenix_runtime::update::install_listed(plugin),
-             &plugin.name,
-          );
-       },
++         let plugin = plugin.clone();
+          let name = plugin.name.clone();
+          {
+             let mut state = settings();
+@@ -322,7 +323,7 @@ fn listed(index: usize) {
+          // Off the worker, so the page shows the download while it runs and
+          // a second tap finds it underway.
+          std::thread::spawn(move || {
+-            installed(phoenix_runtime::update::install_listed(&name), &name);
++            installed(phoenix_runtime::update::install_listed(&plugin), &name);
+             settings().installing.retain(|other| *other != name);
+             if let Some(worker) = WORKER.get() {
+                let _ = worker.send(Job::Refresh);
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 586e2c4d..b883bb4c 100644
+index ac4f86f1..efe0883c 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -139,7 +139,7 @@ fn sunbird_item() -> Option<Tree> {
+@@ -144,7 +144,7 @@ fn sunbird_item() -> Option<Tree> {
     let subtitle = if busy {
        status.unwrap_or_else(|| "Updating...".to_owned())
     } else {
@@ -515,7 +561,7 @@ index 586e2c4d..b883bb4c 100644
     };
     let trailing = if busy {
        label("Updating", 14.0, 700, BLURPLE)
-@@ -159,21 +159,18 @@ fn sunbird_item() -> Option<Tree> {
+@@ -164,23 +164,20 @@ fn sunbird_item() -> Option<Tree> {
  }
  
  /// "a, b and 3 more have updates".
@@ -538,49 +584,67 @@ index 586e2c4d..b883bb4c 100644
     }
  }
  
--/// The site's plugins, each with a switch that installs or uninstalls it.
-+/// One row with a switch for each plugin in Rayward's index.
- fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+-/// The site's plugins, each with an Install button, or Uninstall once
+-/// downloaded, under a switch that leaves out the ones already installed when
+-/// `hide_installed`. One bundled in the APK cannot go.
++/// The plugins in Rayward's index, each with an Install button, or Uninstall
++/// once downloaded, under a switch that leaves out the ones already installed
++/// when `hide_installed`. One bundled in the APK cannot go.
+ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bool) -> Vec<Tree> {
     let listed = match phoenix_runtime::update::catalog() {
        Catalog::Unfetched | Catalog::Loading => {
-@@ -200,16 +197,16 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
-       .map(|(index, plugin)| {
-          let present = plugins.iter().find(|other| other.name == plugin.name);
-          if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
--            return value_row(&plugin.name, "Unsupported");
-+            return value_row(&plugin.title, "Unsupported");
-          }
-          let on = present.is_some_and(|other| other.installed || other.state.is_on());
--         let subtitle = plugin.warning.as_ref().map_or_else(
-+         let subtitle = plugin.disclosure.as_ref().map_or_else(
-             || plugin.description.clone(),
--            |warning| format!("{} \u{26A0} {warning}", plugin.description),
-+            |disclosure| format!("{} \u{26A0} {disclosure}", plugin.description),
-          );
-          switch_row(
-             Some(ICON_PLUGIN),
--            &plugin.name,
-+            &plugin.title,
-             Some(&subtitle),
-             on,
-             Press::Listed(index),
+@@ -213,14 +210,14 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bo
+    rows.extend(listed.iter().enumerate().filter_map(|(index, plugin)| {
+       let present = plugins.iter().find(|other| other.name == plugin.name);
+       if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
+-         return Some(value_row(&plugin.name, "Unsupported"));
++         return Some(value_row(&plugin.title, "Unsupported"));
+       }
+       if present.is_some() && hide_installed {
+          return None;
+       }
+-      let subtitle = plugin.warning.as_ref().map_or_else(
++      let subtitle = plugin.disclosure.as_ref().map_or_else(
+          || plugin.description.clone(),
+-         |warning| format!("{} \u{26A0} {warning}", plugin.description),
++         |disclosure| format!("{} \u{26A0} {disclosure}", plugin.description),
+       );
+       let trailing = match present {
+          None if installing.contains(&plugin.name) => {
+@@ -235,7 +232,7 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bo
+          },
+          Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+       };
+-      Some(listed_row(&plugin.name, &subtitle, trailing))
++      Some(listed_row(&plugin.title, &subtitle, trailing))
+    }));
+    if hide_installed && rows.len() == 1 {
+       rows.push(button_row(
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
-index 7eebde03..049e5672 100644
+index 30571987..77d6de3a 100644
 --- a/crates/runtime/Cargo.toml
 +++ b/crates/runtime/Cargo.toml
-@@ -6,7 +6,6 @@ license.workspace = true
- version.workspace = true
+@@ -7,7 +7,6 @@ version.workspace = true
  
  [dependencies]
+ base64       = { workspace = true }
 -crc32fast    = { workspace = true }
  flub         = { workspace = true }
  futures      = { workspace = true }
  log          = { workspace = true }
+@@ -16,7 +15,6 @@ phoenix-sigs = { workspace = true }
+ regress      = { workspace = true }
+ rquickjs     = { workspace = true }
+ rusqlite     = { optional = true, workspace = true }
+-semver       = { features = [ "serde" ], version = "1" }
+ serde        = { workspace = true }
+ serde_json   = { workspace = true }
+ sha2         = { default-features = false, version = "0.11" }
 diff --git a/crates/runtime/build.rs b/crates/runtime/build.rs
-index d0325917..d1e6cbe6 100644
+index c9cbca04..f54a94dc 100644
 --- a/crates/runtime/build.rs
 +++ b/crates/runtime/build.rs
-@@ -43,4 +43,9 @@ fn main() {
+@@ -51,4 +51,9 @@ fn main() {
        _ => version,
     };
     println!("cargo:rustc-env=PHOENIX_VERSION={version}");
@@ -604,21 +668,10 @@ index b1c0ca73..9c9625b2 100644
        return location.to_owned();
     }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index ffd0193b..79ef906b 100644
+index 48ad46b5..9e2a623b 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -6,17 +6,13 @@
- //! a plugin's hook turns its event on.
- 
- use std::{
--   collections::{
--      BTreeMap,
--      BTreeSet,
--   },
-+   collections::BTreeMap,
-    fmt::Write as _,
-    path::{
-       Path,
+@@ -16,7 +16,6 @@ use std::{
        PathBuf,
     },
     sync::{
@@ -626,24 +679,27 @@ index ffd0193b..79ef906b 100644
        Mutex,
        OnceLock,
        atomic::{
-@@ -38,8 +34,6 @@ use phoenix_sigs::{
+@@ -38,8 +37,6 @@ use phoenix_sigs::{
     },
  };
  
 -use crate::permissions::Permissions;
 -
+ pub mod account;
  pub mod arguments;
  mod atomic_file;
- pub mod console;
-@@ -57,7 +51,6 @@ pub mod permissions;
+@@ -61,10 +58,8 @@ pub mod native;
+ pub mod permissions;
  mod platform;
  mod plugin_platform;
+-mod plugin_registry;
+ pub mod presence;
  pub mod remote;
 -pub mod repos;
  pub mod store;
  pub mod traffic;
  pub mod update;
-@@ -174,11 +167,15 @@ pub enum Error {
+@@ -186,11 +181,15 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -664,7 +720,7 @@ index ffd0193b..79ef906b 100644
     },
     #[error("{url}: the download's sha256 is {actual}, not {expected}")]
     Checksum {
-@@ -540,11 +537,6 @@ pub fn intercept_response(
+@@ -565,11 +564,6 @@ pub fn intercept_response(
     }
  }
  
@@ -676,7 +732,7 @@ index ffd0193b..79ef906b 100644
  /// `bytes` as lowercase hex.
  #[must_use]
  pub fn hex(bytes: &[u8]) -> String {
-@@ -556,47 +548,15 @@ pub fn hex(bytes: &[u8]) -> String {
+@@ -581,47 +575,15 @@ pub fn hex(bytes: &[u8]) -> String {
        })
  }
  
@@ -684,7 +740,7 @@ index ffd0193b..79ef906b 100644
 -#[must_use]
 -pub fn code_crc(name: &str) -> Option<u32> {
 -   if let Some(host) = wasm_owner(name) {
--      return host.code(name).map(|code| crc32fast::hash(&code));
+-      return host.code_crc(name);
 -   }
 -   source(name).map(|source| crc32fast::hash(source.as_bytes()))
 -}
@@ -693,7 +749,7 @@ index ffd0193b..79ef906b 100644
 -#[must_use]
 -pub fn code_sha256(name: &str) -> Option<String> {
 -   if let Some(host) = wasm_owner(name) {
--      return host.code(name).map(|code| repos::sha256(&code));
+-      return host.code_sha256(name);
 -   }
 -   source(name).map(|source| repos::sha256(source.as_bytes()))
 -}
@@ -727,7 +783,7 @@ index ffd0193b..79ef906b 100644
  }
  
  /// Whether a wasm plugin wants to see outgoing messages.
-@@ -866,7 +826,7 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+@@ -980,7 +942,7 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
        installer::Link::Gist { id, anchor } => installer::gist(url, &id, anchor.as_deref())?,
     };
     let bytes = fetch::get(&download)?;
@@ -736,7 +792,7 @@ index ffd0193b..79ef906b 100644
  }
  
  /// [`install`] for a plugin updating itself.
-@@ -883,7 +843,7 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -997,7 +959,7 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
                 "{name} was removed or replaced before its update finished"
              ));
           }
@@ -745,7 +801,7 @@ index ffd0193b..79ef906b 100644
              update::Outcome::Installed => Ok(()),
              update::Outcome::Declined(adds) => {
                 Err(format!(
-@@ -909,6 +869,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -1023,6 +985,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
     }
  }
  
@@ -762,7 +818,7 @@ index ffd0193b..79ef906b 100644
  /// The text at `url`, refused unless its sha256 is `sha256`.
  fn verified(url: &str, sha256: &str) -> Result<String, Error> {
     let bytes = fetch::get(url)?;
-@@ -945,24 +915,18 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
+@@ -1059,24 +1031,18 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
           other => other,
        }
     })?;
@@ -785,51 +841,242 @@ index ffd0193b..79ef906b 100644
     if bytes.starts_with(WASM_MAGIC) {
        {
           let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
-          save_wasm(&name, bytes)?;
+          save_wasm(&name, &bytes)?;
 -         repos::record(&name, repo);
+          needs_restart(&name);
           return Ok(installer::Installed { name, replaced });
        }
-    }
-@@ -974,7 +938,6 @@ fn add(
+@@ -1089,7 +1055,6 @@ fn add(
     installer::check(&name, &source)?;
     let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
     save_source(&name, source)?;
 -   repos::record(&name, repo);
+    needs_restart(&name);
     Ok(installer::Installed { name, replaced })
  }
- 
-@@ -991,10 +954,6 @@ pub(crate) fn file_lock() -> std::sync::MutexGuard<'static, ()> {
+@@ -1107,10 +1072,6 @@ pub(crate) fn file_lock() -> std::sync::MutexGuard<'static, ()> {
  /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
- pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+ pub fn save_wasm(name: &str, bytes: &[u8]) -> Result<(), Error> {
     let _guard = file_lock();
 -   save_wasm_locked(name, bytes)
 -}
 -
--fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+-fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
     let state = STATE.get().ok_or(Error::NotStarted)?;
     let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
     let dir = state.plugins_dir();
-@@ -1109,7 +1068,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
-    if let Some(host) = wasm_owner(name) {
+@@ -1133,7 +1094,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+    host.load_checked(
+       name,
+       wasm::Source::file(file, bytes),
+-      bytes,
+       choices,
+       checked,
+       state.storage_path(name),
+@@ -1240,7 +1200,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
        let file = state.plugins_dir().join(format!("{name}.wasm"));
        std::fs::remove_file(&file).map_err(io_error(&file))?;
+       native::forget(name);
 -      repos::record(name, None);
-       host.unload(name);
-       let Some(bundled) = host.bundled(name) else {
+       let Some(prepared) = prepared else {
+          host.unload(name);
           return Ok(Uninstalled::Removed);
-@@ -1122,7 +1080,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
-    }
+@@ -1251,7 +1210,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
     let file = state.plugins_dir().join(format!("{name}.js"));
     std::fs::remove_file(&file).map_err(io_error(&file))?;
+    native::forget(name);
 -   repos::record(name, None);
     Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
  }
  
+diff --git a/crates/runtime/src/plugin_registry.rs b/crates/runtime/src/plugin_registry.rs
+deleted file mode 100644
+index ce9d7b91..00000000
+--- a/crates/runtime/src/plugin_registry.rs
++++ /dev/null
+@@ -1,177 +0,0 @@
+-//! Releases from the official plugins repository. The site archive
+-//! remains the fallback for older loaders and offline registries.
+-
+-use std::collections::{
+-   BTreeMap,
+-   BTreeSet,
+-};
+-
+-use semver::Version;
+-use serde::Deserialize;
+-
+-use crate::{
+-   repos::Download,
+-   update::{
+-      Format,
+-      Listed,
+-      VERSION,
+-   },
+-};
+-
+-const ORIGINS: [&str; 2] = [
+-   "https://plugins.sunbird.tools",
+-   "https://sunbird-tools.github.io/plugins",
+-];
+-
+-#[derive(Deserialize)]
+-struct Index {
+-   schema:  u32,
+-   #[serde(rename = "min-sunbird")]
+-   minimum: String,
+-   plugins: Vec<Entry>,
+-}
+-
+-#[derive(Deserialize)]
+-struct Entry {
+-   #[serde(flatten)]
+-   item:    Listed,
+-   version: Version,
+-   sha256:  String,
+-   crc32:   u32,
+-   #[serde(rename = "min-sunbird")]
+-   minimum: Option<String>,
+-}
+-
+-pub struct Release {
+-   pub item:    Listed,
+-   pub version: Version,
+-   pub crc:     u32,
+-}
+-
+-#[derive(Default)]
+-pub struct Releases {
+-   pub available: BTreeMap<String, Release>,
+-   // Old site archives can also list registry plugins. An incompatible
+-   // release must not make the installer fall back to that older copy.
+-   pub names:     BTreeSet<String>,
+-}
+-
+-fn parse(bytes: &[u8], origin: &str, loader: &str) -> Option<Releases> {
+-   if bytes.len() > 1 << 20 {
+-      return None;
+-   }
+-   let index: Index = serde_json::from_slice(bytes).ok()?;
+-   if index.schema != 1 || index.minimum.is_empty() {
+-      return None;
+-   }
+-   let mut releases = Releases::default();
+-   for Entry {
+-      mut item,
+-      version,
+-      sha256,
+-      crc32,
+-      minimum,
+-   } in index.plugins
+-   {
+-      let name = item.name.clone();
+-      if !crate::repos::plugin_name(&name)
+-         || item.format != Format::Wasm
+-         || !version.cmp_precedence(&Version::new(0, 0, 0)).is_gt()
+-         || sha256.len() != 64
+-         || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+-      {
+-         return None;
+-      }
+-      releases.names.insert(name.clone());
+-      if !item.platform.supported()
+-         || loader < index.minimum.as_str()
+-         || minimum.as_deref().is_some_and(|min| loader < min)
+-         || releases
+-            .available
+-            .get(&name)
+-            .is_some_and(|old| !version.cmp_precedence(&old.version).is_gt())
+-      {
+-         continue;
+-      }
+-      item.download = Some(Download {
+-         url:    format!("{origin}/{name}/{version}/plugin.wasm"),
+-         sha256: Some(sha256),
+-      });
+-      releases.available.insert(name, Release {
+-         item,
+-         version,
+-         crc: crc32,
+-      });
+-   }
+-   Some(releases)
+-}
+-
+-pub fn fetch() -> Releases {
+-   for origin in ORIGINS {
+-      if let Ok(bytes) = crate::fetch::get(&format!("{origin}/index.json"))
+-         && let Some(list) = parse(&bytes, origin, VERSION)
+-      {
+-         return list;
+-      }
+-   }
+-   log::info!("official plugin registry unavailable, using site catalog");
+-   Releases::default()
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-   use super::*;
+-
+-   #[test]
+-   fn selects_compatible_releases_from_plain_json() {
+-      let data = |version: &str| {
+-         format!(
+-            r#"{{"name":"test","description":"test","format":"wasm","version":"{version}","sha256":"{}","crc32":12}}"#,
+-            "a".repeat(64)
+-         )
+-      };
+-      let valid = format!(
+-         r#"{{"schema":1,"min-sunbird":"2026.12.06.2239","plugins":[{},{}]}}"#,
+-         data("1.10.0"),
+-         data("1.9.0")
+-      );
+-      let loader = "2026.12.06.2239-ad03d8db";
+-      let releases = parse(valid.as_bytes(), ORIGINS[0], loader).expect("valid index");
+-      assert_eq!(releases.available["test"].version, Version::new(1, 10, 0));
+-      let prerelease = valid.replace("1.9.0", "1.10.0-rc.1");
+-      let selected = parse(prerelease.as_bytes(), ORIGINS[0], loader).expect("prerelease");
+-      assert_eq!(selected.available["test"].version, Version::new(1, 10, 0));
+-      let rebuild = valid.replace("1.9.0", "1.10.0+build.2");
+-      let selected = parse(rebuild.as_bytes(), ORIGINS[0], loader).expect("build metadata");
+-      assert_eq!(selected.available["test"].version, Version::new(1, 10, 0));
+-      for old in ["0", "2026.12.06.2238-before"] {
+-         let blocked = parse(valid.as_bytes(), ORIGINS[0], old).expect("older loader");
+-         assert!(blocked.available.is_empty());
+-         assert!(blocked.names.contains("test"));
+-      }
+-      let stricter = valid.replacen(
+-         r#""version":"1.10.0""#,
+-         r#""version":"1.10.0","min-sunbird":"2026.12.07.0000""#,
+-         1,
+-      );
+-      let compatible = parse(stricter.as_bytes(), ORIGINS[0], loader).expect("release history");
+-      assert_eq!(compatible.available["test"].version, Version::new(1, 9, 0));
+-      assert!(
+-         parse(
+-            valid.replace("1.10.0", "../bad").as_bytes(),
+-            ORIGINS[0],
+-            loader
+-         )
+-         .is_none()
+-      );
+-      assert!(
+-         parse(
+-            valid.replace(&"a".repeat(64), "invalid").as_bytes(),
+-            ORIGINS[0],
+-            loader
+-         )
+-         .is_none()
+-      );
+-      assert!(parse(br#"{"schema":1,"plugins":[]}"#, ORIGINS[0], loader).is_none());
+-   }
+-}
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index 03c63b1b..e7b4ba16 100644
+index 729dd885..a20d4598 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -896,7 +896,11 @@ fn update_state() -> Reply {
+@@ -1024,7 +1024,11 @@ fn update_state() -> Reply {
        status:  crate::update::status(),
        found:   crate::update::found().map(|found| {
           Found {
@@ -842,7 +1089,7 @@ index 03c63b1b..e7b4ba16 100644
           }
        }),
     })
-@@ -1053,7 +1057,18 @@ fn catalog_install(body: &[u8]) -> Reply {
+@@ -1195,7 +1199,18 @@ fn catalog_install(body: &[u8]) -> Reply {
        return err("400 Bad Request", "expected JSON with a name or a url");
     };
     let outcome = match (req.name, req.url) {
@@ -864,10 +1111,10 @@ index 03c63b1b..e7b4ba16 100644
     };
 diff --git a/crates/runtime/src/repos.rs b/crates/runtime/src/repos.rs
 deleted file mode 100644
-index 4536332e..00000000
+index c84aca93..00000000
 --- a/crates/runtime/src/repos.rs
 +++ /dev/null
-@@ -1,737 +0,0 @@
+@@ -1,753 +0,0 @@
 -//! Plugin repositories the user adds beside the official catalog.
 -//!
 -//! A repository is an https URL to a JSON array of plugins, shaped like the
@@ -1032,7 +1279,7 @@ index 4536332e..00000000
 -}
 -
 -/// Whether `name` is safe as a file stem under `plugins/`.
--fn plugin_name(name: &str) -> bool {
+-pub(crate) fn plugin_name(name: &str) -> bool {
 -   (1..=64).contains(&name.len())
 -      && name
 -         .bytes()
@@ -1456,6 +1703,22 @@ index 4536332e..00000000
 -         if crate::code_crc(name).is_none_or(|running| running == crc) {
 -            continue;
 -         }
+-         let listed = if bytes.starts_with(crate::WASM_MAGIC) {
+-            crate::wasm::version_of(&bytes)
+-         } else {
+-            std::str::from_utf8(&bytes)
+-               .ok()
+-               .and_then(|source| crate::Header::from(source).version)
+-         };
+-         let running = crate::plugins()
+-            .into_iter()
+-            .find(|plugin| plugin.name == name)
+-            .and_then(|plugin| plugin.header.version);
+-         if let (Some(listed), Some(running)) = (listed, running)
+-            && crate::update::newer_version(&listed, &running) == Some(false)
+-         {
+-            continue;
+-         }
 -         newer.push(Newer {
 -            name: name.to_owned(),
 -            download: Download {
@@ -1606,7 +1869,7 @@ index 4536332e..00000000
 -   }
 -}
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 28ab36e9..bddf58c7 100644
+index ae73fccc..93289e55 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -1,11 +1,12 @@
@@ -1628,7 +1891,7 @@ index 28ab36e9..bddf58c7 100644
     sync::{
        Mutex,
        MutexGuard,
-@@ -24,70 +25,51 @@ use crate::{
+@@ -24,107 +25,51 @@ use crate::{
  };
  /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
  pub const VERSION: &str = env!("PHOENIX_VERSION");
@@ -1643,9 +1906,45 @@ index 28ab36e9..bddf58c7 100644
  
  #[derive(serde::Deserialize)]
 -struct Site {
--   plugins:      BTreeMap<String, u32>,
+-   #[serde(skip)]
+-   registry:        crate::plugin_registry::Releases,
+-   plugins:         BTreeMap<String, u32>,
 -   #[serde(default)]
--   wasm_plugins: BTreeMap<String, u32>,
+-   wasm_plugins:    BTreeMap<String, u32>,
+-   /// Each plugin's `version`, which decides whether it updates.
+-   #[serde(default)]
+-   plugin_versions: BTreeMap<String, String>,
+-}
+-
+-impl Site {
+-   /// The CRC-32 of the site's copy of plugin `name` when it should replace
+-   /// the installed one, which declares `version` and whose code has CRC-32
+-   /// `running`, and whether the site's copy is a component.
+-   fn update_for(
+-      &self,
+-      name: &str,
+-      version: Option<&str>,
+-      running: Option<u32>,
+-      wasm: bool,
+-   ) -> Option<(u32, bool)> {
+-      let component = self.wasm_plugins.get(name);
+-      // A site that lists only the JS build predates the component, so a
+-      // component never goes back to it.
+-      if component.is_none() && wasm {
+-         return None;
+-      }
+-      let &crc = component.or_else(|| self.plugins.get(name))?;
+-      if running.is_none_or(|running| running == crc) {
+-         return None;
+-      }
+-      if let Some(listed) = self.plugin_versions.get(name)
+-         && let Some(running) = version
+-         && newer_version(listed, running) == Some(false)
+-      {
+-         return None;
+-      }
+-      Some((crc, component.is_some()))
+-   }
 +struct Index {
 +   #[serde(rename = "loader")]
 +   runtime: String,
@@ -1655,7 +1954,8 @@ index 28ab36e9..bddf58c7 100644
  /// What the site has that this install lacks.
  #[derive(Clone)]
  pub struct Update {
-    /// Installed plugins whose code differs from the site's.
+-   /// Installed plugins the site has a newer version of, or other code for
+-   /// when either side has no version [`newer_version`] reads.
 -   pub plugins:     Vec<String>,
 -   /// Expected CRC-32 for each plugin in [`Self::plugins`].
 -   pub plugin_crcs: BTreeMap<String, u32>,
@@ -1668,6 +1968,7 @@ index 28ab36e9..bddf58c7 100644
 -
 -/// A plugin the site offers, as `plugins/index.json` lists it, or one a
 -/// repository the user added lists.
++   /// Installed plugins whose code differs from the site's.
 +   pub plugins: Vec<Listed>,
 +}
 +
@@ -1726,7 +2027,7 @@ index 28ab36e9..bddf58c7 100644
  }
  
  /// The site's plugin list, fetched when the install page first opens.
-@@ -229,16 +211,12 @@ pub fn fetch_catalog() {
+@@ -266,26 +211,12 @@ pub fn fetch_catalog() {
        *catalog = Catalog::Loading;
     }
     thread::spawn(|| {
@@ -1735,6 +2036,16 @@ index 28ab36e9..bddf58c7 100644
 -         .and_then(|body| {
 -            serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string())
 -         });
+-      let releases = crate::plugin_registry::fetch();
+-      let fetched = if releases.names.is_empty() {
+-         fetched
+-      } else {
+-         let mut listed = fetched.unwrap_or_default();
+-         listed.retain(|item| !releases.names.contains(&item.name));
+-         listed.extend(releases.available.into_values().map(|release| release.item));
+-         listed.sort_by(|a, b| a.name.cmp(&b.name));
+-         Ok(listed)
+-      };
 +      let fetched = fetch_plugins();
        *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = match fetched {
           Ok(listed) => Catalog::Loaded(listed),
@@ -1745,15 +2056,20 @@ index 28ab36e9..bddf58c7 100644
           },
        };
        crate::refresh_settings();
-@@ -246,21 +224,26 @@ pub fn fetch_catalog() {
+@@ -293,26 +224,26 @@ pub fn fetch_catalog() {
  }
  
  /// Installs a plugin the site lists.
 -pub fn install_listed(name: &str) -> Result<crate::installer::Installed, crate::Error> {
--   let wasm = matches!(catalog(), Catalog::Loaded(listed) if listed
--      .iter()
--      .any(|plugin| plugin.name == name && plugin.format == Format::Wasm));
--   let format = if wasm { Format::Wasm } else { Format::Js };
+-   let item = match catalog() {
+-      Catalog::Loaded(listed) => listed.into_iter().find(|item| item.name == name),
+-      _ => None,
+-   };
+-   if let Some(download) = item.as_ref().and_then(|entry| entry.download.as_ref()) {
+-      let bytes = crate::repos::fetch_verified(download)?;
+-      return crate::add(name.to_owned(), bytes, &download.url, None);
+-   }
+-   let format = item.map_or(Format::Js, |entry| entry.format);
 -   crate::install(&format!("{ASSETS}plugins/{name}.{}", format.extension()))
 -}
 -
@@ -1786,14 +2102,15 @@ index 28ab36e9..bddf58c7 100644
  }
  
  /// Whether a plugin that needs loader `min_sunbird` is held back on this one.
-@@ -272,55 +255,18 @@ pub fn outdated(min_sunbird: &str) -> bool {
+@@ -326,67 +257,21 @@ pub fn outdated(min_sunbird: &str) -> bool {
  
  /// Asks the site what this install lacks, and remembers it for [`found`].
  /// `None` means up to date.
 -fn query() -> Result<Option<Update>, String> {
 -   let body = crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
--   let site =
+-   let mut site =
 -      serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
+-   site.registry = crate::plugin_registry::fetch();
 +fn query() -> Result<Option<Update>, crate::Error> {
 +   let listed = fetch_plugins()?;
     let mut plugins = Vec::new();
@@ -1803,33 +2120,48 @@ index 28ab36e9..bddf58c7 100644
 -   // the site ships one of the same name.
 -   let sources = crate::repos::sources();
 -   let mut from_repos = Vec::new();
-    for plugin in crate::plugins() {
+-   let mut origins = BTreeMap::new();
+-   for plugin in crate::plugins().into_iter().filter(|plugin| plugin.state.supported()) {
 -      if let Some(repo) = sources.get(&plugin.name) {
 -         from_repos.push((plugin.name, repo.clone()));
 -         continue;
 -      }
--      let component = site.wasm_plugins.get(&plugin.name);
--      // A site that lists only the JS build predates the component, so a
--      // running component never goes back to it.
--      if component.is_none() && crate::runs_wasm(&plugin.name) {
+-      if let Some(release) = site.registry.available.get(&plugin.name) {
+-         if let Some(running) = plugin.header.version.as_deref().and_then(plugin_version)
+-            && release.version.cmp_precedence(&running).is_gt()
+-            && let Some(download) = &release.item.download
+-         {
+-            wasm.insert(plugin.name.clone());
+-            plugin_crcs.insert(plugin.name.clone(), release.crc);
+-            origins.insert(plugin.name.clone(), download.clone());
+-            plugins.push(plugin.name);
+-         }
 -         continue;
 -      }
--      let Some(&crc) = component.or_else(|| site.plugins.get(&plugin.name)) else {
+-      if site.registry.names.contains(&plugin.name) {
+-         continue;
+-      }
+-      let Some((crc, component)) = site.update_for(
+-         &plugin.name,
+-         plugin.header.version.as_deref(),
+-         crate::code_crc(&plugin.name),
+-         crate::runs_wasm(&plugin.name),
+-      ) else {
 -         continue;
 -      };
--      if crate::code_crc(&plugin.name).is_none_or(|running| running == crc) {
--         continue;
--      }
--      if component.is_some() {
+-      if component {
 -         wasm.insert(plugin.name.clone());
 -      }
 -      plugin_crcs.insert(plugin.name.clone(), crc);
 -      plugins.push(plugin.name);
 -   }
--   let mut origins = BTreeMap::new();
 -   for newer in crate::repos::updates(&from_repos) {
 -      if newer.wasm {
 -         wasm.insert(newer.name.clone());
++   for plugin in crate::plugins()
++      .into_iter()
++      .filter(|plugin| plugin.state.supported())
++   {
 +      if let Some(entry) = listed.iter().find(|entry| entry.name == plugin.name)
 +         && crate::source(&plugin.name)
 +            .is_some_and(|source| crate::sha256_hex(source.as_bytes()) != entry.sha256)
@@ -1850,10 +2182,30 @@ index 28ab36e9..bddf58c7 100644
     FOUND
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
-@@ -329,44 +275,13 @@ fn query() -> Result<Option<Update>, String> {
+@@ -395,64 +280,13 @@ fn query() -> Result<Option<Update>, String> {
     Ok(update)
  }
  
+-/// Older manifests also use a leading v or omit trailing zero components.
+-fn plugin_version(version: &str) -> Option<semver::Version> {
+-   let version = version.trim();
+-   let version = version.strip_prefix('v').unwrap_or(version);
+-   semver::Version::parse(version).ok().or_else(|| {
+-      if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+-         return None;
+-      }
+-      let suffix = if version.contains('.') { ".0" } else { ".0.0" };
+-      semver::Version::parse(&format!("{version}{suffix}")).ok()
+-   })
+-}
+-
+-/// Unparseable versions leave legacy site and repository updates to the CRC.
+-pub(crate) fn newer_version(listed: &str, running: &str) -> Option<bool> {
+-   let listed = plugin_version(listed)?;
+-   let running = plugin_version(running)?;
+-   Some(listed.cmp_precedence(&running).is_gt())
+-}
+-
 -/// Downloads `plugins/<asset>` and checks that it starts with `magic` and
 -/// has CRC-32 `expected_crc`, for files `version.json` lists without a
 -/// version marker (the desktop launchers).
@@ -1896,7 +2248,7 @@ index 28ab36e9..bddf58c7 100644
     let answer = query();
     match &answer {
        Ok(Some(_)) => {},
-@@ -377,7 +292,7 @@ fn query_logged() -> Result<Option<Update>, String> {
+@@ -463,7 +297,7 @@ fn query_logged() -> Result<Option<Update>, String> {
  }
  
  fn announce(update: &Update) {
@@ -1905,7 +2257,7 @@ index 28ab36e9..bddf58c7 100644
     if let Some(platform) = crate::platform() {
        platform.notify(Notice::UpdateAvailable(update));
     }
-@@ -437,15 +352,24 @@ pub fn apply() {
+@@ -523,15 +357,24 @@ pub fn apply() {
     thread::spawn(move || {
        // The last check ran when Discord started, and the site may have shipped
        // since, so what it found can be out of date by the time this runs.
@@ -1939,7 +2291,7 @@ index 28ab36e9..bddf58c7 100644
        };
        let mut updated_plugins = Vec::new();
        let mut failed = Vec::new();
-@@ -455,9 +379,10 @@ pub fn apply() {
+@@ -541,9 +384,10 @@ pub fn apply() {
           update.plugins.len(),
           if update.plugins.len() == 1 { "" } else { "s" }
        ));
@@ -1953,7 +2305,7 @@ index 28ab36e9..bddf58c7 100644
           match installed {
              Ok(Outcome::Installed) => {
                 log::info!("ota updated plugin {name}");
-@@ -498,12 +423,9 @@ pub fn apply() {
+@@ -584,12 +428,9 @@ pub fn apply() {
  fn forget_updated(updated: &[String]) {
     let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(pending) = guard.as_mut() {
@@ -1968,7 +2320,7 @@ index 28ab36e9..bddf58c7 100644
        if pending.plugins.is_empty() {
           *guard = None;
        }
-@@ -511,7 +433,8 @@ fn forget_updated(updated: &[String]) {
+@@ -597,7 +438,8 @@ fn forget_updated(updated: &[String]) {
  }
  
  /// Copies from before the `@permissions` line load with no permissions, so an
@@ -1978,7 +2330,7 @@ index 28ab36e9..bddf58c7 100644
  fn restore_permissions(update: &Update) -> Vec<String> {
     let declares = |source: &str| {
        source
-@@ -519,22 +442,20 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -605,22 +447,20 @@ fn restore_permissions(update: &Update) -> Vec<String> {
           .is_ok_and(|permissions| !permissions.declared().is_empty())
     };
     let mut restored = Vec::new();
@@ -2013,7 +2365,7 @@ index 28ab36e9..bddf58c7 100644
        match installed {
           Ok(true) => restored.push(name.clone()),
           Ok(false) => {},
-@@ -544,112 +465,60 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -630,114 +470,62 @@ fn restore_permissions(update: &Update) -> Vec<String> {
     restored
  }
  
@@ -2065,7 +2417,7 @@ index 28ab36e9..bddf58c7 100644
     if !adds.is_empty() && !allow(&adds) {
        return Ok(Outcome::Declined(adds));
     }
-    let _guard = crate::file_lock();
+    let guard = crate::file_lock();
 -   if crate::reach(name).is_none() {
 +   if crate::source(name).is_none() {
        return Err(format!("{name} was uninstalled"));
@@ -2073,10 +2425,12 @@ index 28ab36e9..bddf58c7 100644
     crate::native::pin(name);
 -   match fetched {
 -      Fetched::Js(source) => crate::save_source_locked(name, source),
--      Fetched::Wasm(bytes) => crate::save_wasm_locked(name, bytes),
+-      Fetched::Wasm(bytes) => crate::save_wasm_locked(name, &bytes),
 -   }
 -   .map_err(|err| err.to_string())?;
 +   crate::save_source_locked(name, source).map_err(|err| err.to_string())?;
+    drop(guard);
+    crate::needs_restart(name);
     Ok(Outcome::Installed)
  }
  
@@ -2151,9 +2505,68 @@ index 28ab36e9..bddf58c7 100644
  }
  
  #[cfg(test)]
-@@ -657,11 +526,19 @@ mod tests {
+@@ -745,64 +533,19 @@ mod tests {
     use super::*;
  
+    #[test]
+-   fn compares_plugin_versions() {
+-      assert_eq!(newer_version("1.2.1", "1.2.0"), Some(true));
+-      assert_eq!(newer_version("1.10.0", "1.9.3"), Some(true));
+-      assert_eq!(newer_version("1.2", "1.2.0"), Some(false));
+-      assert_eq!(newer_version("v2.0.0", "1.9"), Some(true));
+-      assert_eq!(newer_version("1.2.0", "1.3.0"), Some(false));
+-      assert_eq!(newer_version("2", "2.0.0"), Some(false));
+-      assert_eq!(newer_version("1.2.0-beta", "1.1.0"), Some(true));
+-      assert_eq!(newer_version("1.2.0-rc.10", "1.2.0-rc.2"), Some(true));
+-      assert_eq!(newer_version("1.2.0-rc.1", "1.2.0"), Some(false));
+-      assert_eq!(newer_version("1.2.0", "1.2.0-rc.1"), Some(true));
+-      assert_eq!(newer_version("1.2.0+build.2", "1.2.0+build.1"), Some(false));
+-      assert_eq!(newer_version("1.02.0", "1.1.0"), None);
+-      assert_eq!(newer_version("1.2.3.4", "1.2.3"), None);
+-      assert_eq!(newer_version("1.2.0", ""), None);
+-   }
+-
+-   #[test]
+-   fn updates_plugins_whose_listed_copy_differs_and_is_newer() {
+-      let site: Site = serde_json::from_str(
+-         r#"{
+-            "loader": "1",
+-            "plugins": { "js-only": 7 },
+-            "wasm_plugins": { "member-count": 2 },
+-            "plugin_versions": { "member-count": "1.1.0" }
+-         }"#,
+-      )
+-      .unwrap();
+-      // A component this loader refused to run, as the wasm host lists it.
+-      assert_eq!(
+-         site.update_for("member-count", Some("1.0.0"), Some(1), true),
+-         Some((2, true))
+-      );
+-      assert_eq!(
+-         site.update_for("member-count", Some("1.0.0"), Some(2), true),
+-         None
+-      );
++   fn an_update_asks_for_what_it_adds_to_a_plugin_that_declares_nothing() {
++      let current = "// @name quiet\n";
++      let newer = "// @name quiet\n// @permissions http\n";
+       assert_eq!(
+-         site.update_for("member-count", Some("1.1.0"), Some(1), true),
+-         None
++         same_reach(current, Some(current), newer),
++         Ok(vec![Permission::Http])
+       );
+-      assert_eq!(
+-         site.update_for("member-count", Some("1.0.0"), None, true),
+-         None
+-      );
+-      assert_eq!(site.update_for("js-only", None, Some(1), true), None);
+-      assert_eq!(
+-         site.update_for("js-only", None, Some(1), false),
+-         Some((7, false))
+-      );
+-      assert_eq!(site.update_for("unlisted", None, Some(1), true), None);
+    }
++
     #[test]
 -   fn verifies_assets() {
 -      let script = b"#!/bin/sh\necho hi\n";
@@ -2161,16 +2574,6 @@ index 28ab36e9..bddf58c7 100644
 -      assert!(verify_asset("a.sh", b"#!/bin/sh", crc, script).is_ok());
 -      assert!(verify_asset("a.sh", b"#!/bin/sh", crc ^ 1, script).is_err());
 -      assert!(verify_asset("a.sh", b"MZ", crc, script).is_err());
-+   fn an_update_asks_for_what_it_adds_to_a_plugin_that_declares_nothing() {
-+      let current = "// @name quiet\n";
-+      let newer = "// @name quiet\n// @permissions http\n";
-+      assert_eq!(
-+         same_reach(current, Some(current), newer),
-+         Ok(vec![Permission::Http])
-+      );
-+   }
-+
-+   #[test]
 +   fn an_update_to_a_copy_from_before_permissions_takes_what_the_bundled_copy_declares() {
 +      let old = "// @name quiet\n";
 +      let bundled = "// @name quiet\n// @permissions http\n";
@@ -2178,17 +2581,94 @@ index 28ab36e9..bddf58c7 100644
     }
  }
 diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
-index ae13a58a..d58856e6 100644
+index 17bb0d81..9e7e16ef 100644
 --- a/crates/runtime/src/wasm/mod.rs
 +++ b/crates/runtime/src/wasm/mod.rs
-@@ -782,20 +782,6 @@ impl Host {
-       lock(&self.bundled).get(name).cloned()
+@@ -369,8 +369,6 @@ impl Source {
+ pub(crate) struct Plugin {
+    shared: Arc<Shared>,
+    source: Source,
+-   crc:    u32,
+-   sha256: String,
+    header: Header,
+    state:  Mutex<Lifecycle>,
+ }
+@@ -383,7 +381,6 @@ pub(super) struct Checked {
+ 
+ pub(super) struct PreparedBundled {
+    source:  Source,
+-   bytes:   Vec<u8>,
+    choices: Choices,
+    checked: Checked,
+ }
+@@ -730,7 +727,7 @@ impl Host {
+    ) -> Result<bool, WasmError> {
+       let state = crate::state().ok_or(WasmError::NotStarted)?;
+       let checked = self.check_for_choices(name, bytes, &choices)?;
+-      Ok(self.load_checked(name, source, bytes, choices, checked, state.storage_path(name)))
++      Ok(self.load_checked(name, source, choices, checked, state.storage_path(name)))
+    }
+ 
+    fn check_for_choices(
+@@ -763,7 +760,6 @@ impl Host {
+       &'static self,
+       name: &str,
+       source: Source,
+-      bytes: &[u8],
+       choices: Choices,
+       checked: Checked,
+       storage: PathBuf,
+@@ -784,8 +780,6 @@ impl Host {
+          min_sunbird: manifest.min_sunbird,
+          restart:     manifest.restart,
+       };
+-      let crc = crc32fast::hash(bytes);
+-      let sha256 = crate::repos::sha256(bytes);
+       let token = token();
+       let (state, pre) = match code {
+          Code::Foreign => (Lifecycle::Unsupported { requested }, None),
+@@ -805,8 +799,6 @@ impl Host {
+             io:          Mutex::default(),
+          }),
+          source,
+-         crc,
+-         sha256,
+          header,
+          state: Mutex::new(state),
+       });
+@@ -941,7 +933,6 @@ impl Host {
+       let checked = self.check_for_choices(name, &bytes, &choices)?;
+       Ok(Some(PreparedBundled {
+          source,
+-         bytes,
+          choices,
+          checked,
+       }))
+@@ -956,37 +947,12 @@ impl Host {
+       self.load_checked(
+          name,
+          prepared.source,
+-         &prepared.bytes,
+          prepared.choices,
+          prepared.checked,
+          storage,
+       )
     }
  
 -   /// The component plugin `name` runs.
 -   #[must_use]
 -   pub fn code(&self, name: &str) -> Option<Arc<[u8]>> {
--      self.plugin(name).map(|plugin| Arc::clone(&plugin.bytes))
+-      self.plugin(name)?.source.to_arc()
+-   }
+-
+-   #[must_use]
+-   pub fn code_crc(&self, name: &str) -> Option<u32> {
+-      self.plugin(name).map(|plugin| plugin.crc)
+-   }
+-
+-   #[must_use]
+-   pub fn code_sha256(&self, name: &str) -> Option<String> {
+-      self.plugin(name).map(|plugin| plugin.sha256.clone())
 -   }
 -
 -   /// What plugin `name`'s imports grant it.
@@ -2202,7 +2682,7 @@ index ae13a58a..d58856e6 100644
     #[must_use]
     pub fn owns(&self, name: &str) -> bool {
        lock(&self.plugins).contains_key(name)
-@@ -1202,9 +1188,8 @@ pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
+@@ -1426,9 +1392,8 @@ pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
  
  /// What a component would be granted as plugin `name`.
  ///
@@ -2214,3 +2694,19 @@ index ae13a58a..d58856e6 100644
  pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
     let broken = |err: wasmparser::BinaryReaderError| {
        WasmError::Compile {
+@@ -1550,7 +1515,6 @@ mod platform_tests {
+       assert!(!host.load_checked(
+          name,
+          Source::Bytes(bytes.clone().into()),
+-         &bytes,
+          choices,
+          checked,
+          dir.join("storage.json"),
+@@ -1588,7 +1552,6 @@ mod platform_tests {
+       let info = host.plugin(name).unwrap().info();
+       assert!(info.state.error().is_some());
+       assert_eq!(info.header.version.as_deref(), Some("1.0.0"));
+-      assert_eq!(host.code_crc(name), Some(crc32fast::hash(&bytes)));
+       host.unload(name);
+    }
+ 

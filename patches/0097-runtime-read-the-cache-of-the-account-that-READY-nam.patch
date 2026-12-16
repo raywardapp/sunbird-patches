@@ -1,7 +1,7 @@
-From bf049e6004b003d2a5e2af12d8fd7db6fcaa6b81 Mon Sep 17 00:00:00 2001
+From 2dd9277313dc6563d0f9a75a19a595ee55ab68b0 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 10:01:34 +0000
-Subject: [PATCH 097/128] runtime: read the cache of the account that READY
+Subject: [PATCH 097/137] runtime: read the cache of the account that READY
  named
 
 On a phone with more than one Discord account, each account has a cache
@@ -22,8 +22,8 @@ the last gateway READY named, when that cache exists. Before READY, or
 when that account has no cache yet, it reads the newest cache. The
 worker that gives a press its channel and message uses the newest cache
 before READY. After READY, it uses only the cache of the account that
-READY named. Desktop continues to use desktop.main_account or the newest
-cache.
+READY named. Desktop continues to use the account in front in
+session.json or the newest cache.
 ---
  crates/runtime-mobile/src/patches/worker.rs | 30 ++++--------
  crates/runtime/src/discord.rs               |  2 +-
@@ -31,7 +31,7 @@ cache.
  3 files changed, 49 insertions(+), 35 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 248e47f5..6a0b52d2 100644
+index fe2c68df..65a31a58 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -638,24 +638,6 @@ impl From<Snowflake> for String {
@@ -83,10 +83,10 @@ index 248e47f5..6a0b52d2 100644
        let database = database.as_ref()?;
        store::query(database, sql, args)
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index 1ba63f99..0897932a 100644
+index 119cb43b..e20b0a84 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
-@@ -859,7 +859,7 @@ pub fn set_viewer(viewer: String) -> bool {
+@@ -911,7 +911,7 @@ pub fn set_viewer(viewer: String) -> bool {
     true
  }
  
@@ -96,18 +96,18 @@ index 1ba63f99..0897932a 100644
  ///
  /// On mobile, Phoenix writes the row only after it applies READY. On Desktop,
 diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
-index cbcf3f58..cc574fa0 100644
+index 0ee5dd21..fcadb7bf 100644
 --- a/crates/runtime/src/store.rs
 +++ b/crates/runtime/src/store.rs
-@@ -131,33 +131,36 @@ pub enum StoreError {
+@@ -133,33 +133,36 @@ pub enum StoreError {
  /// The cache of the account Phoenix shows.
  ///
  /// Desktop keeps every signed-in account syncing, so the newest write can be
--/// any of them: it names the one in front in `device_prefs.json`. Otherwise,
--/// the account written to last.
-+/// any of them: it names the one in front in `device_prefs.json`. On a phone
-+/// with more than one account, the newest write can be another account's, so
-+/// it takes the account the last `READY` named. Otherwise, the account written
+-/// any of them: it names the one in front in `session.json`. Otherwise, the
+-/// account written to last.
++/// any of them: it names the one in front in `session.json`. On a phone with
++/// more than one account, the newest write can be another account's, so it
++/// takes the account the last `READY` named. Otherwise, the account written
 +/// to last.
  pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
 +   #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -119,7 +119,7 @@ index cbcf3f58..cc574fa0 100644
 +
 +fn shown_cache(files: &Path, viewer: Option<String>) -> Result<PathBuf, StoreError> {
     let dir = files.join("store");
-    if let Some(path) = main_account(files)
+    if let Some(path) = front_account(files)
 +      .or(viewer)
        .map(|id| dir.join(id).join("cache.sqlite"))
        .filter(|path| path.is_file())
@@ -149,9 +149,9 @@ index cbcf3f58..cc574fa0 100644
 +      .ok_or(StoreError::Missing { dir })
  }
  
- /// Desktop's `desktop.main_account`, the account switched to last.
-@@ -1023,4 +1026,25 @@ mod tests {
-       }
+ /// The account Desktop runs, `session.json`'s user.
+@@ -1103,4 +1106,25 @@ mod tests {
+       assert_eq!(database(&files).unwrap(), front);
        fs::remove_dir_all(&files).unwrap();
     }
 +

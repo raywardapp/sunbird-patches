@@ -1,7 +1,7 @@
-From fee547a3aa67c30ccd9211d9430f04d1c0d00998 Mon Sep 17 00:00:00 2001
+From 8b783aa5c8670c9b40e5b2283613f08835f7d568 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:57:28 +0000
-Subject: [PATCH 047/128] runtime: reply accessories draw their icon after the
+Subject: [PATCH 047/137] runtime: reply accessories draw their icon after the
  name in desktop reply previews
 
 On Desktop Phoenix for Linux x86_64, a reply accessory draws its icon
@@ -26,11 +26,11 @@ as text under the content.
  crates/runtime-desktop/src/js/ui.rs   |  77 +++---
  crates/runtime/phoenix.d.ts           |   6 +-
  crates/sigs/src/locate/header.rs      |  80 ++++++
- crates/sigscan/src/main.rs            |   5 +
- 5 files changed, 395 insertions(+), 138 deletions(-)
+ crates/sigscan/src/main.rs            |   4 +
+ 5 files changed, 394 insertions(+), 138 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 3875b9bd..2b3cf979 100644
+index 96e2167e..537ce780 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -17,6 +17,10 @@
@@ -44,16 +44,20 @@ index 3875b9bd..2b3cf979 100644
  
  use std::{
     collections::HashSet,
-@@ -114,10 +118,20 @@ pub struct Symbols {
-    text:       Option<TextFns>,
+@@ -120,7 +124,10 @@ pub struct Symbols {
+    nodes: Nodes,
     /// `[frame+slot]` holds the message id at each site.
-    slots:      Vec<usize>,
+    slots: Vec<usize>,
 -   /// What author accessories are built with, when this build has them.
 +   /// The reply preview's name site, when this build has it.
-+   reply:      Option<Reply>,
++   reply: Option<Reply>,
 +   /// What author and reply accessories are built with, when this build has
 +   /// them.
-    nodes:      Option<Nodes>,
+    pills: Option<PillNodes>,
+ }
+ 
+@@ -134,6 +141,13 @@ struct Nodes {
+    text:       Option<TextFns>,
  }
  
 +/// The slot holding the message id at the reply preview's name call, and the
@@ -63,10 +67,10 @@ index 3875b9bd..2b3cf979 100644
 +   child_node: ChildNodeFn,
 +}
 +
- struct Nodes {
+ struct PillNodes {
     node_new:   NodeNewFn,
     push_text:  PushTextFn,
-@@ -204,6 +218,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
+@@ -261,6 +275,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
  static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
  /// Whether every header name site calls `name_detour`.
  static HOOKED: AtomicBool = AtomicBool::new(false);
@@ -75,7 +79,7 @@ index 3875b9bd..2b3cf979 100644
  
  /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
  /// the color.
-@@ -298,9 +314,10 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
+@@ -355,9 +371,10 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
     unsafe { orig(a0, a1, a2, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7) }
  }
  
@@ -88,7 +92,7 @@ index 3875b9bd..2b3cf979 100644
        Ok(found) => found,
        Err(err) => {
           log::warn!("desktop headers: {err}, skipping");
-@@ -334,12 +351,30 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -391,12 +408,30 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        }
     }
     HOOKED.store(hooked == count, Ordering::Release);
@@ -108,13 +112,13 @@ index 3875b9bd..2b3cf979 100644
  
 -/// The symbols, the call adding the name in each header builder, what the
 -/// detours read the message id from, and the name producers taking a color.
--type Located = (Symbols, Vec<header::HeaderSite>, Frame, Vec<usize>);
+-type Located = (Symbols, Vec<usize>, Frame, Vec<usize>);
 +/// The symbols, the call adding the name in each header builder and in the
 +/// reply preview, what the detours read the message id from, and the name
 +/// producers taking a color.
 +type Located = (
 +   Symbols,
-+   Vec<header::HeaderSite>,
++   Vec<usize>,
 +   Option<header::ReplySite>,
 +   Frame,
 +   Vec<usize>,
@@ -122,9 +126,9 @@ index 3875b9bd..2b3cf979 100644
  
  /// Finds [`Located`]. Runs before any hook goes in.
  pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
-@@ -379,9 +414,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
-                   })?;
-                Ok((text, nodes, style))
+@@ -444,9 +479,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+                   }
+                })
              })
 -            .inspect_err(|err| log::warn!("desktop headers: {err}, author accessories off"))
 +            .inspect_err(|err| {
@@ -132,7 +136,7 @@ index 3875b9bd..2b3cf979 100644
 +            })
              .ok()
        });
-+   let reply = nodes
++   let reply = pills
 +      .is_some()
 +      .then(|| {
 +         crate::located::get("header::reply_name", || header::reply_name(ix))
@@ -142,29 +146,29 @@ index 3875b9bd..2b3cf979 100644
 +      .flatten();
     // SAFETY: decoded from Discord's own calls with these signatures: two
     // handles; `out`, path and the float size; the handle and the leaf's
-    // address; nothing; a handle and a packed color; a handle and the text's
-@@ -412,6 +457,12 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
-             }
-          }),
-          slots:      found.sites.iter().map(|site| site.slot).collect(),
-+         reply:      reply.map(|reply| {
+    // address.
+@@ -460,6 +505,12 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+             text,
+          },
+          slots: found.sites.iter().map(|site| site.slot).collect(),
++         reply: reply.map(|reply| {
 +            Reply {
 +               slot:       reply.slot,
 +               child_node: std::mem::transmute::<usize, ChildNodeFn>(reply.callee),
 +            }
 +         }),
-          nodes:      nodes.map(|(text, nodes, style)| {
-             Nodes {
-                node_new: std::mem::transmute::<usize, NodeNewFn>(text.new),
-@@ -430,6 +481,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+          pills,
+       }
+    };
+@@ -470,6 +521,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
     Ok((
        symbols,
-       found.sites,
+       sites,
 +      reply,
        Frame::of(phoenix_hook::x86::Abi::of(image)),
        tinted,
     ))
-@@ -543,7 +595,8 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
+@@ -670,7 +722,8 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
        .collect()
  }
  
@@ -174,7 +178,7 @@ index 3875b9bd..2b3cf979 100644
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct Pill {
     pub text:       String,
-@@ -553,7 +606,19 @@ pub struct Pill {
+@@ -680,7 +733,19 @@ pub struct Pill {
     pub icon:       Option<String>,
  }
  
@@ -195,7 +199,7 @@ index 3875b9bd..2b3cf979 100644
  #[derive(Default)]
  struct Drawn {
     /// Whether the worker started the ask of this entry's revision, the only
-@@ -563,69 +628,89 @@ struct Drawn {
+@@ -690,69 +755,89 @@ struct Drawn {
     pills:   Vec<(u64, i32, Pill)>,
  }
  
@@ -250,7 +254,7 @@ index 3875b9bd..2b3cf979 100644
 -/// Whether the header draws author accessories: every name site is hooked and
 -/// the nodes are located. Otherwise they stay under the content.
 -pub fn author_ready() -> bool {
--   HOOKED.load(Ordering::Acquire) && SYMBOLS.get().is_some_and(|symbols| symbols.nodes.is_some())
+-   HOOKED.load(Ordering::Acquire) && SYMBOLS.get().is_some_and(|symbols| symbols.pills.is_some())
 +/// Whether `spot` draws its accessories: its name sites are hooked and the
 +/// nodes are located. Otherwise they stay under the content.
 +pub fn ready(spot: Spot) -> bool {
@@ -258,7 +262,7 @@ index 3875b9bd..2b3cf979 100644
 +      Spot::Author => &HOOKED,
 +      Spot::Reply => &REPLY_HOOKED,
 +   };
-+   hooked.load(Ordering::Acquire) && SYMBOLS.get().is_some_and(|symbols| symbols.nodes.is_some())
++   hooked.load(Ordering::Acquire) && SYMBOLS.get().is_some_and(|symbols| symbols.pills.is_some())
  }
  
 -/// Queues `message_id` to ask the author accessories again. Answers to its
@@ -314,7 +318,7 @@ index 3875b9bd..2b3cf979 100644
        claimed: true,
        pills,
     })?;
-@@ -633,15 +718,28 @@ fn claim(message_id: u64) -> Option<u64> {
+@@ -760,15 +845,28 @@ fn claim(message_id: u64) -> Option<u64> {
     Some(revision)
  }
  
@@ -350,7 +354,7 @@ index 3875b9bd..2b3cf979 100644
           return false;
        };
        let mut pills = before.clone();
-@@ -652,7 +750,7 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
+@@ -779,7 +877,7 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
        }
        pills != before
           && map
@@ -359,7 +363,7 @@ index 3875b9bd..2b3cf979 100644
                 claimed: true,
                 pills,
              })
-@@ -663,20 +761,20 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
+@@ -790,20 +888,20 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
     }
  }
  
@@ -386,7 +390,7 @@ index 3875b9bd..2b3cf979 100644
                 }
              }
           });
-@@ -684,26 +782,26 @@ fn pill_worker() -> &'static mpsc::Sender<u64> {
+@@ -811,26 +909,26 @@ fn pill_worker() -> &'static mpsc::Sender<u64> {
     })
  }
  
@@ -422,12 +426,12 @@ index 3875b9bd..2b3cf979 100644
     }
     Vec::new()
  }
-@@ -720,6 +818,20 @@ fn style(nodes: &Nodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
+@@ -847,6 +945,20 @@ fn style(nodes: &PillNodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
     }
  }
  
 +/// Adds `icon`, an image URL, to `node` as an image leaf.
-+fn push_icon(nodes: &Nodes, node: *mut c_void, icon: &str) -> *mut c_void {
++fn push_icon(nodes: &PillNodes, node: *mut c_void, icon: &str) -> *mut c_void {
 +   let mut leaf = [0u64; LEAF_WORDS];
 +   let leaf = leaf.as_mut_ptr().cast::<u8>();
 +   let url = SharedString::from_str(icon);
@@ -441,9 +445,9 @@ index 3875b9bd..2b3cf979 100644
 +}
 +
  fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut c_void {
-    let Some(nodes) = &symbols.nodes else {
+    let Some(nodes) = &symbols.pills else {
        return node;
-@@ -758,16 +870,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -885,16 +997,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           }
        });
        if let Some(icon) = &pill.icon {
@@ -461,7 +465,7 @@ index 3875b9bd..2b3cf979 100644
        }
        if !pill.text.is_empty() {
           let text = SmolStr::new(&pill.text);
-@@ -885,7 +988,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -1020,7 +1123,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
           return node;
        }
     }
@@ -470,7 +474,7 @@ index 3875b9bd..2b3cf979 100644
        Ok(pills) if !pills.is_empty() => append_pills(node, symbols, pills),
        _ => node,
     }
-@@ -942,6 +1045,42 @@ fn append_drawn(
+@@ -1125,6 +1228,42 @@ fn append_drawn(
     node
  }
  
@@ -489,7 +493,7 @@ index 3875b9bd..2b3cf979 100644
 +   };
 +   // SAFETY: forwards the call's own arguments to the function it called.
 +   let mut node = unsafe { (reply.child_node)(node, child) };
-+   let Some(nodes) = &symbols.nodes else {
++   let Some(nodes) = &symbols.pills else {
 +      return node;
 +   };
 +   if node.is_null() || frame.is_null() {
@@ -513,7 +517,7 @@ index 3875b9bd..2b3cf979 100644
  /// Message header decorations on arm64
  /// ([`phoenix_sigs::locate::header::message_header`]).
  #[cfg(arm64_desktop)]
-@@ -1221,8 +1360,8 @@ mod tests {
+@@ -1431,8 +1570,8 @@ mod tests {
        }
     }
  
@@ -524,7 +528,7 @@ index 3875b9bd..2b3cf979 100644
           drawn
              .pills
              .iter()
-@@ -1231,43 +1370,79 @@ mod tests {
+@@ -1441,43 +1580,79 @@ mod tests {
        })
     }
  
@@ -626,10 +630,10 @@ index 3875b9bd..2b3cf979 100644
     }
  }
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index e23de81e..ea97ff51 100644
+index 19667dea..17350ead 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -74,7 +74,9 @@ use crate::{
+@@ -75,7 +75,9 @@ use crate::{
     forward,
     headers::{
        self,
@@ -639,7 +643,7 @@ index e23de81e..ea97ff51 100644
     },
     holds::{
        self,
-@@ -118,16 +120,17 @@ pub struct DesktopAccessory<'js> {
+@@ -119,16 +121,17 @@ pub struct DesktopAccessory<'js> {
     pub plugin:   String,
     pub priority: i32,
     pub render:   Function<'js>,
@@ -664,7 +668,7 @@ index e23de81e..ea97ff51 100644
  }
  
  /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
-@@ -286,7 +289,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
+@@ -345,7 +348,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
        .accessories
        .borrow()
        .iter()
@@ -673,7 +677,7 @@ index e23de81e..ea97ff51 100644
        .cloned()
        .collect()
  }
-@@ -390,8 +393,8 @@ pub fn render_accessories(
+@@ -451,8 +454,8 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -684,7 +688,7 @@ index e23de81e..ea97ff51 100644
  fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
     if let Some(text) = value.as_string() {
        let text = text.to_string().ok()?;
-@@ -433,9 +436,9 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
+@@ -494,9 +497,9 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
     })
  }
  
@@ -697,7 +701,7 @@ index e23de81e..ea97ff51 100644
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return;
     };
-@@ -443,14 +446,14 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -504,14 +507,14 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
        .accessories
        .borrow()
        .iter()
@@ -714,7 +718,7 @@ index e23de81e..ea97ff51 100644
        return;
     };
     for acc in snapshot {
-@@ -463,18 +466,12 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -524,18 +527,12 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
              };
              let plugin = acc.plugin.clone();
              let resolved = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -735,7 +739,7 @@ index e23de81e..ea97ff51 100644
              });
              if let (Ok(then), Ok(resolved), Ok(rejected)) =
                 (promise.get::<_, Function<'_>>("then"), resolved, rejected)
-@@ -483,26 +480,20 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -544,26 +541,20 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
              }
           },
           Ok(val) => {
@@ -768,7 +772,7 @@ index e23de81e..ea97ff51 100644
  }
  
  /// The plugin API name registering `place`'s decorations.
-@@ -751,12 +742,16 @@ fn add_message_accessory<'js>(
+@@ -820,12 +811,16 @@ fn add_message_accessory<'js>(
  
     let render = options.get::<_, Function<'js>>("render")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
@@ -789,7 +793,7 @@ index e23de81e..ea97ff51 100644
        } else {
           accessories::clear_cache();
        }
-@@ -773,7 +768,7 @@ fn add_message_accessory<'js>(
+@@ -842,7 +837,7 @@ fn add_message_accessory<'js>(
           plugin: plugin.to_owned(),
           priority,
           render,
@@ -798,7 +802,7 @@ index e23de81e..ea97ff51 100644
        });
        count_accessories(&list);
     }
-@@ -793,7 +788,7 @@ fn add_message_accessory<'js>(
+@@ -862,7 +857,7 @@ fn add_message_accessory<'js>(
           ctx.clone(),
           move |ctx: Ctx<'js>, message_id: Opt<Option<String>>| {
              match message_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
@@ -808,10 +812,10 @@ index e23de81e..ea97ff51 100644
                    if let Some(revision) = accessories::begin_render(mid) {
                       let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index d4c6cb08..d8ec5674 100644
+index be79ab69..af5cb4e0 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1772,8 +1772,10 @@ declare namespace Phoenix {
+@@ -1806,8 +1806,10 @@ declare namespace Phoenix {
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
      /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory draws its
      /// text, icon and background as a pill. The pill ignores `detail`, `label` and `onPress`, and
@@ -825,10 +829,10 @@ index d4c6cb08..d8ec5674 100644
        placement?: "content" | "header" | "author" | "reply" | "mention";
        priority?: number;
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index 169ee2d0..b8fcc8c8 100644
+index 3bcd7d35..8dc236f8 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -1227,3 +1227,83 @@ fn node_image(ix: &Index<'_>, child_node: usize) -> Found<NodeImage> {
+@@ -1573,3 +1573,83 @@ fn node_image(ix: &Index<'_>, child_node: usize) -> Found<NodeImage> {
     images.dedup();
     one("header image leaf", &images)
  }
@@ -913,18 +917,17 @@ index 169ee2d0..b8fcc8c8 100644
 +   })
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index a6d2f25c..2dfa233f 100644
+index e6e1bf30..51300d4e 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -443,6 +443,11 @@ fn check(
-                }),
-          );
-          if abi == x86::Abi::SysV {
-+            report(
-+               "message reply name",
-+               locate::header::reply_name(ix)
-+                  .map(|reply| format!("{} [rsp+{:#x}]", at(reply.site), reply.slot)),
-+            );
-             report(
-                "message header nodes",
-                header
+@@ -684,6 +684,10 @@ fn check(
+                   })
+             });
+             if abi == x86::Abi::SysV {
++               checks.report("message reply name", || {
++                  locate::header::reply_name(ix)
++                     .map(|reply| format!("{} [rsp+{:#x}]", at(reply.site), reply.slot))
++               });
+                checks.report("message header nodes", || {
+                   header
+                      .as_ref()

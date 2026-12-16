@@ -1,7 +1,7 @@
-From 50fe9695229a37290e1998ce84de32a26c3b0d72 Mon Sep 17 00:00:00 2001
+From 2c04e2fb65f1ce5dfed6c8c71e819a1a87c95267 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:18:33 +0000
-Subject: [PATCH 003/128] runtime: add phoenix.theme with a change event from
+Subject: [PATCH 003/137] runtime: add phoenix.theme with a change event from
  AppState.setTheme
 
 A plugin that draws its own views needs the app theme, so
@@ -24,7 +24,7 @@ cached plugin answer, so the accessories draw again in the new colors.
  create mode 100644 crates/runtime-mobile/src/theme.rs
 
 diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
-index e31b9f5d..98283732 100644
+index 58fa035e..433a0d20 100644
 --- a/crates/runtime-mobile/src/js/mod.rs
 +++ b/crates/runtime-mobile/src/js/mod.rs
 @@ -5,6 +5,7 @@ pub mod bridge;
@@ -32,10 +32,10 @@ index e31b9f5d..98283732 100644
  pub mod mount;
  pub mod page;
 +pub mod theme;
+ pub mod themes;
  pub mod ui;
  pub mod view;
- pub mod wire;
-@@ -45,26 +46,28 @@ pub struct Registered<'js> {
+@@ -46,26 +47,28 @@ pub struct Registered<'js> {
  /// next to the core's registry.
  #[derive(Default)]
  pub struct Mobile<'js> {
@@ -73,7 +73,7 @@ index e31b9f5d..98283732 100644
  }
  
  // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
-@@ -101,6 +104,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+@@ -102,6 +105,10 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
        .node_watchers
        .borrow_mut()
        .retain(|_, (plugin, _)| plugin != name);
@@ -168,7 +168,7 @@ index 00000000..af720db5
 +   });
 +}
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 07dd9ed2..2e61078e 100644
+index a10e98b0..0dd81c82 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
 @@ -25,6 +25,7 @@ mod settings;
@@ -176,22 +176,22 @@ index 07dd9ed2..2e61078e 100644
  #[cfg(target_os = "android")] mod staff;
  #[cfg(target_os = "android")] mod store;
 +mod theme;
+ mod themes;
  
- pub(crate) use phoenix_runtime::highlight;
- 
-@@ -141,6 +142,7 @@ impl Platform for Mobile {
-       messages: &Object<'js>,
+ #[cfg(target_os = "ios")] pub use foundation::force_engine;
+@@ -150,6 +151,7 @@ impl Platform for Mobile {
     ) -> rquickjs::Result<()> {
        js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
+       api.set("themes", js::themes::object(ctx, plugin)?)?;
 +      api.set("theme", js::theme::theme_object(ctx, plugin)?)?;
        if permissions.allows(Permission::Hooks) {
           api.set("bridge", js::bridge::bridge_object(ctx)?)?;
        }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 6b06c80e..b53673aa 100644
+index 37047148..3be08234 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -652,6 +652,23 @@ pub fn update_user(id: ContributionId, user: &str) {
+@@ -659,6 +659,23 @@ pub fn update_user(id: ContributionId, user: &str) {
     }
  }
  
@@ -216,7 +216,7 @@ index 6b06c80e..b53673aa 100644
  #[derive(Clone, Copy)]
  pub enum TintChange {
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 764808c4..2449d0c6 100644
+index 9355c5dc..fac7ee38 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -31,6 +31,7 @@ use crate::{
@@ -357,10 +357,10 @@ index 00000000..fa9eb60e
 +   None
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 49242d2f..f47099af 100644
+index 09d0d04a..cd782bf9 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1070,6 +1070,15 @@ declare namespace Phoenix {
+@@ -1084,6 +1084,15 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;

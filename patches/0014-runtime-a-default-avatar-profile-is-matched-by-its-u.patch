@@ -1,7 +1,7 @@
-From fe588958b2e93a4af5ad079324d9a1fc2fecfde8 Mon Sep 17 00:00:00 2001
+From 3b8b2136f4fa22192259480a8278e23c0820fb40 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 13:59:00 +0000
-Subject: [PATCH 014/128] runtime: a default-avatar profile is matched by its
+Subject: [PATCH 014/137] runtime: a default-avatar profile is matched by its
  username
 
 A default avatar does not identify its user. The runtime used the last
@@ -20,10 +20,10 @@ account by name if it still has a discriminator.
  6 files changed, 161 insertions(+), 50 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/discord.rs b/crates/runtime-mobile/src/discord.rs
-index 7a607b83..f78f9954 100644
+index ca3968d4..65b6c89a 100644
 --- a/crates/runtime-mobile/src/discord.rs
 +++ b/crates/runtime-mobile/src/discord.rs
-@@ -121,26 +121,6 @@ struct Authorizing {
+@@ -122,26 +122,6 @@ struct Authorizing {
  
  static AUTHORIZING: Mutex<Option<Authorizing>> = Mutex::new(None);
  static TURN: AtomicU64 = AtomicU64::new(0);
@@ -50,7 +50,7 @@ index 7a607b83..f78f9954 100644
  
  /// `@http`'s fields and body.
  struct Reply {
-@@ -151,6 +131,34 @@ struct Reply {
+@@ -152,6 +132,34 @@ struct Reply {
  
  static PENDING: LazyLock<Mutex<HashMap<i32, Sender<Reply>>>> = LazyLock::new(Mutex::default);
  static NEXT_ID: AtomicI32 = AtomicI32::new(FIRST_ID);
@@ -85,7 +85,7 @@ index 7a607b83..f78f9954 100644
  
  /// The shared in-flight key of Phoenix's request `id`.
  fn key(id: i32) -> u64 {
-@@ -228,14 +236,18 @@ pub fn intercept_call(frame: &[u8]) -> Action {
+@@ -233,14 +241,18 @@ pub fn intercept_call(frame: &[u8]) -> Action {
  /// authorization a plugin waits for.
  fn observe_call(call: &HostCall, keys: Numbers, method: &str, url: &str) {
     let id = call.args.field(keys.id).and_then(Value::as_i32);
@@ -107,7 +107,7 @@ index 7a607b83..f78f9954 100644
     if url.contains("/oauth2/authorize?")
        && method == "POST"
        && let Some(authorizing) = AUTHORIZING
-@@ -261,7 +273,13 @@ pub fn filter(bytes: &[u8]) -> Action {
+@@ -266,7 +278,13 @@ pub fn filter(bytes: &[u8]) -> Action {
        .unwrap_or_else(PoisonError::into_inner)
        .as_ref()
        .is_some_and(|authorizing| authorizing.call.is_some());
@@ -121,7 +121,7 @@ index 7a607b83..f78f9954 100644
        && !responses_pending()
        && PENDING
           .lock()
-@@ -285,6 +303,17 @@ pub fn filter(bytes: &[u8]) -> Action {
+@@ -290,6 +308,17 @@ pub fn filter(bytes: &[u8]) -> Action {
           }
           let id = args.field(keys.id).and_then(Value::as_i32)?;
           if id < FIRST_ID {
@@ -140,10 +140,10 @@ index 7a607b83..f78f9954 100644
              if let Some(new) = authorized(id, frame, body) {
                 return Some((item.offset, Some(new)));
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 63357cf6..9899488a 100644
+index 3bc092ef..470145a7 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -490,6 +490,8 @@ struct Patches {
+@@ -497,6 +497,8 @@ struct Patches {
     banner_actions: HashMap<u32, BannerAction>,
     /// The tree drawn on each open wasm page, by page.
     trees:          HashMap<u32, pages::Shown>,
@@ -152,7 +152,7 @@ index 63357cf6..9899488a 100644
  }
  
  static ROOT_ID: AtomicI32 = AtomicI32::new(0);
-@@ -509,6 +511,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
+@@ -516,6 +518,7 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
  static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
  static GUARDING: AtomicBool = AtomicBool::new(false);
  const ORIGINALS_CAP: usize = 256;
@@ -160,7 +160,7 @@ index 63357cf6..9899488a 100644
  
  /// Remembers that a plugin hook turned your message `original` into `shown`.
  pub fn remember_original(shown: String, original: String) {
-@@ -682,6 +685,41 @@ pub fn theme_changed(dark: bool) {
+@@ -689,6 +692,41 @@ pub fn theme_changed(dark: bool) {
     }
  }
  
@@ -257,11 +257,11 @@ index 03b1f06b..afdd2528 100644
  
  /// The user id in an avatar URL, `…/avatars/<id>/<hash>` or
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 9b927cf1..c77e57d9 100644
+index fe3ada8d..4b45d8fa 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
-@@ -44,9 +44,15 @@ use crate::{
-       ROOT_ID,
+@@ -45,9 +45,15 @@ use crate::{
+       SlotKind,
        aids,
        patches,
 -      profile::profile_user,
@@ -278,7 +278,7 @@ index 9b927cf1..c77e57d9 100644
        tints::recolored,
     },
  };
-@@ -372,6 +378,15 @@ impl Patches {
+@@ -373,6 +379,15 @@ impl Patches {
           }
           if aid == aids::PROFILE_TAB_PAGES {
              self.seen.profile_user = profile_user(ops);
@@ -295,7 +295,7 @@ index 9b927cf1..c77e57d9 100644
        }
        if self.suggestions.scroll.is_some() {
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index d96db141..befcd2c1 100644
+index 5c74733c..0b789a6a 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
 @@ -1,5 +1,6 @@
@@ -305,7 +305,7 @@ index d96db141..befcd2c1 100644
     Prop,
     Props,
     ViewKind,
-@@ -136,7 +137,7 @@ impl Target {
+@@ -140,7 +141,7 @@ impl Target {
              after(
                 mirror,
                 profile_name(mirror, id)?,
@@ -314,7 +314,7 @@ index d96db141..befcd2c1 100644
              )
           },
           Self::Action => {
-@@ -164,7 +165,7 @@ impl Target {
+@@ -168,7 +169,7 @@ impl Target {
              Some(Placement {
                 parent: node,
                 before: None,
@@ -323,7 +323,7 @@ index d96db141..befcd2c1 100644
              })
           },
           Self::Tab => {
-@@ -172,14 +173,14 @@ impl Target {
+@@ -176,14 +177,14 @@ impl Target {
              Some(Placement {
                 parent: strip.row,
                 before: Some(strip.indicator),
@@ -340,7 +340,7 @@ index d96db141..befcd2c1 100644
              })
           },
           Self::Member => {
-@@ -260,12 +261,35 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
+@@ -271,12 +272,35 @@ fn after(mirror: &Mirror, node: i32, place: Place) -> Option<Placement> {
  /// `column > [stack > [stack > … > Avatar, bubble], view > [view > name, flow >
  /// username]]`
  fn profile_name(mirror: &Mirror, avatar: i32) -> Option<i32> {
@@ -377,7 +377,7 @@ index d96db141..befcd2c1 100644
        }
        if header.is_none() && mirror.kind(parent) != Some(&ViewKind::Stack) {
           let kids = mirror.kids(parent);
-@@ -351,8 +375,11 @@ pub fn tab_row(mirror: &Mirror, pager: i32) -> Option<TabRow> {
+@@ -362,8 +386,11 @@ pub fn tab_row(mirror: &Mirror, pager: i32) -> Option<TabRow> {
  /// What the dispatches and batches showed about the screen.
  #[derive(Default)]
  pub struct Seen {
@@ -392,10 +392,10 @@ index d96db141..befcd2c1 100644
  
  pub struct Placement {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index dcc5ea49..d4374d10 100644
+index 580bc4f8..6a83d149 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1429,7 +1429,8 @@ declare namespace Phoenix {
+@@ -1452,7 +1452,8 @@ declare namespace Phoenix {
    }
  
    interface ProfileContext extends UiContext {

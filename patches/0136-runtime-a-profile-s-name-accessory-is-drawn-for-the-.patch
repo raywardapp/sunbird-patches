@@ -1,0 +1,304 @@
+From 288d407dd807fcb22d5e486bf00b93142c06fdd2 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 02:20:24 +0000
+Subject: [PATCH 136/137] runtime: a profile's name accessory is drawn for the
+ user of that profile
+
+The runtime got the user of a profile only from a batch that made the
+profile tab pages. A profile that has no tab pages, such as the profile
+of an app, kept the user of the profile that was open before it. Thus
+the name accessory showed the status of the previous user, and a press
+on it acted on that user.
+
+The runtime now also gets the user from the batch that makes the header
+of a profile, which is the avatar and the username. It reads the id in
+the URL of that avatar, or matches the username for a default avatar.
+If neither gives a user, the profile has no user and the runtime draws
+no name accessory. An avatar in the tab pages is not a header avatar,
+and a batch that makes only the header avatar again keeps the user.
+---
+ crates/runtime-mobile/src/patches/profile.rs |  31 ++--
+ crates/runtime-mobile/src/patches/sink.rs    | 180 +++++++++++++++++--
+ crates/runtime-mobile/src/patches/targets.rs |  11 +-
+ 3 files changed, 189 insertions(+), 33 deletions(-)
+
+diff --git a/crates/runtime-mobile/src/patches/profile.rs b/crates/runtime-mobile/src/patches/profile.rs
+index 539cf85f..2c5f1ddd 100644
+--- a/crates/runtime-mobile/src/patches/profile.rs
++++ b/crates/runtime-mobile/src/patches/profile.rs
+@@ -343,23 +343,20 @@ fn page_op(pager: i32, page: usize) -> Op {
+    }
+ }
+ 
+-/// The user a profile batch is about: the id in the avatar image under the
+-/// node `Avatar`, which a default avatar lacks. Other avatars in the batch
+-/// (mutual friends) are never taken for it.
+-pub fn profile_user(ops: &[Op]) -> Option<String> {
+-   let avatar = profile_avatar(ops);
+-   let image = avatar.and_then(|avatar| {
+-      ops.iter().find_map(|op| {
+-         match op {
+-            Op::Create { id, kind, props } if *id > avatar && *kind == ViewKind::Image => {
+-               match get_prop(props, Prop::URI) {
+-                  Some(Value::Str(uri)) => Some(uri.clone()),
+-                  _ => None,
+-               }
+-            },
+-            _ => None,
+-         }
+-      })
++/// The user whose avatar is the node `avatar` that `ops` create: the id in
++/// the URL of the first image that `ops` create after it, which a default
++/// avatar lacks.
++pub fn profile_user(ops: &[Op], avatar: i32) -> Option<String> {
++   let image = ops.iter().find_map(|op| {
++      match op {
++         Op::Create { id, kind, props } if *id > avatar && *kind == ViewKind::Image => {
++            match get_prop(props, Prop::URI) {
++               Some(Value::Str(uri)) => Some(uri.clone()),
++               _ => None,
++            }
++         },
++         _ => None,
++      }
+    });
+    image.as_deref().and_then(avatar_user)
+ }
+diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
+index e86abb74..1856ceb5 100644
+--- a/crates/runtime-mobile/src/patches/sink.rs
++++ b/crates/runtime-mobile/src/patches/sink.rs
+@@ -541,24 +541,40 @@ impl Patches {
+          if aid == aids::SUGGESTIONS {
+             self.suggestions.scroll = Some(*id);
+          }
+-         if aid == aids::PROFILE_TAB_PAGES {
+-            self.seen.profile_user = profile_user(ops);
+-            self.seen.profile_username = None;
+-            if self.seen.profile_user.is_none() {
+-               let username = profile_avatar(ops)
+-                  .and_then(|avatar| profile_username(&self.mirror, ops, avatar));
+-               self.seen.profile_user = username
+-                  .as_ref()
+-                  .and_then(|username| self.usernames.get(username).cloned());
+-               self.seen.profile_username = username;
+-            }
+-         }
+       }
++      self.learn_profile(named, ops);
+       if self.suggestions.scroll.is_some() {
+          self.learn_suggestion_row(created);
+       }
+    }
+ 
++   /// Takes the user of a profile from the batch that draws its header, the
++   /// avatar and username, or its tab pages. A batch that draws only the
++   /// header's avatar again keeps the user.
++   fn learn_profile(&mut self, named: &[i32], ops: &[Op]) {
++      let header = named
++         .iter()
++         .copied()
++         .filter(|id| self.mirror.accessibility_id(*id) == Some(aids::AVATAR))
++         .find_map(|id| profile_username(&self.mirror, ops, id).map(|username| (id, username)));
++      let tab_pages = named
++         .iter()
++         .any(|id| self.mirror.accessibility_id(*id) == Some(aids::PROFILE_TAB_PAGES));
++      let (avatar, username) = match header {
++         Some((avatar, username)) => (Some(avatar), Some(username)),
++         None if tab_pages => (profile_avatar(ops), None),
++         None => return,
++      };
++      self.seen.profile_user = avatar.and_then(|avatar| profile_user(ops, avatar));
++      self.seen.profile_username = None;
++      if self.seen.profile_user.is_none() {
++         self.seen.profile_user = username
++            .as_ref()
++            .and_then(|username| self.usernames.get(username).cloned());
++         self.seen.profile_username = username;
++      }
++   }
++
+    /// Places the user accessory of each row again when `ops` set or edit the
+    /// children of the row or of a node under it, so the accessory follows a
+    /// name that moved. A DM row first drawn as one line can become a column
+@@ -1007,6 +1023,7 @@ mod tests {
+       Rendered,
+       Slot,
+       SlotKind,
++      aids,
+       mention_icons::SPANS,
+       mount::MountNode,
+       slots::FIRST_LINE_INDENT,
+@@ -3020,4 +3037,143 @@ mod tests {
+       );
+       assert_eq!(preview_indents(4, vec![4, 5], None), [] as [Value; 0]);
+    }
++
++   // profile-scroll > [column > [stack > Avatar > image, view > [view >
++   // name, view > username]], tab pages], with ids from `first`.
++   fn profile(first: i32, uri: &str, username: &str, tabs: bool) -> Vec<Op> {
++      let mut ops = vec![node(first, ViewKind::View, Some(aids::PROFILE_SCROLL))];
++      ops.extend(header(first + 1, uri, username));
++      let mut kids = vec![first + 1];
++      if tabs {
++         ops.push(node(
++            first + 10,
++            ViewKind::View,
++            Some(aids::PROFILE_TAB_PAGES),
++         ));
++         kids.push(first + 10);
++      }
++      ops.push(children(first, kids));
++      ops
++   }
++
++   // column > [stack > Avatar > image, view > [view > name, view > username]]
++   fn header(first: i32, uri: &str, username: &str) -> Vec<Op> {
++      let text = |id: i32, text: &str| {
++         Op::Create {
++            id,
++            kind: ViewKind::Text,
++            props: vec![(Prop::TEXT, Value::Str(text.to_owned()))],
++         }
++      };
++      vec![
++         node(first, ViewKind::View, None),
++         node(first + 1, ViewKind::Stack, None),
++         node(first + 2, ViewKind::View, Some(aids::AVATAR)),
++         image(first + 3, uri),
++         node(first + 4, ViewKind::View, None),
++         node(first + 5, ViewKind::View, None),
++         text(first + 6, "Name"),
++         node(first + 7, ViewKind::View, None),
++         text(first + 8, username),
++         children(first + 2, vec![first + 3]),
++         children(first + 1, vec![first + 2]),
++         children(first + 5, vec![first + 6]),
++         children(first + 7, vec![first + 8]),
++         children(first + 4, vec![first + 5, first + 7]),
++         children(first, vec![first + 1, first + 4]),
++      ]
++   }
++
++   fn image(id: i32, uri: &str) -> Op {
++      Op::Create {
++         id,
++         kind: ViewKind::Image,
++         props: vec![(Prop::URI, Value::Str(uri.to_owned()))],
++      }
++   }
++
++   fn profile_opened(patches: &mut Patches, ops: Vec<Op>, scroll: i32) {
++      let mut batch = vec![node(1, ViewKind::View, None)];
++      batch.extend(ops);
++      batch.extend([children(1, vec![scroll]), Op::Root { id: 1 }]);
++      patches.rewrite(batch, false);
++   }
++
++   fn name_drawn_for(patches: &Patches, avatar: i32) -> Option<Place> {
++      Target::ProfileName
++         .place(&patches.mirror, avatar, aids::AVATAR, &patches.seen)
++         .map(|placement| placement.place)
++   }
++
++   fn user(id: &str) -> Place {
++      Place::User(Some(id.to_owned()))
++   }
++
++   const AVATAR_111: &str = "https://cdn.discordapp.com/avatars/111/a.png";
++   const DEFAULT_AVATAR: &str = "https://cdn.discordapp.com/embed/avatars/0.png";
++
++   #[test]
++   fn a_profile_without_tab_pages_draws_its_name_accessory_for_its_own_user() {
++      let mut patches = Patches::default();
++      profile_opened(&mut patches, profile(10, AVATAR_111, "one", true), 10);
++      assert_eq!(name_drawn_for(&patches, 13), Some(user("111")));
++
++      let mut batch = vec![Op::Delete {
++         ids: (10..=20).collect(),
++      }];
++      batch.extend(profile(
++         30,
++         "https://cdn.discordapp.com/avatars/222/b.png",
++         "bot#0001",
++         false,
++      ));
++      batch.push(children(1, vec![30]));
++      patches.rewrite(batch, false);
++      assert_eq!(name_drawn_for(&patches, 33), Some(user("222")));
++
++      let mut batch = vec![Op::Delete {
++         ids: (30..=39).collect(),
++      }];
++      batch.extend(profile(50, DEFAULT_AVATAR, "bot#0002", false));
++      batch.push(children(1, vec![50]));
++      patches.rewrite(batch, false);
++      assert_eq!(name_drawn_for(&patches, 53), None);
++   }
++
++   #[test]
++   fn a_default_avatar_profile_is_drawn_for_the_user_its_username_names() {
++      let mut patches = Patches::default();
++      patches.usernames.insert("two".to_owned(), "222".to_owned());
++      profile_opened(&mut patches, profile(10, DEFAULT_AVATAR, "two", false), 10);
++      assert_eq!(name_drawn_for(&patches, 13), Some(user("222")));
++   }
++
++   #[test]
++   fn an_avatar_row_in_the_tab_pages_keeps_the_user_of_the_profile() {
++      let mut patches = Patches::default();
++      profile_opened(&mut patches, profile(10, AVATAR_111, "one", true), 10);
++      let mut batch = header(40, "https://cdn.discordapp.com/avatars/333/c.png", "three");
++      batch.push(children(20, vec![40]));
++      patches.rewrite(batch, false);
++      assert_eq!(name_drawn_for(&patches, 13), Some(user("111")));
++      assert_eq!(name_drawn_for(&patches, 42), None);
++   }
++
++   #[test]
++   fn a_header_avatar_drawn_again_keeps_the_user_of_the_profile() {
++      let mut patches = Patches::default();
++      patches.usernames.insert("two".to_owned(), "222".to_owned());
++      profile_opened(&mut patches, profile(10, DEFAULT_AVATAR, "two", false), 10);
++      patches.rewrite(
++         vec![
++            Op::Delete { ids: vec![13, 14] },
++            node(60, ViewKind::View, Some(aids::AVATAR)),
++            image(61, DEFAULT_AVATAR),
++            children(60, vec![61]),
++            children(12, vec![60]),
++         ],
++         false,
++      );
++      assert_eq!(name_drawn_for(&patches, 60), Some(user("222")));
++   }
+ }
+diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
+index a0c8e834..4d7bfc77 100644
+--- a/crates/runtime-mobile/src/patches/targets.rs
++++ b/crates/runtime-mobile/src/patches/targets.rs
+@@ -356,8 +356,9 @@ fn reply_body(mirror: &Mirror, author: i32) -> Option<i32> {
+ }
+ 
+ /// The display name in the profile header whose avatar is `avatar`: the first
+-/// text after the avatar's column, in a sheet's `profile-scroll`. Siblings in
+-/// a stack draw over the avatar, like the status bubble, so they are skipped.
++/// text after the avatar's column, in a sheet's `profile-scroll` and outside
++/// its tab pages, whose avatars are other users'. Siblings in a stack draw over
++/// the avatar, like the status bubble, so they are skipped.
+ ///
+ /// `column > [stack > [stack > … > Avatar, bubble], view > [view > name, flow >
+ /// username]]`
+@@ -389,8 +390,10 @@ fn profile_header(mirror: &Mirror, avatar: i32) -> Option<i32> {
+    let mut header = None;
+    for _ in 0..=12 {
+       let parent = mirror.parent(node)?;
+-      if mirror.accessibility_id(parent) == Some(aids::PROFILE_SCROLL) {
+-         return header;
++      match mirror.accessibility_id(parent) {
++         Some(aids::PROFILE_SCROLL) => return header,
++         Some(aids::PROFILE_TAB_PAGES) => return None,
++         _ => {},
+       }
+       if header.is_none() && mirror.kind(parent) != Some(&ViewKind::Stack) {
+          let kids = mirror.kids(parent);

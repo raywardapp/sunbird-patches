@@ -1,7 +1,7 @@
-From 6a708961922e9d6ef280b68c831a81f626d26215 Mon Sep 17 00:00:00 2001
+From 9042098d00bcbabca490b810b9ccb219f3f79d5f Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 11:04:28 +0000
-Subject: [PATCH 073/128] runtime: offer a crash report on desktop after an
+Subject: [PATCH 073/137] runtime: offer a crash report on desktop after an
  unexpected close
 
 On Linux, Sunbird writes a file named running in its home before plugins
@@ -15,14 +15,28 @@ Sunbird cannot draw the banner, a system notification tells the user
 where to save the report. The banner title, icon and duration are shared
 with Android.
 ---
- crates/runtime-desktop/src/crash.rs   | 122 ++++++++++++++++++++++++++
- crates/runtime-desktop/src/js/ui.rs   |   6 +-
- crates/runtime-desktop/src/lib.rs     |  20 +++--
- crates/runtime-desktop/src/notices.rs |  68 ++++++++------
- crates/runtime-mobile/src/crash.rs    |   6 +-
- crates/runtime/src/crash.rs           |   6 ++
- 6 files changed, 189 insertions(+), 39 deletions(-)
+ crates/runtime-desktop/src/backdrop.rs |   2 +-
+ crates/runtime-desktop/src/crash.rs    | 122 +++++++++++++++++++++++++
+ crates/runtime-desktop/src/js/ui.rs    |   6 +-
+ crates/runtime-desktop/src/lib.rs      |  22 +++--
+ crates/runtime-desktop/src/notices.rs  |  72 +++++++++------
+ crates/runtime-mobile/src/crash.rs     |   6 +-
+ crates/runtime/src/crash.rs            |   6 ++
+ 7 files changed, 193 insertions(+), 43 deletions(-)
 
+diff --git a/crates/runtime-desktop/src/backdrop.rs b/crates/runtime-desktop/src/backdrop.rs
+index 2d8cae6b..35b099e8 100644
+--- a/crates/runtime-desktop/src/backdrop.rs
++++ b/crates/runtime-desktop/src/backdrop.rs
+@@ -138,7 +138,7 @@ pub fn check() {
+       icon: None,
+       accent: None,
+       duration: None,
+-      pressable: false,
++      press: notices::Press::Close,
+       picture: None,
+       actions,
+       toast: false,
 diff --git a/crates/runtime-desktop/src/crash.rs b/crates/runtime-desktop/src/crash.rs
 index deac44cd..f80b680a 100644
 --- a/crates/runtime-desktop/src/crash.rs
@@ -154,10 +168,10 @@ index deac44cd..f80b680a 100644
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 8cfb6caf..04c4967f 100644
+index 3a1ed0a3..a19050ba 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -2863,7 +2863,11 @@ fn notify<'js>(
+@@ -2914,7 +2914,11 @@ fn notify<'js>(
        icon,
        accent,
        duration,
@@ -168,13 +182,13 @@ index 8cfb6caf..04c4967f 100644
 +         notices::Press::Close
 +      },
        picture,
+       actions: Vec::new(),
        toast: false,
-    }) else {
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 7674d519..c0f2a064 100644
+index 5decf70d..11efaa10 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -1298,6 +1298,8 @@ impl Platform for Desktop {
+@@ -1457,6 +1457,8 @@ impl Platform for Desktop {
  
     fn before_plugins(&self, home: &Path) {
        phoenix_runtime::crash::keep_log(home);
@@ -183,7 +197,7 @@ index 7674d519..c0f2a064 100644
        // The desktop loader installs no panic hook, unlike Android's.
        std::panic::set_hook(Box::new(|info| log::error!("{info}")));
     }
-@@ -1315,20 +1317,20 @@ impl Platform for Desktop {
+@@ -1474,21 +1476,21 @@ impl Platform for Desktop {
        picture: Option<phoenix_runtime::BannerPicture<'_>>,
     ) {
        let shown = notices::show(notices::Notice {
@@ -208,16 +222,18 @@ index 7674d519..c0f2a064 100644
                 round: picture.round,
              }
           }),
+-         actions:   Vec::new(),
 -         toast:     false,
++         actions:  Vec::new(),
 +         toast:    false,
        });
        if shown.is_none() {
           phoenix_ui_desktop::notify(title, body);
 diff --git a/crates/runtime-desktop/src/notices.rs b/crates/runtime-desktop/src/notices.rs
-index bf1a4979..884ec6fd 100644
+index 01b1f76c..c3f9da7e 100644
 --- a/crates/runtime-desktop/src/notices.rs
 +++ b/crates/runtime-desktop/src/notices.rs
-@@ -97,25 +97,34 @@ pub struct Picture {
+@@ -103,27 +103,36 @@ pub struct Picture {
     pub round: bool,
  }
  
@@ -255,14 +271,17 @@ index bf1a4979..884ec6fd 100644
 +   pub duration: Option<Duration>,
 +   pub press:    Press,
 +   pub picture:  Option<Picture>,
+    /// Sunbird's own buttons, each closing the notification as it runs.
+-   pub actions:   Vec<NoticeAction>,
++   pub actions:  Vec<NoticeAction>,
     /// A toast shows at the bottom, as on a phone, and a notification at the
     /// top.
 -   pub toast:     bool,
 +   pub toast:    bool,
  }
  
- impl Notice {
-@@ -123,15 +132,15 @@ impl Notice {
+ /// A button on one of Sunbird's own notifications.
+@@ -154,16 +163,16 @@ impl Notice {
     /// [`DURATION`].
     pub fn plain(source: &str, title: &str, body: Option<&str>) -> Self {
        Self {
@@ -274,6 +293,7 @@ index bf1a4979..884ec6fd 100644
 -         duration:  Some(DURATION),
 -         pressable: false,
 -         picture:   None,
+-         actions:   Vec::new(),
 -         toast:     false,
 +         source:   source.to_owned(),
 +         title:    title.to_owned(),
@@ -283,11 +303,12 @@ index bf1a4979..884ec6fd 100644
 +         duration: Some(DURATION),
 +         press:    Press::Close,
 +         picture:  None,
++         actions:  Vec::new(),
 +         toast:    false,
        }
     }
  
-@@ -262,10 +271,11 @@ pub fn is_shown(id: u64) -> bool {
+@@ -317,10 +326,11 @@ pub fn is_shown(id: u64) -> bool {
     shown().iter().any(|shown| shown.id == id)
  }
  
@@ -301,8 +322,8 @@ index bf1a4979..884ec6fd 100644
  }
  
  /// Drops the notices `plugin` sent.
-@@ -279,7 +289,7 @@ pub fn remove_plugin(plugin: &str) {
-    }
+@@ -371,7 +381,7 @@ unsafe extern "C" fn action_callback(
+    });
  }
  
 -/// A click on a notification closes it, and runs its `onPress` if it has one.
@@ -310,7 +331,7 @@ index bf1a4979..884ec6fd 100644
  struct NotificationClick;
  
  impl crate::modal::Click for NotificationClick {
-@@ -290,13 +300,19 @@ impl crate::modal::Click for NotificationClick {
+@@ -382,13 +392,19 @@ impl crate::modal::Click for NotificationClick {
     }
  
     fn click(id: u64, _window: *mut c_void, _app: *mut c_void) {

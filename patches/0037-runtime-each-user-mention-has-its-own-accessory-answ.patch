@@ -1,7 +1,7 @@
-From 043199de4cc44a5627cb885dbbc7f92c3a87b5ed Mon Sep 17 00:00:00 2001
+From 15743dd97202d479925fc6fd63c5cfcf8dfcec0a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 29 Nov 2026 09:22:08 +0000
-Subject: [PATCH 037/128] runtime: each user mention has its own accessory
+Subject: [PATCH 037/137] runtime: each user mention has its own accessory
  answer and can show another name
 
 The runtime asks a mention accessory once for each user mention in the
@@ -39,7 +39,7 @@ message also gets event.messageId.
  10 files changed, 933 insertions(+), 95 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 1854e049..c9a4d5a9 100644
+index 85101cd0..201a70eb 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -212,6 +212,12 @@ pub fn context_object<'js>(ctx: &Ctx<'js>, context: &UiContext) -> rquickjs::Res
@@ -92,7 +92,7 @@ index cda38fac..c525eb3b 100644
              && let Ok(parsed) = ctx.json_parse(message.as_str())
           {
 diff --git a/crates/runtime-mobile/src/patches/events.rs b/crates/runtime-mobile/src/patches/events.rs
-index 4aac62f1..23e83c46 100644
+index d7b02d9d..cdcb8ee2 100644
 --- a/crates/runtime-mobile/src/patches/events.rs
 +++ b/crates/runtime-mobile/src/patches/events.rs
 @@ -79,6 +79,8 @@ const PAGE_EVENTS: [Key; 3] = [
@@ -658,7 +658,7 @@ index 2e09dc29..1f57c64b 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index a67b002b..979f0f90 100644
+index 3654f499..5da4015d 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
 @@ -156,10 +156,15 @@ pub enum Place {
@@ -698,7 +698,7 @@ index a67b002b..979f0f90 100644
  }
  
  #[derive(Clone)]
-@@ -487,8 +498,11 @@ struct Patches {
+@@ -494,8 +505,11 @@ struct Patches {
     late:           Vec<Op>,
     /// Message text color plugins asked for, by message id.
     tints:          HashMap<String, i64>,
@@ -713,7 +713,7 @@ index a67b002b..979f0f90 100644
     /// with plugin icons after the name.
     indents:        HashMap<i32, (i32, usize)>,
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index a8e22696..1d861a26 100644
+index bdd4e8e0..3fe2d23c 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -241,6 +241,7 @@ impl Patches {
@@ -880,7 +880,7 @@ index a8e22696..1d861a26 100644
     }
  
     fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
-@@ -805,11 +851,15 @@ fn blame(ops: &[Op], why: &str) {
+@@ -817,11 +863,15 @@ fn blame(ops: &[Op], why: &str) {
  
  #[cfg(test)]
  mod tests {
@@ -897,7 +897,7 @@ index a8e22696..1d861a26 100644
        ViewKind,
        get_prop,
        mirror::Created,
-@@ -834,6 +884,89 @@ mod tests {
+@@ -846,6 +896,89 @@ mod tests {
        targets::Target,
     };
  
@@ -987,7 +987,7 @@ index a8e22696..1d861a26 100644
     fn named(id: i32, aid: &str) -> Op {
        Op::Update {
           id,
-@@ -1316,7 +1449,7 @@ mod tests {
+@@ -1328,7 +1461,7 @@ mod tests {
        assert_eq!(patches.slots.len(), 2);
        patches.marks.insert(
           "111".to_owned(),
@@ -996,7 +996,7 @@ index a8e22696..1d861a26 100644
        );
  
        patches.rewrite(vec![named(2, "message.avatar:222")], false);
-@@ -1603,13 +1736,15 @@ mod tests {
+@@ -1615,13 +1748,15 @@ mod tests {
        patches.marks.insert(
           "111".to_owned(),
           HashMap::from([(
@@ -1013,7 +1013,7 @@ index a8e22696..1d861a26 100644
        });
        patches.results.insert(answer.clone(), Outcome::Text(None));
  
-@@ -1693,6 +1828,8 @@ mod tests {
+@@ -1705,6 +1840,8 @@ mod tests {
        let answer = (ContributionId::next(), Place::Mention {
           message: "222".to_owned(),
           name:    "Poster".to_owned(),
@@ -1022,7 +1022,7 @@ index a8e22696..1d861a26 100644
        });
        patches.results.insert(answer.clone(), Outcome::Text(None));
  
-@@ -1740,6 +1877,8 @@ mod tests {
+@@ -1752,6 +1889,8 @@ mod tests {
           (ContributionId::next(), Place::Mention {
              message: message.to_owned(),
              name:    "Poster".to_owned(),
@@ -1031,7 +1031,7 @@ index a8e22696..1d861a26 100644
           })
        };
        let (kept, asked) = (answer("111"), answer("222"));
-@@ -1790,6 +1929,8 @@ mod tests {
+@@ -1802,6 +1941,8 @@ mod tests {
        let asked = (ContributionId::next(), Place::Mention {
           message: "222".to_owned(),
           name:    "Poster".to_owned(),
@@ -1040,7 +1040,7 @@ index a8e22696..1d861a26 100644
        });
        patches.results.insert(asked.clone(), Outcome::Text(None));
  
-@@ -1812,6 +1953,305 @@ mod tests {
+@@ -1824,6 +1965,305 @@ mod tests {
        assert!(!patches.results.contains_key(&asked));
     }
  
@@ -1346,7 +1346,7 @@ index a8e22696..1d861a26 100644
     #[test]
     fn a_respanned_text_asks_about_its_message_again_but_a_deleted_one_does_not() {
        let mut patches = Patches::default();
-@@ -1826,11 +2266,13 @@ mod tests {
+@@ -1838,11 +2278,13 @@ mod tests {
        assert!(
           patches
              .track_texts(&[respanned], &Created::new(), &[], &[])
@@ -1427,10 +1427,10 @@ index 5c3d1dca..20ba30d3 100644
  
     pub fn emit(
 diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
-index 9961babf..17f12a3e 100644
+index c38b6ffd..6deb056b 100644
 --- a/crates/runtime-mobile/src/patches/wasm.rs
 +++ b/crates/runtime-mobile/src/patches/wasm.rs
-@@ -346,6 +346,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
+@@ -377,6 +377,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
              detail:     None,
              label:      None,
              view:       None,
@@ -1439,7 +1439,7 @@ index 9961babf..17f12a3e 100644
        });
     Some(Outcome::Text(rendered))
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index b81fb089..1f12719c 100644
+index 79947944..9325296e 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -59,6 +59,7 @@ use crate::{
@@ -1523,10 +1523,10 @@ index b81fb089..1f12719c 100644
     if let Place::User(id) = place {
        context.user_id.clone_from(id);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 9bcf1f4b..285a60aa 100644
+index f8c7e746..91d78a6f 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1426,8 +1426,16 @@ declare namespace Phoenix {
+@@ -1449,8 +1449,16 @@ declare namespace Phoenix {
      messageId: string;
      /// The message as Phoenix cached it, when it did.
      message?: Message;
@@ -1544,7 +1544,7 @@ index 9bcf1f4b..285a60aa 100644
    }
  
    /// What an `addMenuAction` row's menu was opened on. The id is under `id`
-@@ -1492,8 +1500,18 @@ declare namespace Phoenix {
+@@ -1515,8 +1523,18 @@ declare namespace Phoenix {
      readonly event: string;
      readonly payload: unknown;
      readonly accessibilityId: string | null;
@@ -1564,7 +1564,7 @@ index 9bcf1f4b..285a60aa 100644
      readonly channelId?: string | null;
      readonly currentUserId?: string | null;
      readonly message?: Message;
-@@ -1552,6 +1570,9 @@ declare namespace Phoenix {
+@@ -1586,6 +1604,9 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;
@@ -1574,7 +1574,7 @@ index 9bcf1f4b..285a60aa 100644
          view?: MountNode;
        }
      | null
-@@ -1736,10 +1757,12 @@ declare namespace Phoenix {
+@@ -1770,10 +1791,12 @@ declare namespace Phoenix {
      /// after its author's name with `placement: "author"`. It runs once per message and place,
      /// and the result is kept until `update`. With `placement: "reply"` it draws only its icon
      /// after the name in the message's reply preview, its text becoming the accessibility label

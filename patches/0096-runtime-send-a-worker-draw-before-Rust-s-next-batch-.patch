@@ -1,7 +1,7 @@
-From 1b045655aa2d821344a24d26fe8c5da3f9b4b7d6 Mon Sep 17 00:00:00 2001
+From fd66c9a608a53a376409ef71cc3e7aa89cd6b3a4 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 09:39:56 +0000
-Subject: [PATCH 096/128] runtime: send a worker draw before Rust's next batch
+Subject: [PATCH 096/137] runtime: send a worker draw before Rust's next batch
  can reuse its nodes
 
 The worker drew plugin UI from the patch state and then released the
@@ -23,18 +23,18 @@ settings worker also builds its page ops under the UI lock.
  crates/runtime-mobile/src/bridge/mod.rs       |  20 +++-
  crates/runtime-mobile/src/patches/banners.rs  |  22 ++--
  crates/runtime-mobile/src/patches/commands.rs |  73 +++++++-----
- crates/runtime-mobile/src/patches/emoji.rs    |  45 +++----
+ crates/runtime-mobile/src/patches/emoji.rs    |  45 ++++----
  crates/runtime-mobile/src/patches/events.rs   |   3 -
  crates/runtime-mobile/src/patches/mod.rs      |   6 +-
  crates/runtime-mobile/src/patches/mount.rs    |   7 +-
- crates/runtime-mobile/src/patches/pages.rs    |  19 +--
+ crates/runtime-mobile/src/patches/pages.rs    |  35 +++---
  crates/runtime-mobile/src/patches/profile.rs  |  41 +++----
- crates/runtime-mobile/src/patches/worker.rs   | 111 +++++++++---------
+ crates/runtime-mobile/src/patches/worker.rs   | 109 +++++++++---------
  crates/runtime-mobile/src/settings/mod.rs     |   7 +-
- 11 files changed, 190 insertions(+), 164 deletions(-)
+ 11 files changed, 199 insertions(+), 169 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/bridge/mod.rs b/crates/runtime-mobile/src/bridge/mod.rs
-index 60f0e10f..ea19522f 100644
+index ff34a935..54c1d8e7 100644
 --- a/crates/runtime-mobile/src/bridge/mod.rs
 +++ b/crates/runtime-mobile/src/bridge/mod.rs
 @@ -32,6 +32,11 @@ use std::{
@@ -49,7 +49,7 @@ index 60f0e10f..ea19522f 100644
  use crate::discord;
  
  /// What to do with an observed frame.
-@@ -200,15 +205,22 @@ pub fn ready() -> bool {
+@@ -212,15 +217,22 @@ pub fn ready() -> bool {
     backend::ready()
  }
  
@@ -242,7 +242,7 @@ index 5ea74478..284eb177 100644
  
  static FALLBACK_ROW: std::sync::LazyLock<Node> = std::sync::LazyLock::new(|| {
 diff --git a/crates/runtime-mobile/src/patches/emoji.rs b/crates/runtime-mobile/src/patches/emoji.rs
-index fc99a4df..27a32603 100644
+index 34560bad..acf8c393 100644
 --- a/crates/runtime-mobile/src/patches/emoji.rs
 +++ b/crates/runtime-mobile/src/patches/emoji.rs
 @@ -3,8 +3,6 @@
@@ -329,7 +329,7 @@ index fc99a4df..27a32603 100644
  
  pub fn give_back(frame: &[u8]) {
 diff --git a/crates/runtime-mobile/src/patches/events.rs b/crates/runtime-mobile/src/patches/events.rs
-index 23e83c46..43c3823f 100644
+index cdcb8ee2..8849157d 100644
 --- a/crates/runtime-mobile/src/patches/events.rs
 +++ b/crates/runtime-mobile/src/patches/events.rs
 @@ -311,7 +311,6 @@ impl Patches {
@@ -340,7 +340,7 @@ index 23e83c46..43c3823f 100644
                 });
              }
           },
-@@ -396,7 +395,6 @@ impl Patches {
+@@ -402,7 +401,6 @@ impl Patches {
                    place,
                    index,
                    text: Some(text.unwrap_or_default()),
@@ -348,7 +348,7 @@ index 23e83c46..43c3823f 100644
                 });
              }
           },
-@@ -410,7 +408,6 @@ impl Patches {
+@@ -416,7 +414,6 @@ impl Patches {
                    place: slot.place.clone(),
                    index,
                    text: None,
@@ -357,7 +357,7 @@ index 23e83c46..43c3823f 100644
              }
           },
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 079f7dc3..0f4b5cb9 100644
+index 17d8a188..c34c817f 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
 @@ -64,7 +64,6 @@ use phoenix_ui_mobile::{
@@ -368,7 +368,7 @@ index 079f7dc3..0f4b5cb9 100644
     inspect::TreeJson,
     mirror::Mirror,
     set_prop,
-@@ -618,10 +617,7 @@ pub fn start() {
+@@ -625,10 +624,7 @@ pub fn start() {
        .name(WORKER_THREAD.to_owned())
        .spawn(move || {
           for job in receiver {
@@ -411,10 +411,10 @@ index 50a3649e..8d520c93 100644
  
  #[cfg(test)]
 diff --git a/crates/runtime-mobile/src/patches/pages.rs b/crates/runtime-mobile/src/patches/pages.rs
-index 5fc0cb07..47a79b1f 100644
+index 9caceba0..915908a3 100644
 --- a/crates/runtime-mobile/src/patches/pages.rs
 +++ b/crates/runtime-mobile/src/patches/pages.rs
-@@ -24,9 +24,9 @@ use crate::{
+@@ -28,9 +28,9 @@ use crate::{
        Place,
        Slot,
        SlotKind,
@@ -425,13 +425,15 @@ index 5fc0cb07..47a79b1f 100644
           queue,
        },
     },
-@@ -581,20 +581,23 @@ impl Placed {
+@@ -585,23 +585,31 @@ impl Placed {
  
  /// Pushes wasm page `id`, and tells its plugin it closed when there was no
  /// navigator to push it onto.
 -pub fn open(id: u32, title: &str, root: Draft) -> Vec<Op> {
 -   let ops = patches().open_tree(id, title, root);
 -   if ops.is_empty() {
+-      tree::closed(id);
+-   } else {
 +pub fn open(id: u32, title: &str, root: Draft) {
 +   let mut opened = false;
 +   draw(|state| {
@@ -439,10 +441,34 @@ index 5fc0cb07..47a79b1f 100644
 +      opened = !ops.is_empty();
 +      ops
 +   });
-+   if !opened {
-       tree::closed(id);
++   if opened {
+       hide_keyboard();
++   } else {
++      tree::closed(id);
     }
 -   ops
+ }
+ 
+ /// Pushes plugin full-screen page `id`.
+-pub fn open_sections(id: u32, title: &str, sections: Vec<PageSection>) -> Vec<Op> {
+-   let ops = patches().open_page(id, title, sections);
+-   if !ops.is_empty() {
++pub fn open_sections(id: u32, title: &str, sections: Vec<PageSection>) {
++   let mut opened = false;
++   draw(|state| {
++      let ops = state.open_page(id, title, sections);
++      opened = !ops.is_empty();
++      ops
++   });
++   if opened {
+       hide_keyboard();
+    }
+-   ops
+ }
+ 
+ /// Hides the keyboard, which stays up over a page pushed while the message box
+@@ -612,12 +620,11 @@ fn hide_keyboard() {
+    }
  }
  
 -pub fn close(id: u32) -> Vec<Op> {
@@ -519,7 +545,7 @@ index 3ca302eb..539cf85f 100644
 +   }
  }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 1f12719c..248e47f5 100644
+index 9325296e..fe2c68df 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -123,8 +123,6 @@ pub enum Job {
@@ -564,7 +590,7 @@ index 1f12719c..248e47f5 100644
        Job::Send {
           contribution,
           place,
-@@ -316,50 +314,47 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -316,15 +314,14 @@ pub fn run(job: Job) -> Vec<Op> {
           body,
           items,
           answer,
@@ -582,10 +608,9 @@ index 1f12719c..248e47f5 100644
        },
        Job::OpenPage {
           id,
-          title,
+@@ -332,34 +329,32 @@ pub fn run(job: Job) -> Vec<Op> {
           sections,
--      } => patches().open_page(id, &title, sections),
-+      } => draw(|state| state.open_page(id, &title, sections)),
+       } => pages::open_sections(id, &title, sections),
        Job::OpenTree { id, title, root } => pages::open(id, &title, root),
 -      Job::ReplaceTree { id, root } => patches().replace_tree(id, root),
 +      Job::ReplaceTree { id, root } => draw(|state| state.replace_tree(id, root)),
@@ -803,10 +828,10 @@ index 1f12719c..248e47f5 100644
  
  /// A snowflake, which Phoenix's cache keeps as a string or a number.
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index 03fe4654..b50eadd9 100644
+index 72587407..fe43cedc 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
-@@ -46,7 +46,6 @@ use phoenix_runtime::PluginInfo;
+@@ -47,7 +47,6 @@ use phoenix_runtime::PluginInfo;
  use phoenix_ui_mobile::{
     Op,
     Props,
@@ -814,8 +839,8 @@ index 03fe4654..b50eadd9 100644
  };
  
  use crate::{
-@@ -293,7 +292,7 @@ pub fn start() {
-             Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::Refresh
+@@ -324,7 +323,7 @@ pub fn start() {
+             Job::Press(_) | Job::Submit(_) | Job::Picked(_) | Job::PickedTheme(_) | Job::Refresh
           )
           .then(phoenix_runtime::plugins);
 -         let ops = {
@@ -823,7 +848,7 @@ index 03fe4654..b50eadd9 100644
              let mut state = settings();
              if let Some(plugins) = plugins {
                 state.set_plugins(plugins);
-@@ -305,8 +304,8 @@ pub fn start() {
+@@ -336,8 +335,8 @@ pub fn start() {
                 });
              }
              ops
