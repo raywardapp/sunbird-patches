@@ -1,34 +1,30 @@
-From 25be25e477f5889ebb175d2b52acddab869faadb Mon Sep 17 00:00:00 2001
+From 71e775cdea11032c9d34caae18b8bc02e659ee65 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 06:57:33 +0000
-Subject: [PATCH 028/137] runtime: a recycled row's slots follow the message it
+Subject: [PATCH 028/135] runtime: a recycled row's slots follow the message it
  now shows
 
-A virtualized list reuses the nodes of a row and only renames them, so a
-slot on them kept drawing the previous message. The runtime now anchors
-a renamed node again. A slot whose anchor names another message drops
-its old nodes and draws the new message. The text of a renamed row moves
+A virtualized list reuses the nodes of a row and only renames them. The
+runtime anchors a renamed node again, but the text of a renamed row kept
+the marks of the previous message. The text of a renamed row now moves
 to the new message without the marks of the old one.
 
 An author text that becomes a time text loses the tint and marks of the
 old message. A time text that becomes an author text takes those of the
 new message. Both messages keep their mention answers.
 
-A slot also goes when its anchor is deleted. Discord can delete a
-message's author line and keep its column for another row. A slot that
-stayed in that column then drew the old message's indicator under the
-new row's text. Discord can also delete the author line of a reply, or
-the row with the name in its preview, and keep the preview text. The
-runtime then gives the preview text back the first line indent that
-Phoenix set.
+Discord can delete the author line of a reply, or the row with the name
+in its preview, and keep the preview text. The runtime removes the slot
+of the deleted anchor, and it now gives the preview text back the first
+line indent that Phoenix set.
 ---
  .../src/patches/mention_icons.rs              |  10 +-
  crates/runtime-mobile/src/patches/mod.rs      |  11 +-
  crates/runtime-mobile/src/patches/mount.rs    |   2 +-
- crates/runtime-mobile/src/patches/sink.rs     | 713 +++++++++++++++++-
- crates/runtime-mobile/src/patches/slots.rs    |  68 +-
+ crates/runtime-mobile/src/patches/sink.rs     | 700 +++++++++++++++++-
+ crates/runtime-mobile/src/patches/slots.rs    |  73 +-
  crates/runtime-mobile/src/patches/tints.rs    |   2 +-
- 6 files changed, 760 insertions(+), 46 deletions(-)
+ 6 files changed, 747 insertions(+), 51 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/mention_icons.rs b/crates/runtime-mobile/src/patches/mention_icons.rs
 index 58316306..2e09dc29 100644
@@ -80,10 +76,10 @@ index 58316306..2e09dc29 100644
        }
     }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index d387745a..3cbe6abf 100644
+index 53231257..ffbc5ef9 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -490,13 +490,14 @@ struct Patches {
+@@ -511,13 +511,14 @@ struct Patches {
     tints:          HashMap<String, i64>,
     /// What plugins draw after each mention, by message id and mention name.
     marks:          HashMap<String, HashMap<String, Rendered>>,
@@ -104,45 +100,37 @@ index d387745a..3cbe6abf 100644
     shown:          HashMap<i32, ContributionId>,
     /// The height Rust last gave each pager.
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index 7d21cf06..92b044b2 100644
+index c08aa6ac..85b160c1 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
-@@ -363,7 +363,7 @@ mod tests {
+@@ -484,7 +484,7 @@ mod tests {
        let opened = patches.open_mount(7, Some(1), MountBefore::End, node(Some("body"), Vec::new()));
        assert_eq!(children(&opened), [(1, vec![100])]);
        let (_, deleted) = patches.mirror.apply(&[Op::Delete { ids: vec![1] }], false);
--      assert_eq!(patches.drop_deleted(&deleted), [100]);
-+      assert_eq!(patches.drop_deleted(&deleted, &mut Vec::new()), [100]);
+-      assert_eq!(patches.drop_deleted(&deleted).0, [100]);
++      assert_eq!(patches.drop_deleted(&deleted, &mut Vec::new()).0, [100]);
        assert_eq!(
           patches.replace_mount(7, "body", vec![node(None, Vec::new())]),
           []
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 0e35b44a..58a5539f 100644
+index d9050817..3e0f92d5 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
-@@ -245,10 +245,9 @@ impl Patches {
-             ROOT_ID.store(found, Ordering::Release);
+@@ -254,10 +254,9 @@ impl Patches {
              self.note_root_ready();
           }
--         extra_deletes = self.drop_deleted(&deleted);
+          let renamed;
+-         (extra_deletes, renamed) = self.forget(&deleted, renaming, &created, &mut touched);
 -         for message in self.track_texts(&ops, &created, &deleted) {
 -            self.remark(&message, &mut mine);
 -         }
-+         extra_deletes = self.drop_deleted(&deleted, &mut mine);
-+         let renamed_ids = renamed(&ops, &created);
-+         self.update_texts(&ops, &created, &deleted, !renamed_ids.is_empty(), &mut mine);
++         (extra_deletes, renamed) =
++            self.forget(&deleted, renaming, &created, &mut touched, &mut mine);
++         self.update_texts(&ops, &created, &deleted, !renamed.is_empty(), &mut mine);
+          let named = self.named(&created, renamed);
  
-          let mut named = created
-             .keys()
-@@ -261,6 +260,7 @@ impl Patches {
-             self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
-          self.notify_watchers(&named);
-          self.learn(&named, &ops, &created);
-+         named.extend(renamed_ids);
-          self.anchor(
-             named,
-             skip_action_placement,
-@@ -340,21 +340,26 @@ impl Patches {
+          let skip_action_placement =
+@@ -350,21 +349,26 @@ impl Patches {
     /// Keeps the props of message texts, and returns the messages whose text
     /// was respanned or replaced in this batch, since either can change which
     /// account a shown mention stands for. A text that only scrolls out or
@@ -172,7 +160,7 @@ index 0e35b44a..58a5539f 100644
                 },
                 _ => None,
              }
-@@ -362,7 +367,7 @@ impl Patches {
+@@ -372,7 +376,7 @@ impl Patches {
           .collect::<HashSet<_>>();
        let mut removed = HashSet::new();
        for id in deleted {
@@ -181,7 +169,7 @@ index 0e35b44a..58a5539f 100644
           self.indents.remove(id);
           self.line_indents.remove(id);
        }
-@@ -370,14 +375,24 @@ impl Patches {
+@@ -380,14 +384,24 @@ impl Patches {
           if let Some(Value::F64(indent)) = get_prop(props, super::slots::FIRST_LINE_INDENT) {
              self.line_indents.insert(*id, *indent);
           }
@@ -212,7 +200,7 @@ index 0e35b44a..58a5539f 100644
        }
        for op in ops {
           if let Op::Update { id, props } = op
-@@ -405,6 +420,66 @@ impl Patches {
+@@ -415,6 +429,66 @@ impl Patches {
        changed
     }
  
@@ -279,33 +267,28 @@ index 0e35b44a..58a5539f 100644
     fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
        for id in named {
           let aid = self
-@@ -609,6 +684,25 @@ impl Patches {
+@@ -530,16 +604,17 @@ impl Patches {
     }
- }
  
-+/// The existing nodes `ops` give a new accessibility id. A recycled row keeps
-+/// its nodes and only renames them, so these are anchored again for the
-+/// message they now show.
-+fn renamed(ops: &[Op], created: &Created<'_>) -> Vec<i32> {
-+   ops.iter()
-+      .filter_map(|op| {
-+         match op {
-+            Op::Update { id, props }
-+               if !created.contains_key(id)
-+                  && matches!(get_prop(props, Prop::ACCESSIBILITY_ID), Some(Value::Str(_))) =>
-+            {
-+               Some(*id)
-+            },
-+            _ => None,
-+         }
-+      })
-+      .collect()
-+}
-+
- struct Splice {
-    patch_ops:     HashMap<i32, (Props, Vec<String>)>,
-    list_updates:  HashSet<i32>,
-@@ -662,32 +756,613 @@ fn blame(ops: &[Op], why: &str) {
+    /// Forgets what went with `deleted` nodes and with `renamed` ones still on
+-   /// screen, which are anchored anew. Returns the plugin nodes to delete and
+-   /// those renamed nodes.
++   /// screen, which are anchored anew, with what that restores in `out`.
++   /// Returns the plugin nodes to delete and those renamed nodes.
+    fn forget(
+       &mut self,
+       deleted: &[i32],
+       renamed: Vec<i32>,
+       created: &Created<'_>,
+       touched: &mut HashSet<i32>,
++      out: &mut Vec<Op>,
+    ) -> (Vec<i32>, Vec<i32>) {
+-      let (mut orphans, parents) = self.drop_deleted(deleted);
++      let (mut orphans, parents) = self.drop_deleted(deleted, out);
+       touched.extend(parents);
+       self.drop_held(deleted);
+       // A replacement modal may reuse the hidden one's id.
+@@ -815,32 +890,613 @@ fn blame(ops: &[Op], why: &str) {
  
  #[cfg(test)]
  mod tests {
@@ -925,64 +908,57 @@ index 0e35b44a..58a5539f 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 055adf65..3714244a 100644
+index 2b1da384..2ea8ced2 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -42,16 +42,23 @@ pub(super) fn indent(icons: usize) -> f64 {
+@@ -51,13 +51,37 @@ pub(super) fn indent(icons: usize) -> f64 {
  }
  
  impl Patches {
--   /// Forgets the slots and anchors under `deleted` nodes and returns the
--   /// plugin nodes that go with them.
--   pub fn drop_deleted(&mut self, deleted: &[i32]) -> Vec<i32> {
+-   /// Forgets the slots and anchors under or at `deleted` nodes. Returns the
+-   /// plugin nodes that go with them and the parents still on screen that
+-   /// held them.
+-   pub fn drop_deleted(&mut self, deleted: &[i32]) -> (Vec<i32>, HashSet<i32>) {
 +   /// Forgets the slots under or anchored to `deleted` nodes and the anchors
-+   /// among them, and returns the plugin nodes that go with them. A reply
-+   /// preview text that survives the author or reply slot it was indented for
-+   /// gets Phoenix's indent back in `out`, ahead of the batch's own ops.
-+   pub fn drop_deleted(&mut self, deleted: &[i32], out: &mut Vec<Op>) -> Vec<i32> {
-       let mut orphans = Vec::new();
++   /// among them. Returns the plugin nodes that go with them and the parents
++   /// still on screen that held them. A reply preview text that survives the
++   /// author or reply slot it was indented for gets Phoenix's indent back in
++   /// `out`, ahead of the batch's own ops.
++   pub fn drop_deleted(&mut self, deleted: &[i32], out: &mut Vec<Op>) -> (Vec<i32>, HashSet<i32>) {
+       let gone = deleted.iter().copied().collect::<HashSet<_>>();
+-      let (mut orphans, parents) =
+-         self.retire(|slot| gone.contains(&slot.parent) || gone.contains(&slot.anchor));
++      let retired = |slot: &Slot| gone.contains(&slot.parent) || gone.contains(&slot.anchor);
++      let replies = self
++         .slots
++         .iter()
++         .filter(|slot| slot.kind == SlotKind::Target(Target::Reply) && retired(slot))
++         .map(|slot| slot.parent)
++         .collect::<HashSet<_>>();
++      let (mut orphans, parents) = self.retire(retired);
++      let line_indents = &self.line_indents;
++      self.indents.retain(|text, (parent, _)| {
++         if !replies.contains(parent) {
++            return true;
++         }
++         if !gone.contains(text) {
++            out.push(Op::Update {
++               id:    *text,
++               props: vec![(
++                  FIRST_LINE_INDENT,
++                  Value::F64(line_indents.get(text).copied().unwrap_or_default()),
++               )],
++            });
++         }
++         false
++      });
        for id in deleted {
-          let (gone, kept) = std::mem::take(&mut self.slots)
-             .into_iter()
--            .partition::<Vec<_>, _>(|slot| slot.parent == *id);
-+            .partition::<Vec<_>, _>(|slot| slot.parent == *id || slot.anchor == *id);
-          self.slots = kept;
           self.grown.remove(id);
-+         let replies = gone
-+            .iter()
-+            .filter(|slot| slot.kind == SlotKind::Target(Target::Reply))
-+            .map(|slot| slot.parent)
-+            .collect::<Vec<_>>();
-          for slot in gone {
-             match slot.kind {
-                SlotKind::Menu(menu) => {
-@@ -79,6 +86,22 @@ impl Patches {
           for anchors in self.anchors.values_mut() {
-             anchors.remove(id);
-          }
-+         let line_indents = &self.line_indents;
-+         self.indents.retain(|text, (parent, _)| {
-+            if !replies.contains(parent) {
-+               return true;
-+            }
-+            if !deleted.contains(text) {
-+               out.push(Op::Update {
-+                  id:    *text,
-+                  props: vec![(
-+                     FIRST_LINE_INDENT,
-+                     Value::F64(line_indents.get(text).copied().unwrap_or_default()),
-+                  )],
-+               });
-+            }
-+            false
-+         });
-          self.shown.remove(id);
-          self.static_tabs.remove(id);
-          self.rust_heights.remove(id);
-@@ -106,13 +129,27 @@ impl Patches {
-       let aid = self.mirror.accessibility_id(id)?.to_owned();
-       let placement = target.place(&self.mirror, id, &aid, &self.seen)?;
-       let before = placement.before.map_or(Before::End, Before::Node);
+@@ -154,13 +178,27 @@ impl Patches {
+          Target::ActionTop => Before::Start,
+          _ => placement.before.map_or(Before::End, Before::Node),
+       };
 -      if let Some(slot) = self
 +      if let Some(index) = self
           .slots
@@ -1011,7 +987,7 @@ index 055adf65..3714244a 100644
        }
        if target == Target::Member
           && let Some(name) = Target::stretched_name(&self.mirror, id, &aid)
-@@ -221,7 +258,7 @@ impl Patches {
+@@ -322,7 +360,7 @@ impl Patches {
           roots.push(root);
        }
        if target == Target::Reply {
@@ -1020,7 +996,7 @@ index 055adf65..3714244a 100644
        }
        self.slots[index].roots = roots;
        self.slots[index].all = all;
-@@ -246,18 +283,19 @@ impl Patches {
+@@ -347,18 +385,19 @@ impl Patches {
        }
     }
  

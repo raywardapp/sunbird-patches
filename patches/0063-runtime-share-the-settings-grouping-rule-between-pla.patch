@@ -1,0 +1,701 @@
+From 0a556e400cd01905674ca0d726c0e7a62d6add3f Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 15:58:09 +0000
+Subject: [PATCH 063/135] runtime: share the settings grouping rule between
+ platforms
+
+The rule that groups a plugin's settings into sections now lives in the
+shared runtime, next to the setting type. Mobile and desktop map its
+groups to their own rows, so both draw the same sections. One test in
+the shared runtime covers the rule, in place of the desktop copy of that
+test. A desktop test covers the sections that a field and a select
+without a section draw.
+---
+ .../runtime-desktop/src/gpui/plugin_page.rs   | 232 ++++++++----------
+ crates/runtime-mobile/src/settings/plugin.rs  | 114 ++++-----
+ crates/runtime/src/lib.rs                     | 182 ++++++++++++++
+ 3 files changed, 327 insertions(+), 201 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index 5967e5b0..8d466592 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -21,6 +21,7 @@ use phoenix_runtime::{
+    Control,
+    PageEvent,
+    PageNode,
++   SettingGroup,
+ };
+ 
+ use super::{
+@@ -371,12 +372,9 @@ fn settings_page(
+    })
+ }
+ 
+-/// The sections that `settings` of `plugin` draw on one page, grouped as on a
+-/// phone. A run of settings with the same section is one card under it.
+-/// Switches, buttons, pages and views without a section share one "Settings"
+-/// card above the rest, and every field, shortcut, notice, select and
+-/// multiselect without a section is a section of its own. Each setting comes
+-/// with the number that keys its nodes in `tree`.
++/// The sections that `settings` of `plugin` draw on one page, grouped by
++/// [`phoenix_runtime::setting_groups`]. Each setting keys its slider
++/// and swatch nodes in `tree` from the number it comes with.
+ fn setting_sections<'a>(
+    plugin: &str,
+    tree: u64,
+@@ -385,59 +383,31 @@ fn setting_sections<'a>(
+    let settings = settings.filter(|(_, setting)| {
+       !matches!(&setting.control, Control::View(view) if !view.0.is::<crate::sheet::Node>())
+    });
+-   let mut loose = Vec::new();
+-   let mut sections = Vec::new();
+-   let mut group: Option<(String, Vec<ModalRow>)> = None;
+-   for (index, setting) in settings {
+-      let field = own_section(plugin, setting, tree, index * themes::KEYS);
+-      let joined = setting.section.as_deref().filter(|_| field.is_none());
+-      if group.as_ref().map(|(title, _)| title.as_str()) != joined
+-         && let Some((title, rows)) = group.take()
+-      {
+-         sections.push(ModalSection::Group {
+-            title: Some(title),
+-            rows,
+-         });
+-      }
+-      if let Some(field) = field {
+-         sections.push(field);
+-         continue;
+-      }
+-      let rows = setting_rows(plugin, setting);
+-      match joined {
+-         Some(title) => {
+-            group
+-               .get_or_insert_with(|| (title.to_owned(), Vec::new()))
+-               .1
+-               .extend(rows);
+-         },
+-         None
+-            if matches!(
+-               setting.control,
+-               Control::Select { .. } | Control::Multi { .. }
+-            ) =>
+-         {
+-            sections.push(ModalSection::Group {
+-               title: Some(setting.title.clone()),
+-               rows,
+-            });
+-         },
+-         None => loose.extend(rows),
+-      }
+-   }
+-   if let Some((title, rows)) = group {
+-      sections.push(ModalSection::Group {
+-         title: Some(title),
+-         rows,
+-      });
+-   }
+-   if !loose.is_empty() {
+-      sections.insert(0, ModalSection::Group {
+-         title: Some("Settings".to_owned()),
+-         rows:  loose,
+-      });
+-   }
+-   sections
++   let settings = settings.collect::<Vec<_>>();
++   let node = |setting: &phoenix_runtime::Setting| {
++      let (index, _) = settings
++         .iter()
++         .find(|(_, own)| ptr::eq(*own, setting))
++         .expect("setting_groups returns the settings it gets");
++      index * themes::KEYS
++   };
++   phoenix_runtime::setting_groups(settings.iter().map(|(_, setting)| *setting))
++      .into_iter()
++      .map(|group| {
++         match group {
++            SettingGroup::Own(setting) => own_section(plugin, setting, tree, node(setting)),
++            SettingGroup::Shared { title, settings } => {
++               ModalSection::Group {
++                  title: Some(title.to_owned()),
++                  rows:  settings
++                     .into_iter()
++                     .flat_map(|setting| setting_rows(plugin, setting))
++                     .collect(),
++               }
++            },
++         }
++      })
++      .collect()
+ }
+ 
+ /// The rows of a setting that is not a field in its card. Each change shows
+@@ -544,7 +514,9 @@ fn setting_rows(plugin: &str, setting: &phoenix_runtime::Setting) -> Vec<ModalRo
+       | Control::Color(_)
+       | Control::Notice { .. }
+       | Control::Shortcut { .. } => {
+-         unreachable!("setting_sections draws fields, shortcuts and notices as sections of their own")
++         unreachable!(
++            "setting_sections draws fields, shortcuts and notices as sections of their own"
++         )
+       },
+    }
+ }
+@@ -568,20 +540,21 @@ fn toggle_choice(plugin: &str, key: &str, value: &str) {
+    }
+ }
+ 
+-/// The section a text, number, slider, color or secret setting, a shortcut or
+-/// a notice draws as, or `None` for the other kinds. A slider and a swatch
+-/// key their nodes in `tree` from `node`.
++/// The section a setting that [`SettingGroup::Own`] holds draws as: a text,
++/// number, slider, color or secret field, a shortcut, a notice, or a select
++/// or multiselect as a card under its title. A slider and a swatch key their
++/// nodes in `tree` from `node`. Panics for the other kinds, which
++/// [`phoenix_runtime::setting_groups`] never puts in `Own`.
+ fn own_section(
+    plugin: &str,
+    setting: &phoenix_runtime::Setting,
+    tree: u64,
+    node: u32,
+-) -> Option<ModalSection> {
+-   let (plugin, key) = (plugin.to_owned(), setting.key.clone());
++) -> ModalSection {
+    let labelled =
+       |title, control| themes::labelled(node, title, setting.description.as_deref(), control);
+-   Some(match &setting.control {
+-      Control::Text(value) => field_section(plugin, setting, value.clone()),
++   match &setting.control {
++      Control::Text(value) => field_section(plugin.to_owned(), setting, value.clone()),
+       Control::Slider {
+          value,
+          min,
+@@ -591,7 +564,7 @@ fn own_section(
+          let (min, max, step) = (*min, *max, *step);
+          let slider = themes::slider(node, *value, min, max, step);
+          tree_section(
+-            &plugin,
++            plugin,
+             setting,
+             tree,
+             labelled(format!("{}   {value}", setting.title), slider),
+@@ -606,7 +579,7 @@ fn own_section(
+       Control::Color(value) => {
+          let swatch = themes::color(node, value.clone(), [0; 3]);
+          tree_section(
+-            &plugin,
++            plugin,
+             setting,
+             tree,
+             labelled(setting.title.clone(), swatch),
+@@ -619,20 +592,20 @@ fn own_section(
+          )
+       },
+       Control::Number(value) | Control::Slider { value, .. } => {
+-         field_section(plugin, setting, value.to_string())
++         field_section(plugin.to_owned(), setting, value.to_string())
+       },
+       // A secret is never drawn, so it is typed into the editor, which starts
+       // empty.
+       Control::Secret(value) => {
+          let shown = if value.is_empty() { "Not set" } else { "Set" };
+-         let reopen = plugin.clone();
++         let reopen = plugin.to_owned();
+          let field = SettingField {
+-            plugin,
+-            key,
+-            title: setting.title.clone(),
++            plugin: plugin.to_owned(),
++            key:    setting.key.clone(),
++            title:  setting.title.clone(),
+             // Closing the editor brings the page back, still showing the old
+             // value.
+-            then: Some(Arc::new(move || refresh(&reopen))),
++            then:   Some(Arc::new(move || refresh(&reopen))),
+          };
+          ModalSection::Group {
+             title: None,
+@@ -655,9 +628,28 @@ fn own_section(
+             danger: *danger,
+          }
+       },
+-      Control::Shortcut { keys, default } => shortcut_section(plugin, key, setting, keys, default),
+-      _ => return None,
+-   })
++      Control::Shortcut { keys, default } => {
++         shortcut_section(
++            plugin.to_owned(),
++            setting.key.clone(),
++            setting,
++            keys,
++            default,
++         )
++      },
++      Control::Select { .. } | Control::Multi { .. } => {
++         ModalSection::Group {
++            title: Some(setting.title.clone()),
++            rows:  setting_rows(plugin, setting),
++         }
++      },
++      Control::Switch(_) | Control::Button { .. } | Control::Page(_) | Control::View(_) => {
++         unreachable!(
++            "setting_groups puts only fields, shortcuts, notices and selects without a section in \
++             a group of their own"
++         )
++      },
++   }
+ }
+ 
+ /// A text or number field, also for a slider this build cannot draw.
+@@ -790,7 +782,6 @@ mod tests {
+    use std::sync::PoisonError;
+ 
+    use phoenix_runtime::{
+-      Choice,
+       Control,
+       Header,
+       PluginInfo,
+@@ -798,10 +789,7 @@ mod tests {
+       Setting,
+    };
+ 
+-   use crate::modal::{
+-      ModalRow,
+-      ModalSection,
+-   };
++   use crate::modal::ModalRow;
+ 
+    #[test]
+    fn removal_depends_on_installation_not_on_the_switch() {
+@@ -882,7 +870,7 @@ mod tests {
+          description: Some("Highlight".into()),
+          ..setting("accent", None, Control::Color("#123abc".into()))
+       };
+-      let Some(ModalSection::Tree { root, page, .. }) = super::own_section("test", &setting, 7, 8)
++      let super::ModalSection::Tree { root, page, .. } = super::own_section("test", &setting, 7, 8)
+       else {
+          panic!("color needs a tree");
+       };
+@@ -895,58 +883,46 @@ mod tests {
+       assert_eq!(root.children[2].children.last().unwrap().key, 9);
+    }
+ 
+-   fn button(key: &str, section: Option<&str>) -> Setting {
+-      setting(key, section, Control::Button {
+-         value:     None,
+-         pressable: true,
+-      })
+-   }
+-
+-   /// Each section's title and row count, with `None` rows for a field.
+-   fn shape(sections: &[ModalSection]) -> Vec<(Option<String>, Option<usize>)> {
+-      sections
+-         .iter()
+-         .map(|section| {
+-            match section {
+-               ModalSection::Group { title, rows } => (title.clone(), Some(rows.len())),
+-               ModalSection::Field { label, .. } => (Some(label.clone()), None),
+-               _ => panic!("settings draw only as groups and fields"),
+-            }
+-         })
+-         .collect()
+-   }
+-
+    #[test]
+-   fn settings_group_as_on_a_phone() {
++   fn a_field_and_a_loose_select_are_sections_of_their_own() {
++      let choice = |value: &str| {
++         phoenix_runtime::Choice {
++            value: value.to_owned(),
++            label: value.to_owned(),
++         }
++      };
+       let settings = [
+-         button("a1", Some("A")),
+-         setting("loose", None, Control::Switch(true)),
+-         button("a2", Some("A")),
+          setting("name", Some("A"), Control::Text(String::new())),
+-         button("a3", Some("A")),
+          setting("mode", None, Control::Select {
+-            options: ["x", "y"]
+-               .map(|value| {
+-                  Choice {
+-                     value: value.to_owned(),
+-                     label: value.to_owned(),
+-                  }
+-               })
+-               .to_vec(),
++            options: vec![choice("x"), choice("y")],
+             chosen:  "x".to_owned(),
+          }),
+-         button("bare", Some("")),
+       ];
+       let sections = super::setting_sections("p", 0, (1..).zip(&settings));
+-      assert_eq!(shape(&sections), vec![
+-         (Some("Settings".to_owned()), Some(1)),
+-         (Some("A".to_owned()), Some(1)),
+-         (Some("A".to_owned()), Some(1)),
+-         (Some("name".to_owned()), None),
+-         (Some("A".to_owned()), Some(1)),
+-         (Some("mode".to_owned()), Some(2)),
+-         (Some(String::new()), Some(1)),
+-      ]);
++      assert!(matches!(
++         sections.as_slice(),
++         [
++            super::ModalSection::Field { label, .. },
++            super::ModalSection::Group { title: Some(title), rows },
++         ] if label == "name" && title == "mode" && rows.len() == 2
++      ));
++   }
++
++   #[test]
++   fn a_notice_draws_as_a_notice_section() {
++      let notice = |description: Option<&str>, danger: bool| {
++         let mut notice = setting("n", Some("A"), Control::Notice { danger });
++         notice.description = description.map(str::to_owned);
++         super::own_section("p", &notice, 0, 0)
++      };
++      assert!(matches!(
++         notice(Some("Read this"), true),
++         super::ModalSection::Notice { title, text, danger: true } if title == "n" && text == "Read this"
++      ));
++      assert!(matches!(
++         notice(None, false),
++         super::ModalSection::Notice { text, danger: false, .. } if text.is_empty()
++      ));
+    }
+ 
+    #[test]
+diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
+index 24ba3a50..2cbc1032 100644
+--- a/crates/runtime-mobile/src/settings/plugin.rs
++++ b/crates/runtime-mobile/src/settings/plugin.rs
+@@ -5,6 +5,7 @@ use phoenix_runtime::{
+    PluginInfo,
+    PluginState,
+    Setting,
++   SettingGroup,
+ };
+ 
+ use crate::{
+@@ -117,83 +118,50 @@ pub fn plugin_sections(plugin: &PluginInfo) -> Vec<Tree> {
+    sections
+ }
+ 
+-/// The settings on page setting `page`, or on the plugin's page for `None`.
+-/// Switches, buttons, pages and views without a section share one "Settings"
+-/// group above the rest. A run of settings with the same section is one group
+-/// under it, and every notice, text, secret and number field and every select
+-/// and multiselect without a section is a section of its own.
++/// The sections of the settings on page setting `page`, or on the plugin's
++/// page for `None`, grouped by [`phoenix_runtime::setting_groups`].
+ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
+-   let mut loose = Group::default();
+-   let mut sections = Vec::new();
+-   let mut group: Option<(&str, Group)> = None;
+-   for setting in &plugin.settings {
+-      if setting.page.as_deref() != page {
+-         continue;
+-      }
+-      let mut rows = setting_rows(&plugin.name, setting);
+-      for row in &mut rows {
+-         row.key
+-            .get_or_insert_with(|| Key::Setting(setting.key.clone()));
+-      }
+-      let is_field = matches!(
+-         setting.control,
+-         Control::Text(_)
+-            | Control::Secret(_)
+-            | Control::Number(_)
+-            | Control::Slider { .. }
+-            | Control::Color(_)
+-            | Control::Notice { .. }
+-      );
+-      let alone = is_field
+-         || matches!(
+-            setting.control,
+-            Control::Select { .. } | Control::Multi { .. }
+-         );
+-      let joined = setting.section.as_deref().filter(|_| !is_field);
+-      if group.as_ref().map(|(title, _)| *title) != joined
+-         && let Some((title, members)) = group.take()
+-      {
+-         sections.push(members.section(title));
+-      }
+-      let members = match joined {
+-         Some(title) => &mut group.get_or_insert_with(|| (title, Group::default())).1,
+-         None if alone => {
+-            let mut own = match setting.control {
+-               Control::Notice { danger } => notice_section(&setting.title, rows, danger),
+-               _ => section(&setting.title, rows),
+-            };
+-            own.key = Some(Key::Setting(setting.key.clone()));
+-            sections.push(own);
+-            continue;
+-         },
+-         None => &mut loose,
+-      };
+-      members.rows.extend(rows);
+-      members.keys.push(setting.key.clone());
+-   }
+-   if let Some((title, members)) = group {
+-      sections.push(members.section(title));
+-   }
+-   if !loose.rows.is_empty() {
+-      sections.insert(0, loose.section("Settings"));
+-   }
+-   sections
+-}
+-
+-/// The rows of a run of settings that draw as one section, and the settings'
+-/// keys.
+-#[derive(Default)]
+-struct Group {
+-   rows: Vec<Tree>,
+-   keys: Vec<String>,
++   let on_page = plugin
++      .settings
++      .iter()
++      .filter(|setting| setting.page.as_deref() == page);
++   phoenix_runtime::setting_groups(on_page)
++      .into_iter()
++      .map(|group| {
++         match group {
++            SettingGroup::Own(setting) => {
++               let rows = keyed_rows(&plugin.name, setting);
++               let mut own = match setting.control {
++                  Control::Notice { danger } => notice_section(&setting.title, rows, danger),
++                  _ => section(&setting.title, rows),
++               };
++               own.key = Some(Key::Setting(setting.key.clone()));
++               own
++            },
++            SettingGroup::Shared { title, settings } => {
++               let rows = settings
++                  .iter()
++                  .flat_map(|setting| keyed_rows(&plugin.name, setting))
++                  .collect();
++               let mut shared = section(title, rows);
++               shared.key = Some(Key::Group(
++                  settings.iter().map(|setting| setting.key.clone()).collect(),
++               ));
++               shared
++            },
++         }
++      })
++      .collect()
+ }
+ 
+-impl Group {
+-   fn section(self, title: &str) -> Tree {
+-      let mut group = section(title, self.rows);
+-      group.key = Some(Key::Group(self.keys));
+-      group
++/// The rows of `setting`, each keyed by it unless it has a key of its own.
++fn keyed_rows(name: &str, setting: &Setting) -> Vec<Tree> {
++   let mut rows = setting_rows(name, setting);
++   for row in &mut rows {
++      row.key
++         .get_or_insert_with(|| Key::Setting(setting.key.clone()));
+    }
++   rows
+ }
+ 
+ /// The rows a setting of plugin `name` draws as.
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 91c569ac..f44c8909 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -496,6 +496,84 @@ pub enum Control {
+    View(View),
+ }
+ 
++/// Settings that draw as one section of a plugin's page.
++pub enum SettingGroup<'a> {
++   /// A text, secret, number, slider or color field, a shortcut, a notice, or
++   /// a select or multiselect without a section, that is a section of its own.
++   Own(&'a Setting),
++   /// Settings that share one section under `title`.
++   Shared {
++      title:    &'a str,
++      settings: Vec<&'a Setting>,
++   },
++}
++
++/// How `settings` group on one page, the same on every platform.
++///
++/// Switches, buttons, pages and views without a section share one "Settings"
++/// group above the rest. A run of settings with the same section is one group
++/// under it, and every text, secret, number, slider and color field, shortcut
++/// and notice, and every select and multiselect without a section, is a group
++/// of its own.
++pub fn setting_groups<'a>(
++   settings: impl IntoIterator<Item = &'a Setting>,
++) -> Vec<SettingGroup<'a>> {
++   let mut loose = Vec::new();
++   let mut groups = Vec::new();
++   let mut run: Option<(&str, Vec<&Setting>)> = None;
++   for setting in settings {
++      let field = matches!(
++         setting.control,
++         Control::Text(_)
++            | Control::Secret(_)
++            | Control::Number(_)
++            | Control::Slider { .. }
++            | Control::Color(_)
++            | Control::Notice { .. }
++            | Control::Shortcut { .. }
++      );
++      let joined = setting.section.as_deref().filter(|_| !field);
++      if run.as_ref().map(|(title, _)| *title) != joined
++         && let Some((title, members)) = run.take()
++      {
++         groups.push(SettingGroup::Shared {
++            title,
++            settings: members,
++         });
++      }
++      match joined {
++         Some(title) => {
++            run.get_or_insert_with(|| (title, Vec::new()))
++               .1
++               .push(setting);
++         },
++         None
++            if field
++               || matches!(
++                  setting.control,
++                  Control::Select { .. } | Control::Multi { .. }
++               ) =>
++         {
++            groups.push(SettingGroup::Own(setting));
++         },
++         None => loose.push(setting),
++      }
++   }
++   if let Some((title, members)) = run {
++      groups.push(SettingGroup::Shared {
++         title,
++         settings: members,
++      });
++   }
++   if !loose.is_empty() {
++      groups.insert(0, SettingGroup::Shared {
++         title:    "Settings",
++         settings: loose,
++      });
++   }
++   groups
++}
++
+ /// A "view" setting's tree, as [`Platform::setting_view`] parsed it.
+ #[derive(Clone)]
+ pub struct View(pub Arc<dyn Any + Send + Sync>);
+@@ -1513,3 +1591,107 @@ fn io_error(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
+       }
+    }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      Choice,
++      Control,
++      Setting,
++      SettingGroup,
++      setting_groups,
++   };
++
++   fn setting(key: &str, section: Option<&str>, control: Control) -> Setting {
++      Setting {
++         key: key.to_owned(),
++         title: key.to_owned(),
++         description: None,
++         control,
++         multiline: false,
++         section: section.map(str::to_owned),
++         page: None,
++         image: None,
++      }
++   }
++
++   fn button(key: &str, section: Option<&str>) -> Setting {
++      setting(key, section, Control::Button {
++         value:     None,
++         pressable: true,
++      })
++   }
++
++   #[test]
++   fn settings_group_by_section() {
++      let select = |key: &str, section: Option<&str>| {
++         setting(key, section, Control::Select {
++            options: vec![Choice {
++               value: "x".to_owned(),
++               label: "x".to_owned(),
++            }],
++            chosen:  "x".to_owned(),
++         })
++      };
++      let settings = [
++         button("a1", Some("A")),
++         setting("loose", None, Control::Switch(true)),
++         button("a2", Some("A")),
++         setting("name", Some("A"), Control::Text(String::new())),
++         button("a3", Some("A")),
++         select("pick", Some("A")),
++         button("late", None),
++         select("mode", None),
++         button("bare", Some("")),
++      ];
++      let shape: Vec<(Option<&str>, Vec<&str>)> = setting_groups(&settings)
++         .into_iter()
++         .map(|group| {
++            match group {
++               SettingGroup::Own(setting) => (None, vec![setting.key.as_str()]),
++               SettingGroup::Shared { title, settings } => {
++                  (
++                     Some(title),
++                     settings
++                        .iter()
++                        .map(|setting| setting.key.as_str())
++                        .collect(),
++                  )
++               },
++            }
++         })
++         .collect();
++      assert_eq!(shape, vec![
++         (Some("Settings"), vec!["loose", "late"]),
++         (Some("A"), vec!["a1"]),
++         (Some("A"), vec!["a2"]),
++         (None, vec!["name"]),
++         (Some("A"), vec!["a3", "pick"]),
++         (None, vec!["mode"]),
++         (Some(""), vec!["bare"]),
++      ]);
++   }
++
++   #[test]
++   fn notices_are_sections_of_their_own() {
++      let notice = |key: &str, section: Option<&str>, danger: bool| {
++         setting(key, section, Control::Notice { danger })
++      };
++      let settings = [
++         button("a1", Some("A")),
++         notice("warning", Some("A"), true),
++         button("a2", Some("A")),
++         notice("info", None, false),
++      ];
++      let shape: Vec<Option<&str>> = setting_groups(&settings)
++         .into_iter()
++         .map(|group| {
++            match group {
++               SettingGroup::Own(setting) => Some(setting.key.as_str()),
++               SettingGroup::Shared { .. } => None,
++            }
++         })
++         .collect();
++      assert_eq!(shape, vec![None, Some("warning"), None, Some("info")]);
++   }
++}

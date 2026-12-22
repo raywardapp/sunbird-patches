@@ -1,0 +1,106 @@
+From 62fd6da959c4079dfb043d7216e80ccdcc7d46e2 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 03:41:46 +0000
+Subject: [PATCH 134/135] patcher: find the x86-64 access evaluator through its
+ dispatcher
+
+From Discord 359211, the access evaluator finds the experiment by its
+id. It does not load the experiment name, so the x86-64 table scan finds
+no function and the patcher stops on the x86_64 split. The arm64 and
+Thumb-2 builds already find the evaluator by its shape. The wasm patcher
+has no x86-64 decoder, so that search cannot run there.
+
+When the table scan finds no function, the patcher now finds the one
+dispatcher that does the gate-state guard and then calls the evaluator,
+from its fixed bytes, and reads the evaluator from its call. On 359204
+the table scan still finds the evaluator, so the result does not change.
+---
+ crates/patcher/src/host.rs | 54 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 51 insertions(+), 3 deletions(-)
+
+diff --git a/crates/patcher/src/host.rs b/crates/patcher/src/host.rs
+index 3bdf70b6..d339ad2b 100644
+--- a/crates/patcher/src/host.rs
++++ b/crates/patcher/src/host.rs
+@@ -51,8 +51,9 @@ pub const INJECTED: &str = "libplm.so";
+ const REPLACED: &str = "liblog.so";
+ const _: () = assert!(INJECTED.len() == REPLACED.len());
+ 
+-/// The client-access evaluator is the only function that references the
+-/// experiment table whose first entry is `{"2026-11-phoenix-app-access", 26}`.
++/// The name in the first entry of the experiment table, which is
++/// `{"2026-11-phoenix-app-access", 26}`. Through 359204 the client-access
++/// evaluator is the only function that references the table.
+ const EXPERIMENT: &str = "2026-11-phoenix-app-access";
+ 
+ pub struct Patched {
+@@ -163,7 +164,8 @@ fn needed_name(path: &str, data: &[u8]) -> Result<usize, Error> {
+ 
+ /// The evaluator [`locate::mobile::access_evaluator`] finds on arm64 and
+ /// Thumb-2, so the patcher and the runtime read the same function. The wasm
+-/// build has no x86-64 decoder, so `x86_64` hosts keep the table scan.
++/// build has no x86-64 decoder, so `x86_64` hosts keep the table scan and
++/// fall back to [`x86_dispatched_evaluator`] when it finds no function.
+ fn access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<usize, Error> {
+    let isa = match file.machine {
+       Machine::Aarch64 => Isa::Aarch64,
+@@ -209,6 +211,7 @@ fn x86_access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<u
+    functions.dedup();
+    match functions[..] {
+       [function] => Ok(function),
++      [] => x86_dispatched_evaluator(path, text.start, code),
+       _ => {
+          Err(Error::Host(format!(
+             "{path}: access evaluator: expected one function referencing {EXPERIMENT}, found \
+@@ -218,6 +221,51 @@ fn x86_access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<u
+    }
+ }
+ 
++/// From 359211 the evaluator looks the experiment up by id and no longer loads
++/// its name. Its dispatcher still enters on the gate-state guard and makes one
++/// call: `mov al, 2; cmp dword [rdi + d], 2; je; cmp qword [rdi + d], -1; je;
++/// cmp byte [rdi + d], 0; jne; push rax; call <evaluator>; cmp al, 1; sete al`.
++fn x86_dispatched_evaluator(path: &str, base: usize, code: &[u8]) -> Result<usize, Error> {
++   // The dispatcher's fixed bytes by offset. The call's rel32 ends at CALL_END.
++   const DISPATCHER: [(usize, &[u8]); 8] = [
++      (0, b"\xB0\x02\x83\xBF"),
++      (8, b"\x02\x74"),
++      (11, b"\x48\x83\xBF"),
++      (18, b"\xFF\x74"),
++      (21, b"\x80\xBF"),
++      (27, b"\x00\x75"),
++      (30, b"\x50\xE8"),
++      (36, b"\x3C\x01\x0F\x94\xC0"),
++   ];
++   const CALL_END: usize = 36;
++
++   let evaluators = memmem::find_iter(code, DISPATCHER[0].1)
++      .filter(|&at| {
++         DISPATCHER
++            .iter()
++            .all(|&(offset, bytes)| code.get(at + offset..at + offset + bytes.len()) == Some(bytes))
++      })
++      .map(|at| {
++         let rel = i32::from_le_bytes([
++            code[at + CALL_END - 4],
++            code[at + CALL_END - 3],
++            code[at + CALL_END - 2],
++            code[at + CALL_END - 1],
++         ]);
++         (base + at + CALL_END).wrapping_add_signed(rel as isize)
++      })
++      .collect::<Vec<usize>>();
++   match evaluators[..] {
++      [evaluator] => Ok(evaluator),
++      _ => {
++         Err(Error::Host(format!(
++            "{path}: access evaluator: expected one dispatcher that guards the gate state, found \
++             {evaluators:x?}"
++         )))
++      },
++   }
++}
++
+ fn text_range(path: &str, data: &[u8]) -> Result<Range<usize>, Error> {
+    let file = parse(path, data)?;
+    let text = section(path, &file, ".text")?;

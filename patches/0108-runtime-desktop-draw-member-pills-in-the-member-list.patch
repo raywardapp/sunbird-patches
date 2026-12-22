@@ -1,0 +1,269 @@
+From eac44dd065878e691896e7d437be6f08e87501c9 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 10:52:20 +0000
+Subject: [PATCH 108/135] runtime-desktop: draw member pills in the member list
+ of 0.1.0.2498
+
+Desktop Phoenix 0.1.0.2498 has a new member list. Its row function
+builds each row as a tree of builder nodes and does not use a Div, and
+the old row function that the member name hook uses does not run. The
+hook on the plain row's name add drew only the member decorations, as
+text and icon nodes, and no user accessories. The member list therefore
+showed no pills.
+
+The plain row hook now adds a keyed component to the name line after
+the name. The component draws the member decorations and the user
+accessories of the member, as the old row does. It uses the node and
+component builders that the favorite media locator finds. When these
+builders are not found, the hook adds the decorations as nodes, as
+before.
+---
+ crates/runtime-desktop/src/favorite_media.rs |  32 +++++-
+ crates/runtime-desktop/src/members.rs        | 109 ++++++++++++++++++-
+ 2 files changed, 130 insertions(+), 11 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/favorite_media.rs b/crates/runtime-desktop/src/favorite_media.rs
+index 0af1f906..505670c3 100644
+--- a/crates/runtime-desktop/src/favorite_media.rs
++++ b/crates/runtime-desktop/src/favorite_media.rs
+@@ -1038,29 +1038,49 @@ unsafe fn add_poster_star(node: usize, media: Media, found: &FavoriteMedia) -> O
+    let key = format!("sunbird-star-{:x}", key(&star.favorite.src));
+    // Discord frees the `Rc`, and drops the Star through `STAR_VTABLE`.
+    let rc = gpui::alloc_rc_u64(Box::into_raw(star) as u64)?;
++   // SAFETY: the locator checked these, and `STAR_VTABLE` draws the Star the
++   // Rc holds.
++   unsafe { push_component(poster, node, &key, rc, &raw const STAR_VTABLE) }
++}
++
++/// Pushes onto `node` the keyed component that draws what `rc` holds with
++/// `vtable`, with the builders the favorite media locator found.
++///
++/// # Safety
++///
++/// `node` is a live node that `builders.push` takes, and `vtable` is the `Fn`
++/// vtable of what `rc` holds.
++pub unsafe fn push_component(
++   builders: &PosterStar,
++   node: usize,
++   key: &str,
++   rc: *mut gpui::RcInner,
++   vtable: *const RcFnVtbl,
++) -> Option<usize> {
+    let mut element = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+    // SAFETY: the locator checked the constructors. The component takes the
+-   // Rc and fallback, and the push moves the component into the cover.
++   // Rc and fallback, and the push moves the component into `node`.
+    unsafe {
+-      let node_new = std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(poster.node_new);
++      let node_new =
++         std::mem::transmute::<usize, unsafe extern "C" fn() -> usize>(builders.node_new);
+       let child = node_new();
+       let mut boxed = Scratch::<POSTER_ELEMENT_CAP>::zeroed();
+-      let fallback = if let Some(tag) = poster.component.box_tag {
++      let fallback = if let Some(tag) = builders.component.box_tag {
+          boxed.put(0, tag);
+          boxed.put(8, gpui::alloc_box_usize(child)?);
+          boxed.as_mut_ptr() as usize
+       } else {
+          child
+       };
+-      std::mem::transmute::<usize, ComponentFn>(poster.component.build)(
++      std::mem::transmute::<usize, ComponentFn>(builders.component.build)(
+          element.as_mut_ptr(),
+          key.as_ptr(),
+          key.len(),
+          rc,
+-         &raw const STAR_VTABLE,
++         vtable,
+          fallback,
+       );
+-      Some(std::mem::transmute::<usize, PushFn>(poster.push)(
++      Some(std::mem::transmute::<usize, PushFn>(builders.push)(
+          node,
+          element.as_mut_ptr(),
+       ))
+diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
+index f4b4f23b..09b2a641 100644
+--- a/crates/runtime-desktop/src/members.rs
++++ b/crates/runtime-desktop/src/members.rs
+@@ -7,6 +7,10 @@
+ //! In the member list's row renderer, the function formatting `member-{}-{}`
+ //! found by [`rows::member_row`], the calls adding the member's name to its
+ //! row are pointed at a detour that adds plugin decorations right after it.
++//! The member list of Desktop Phoenix 0.1.0.2498 builds its rows as a tree of
++//! builder nodes instead, found by [`rows::node_row`]: the call adding the
++//! name's node to its line is pointed at a detour that adds a component
++//! drawing the decorations and user accessories to that line.
+ 
+ use std::{
+    ffi::c_void,
+@@ -26,6 +30,8 @@ use std::{
+ 
+ use phoenix_hook::image::Image;
+ use phoenix_runtime::Decoration;
++#[cfg(x86_desktop)]
++use phoenix_sigs::locate::favorite_media::PosterStar;
+ use phoenix_sigs::locate::{
+    Frame,
+    rows::{
+@@ -73,6 +79,9 @@ enum CacheEntry {
+ const MAX_CACHE_ENTRIES: usize = 8192;
+ /// Snowflakes from 2015 on are far above this, so anything below is not an id.
+ pub const MIN_SNOWFLAKE: u64 = 1 << 40;
++/// Pixels between the member list's name and its pills, and between pills.
++#[cfg(x86_desktop)]
++const LIST_GAP: f32 = 4.0;
+ 
+ /// Where decorations keyed by user id go.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+@@ -484,7 +493,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    }) = &member
+    {
+       match crate::located::get("rows::node_row", || rows::node_row(ix, *func)) {
+-         Ok(row) => install_node_row(image, row),
++         Ok(row) => install_node_row(image, row, list_builders(image, ix)),
+          Err(err) => log::warn!("desktop members: {err}, skipping plain rows"),
+       }
+    }
+@@ -582,6 +591,74 @@ extern "C" fn capture_member(slot: usize, regs: &member_hook::Regs) {
+    }
+ }
+ 
++#[cfg(x86_desktop)]
++static LIST_BUILDERS: OnceLock<PosterStar> = OnceLock::new();
++/// The component's closure over the member's user id.
++#[cfg(x86_desktop)]
++static LIST_PILLS_VTABLE: gpui::RcFnVtbl = gpui::RcFnVtbl::for_u64(list_pills as *const c_void);
++
++/// The component builders the favorite media locator finds, which the plain
++/// member row draws its pills with.
++#[cfg(x86_desktop)]
++fn list_builders(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Option<PosterStar> {
++   if phoenix_hook::x86::Abi::of(image) != phoenix_hook::x86::Abi::SysV || !gpui::located() {
++      return None;
++   }
++   let found = crate::located::FAVORITE_MEDIA.get(ix).and_then(|found| {
++      found
++         .poster
++         .ok_or_else(|| "no component builders".to_owned())
++   });
++   found
++      .inspect_err(|err| log::warn!("desktop members: {err}, skipping the member list pills"))
++      .ok()
++}
++
++/// Whether the member decorations or the user accessories drew something for
++/// `user_id`, queueing them when unknown.
++#[cfg(x86_desktop)]
++fn has_pills(user_id: u64) -> bool {
++   let members = MEMBERS.active() && lines_for(user_id).is_some();
++   let accessories = users::USERS.active() && !users::USERS.pills_for(user_id).is_empty();
++   members || accessories
++}
++
++/// Adds a component drawing `user_id`'s decorations to the member's name line.
++#[cfg(x86_desktop)]
++fn add_list_pills(line: usize, user_id: u64) -> Option<usize> {
++   let builders = LIST_BUILDERS.get()?;
++   let key = format!("sunbird-member-pills-{user_id}");
++   let rc = gpui::alloc_rc_u64(user_id)?;
++   // SAFETY: `LIST_PILLS_VTABLE` draws the user id the Rc holds.
++   unsafe {
++      crate::favorite_media::push_component(builders, line, &key, rc, &raw const LIST_PILLS_VTABLE)
++   }
++}
++
++/// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement`, drawing the
++/// decorations and user accessories of the user id in `data`.
++#[cfg(x86_desktop)]
++unsafe extern "C" fn list_pills(
++   out: *mut gpui::RawAnyElement,
++   data: *const u64,
++   _window: usize,
++   _app: usize,
++) -> *mut gpui::RawAnyElement {
++   // SAFETY: the Rc holds the user id until its drop.
++   let user_id = unsafe { data.read() };
++   let mut row = gpui::h_row(LIST_GAP, false).expect("install checked the GPUI builders");
++   gpui::style_div(&mut row, |s| {
++      s.length(s.at.padding[3], gpui::gpui_px(LIST_GAP));
++      s.float(s.at.flex_shrink, 0.0);
++   });
++   let div = row.as_mut_ptr().cast::<c_void>();
++   decorate(div, user_id, 0.0);
++   users::decorate(users::Kind::User, div, user_id, 0.0);
++   // SAFETY: `out` is Discord's AnyElement return slot.
++   unsafe { out.write(gpui::div_any(row).expect("install checked the GPUI builders")) };
++   out
++}
++
+ /// The callee of the call at `site`, before it is hooked: `call rel32`, or
+ /// through a pointer slot in ELF builds.
+ pub fn callee_at(image: &Image<'_>, site: usize) -> Option<usize> {
+@@ -885,11 +962,14 @@ static NODE_USER_ID: AtomicUsize = AtomicUsize::new(0);
+ 
+ /// Points the call adding a plain member row's name at [`node_add_detour`].
+ #[cfg(x86_desktop)]
+-fn install_node_row(image: &Image<'static>, row: rows::NodeRow) {
++fn install_node_row(image: &Image<'static>, row: rows::NodeRow, builders: Option<PosterStar>) {
+    let Some(target) = callee_at(image, row.add) else {
+       return;
+    };
+    NODE_USER_ID.store(row.id, Ordering::Release);
++   if let Some(builders) = builders {
++      let _ = LIST_BUILDERS.set(builders);
++   }
+    // SAFETY: `target` is the call's own two-argument add, stored before the
+    // call can reach the detour.
+    let _ = ORIG_NODE_ADD.set(unsafe { std::mem::transmute::<usize, AddNameFn>(target) });
+@@ -897,13 +977,22 @@ fn install_node_row(image: &Image<'static>, row: rows::NodeRow) {
+    // SAFETY: runs from `prepare` before Discord threads execute; the island
+    // only sets the third argument register, which the add does not read.
+    match unsafe { image.hook_call(row.add, &island, node_add_detour as *const () as usize) } {
+-      Ok(_) => log::info!("desktop members: hooked the plain member name add @ {:#x}", row.add),
++      Ok(_) => {
++         if LIST_BUILDERS.get().is_some() {
++            users::set_hooked(image, users::Kind::User);
++         }
++         log::info!(
++            "desktop members: hooked the plain member name add @ {:#x}",
++            row.add
++         );
++      },
+       Err(err) => log::warn!("desktop members: plain member name hook failed: {err}"),
+    }
+ }
+ 
+ /// Adds a plain row's name, then the decorations for the user id at
+-/// `[frame+id]`.
++/// `[frame+id]`. With the component builders, a component draws them with the
++/// user accessories.
+ #[cfg(x86_desktop)]
+ unsafe extern "C" fn node_add_detour(
+    row: *mut c_void,
+@@ -915,7 +1004,7 @@ unsafe extern "C" fn node_add_detour(
+    };
+    // SAFETY: forwards the add's own arguments.
+    let row = unsafe { orig(row, name) };
+-   if row.is_null() || frame.is_null() || !MEMBERS.active() {
++   if row.is_null() || frame.is_null() || !(MEMBERS.active() || users::USERS.active()) {
+       return row;
+    }
+    // SAFETY: the locator found the row keeping the member's user id in this
+@@ -929,6 +1018,16 @@ unsafe extern "C" fn node_add_detour(
+    if user_id < MIN_SNOWFLAKE {
+       return row;
+    }
++   if LIST_BUILDERS.get().is_some() {
++      if !has_pills(user_id) {
++         return row;
++      }
++      return add_list_pills(row.expose_provenance(), user_id)
++         .map_or(row, std::ptr::with_exposed_provenance_mut);
++   }
++   if !MEMBERS.active() {
++      return row;
++   }
+    match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
+       Ok(Some(drawn)) => crate::headers::append_to_node(row, drawn, ICON_SIZE),
+       _ => row,

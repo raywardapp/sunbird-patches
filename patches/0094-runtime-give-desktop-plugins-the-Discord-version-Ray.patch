@@ -1,0 +1,112 @@
+From 356e165d796435dc1430500ac434cbcbf6be69f1 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:14:23 +0000
+Subject: [PATCH 094/135] runtime: give desktop plugins the Discord version
+ Rayward did not check
+
+The Linux launcher sets RAYWARD_UNCHECKED_DISCORD=1 when the AppImage is
+not the build that Rayward checked, for example after Discord updated
+itself. A plugin did not know this, so it could not tell the user why
+some of its features were off.
+
+On desktop, phoenix.uncheckedDiscord is now the version of the running
+Discord, for example "0.1.0.2383", when RAYWARD_UNCHECKED_DISCORD is 1.
+It is absent at all other times, and always on mobile.
+---
+ crates/runtime-desktop/src/discord_version.rs | 37 ++++++++++++++++++-
+ crates/runtime-desktop/src/lib.rs             |  9 ++++-
+ crates/runtime/phoenix.d.ts                   |  3 ++
+ 3 files changed, 47 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/discord_version.rs b/crates/runtime-desktop/src/discord_version.rs
+index 2dc4c5bc..83087ef7 100644
+--- a/crates/runtime-desktop/src/discord_version.rs
++++ b/crates/runtime-desktop/src/discord_version.rs
+@@ -1,6 +1,9 @@
+ //! The installed Discord's version.
+ 
+-use std::sync::OnceLock;
++use std::{
++   ffi::OsStr,
++   sync::OnceLock,
++};
+ 
+ /// The UTC day the running Discord's source was committed, once [`read_date`]
+ /// read it.
+@@ -23,6 +26,19 @@ pub fn date() -> Option<String> {
+    DATE.get().cloned().flatten()
+ }
+ 
++/// The installed version when `RAYWARD_UNCHECKED_DISCORD` is `1`, which the
++/// Linux launcher sets when the `AppImage` is not the build Rayward checked.
++pub fn unchecked(
++   flag: Option<&OsStr>,
++   installed: impl FnOnce() -> Option<String>,
++) -> Option<String> {
++   if flag == Some(OsStr::new("1")) {
++      installed()
++   } else {
++      None
++   }
++}
++
+ /// The `AppImage`'s version, from the desktop entry its runtime mounts at
+ /// `APPDIR`, or the one a distribution's package sets in
+ /// `SUNBIRD_DISCORD_VERSION`.
+@@ -91,3 +107,22 @@ pub fn installed() -> Option<String> {
+       format!("{}.{}", bundle.release, bundle.build)
+    })
+ }
++
++#[cfg(test)]
++mod tests {
++   use std::ffi::OsStr;
++
++   use super::unchecked;
++
++   #[test]
++   fn unchecked_needs_the_launcher_flag() {
++      let installed = || Some("0.1.0.2383".to_owned());
++      assert_eq!(
++         unchecked(Some(OsStr::new("1")), installed).as_deref(),
++         Some("0.1.0.2383")
++      );
++      assert_eq!(unchecked(None, installed), None);
++      assert_eq!(unchecked(Some(OsStr::new("0")), installed), None);
++      assert_eq!(unchecked(Some(OsStr::new("")), installed), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 5d64269b..da679e5a 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1671,7 +1671,14 @@ impl Platform for Desktop {
+       if permissions.allows(Permission::Native) {
+          api.set("native", js::native::object(ctx)?)?;
+       }
+-      js::ui::desktop_patch_api(ctx, plugin, api, messages)
++      js::ui::desktop_patch_api(ctx, plugin, api, messages)?;
++      if let Some(version) = discord_version::unchecked(
++         std::env::var_os("RAYWARD_UNCHECKED_DISCORD").as_deref(),
++         discord_version::installed,
++      ) {
++         api.set("uncheckedDiscord", version)?;
++      }
++      Ok(())
+    }
+ 
+    fn setting_view<'js>(
+diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
+index 883f9383..4dde38fc 100644
+--- a/crates/runtime/phoenix.d.ts
++++ b/crates/runtime/phoenix.d.ts
+@@ -1177,6 +1177,9 @@ declare namespace Phoenix {
+     readonly spotify?: Spotify;
+     /// Discord's fonts swapped for installed ones on Desktop Phoenix.
+     readonly fonts?: Fonts;
++    /// The running Discord's version, such as `"0.1.0.2383"`, on Desktop Phoenix when the Linux
++    /// launcher started a Discord build that Rayward did not check.
++    readonly uncheckedDiscord?: string;
+     /// Downloads this plugin's new code from an https URL whose file is named like the plugin
+     /// (`rayward.js` for `rayward`), saves it and reloads the plugin. It cannot replace another
+     /// plugin, and refuses a download whose sha256 (hex) is not `sha256`, or that asks for a

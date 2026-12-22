@@ -1,7 +1,7 @@
-From 01ccb5363a04a58219dcf3d35f63183e394242bf Mon Sep 17 00:00:00 2001
+From 0d9094792c38059ed2311980741b998932e7015b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 13:43:29 +0000
-Subject: [PATCH 029/137] runtime: a root mount waits for the root view and the
+Subject: [PATCH 029/135] runtime: a root mount waits for the root view and the
  bridge
 
 During a cold start, a plugin can call phoenix.ui.mount on the root
@@ -20,15 +20,15 @@ runtime draws the mount with the new children.
  crates/runtime-mobile/src/bridge/jni.rs      |   4 +-
  crates/runtime-mobile/src/patches/banners.rs |   3 +
  crates/runtime-mobile/src/patches/mod.rs     |   6 +
- crates/runtime-mobile/src/patches/mount.rs   | 121 ++++++++++++++++++-
+ crates/runtime-mobile/src/patches/mount.rs   | 122 ++++++++++++++++++-
  crates/runtime-mobile/src/patches/worker.rs  |   5 +-
- 5 files changed, 133 insertions(+), 6 deletions(-)
+ 5 files changed, 134 insertions(+), 6 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/bridge/jni.rs b/crates/runtime-mobile/src/bridge/jni.rs
-index bc639c95..17ebc367 100644
+index a70190f6..e3dbd061 100644
 --- a/crates/runtime-mobile/src/bridge/jni.rs
 +++ b/crates/runtime-mobile/src/bridge/jni.rs
-@@ -587,7 +587,9 @@ unsafe fn remember_guest_host(env: *mut JNIEnv, obj: jobject, method: jmethodID)
+@@ -588,7 +588,9 @@ unsafe fn remember_guest_host(env: *mut JNIEnv, obj: jobject, method: jmethodID)
     // ponytail: the old global ref leaks (one per reopen), since another
     // thread may still be calling through it.
     GUEST_HOST.store(global, Ordering::Release);
@@ -54,10 +54,10 @@ index 0d49af3c..f31d6e6f 100644
           return;
        }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 3cbe6abf..e8c78c46 100644
+index ffbc5ef9..531667de 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -82,6 +82,10 @@ use crate::{
+@@ -87,6 +87,10 @@ use crate::{
           BannerQueue,
        },
        commands::Command,
@@ -68,17 +68,17 @@ index 3cbe6abf..e8c78c46 100644
        nodes::NodeMatch,
        props::PatchTarget,
        sink::PatchSink,
-@@ -528,6 +532,8 @@ struct Patches {
-    banner_actions: HashMap<u32, BannerAction>,
-    /// The tree drawn on each open wasm page, by page.
-    trees:          HashMap<u32, pages::Shown>,
+@@ -553,6 +557,8 @@ struct Patches {
+    holds:          Vec<held::Hold>,
+    /// The views of each mounted subtree as last sent, by mount id.
+    mounted:        HashMap<u32, pages::Placed>,
 +   /// Root mounts that wait for the root view and the bridge.
 +   pending_mounts: Vec<(u32, MountBefore, MountNode)>,
     /// User ids by the username Phoenix's profile answers gave them.
     usernames:      HashMap<String, String>,
  }
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index 92b044b2..8d353817 100644
+index 85b160c1..e5a8e659 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
 @@ -58,6 +58,14 @@ impl MountNode {
@@ -129,9 +129,9 @@ index 92b044b2..8d353817 100644
           return Vec::new();
        };
        if !self.mirror.has_kids(parent) && !self.mirror.exists(parent) {
-@@ -128,6 +150,15 @@ impl Patches {
-    /// Swaps the children of a keyed node for `kids`. The keyed node and its
-    /// ancestors stay, so a scroll view above it keeps its offset.
+@@ -131,6 +153,15 @@ impl Patches {
+    /// [`Self::redraw_mount`] would diff against are gone after it, so a later
+    /// redraw of this mount draws nothing.
     pub fn replace_mount(&mut self, id: u32, key: &str, kids: Vec<MountNode>) -> Vec<Op> {
 +      if let Some(keyed) = self
 +         .pending_mounts
@@ -145,7 +145,7 @@ index 92b044b2..8d353817 100644
        let Some((container, old)) = self.keyed.get(&(id, key.to_owned())).cloned() else {
           log::warn!("mount {id}: no node keyed {key}");
           return Vec::new();
-@@ -183,7 +214,20 @@ impl Patches {
+@@ -187,7 +218,20 @@ impl Patches {
        }
     }
  
@@ -166,7 +166,15 @@ index 92b044b2..8d353817 100644
        let Some(at) = self
           .slots
           .iter()
-@@ -294,6 +338,69 @@ mod tests {
+@@ -338,6 +382,7 @@ mod tests {
+          None,
+          MountBefore::End,
+          column(vec![text("a"), text("b")]),
++         true,
+       );
+       assert!(
+          opened
+@@ -415,6 +460,69 @@ mod tests {
        ids
     }
  
@@ -236,7 +244,7 @@ index 92b044b2..8d353817 100644
     #[test]
     fn replace_keeps_ancestors_and_deletes_each_retired_node_once() {
        let mut patches = Patches {
-@@ -313,7 +420,7 @@ mod tests {
+@@ -434,7 +542,7 @@ mod tests {
           node(Some("inner"), vec![node(None, Vec::new())]),
           node(None, Vec::new()),
        ])])]);
@@ -245,7 +253,7 @@ index 92b044b2..8d353817 100644
        assert_eq!(children(&opened).last(), Some(&(1, vec![105])));
  
        let inner = patches.replace_mount(7, "inner", vec![node(None, Vec::new())]);
-@@ -360,7 +467,13 @@ mod tests {
+@@ -481,7 +589,13 @@ mod tests {
           }],
           false,
        );
@@ -259,12 +267,12 @@ index 92b044b2..8d353817 100644
 +      );
        assert_eq!(children(&opened), [(1, vec![100])]);
        let (_, deleted) = patches.mirror.apply(&[Op::Delete { ids: vec![1] }], false);
-       assert_eq!(patches.drop_deleted(&deleted, &mut Vec::new()), [100]);
+       assert_eq!(patches.drop_deleted(&deleted, &mut Vec::new()).0, [100]);
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 89ad5c66..79947944 100644
+index 72f6eaf6..0c6135d6 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -224,6 +224,8 @@ pub enum Job {
+@@ -228,6 +228,8 @@ pub enum Job {
     ShowBanner(BannerSpec),
     /// Show any banners queued while waiting for the root UI to settle.
     FlushBanners,
@@ -273,7 +281,7 @@ index 89ad5c66..79947944 100644
     /// Dismiss in-app notification banner `id` if still visible.
     DismissBanner(u32),
     /// User tapped in-app notification banner `id`.
-@@ -374,6 +376,7 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -386,6 +388,7 @@ pub fn run(job: Job) -> Vec<Op> {
        Job::NodeCreated { watchers, info } => node_created(&watchers, &info),
        Job::ShowBanner(spec) => patches().show_banner(spec),
        Job::FlushBanners => patches().flush_banners(),
@@ -281,12 +289,12 @@ index 89ad5c66..79947944 100644
        Job::DismissBanner(id) => banners::dismiss(id),
        Job::BannerPressed(id) => banners::pressed(id),
        Job::Mount {
-@@ -381,7 +384,7 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -393,7 +396,7 @@ pub fn run(job: Job) -> Vec<Op> {
           parent,
           before,
           node,
 -      } => patches().open_mount(id, parent, before, node),
 +      } => patches().open_mount(id, parent, before, node, bridge::ready()),
        Job::Unmount(id) => mount::close(id),
+       Job::Remount { id, node } => mount::redrawn(id, node),
        Job::Replace { id, key, kids } => patches().replace_mount(id, &key, kids),
-       Job::MountCallback {

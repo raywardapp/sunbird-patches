@@ -1,7 +1,7 @@
-From 249cbcabea49ab71ebbb5748516e5c48f686fdae Mon Sep 17 00:00:00 2001
+From c2c121a92b22a76f00349b7f543fe988d9343b66 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 20:06:27 +0000
-Subject: [PATCH 044/137] runtime: add phoenix.theme on desktop from the theme
+Subject: [PATCH 044/135] runtime: add phoenix.theme on desktop from the theme
  Discord shows
 
 When the theme detour is in, desktop plugins get the same phoenix.theme
@@ -38,7 +38,7 @@ showed the base colors, and debug_tokens reported that mode.
  create mode 100644 crates/runtime-desktop/src/js/theme.rs
 
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index c0ed6092..eee39d8b 100644
+index 9aa35adf..ebb6e729 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
 @@ -4,6 +4,7 @@
@@ -49,18 +49,18 @@ index c0ed6092..eee39d8b 100644
  pub mod themes;
  pub mod ui;
  
-@@ -71,6 +72,8 @@ pub struct Desktop<'js> {
-    pub sticker_pickers:  RefCell<Vec<(u64, String, Function<'js>)>>,
-    /// `phoenix.ui.onEvent("rowDoubleTap")` handlers by id and plugin.
+@@ -136,6 +137,8 @@ pub struct Desktop<'js> {
     pub double_taps:      RefCell<Vec<(u64, String, Function<'js>)>>,
+    /// `phoenix.ui.onEvent("rowClick")` handlers by id and plugin.
+    pub row_clicks:       RefCell<Vec<(u64, String, Function<'js>)>>,
 +   /// `phoenix.theme.onChange` handlers by id and plugin.
-+   pub theme_watchers:     RefCell<Vec<(u64, String, Function<'js>)>>,
++   pub theme_watchers:   RefCell<Vec<(u64, String, Function<'js>)>>,
     /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
     pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
     /// `phoenix.ui.addComposerButton` presses by id and plugin.
-@@ -179,6 +182,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
-    double_click::set_active(!taps.is_empty());
-    drop(taps);
+@@ -267,6 +270,11 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+    registry.row_clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
+    ui::refresh_row_clicks(&registry);
  
 +   registry
 +      .theme_watchers
@@ -160,10 +160,10 @@ index 00000000..6fb7ce38
 +   });
 +}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index ba316699..6708ff44 100644
+index 35a5cd5b..e298c704 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -2502,6 +2502,9 @@ pub fn desktop_patch_api<'js>(
+@@ -3667,6 +3667,9 @@ pub fn desktop_patch_api<'js>(
     )?;
     api.set("commands", commands::object(ctx, plugin)?)?;
     api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
@@ -174,10 +174,10 @@ index ba316699..6708ff44 100644
     api.set("spotify", spotify_object(ctx, plugin)?)?;
     api.set("ui", desktop_ui_object(ctx, plugin)?)
 diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
-index b6853969..cec81b78 100644
+index 01065ad5..e6b2ad8f 100644
 --- a/crates/runtime-desktop/src/mana_theme.rs
 +++ b/crates/runtime-desktop/src/mana_theme.rs
-@@ -1380,7 +1380,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+@@ -1528,7 +1528,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
           refresh_palette_cache(hooks, &colors);
           state.flushed_radius_bits = radius_bits;
           state.active_colors = Some(colors);
@@ -186,25 +186,25 @@ index b6853969..cec81b78 100644
           return;
        }
        let base_raw = base.raw.clone();
-@@ -1412,7 +1412,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+@@ -1561,7 +1561,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
        refresh_palette_cache(hooks, &colors);
        state.flushed_radius_bits = radius_bits;
        state.active_colors = Some(colors);
 -      state.active_mode = mode;
 +      set_active_mode(&mut state, if hits > 0 { mode } else { base_mode });
        state.patched_installed = hits > 0;
+       SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
        drop(state);
-       patched
-@@ -1665,7 +1665,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+@@ -1823,7 +1823,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
        };
        refresh_palette_cache(hooks, &colors);
        state.active_colors = Some(colors);
 -      state.active_mode = if hits > 0 { mode } else { base_mode };
 +      set_active_mode(&mut state, if hits > 0 { mode } else { base_mode });
        state.patched_installed = hits > 0;
+       SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
        PENDING_APPLY.store(false, Ordering::Release);
-       // When Discord switches themes while running, as READY's settings sync
-@@ -1721,6 +1721,37 @@ fn read_semantic_colors(hooks: &Hooks, incoming: &[u8]) -> Option<AlignedBuf> {
+@@ -1880,6 +1880,37 @@ fn read_semantic_colors(hooks: &Hooks, incoming: &[u8]) -> Option<AlignedBuf> {
     Some(out)
  }
  
@@ -243,10 +243,10 @@ index b6853969..cec81b78 100644
  /// comparing `background-base-low` and `text-default` WCAG luminance.
  fn detect_mode(hooks: &Hooks, base_colors: &AlignedBuf) -> ThemeMode {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 02ef177a..fd52fa07 100644
+index 362961cc..876eea65 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1163,14 +1163,18 @@ declare namespace Phoenix {
+@@ -1196,14 +1196,18 @@ declare namespace Phoenix {
      /// and rejects with what failed. One runs at a time, and the key is never saved. Present with
      /// `hooks`.
      rebuild?(options: RebuildOptions): Promise<void>;

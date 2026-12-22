@@ -1,0 +1,482 @@
+From 145db8d45f5e0fb024d35762c01537d4f33b5db2 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:46:03 +0000
+Subject: [PATCH 095/135] runtime: let Tab reach the settings icon on a desktop
+ plugin card
+
+On desktop, the gear or info icon on each card in Sunbird's plugin
+list had no keyboard focus. Tab went from the toolbar to the card's
+switch, so a keyboard user could not open the settings of a plugin.
+
+The icon is now a tab stop in Discord's own Tab order. It shows
+Discord's focus ring after a Tab, and Enter or Space opens the
+settings of the plugin. As on a plugin page, the press occurs on the
+release of the key, and only when focus is still on the icon. A click
+continues to open the settings.
+---
+ crates/runtime-desktop/src/focus.rs        | 201 ++++++++++++++++++---
+ crates/runtime-desktop/src/gpui.rs         |  37 +++-
+ crates/runtime-desktop/src/gpui/page.rs    |   7 +-
+ crates/runtime-desktop/src/gpui/plugins.rs |  40 +++-
+ 4 files changed, 248 insertions(+), 37 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/focus.rs b/crates/runtime-desktop/src/focus.rs
+index b4ffa61b..62619399 100644
+--- a/crates/runtime-desktop/src/focus.rs
++++ b/crates/runtime-desktop/src/focus.rs
+@@ -1,9 +1,11 @@
+-//! Keyboard focus in the plugin modal and a mounted sheet: the modal's rows,
+-//! switches, page buttons and text fields and the sheet's pressable nodes are
+-//! GPUI tab stops. Tab and Shift+Tab step through them and through Mana's own
+-//! header and footer buttons, and focus wraps inside the modal or sheet. Enter
+-//! and Space press the focused stop, and a focused stop scrolls into view and
+-//! draws Discord's focus ring ([`phoenix_sigs::locate::focus`]).
++//! Keyboard focus in the plugin modal, a mounted sheet and Sunbird's settings
++//! page: the modal's rows, switches, page buttons and text fields and the
++//! sheet's pressable nodes are GPUI tab stops. Tab and Shift+Tab step through
++//! them and through Mana's own header and footer buttons, and focus wraps
++//! inside the modal or sheet. The settings page's controls are tab stops in
++//! Discord's own Tab order. Enter and Space press the focused stop, and a
++//! focused stop scrolls into view and draws Discord's focus ring
++//! ([`phoenix_sigs::locate::focus`]).
+ 
+ use std::{
+    collections::HashMap,
+@@ -253,6 +255,15 @@ impl Drop for PressGuard {
+ #[derive(Default)]
+ struct State {
+    stops:      Vec<Stop>,
++   /// The stops a Sunbird settings page drew outside the modal, which
++   /// Discord's own Tab order reaches.
++   pane_stops: Vec<Stop>,
++   /// Each settings stop's handle by its control's id.
++   pane_ids:   Cache<Handle>,
++   /// The window the settings page drew its stops in.
++   pane_win:   usize,
++   /// A key moved focus onto a settings stop, so its ring shows.
++   pane_ring:  bool,
+    /// Each stop's handle and scroll handle by its control's id, so focus
+    /// stays on the control wherever the page draws it.
+    handles:    Cache<(Handle, usize)>,
+@@ -423,6 +434,7 @@ impl State {
+    /// clicked, and a stop drawn later does not take focus.
+    const fn pointer(&mut self) {
+       self.visible = false;
++      self.pane_ring = false;
+       self.place = Place::Moved;
+       self.armed = match self.armed {
+          Some(armed) => Some(Armed::Held(armed.key())),
+@@ -493,10 +505,24 @@ impl State {
+       self
+          .stops
+          .iter()
++         .chain(&self.pane_stops)
+          .find(|each| Some(each.handle[0]) == stop && each.handle[0] == armed)?
+          .press
+          .clone()
+    }
++
++   /// The `focused` stop that a key press in `window` goes to while the modal
++   /// instance `live` shows. With no modal, it is a settings stop. With one,
++   /// it is never a settings stop, because the modal covers the settings.
++   fn pressable(&self, live: Option<u64>, window: usize, focused: Option<u64>) -> Option<u64> {
++      let focused = focused?;
++      let settings = self.pane_stops.iter().any(|stop| stop.handle[0] == focused);
++      if live.is_none() {
++         return (window == self.pane_win && settings).then_some(focused);
++      }
++      (window == self.window && self.page == live && self.place != Place::Placed && !settings)
++         .then_some(focused)
++   }
+ }
+ 
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -675,6 +701,15 @@ pub fn pointer() {
+    lock().pointer();
+ }
+ 
++/// A pointer press on a Sunbird settings page, which [`pointer`] handles.
++/// Returns whether a settings stop's ring showed until then.
++pub fn settings_pointer() -> bool {
++   let mut state = lock();
++   let shown = state.pane_ring;
++   state.pointer();
++   shown
++}
++
+ /// Forgets the switches with no key press in flight. Runs before the modal
+ /// takes the page data a frame draws.
+ pub fn forget_finished() {
+@@ -775,6 +810,74 @@ pub fn field(div: &mut RawDiv, key: &str) {
+    push_ring(div, ring);
+ }
+ 
++/// Starts a frame of a Sunbird settings page in `window`: forgets the stops
++/// the last frame drew and frees the handles of the controls it did not draw.
++pub fn settings_frame(window: *mut c_void) {
++   let focused = HOOKS.get().and_then(|hooks| focused(hooks, window));
++   let mut state = lock();
++   state.pane_win = window as usize;
++   state.pane_stops.clear();
++   state.pane_ids.sweep(|handle| Some(handle[0]) == focused);
++}
++
++/// Makes `div`, a control of a Sunbird settings page with the unique id
++/// `key`, a tab stop that Enter and Space run `press` on. Discord's own Tab
++/// order reaches it. Returns the focus ring while the stop shows it, which
++/// [`push_ring`] puts after the div's kids.
++#[must_use]
++pub fn settings_stop(
++   div: &mut RawDiv,
++   key: &str,
++   app: *mut c_void,
++   press: Press,
++) -> Option<RawDiv> {
++   let hooks = HOOKS.get().filter(|_| READY.load(Ordering::Acquire))?;
++   let inter = crate::modal::interactivity(div)?;
++   let mut state = lock();
++   let window = state.pane_win as *mut c_void;
++   let f = &hooks.focus;
++   // SAFETY: `inter` is the div's live `Interactivity`, the handles are made
++   // and cloned by GPUI's own functions, and each field is at the offset
++   // `sigs` decoded from this build.
++   let handle = unsafe {
++      if inter.add(f.tracked + f.tab_stop_flag).read() != 2 {
++         return None;
++      }
++      let (handle, _) = state.pane_ids.take(key, || {
++         let mut plain = Handle::default();
++         std::mem::transmute::<usize, NewFn>(f.new)(
++            &raw mut plain,
++            app,
++            std::panic::Location::caller(),
++         );
++         let mut handle = Handle::default();
++         std::mem::transmute::<usize, TabStopFn>(f.tab_stop)(
++            &raw mut handle,
++            &raw const plain,
++            true,
++         );
++         handle
++      });
++      let mut tracked = Handle::default();
++      std::mem::transmute::<usize, CloneFn>(f.clone)(&raw mut tracked, &raw const handle);
++      inter
++         .add(f.tracked)
++         .cast::<Handle>()
++         .write_unaligned(tracked);
++      handle
++   };
++   state.pane_stops.push(Stop {
++      handle,
++      press: Some(press),
++      wraps: Wraps::Nothing,
++      bounds: 0,
++      owners: Vec::new(),
++   });
++   (state.pane_ring && focused(hooks, window) == Some(handle[0]))
++      .then(|| ring(hooks, app))
++      .flatten()
++}
++
+ /// Sets how many buttons Mana's modal draws in its header before the page's
+ /// stops, and in its footer after them.
+ pub fn buttons(header: usize, footer: usize) {
+@@ -988,8 +1091,9 @@ unsafe extern "C" fn on_tab(
+    }
+ }
+ 
+-/// Every key while the modal's scroll area holds focus: Enter and Space arm
+-/// the focused stop, and Mana's autoscroll still sees the key.
++/// Every key while a Mana scroll area holds focus, which is the modal's or
++/// the settings page's: Enter and Space arm the focused stop, and Mana's
++/// autoscroll still sees the key.
+ unsafe extern "C" fn on_key(
+    this: *const c_void,
+    event: *const u8,
+@@ -1032,17 +1136,22 @@ pub unsafe fn on_dispatch(window: *mut c_void, event: *const u32) {
+    };
+    // SAFETY: GPUI passes the live event, whose tag is its first four bytes.
+    if unsafe { event.read() } == hooks.focus.key_up {
++      // SAFETY: the `KeyUpEvent` starts at the offset `sigs` decoded, and the
++      // key is read before GPUI dispatches the event.
++      let key = unsafe { key_name(hooks, event.cast::<u8>().add(hooks.focus.key_event)) };
++      let live = crate::modal::live_instance();
++      let focused = focused(hooks, window);
+       let mut state = lock();
++      let stop = state.pressable(live, window as usize, focused);
++      if live.is_none() && stop.is_some() && !state.pane_ring {
++         state.pane_ring = true;
++         crate::modal::force_redraw();
++      }
+       let press = state
+          .armed
+          .is_some()
+-         // SAFETY: the `KeyUpEvent` starts at the offset `sigs` decoded, and
+-         // the key is read before GPUI dispatches the event.
+-         .then(|| unsafe { key_name(hooks, event.cast::<u8>().add(hooks.focus.key_event)) })
+-         .and_then(|key| {
+-            let stop = pressable(&state, hooks, window);
+-            state.release(key, stop, Instant::now())
+-         });
++         .then(|| state.release(key, stop, Instant::now()))
++         .flatten();
+       drop(state);
+       if let Some(press) = press {
+          press();
+@@ -1053,17 +1162,14 @@ pub unsafe fn on_dispatch(window: *mut c_void, event: *const u32) {
+ }
+ 
+ /// The focused stop, which Enter and Space press, while the modal shows its
+-/// stops in `window` and a key or click moved focus there.
++/// stops in `window` and a key or click moved focus there, or while no modal
++/// shows and a settings stop has focus.
+ fn pressable(state: &State, hooks: &Hooks, window: *mut c_void) -> Option<u64> {
+-   let live = crate::modal::live_instance();
+-   if window as usize != state.window
+-      || state.page.is_none()
+-      || state.page != live
+-      || state.place == Place::Placed
+-   {
+-      return None;
+-   }
+-   focused(hooks, window)
++   state.pressable(
++      crate::modal::live_instance(),
++      window as usize,
++      focused(hooks, window),
++   )
+ }
+ 
+ /// Moves focus to the next or previous stop while the modal shows them in
+@@ -1546,6 +1652,51 @@ mod tests {
+       assert!(state.order(&painted).is_none());
+    }
+ 
++   #[test]
++   fn a_modal_keeps_keys_from_a_settings_stop_under_it() {
++      let mut state = State {
++         pane_stops: vec![stop(40, Wraps::Nothing)],
++         pane_win: 7,
++         window: 7,
++         page: Some(1),
++         ..State::default()
++      };
++      assert_eq!(state.pressable(None, 7, Some(40)), Some(40));
++      assert_eq!(state.pressable(None, 8, Some(40)), None);
++      assert_eq!(state.pressable(None, 7, Some(50)), None);
++      assert_eq!(state.pressable(Some(1), 7, Some(40)), None);
++      state.pane_stops.clear();
++      assert_eq!(state.pressable(Some(1), 7, Some(40)), Some(40));
++   }
++
++   #[test]
++   fn a_pointer_press_hides_the_settings_ring_and_cancels_its_press() {
++      let mut state = State {
++         pane_stops: vec![stop(40, Wraps::Nothing)],
++         pane_ring: true,
++         ..State::default()
++      };
++      let now = Instant::now();
++      state.arm(Some(b"enter"), Some(40), now);
++      state.pointer();
++      assert!(!state.pane_ring);
++      assert!(state.release(b"enter", Some(40), now).is_none());
++   }
++
++   #[test]
++   fn a_settings_stop_presses_on_a_release_over_it() {
++      let mut state = State {
++         pane_stops: vec![stop(40, Wraps::Nothing)],
++         ..State::default()
++      };
++      let now = Instant::now();
++      state.arm(Some(b"enter"), Some(40), now);
++      assert!(state.release(b"enter", Some(40), now).is_some());
++      let later = now + REPEAT_GAP * 2;
++      state.arm(Some(b"space"), Some(40), later);
++      assert!(state.release(b"space", Some(50), later).is_none());
++   }
++
+    #[test]
+    fn a_held_key_presses_once_on_its_release() {
+       let mut state = page();
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 5f8d24a9..6b6b7153 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -1656,6 +1656,19 @@ impl Builder {
+       color: [f32; 4],
+       action: Action,
+    ) -> Option<RawAnyElement> {
++      let button = self.icon_cell(svg, fallback, color, action)?;
++      crate::composer::buttons::with_tooltip(button, id, label)
++   }
++
++   /// The clickable cell of [`Self::tinted_icon_button`], without its
++   /// tooltip.
++   fn icon_cell(
++      &self,
++      svg: &str,
++      fallback: &str,
++      color: [f32; 4],
++      action: Action,
++   ) -> Option<RawDiv> {
+       let mut button = chain(self.sym.div_flex, self.raw_div());
+       self.style_div(&mut button, |s| {
+          s.lengths(&s.at.padding, gpui_px(4.0));
+@@ -1667,7 +1680,7 @@ impl Builder {
+       } else {
+          button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
+       }
+-      crate::composer::buttons::with_tooltip(self.clickable(button, action), id, label)
++      Some(self.clickable(button, action))
+    }
+ 
+    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
+@@ -3249,6 +3262,27 @@ impl DesktopCompat {
+    }
+ }
+ 
++static SETTINGS_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(settings_press as *const c_void);
++
++/// Hides the focus ring of a settings stop on a press, as a press in the
++/// plugin modal does.
++///
++/// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
++unsafe fn settings_press(
++   _data: *const u8,
++   _event: *const c_void,
++   phase: u8,
++   _hitbox: *const c_void,
++   _window: *const c_void,
++   _app: *mut u8,
++) {
++   let _ = std::panic::catch_unwind(|| {
++      if phase == crate::modal::PHASE_CAPTURE && crate::focus::settings_pointer() {
++         crate::modal::force_redraw();
++      }
++   });
++}
++
+ /// Draws the Sunbird page into `sret`. `window` and `app` are the settings
+ /// section's, which the search box's `TextInput` is built with.
+ pub fn render_sunbird_page(
+@@ -3265,6 +3299,7 @@ pub fn render_sunbird_page(
+       .lock()
+       .unwrap_or_else(PoisonError::into_inner)
+       .clear();
++   crate::focus::settings_frame(window);
+ 
+    let mut ui = UI_STATE
+       .lock()
+diff --git a/crates/runtime-desktop/src/gpui/page.rs b/crates/runtime-desktop/src/gpui/page.rs
+index 1955b045..f7af8b54 100644
+--- a/crates/runtime-desktop/src/gpui/page.rs
++++ b/crates/runtime-desktop/src/gpui/page.rs
+@@ -49,6 +49,11 @@ pub(super) fn render(
+       s.length(s.at.size[0], W_FULL);
+       s.set(s.at.align_items, ALIGN_CENTER);
+    });
++   crate::modal::listen_mouse_down(
++      &mut page,
++      std::ptr::dangling_mut::<u8>(),
++      &super::SETTINGS_PRESS_VTBL,
++   );
+    let mut column = b.v_stack(14.0);
+    b.style_div(&mut column, |s| {
+       s.length(s.at.size[0], W_FULL);
+@@ -64,7 +69,7 @@ pub(super) fn render(
+    column = match ui.tab {
+       Tab::Plugins => {
+          let search = crate::modal::search_field(app, window);
+-         plugins::render_tab(b, column, all, ui, search)
++         plugins::render_tab(b, column, all, ui, search, window, app)
+       },
+       Tab::Catalog => {
+          let search = crate::modal::search_field(app, window);
+diff --git a/crates/runtime-desktop/src/gpui/plugins.rs b/crates/runtime-desktop/src/gpui/plugins.rs
+index c542bc76..1f64020f 100644
+--- a/crates/runtime-desktop/src/gpui/plugins.rs
++++ b/crates/runtime-desktop/src/gpui/plugins.rs
+@@ -1,12 +1,18 @@
+ //! The Plugins tab: one toolbar for search, install and bulk actions, then an
+ //! equal-height card grid.
+ 
++use std::{
++   ffi::c_void,
++   sync::Arc,
++};
++
+ use phoenix_runtime::PluginInfo;
+ 
+ use super::{
+    Action,
+    Builder,
+    DesktopCompat,
++   ElementClick,
+    PluginFilter,
+    RawDiv,
+    UiState,
+@@ -40,6 +46,8 @@ pub(super) fn render_tab(
+    plugins: &[PluginInfo],
+    ui: &UiState,
+    search: Option<crate::modal::PageField>,
++   window: *mut c_void,
++   app: *mut c_void,
+ ) -> RawDiv {
+    const FILTERS: [PluginFilter; 3] = [
+       PluginFilter::All,
+@@ -69,7 +77,7 @@ pub(super) fn render_tab(
+          ui.filter.keeps(plugin)
+             && matches_query(&plugin.name, plugin.header.description.as_deref(), &query)
+       })
+-      .map(|plugin| card(b, plugin))
++      .map(|plugin| card(b, plugin, window, app))
+       .collect();
+    let empty = if plugins.is_empty() {
+       "Open Plugin Catalog to install plugins."
+@@ -177,7 +185,7 @@ const BROKEN: [f32; 4] = [0.0, 0.85, 0.68, 1.0];
+ 
+ /// A plugin's card: its name, description and desktop support on the left,
+ /// the gear or info icon and its switch on the right.
+-fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
++fn card(b: &Builder, plugin: &PluginInfo, window: *mut c_void, app: *mut c_void) -> RawDiv {
+    let mut desc = plugin.header.description.clone().unwrap_or_default();
+    // The modal shows the whole error; a stack trace would stretch the card.
+    if let Some(err) = plugin.state.error().and_then(|err| err.lines().next()) {
+@@ -201,14 +209,26 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
+    } else {
+       (INFO_SVG, "i", "Info")
+    };
+-   if let Some(mut icon) = b.icon_button(
+-      &format!("sunbird-plugin-open-{}", plugin.name),
+-      svg,
+-      fallback,
+-      label,
+-      Action::OpenPlugin(plugin.name.clone()),
+-   ) {
+-      b.push_any(&mut controls, &mut icon);
++   let open = Action::OpenPlugin(plugin.name.clone());
++   let id = format!("sunbird-plugin-open-{}", plugin.name);
++   if let Some(mut icon) = b.icon_cell(svg, fallback, b.theme.muted, open.clone()) {
++      let (window, app) = (window as usize, app as usize);
++      let ring = crate::focus::settings_stop(
++         &mut icon,
++         &id,
++         app as *mut c_void,
++         Arc::new(move || {
++            <ElementClick as crate::modal::Click>::click(
++               open.clone(),
++               window as *mut c_void,
++               app as *mut c_void,
++            );
++         }),
++      );
++      crate::focus::push_ring(&mut icon, ring);
++      if let Some(mut icon) = crate::composer::buttons::with_tooltip(icon, &id, label) {
++         b.push_any(&mut controls, &mut icon);
++      }
+    }
+    // A plugin this platform cannot run has nothing to switch.
+    if plugin.state.supported() {

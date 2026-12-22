@@ -1,7 +1,7 @@
-From b8e702fe54a841ea513da6e0796ec0e741a2757a Mon Sep 17 00:00:00 2001
+From d404de7e80ace4d26c5b4c1c531758fb2bb48e8b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 15:40:10 +0000
-Subject: [PATCH 040/137] runtime: a DM row's accessory follows its name into a
+Subject: [PATCH 040/135] runtime: a DM row's accessory follows its name into a
  new view
 
 Phoenix can draw a new DM row with the name and the time in one view.
@@ -11,173 +11,85 @@ did not place the accessory again. The accessory stayed in the old view
 and showed on a line of its own between the name and the preview.
 
 A user row is a row that shows a user, such as a DM row or a friend row.
-When a batch sets or edits the children of a user row or of a node under
-it, the runtime finds the row's name again. An accessory whose name
-moved goes after the name again, or after the view that holds the name
-in a friend row. An accessory whose name did not move does not change.
-The check moves only user accessories, and other slots on the row stay
-as they are. When a batch changes the slots of a parent, that parent
-gets its full list of children once, after the other ops of the batch.
+The runtime already places a member decoration again when the name of
+its row moves. It now does the same for user accessories. An accessory
+whose name moved goes after the name again, or after the view that holds
+the name in a friend row. An accessory whose name did not move does not
+change.
 ---
- crates/runtime-mobile/src/patches/sink.rs    | 462 ++++++++++++++++++-
- crates/runtime-mobile/src/patches/slots.rs   |   5 +-
- crates/runtime-mobile/src/patches/targets.rs |   4 +-
- 3 files changed, 457 insertions(+), 14 deletions(-)
+ crates/runtime-mobile/src/patches/sink.rs  | 394 +++++++++++++++++++--
+ crates/runtime-mobile/src/patches/slots.rs |   5 +-
+ 2 files changed, 377 insertions(+), 22 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 3fe2d23c..d329f011 100644
+index 4137ef3f..b3d48946 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
-@@ -42,6 +42,7 @@ use crate::{
-       PAGE,
-       Patches,
-       ROOT_ID,
-+      Slot,
-       SlotKind,
-       aids,
-       patches,
-@@ -52,6 +53,7 @@ use crate::{
-       props::apply_prop_patch,
-       targets::{
-          Target,
-+         USER_NAME_DEPTH,
-          profile_username,
-       },
-    },
-@@ -261,6 +263,7 @@ impl Patches {
-             self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
-          self.notify_watchers(&named);
-          self.learn(&named, &ops, &created);
-+         self.place_user_accessories_again(&ops, &renamed_ids, &mut mine, &mut touched);
-          self.unanchor(&renamed_ids, &mut mine, &mut touched);
-          named.extend(renamed_ids);
-          self.anchor(
-@@ -556,6 +559,95 @@ impl Patches {
-       }
+@@ -677,10 +677,10 @@ impl Patches {
+       (orphans, renamed)
     }
  
-+   /// Places the user accessory of each row again when `ops` set or edit the
-+   /// children of the row or of a node under it, so the accessory follows a
-+   /// name that moved. A DM row first drawn as one line can become a column
-+   /// with the name in a new view, and the accessory would stay in the column.
-+   fn place_user_accessories_again(
-+      &mut self,
-+      ops: &[Op],
-+      renamed: &[i32],
-+      mine: &mut Vec<Op>,
-+      touched: &mut HashSet<i32>,
-+   ) {
-+      if !self
-+         .contributions
-+         .iter()
-+         .any(|contribution| contribution.target == Target::UserName.drawn_by())
-+      {
-+         return;
-+      }
-+      let Some(user_rows) = self.anchors.get(&Target::UserName) else {
-+         return;
-+      };
-+      let mut rows_changed = Vec::new();
-+      for op in ops {
-+         let (Op::Children { id, .. } | Op::ChildEdits { id, .. }) = op else {
+-   /// Moves member decorations to where their name went once `ops` moved
+-   /// it, as a styled name does when it loads, and opens the ones whose name
+-   /// only now shows, like a profile's under an avatar from a later batch.
+-   /// Returns the plugin nodes to delete.
++   /// Moves member decorations and user accessories to where their name went
++   /// once `ops` moved it, as a styled name does when it loads, and opens the
++   /// ones whose name only now shows, like a profile's under an avatar from a
++   /// later batch. Returns the plugin nodes to delete.
+    fn replace_names(
+       &mut self,
+       ops: &[Op],
+@@ -690,16 +690,18 @@ impl Patches {
+       let moved = ops
+          .iter()
+          .any(|op| matches!(op, Op::Children { .. } | Op::ChildEdits { .. }));
+-      if !moved
+-         || !self
+-            .contributions
+-            .iter()
+-            .any(|contribution| contribution.target == Target::Member)
+-      {
++      if !moved {
+          return Vec::new();
+       }
+       let mut orphans = Vec::new();
+-      for target in [Target::Member, Target::MemberProfileName] {
++      for target in [Target::Member, Target::MemberProfileName, Target::UserName] {
++         if !self
++            .contributions
++            .iter()
++            .any(|contribution| contribution.target == target.drawn_by())
++         {
 +            continue;
-+         };
-+         let mut node = Some(*id);
-+         for _ in 0..USER_NAME_DEPTH {
-+            let Some(at) = node else {
-+               break;
-+            };
-+            if user_rows.contains(&at) {
-+               rows_changed.push(at);
-+               break;
-+            }
-+            node = self.mirror.parent(at);
 +         }
-+      }
-+      rows_changed.sort_unstable();
-+      rows_changed.dedup();
-+      rows_changed.retain(|row| !renamed.contains(row));
-+      if rows_changed.is_empty() {
-+         return;
-+      }
-+      let parents = rows_changed
-+         .iter()
-+         .map(|row| {
-+            let parent = self.mirror.accessibility_id(*row).and_then(|aid| {
-+               Target::UserName
-+                  .place(&self.mirror, *row, aid, &self.seen)
-+                  .map(|placement| placement.parent)
-+            });
-+            (*row, parent)
-+         })
-+         .collect::<HashMap<_, _>>();
-+      self.drop_slots(
-+         |slot| {
-+            slot.kind == SlotKind::Target(Target::UserName)
-+               && parents
-+                  .get(&slot.anchor)
-+                  .is_some_and(|parent| *parent != Some(slot.parent))
-+         },
-+         mine,
-+         touched,
-+      );
-+      for row in rows_changed {
-+         if let Some(parent) = self.place(Target::UserName, row, mine) {
-+            touched.insert(parent);
-+         }
-+      }
-+   }
-+
-+   fn drop_slots(
-+      &mut self,
-+      leaves: impl Fn(&Slot) -> bool,
-+      mine: &mut Vec<Op>,
-+      touched: &mut HashSet<i32>,
-+   ) {
-+      let (gone, kept) = std::mem::take(&mut self.slots)
-+         .into_iter()
-+         .partition::<Vec<_>, _>(leaves);
-+      self.slots = kept;
-+      touched.extend(gone.iter().map(|slot| slot.parent));
-+      let orphans = self.release(gone, &[], mine);
-+      if !orphans.is_empty() {
-+         self.late.push(Op::Delete { ids: orphans });
-+      }
-+   }
-+
-    /// Drops the slots that each `renamed` node no longer places in the same
-    /// parent, and forgets the node as an anchor of the targets it no longer
-    /// matches. A recycled row can give a node another part to show, such as a
-@@ -595,22 +687,18 @@ impl Patches {
-       if placements.is_empty() {
-          return;
-       }
--      let (gone, kept) = std::mem::take(&mut self.slots)
--         .into_iter()
--         .partition::<Vec<_>, _>(|slot| {
-+      self.drop_slots(
-+         |slot| {
-             let SlotKind::Target(target) = slot.kind else {
-                return false;
+          let anchors = self
+             .anchors
+             .get(&target)
+@@ -713,14 +715,14 @@ impl Patches {
+                continue;
              };
-             placements
-                .get(&slot.anchor)
-                .is_some_and(|parents| !parents.contains(&(target, slot.parent)))
--         });
--      self.slots = kept;
--      touched.extend(gone.iter().map(|slot| slot.parent));
--      let orphans = self.release(gone, &[], mine);
--      if !orphans.is_empty() {
--         self.late.push(Op::Delete { ids: orphans });
--      }
-+         },
-+         mine,
-+         touched,
-+      );
-    }
- 
-    fn anchor(
-@@ -757,6 +845,9 @@ impl Patches {
+             let at = |slot: &Slot| slot.kind == SlotKind::Target(target) && slot.anchor == anchor;
+-            match self.slots.iter().find(|slot| at(slot)) {
+-               Some(slot) if slot.parent == next.parent => continue,
+-               Some(_) => {
+-                  let (gone, parents) = self.retire(at, &HashSet::new(), mine);
+-                  orphans.extend(gone);
+-                  touched.extend(parents);
+-               },
+-               None => {},
++            if self
++               .slots
++               .iter()
++               .any(|slot| at(slot) && slot.parent != next.parent)
++            {
++               let (gone, parents) = self.retire(at, &HashSet::new(), mine);
++               orphans.extend(gone);
++               touched.extend(parents);
+             }
+             if let Some(parent) = self.place(target, anchor, mine) {
+                touched.insert(parent);
+@@ -848,6 +850,9 @@ impl Patches {
              set_prop(&mut props, HIDDEN, Some(Value::Bool(true)));
              out.push(Op::Update { id, props });
           },
@@ -187,15 +99,15 @@ index 3fe2d23c..d329f011 100644
           Op::Children { id, .. } | Op::ChildEdits { id, .. }
              if splice.slot_parents.contains(&id) =>
           {
-@@ -764,7 +855,6 @@ impl Patches {
+@@ -855,7 +860,6 @@ impl Patches {
                 id,
                 ids: self.merged(id),
              });
 -            splice.touched.remove(&id);
           },
-          Op::Delete { mut ids } if !splice.extra_deletes.is_empty() => {
-             ids.append(&mut splice.extra_deletes);
-@@ -869,6 +959,7 @@ mod tests {
+          Op::Update { id, mut props }
+             if let Some(held) = self
+@@ -943,6 +947,7 @@ mod tests {
     };
  
     use phoenix_ui_mobile::{
@@ -203,7 +115,7 @@ index 3fe2d23c..d329f011 100644
        Op,
        Prop,
        Props,
-@@ -1597,6 +1688,355 @@ mod tests {
+@@ -1671,6 +1676,355 @@ mod tests {
        assert!(!ops.iter().any(|op| matches!(op, Op::Update { id: 6, .. })));
     }
  
@@ -560,10 +472,10 @@ index 3fe2d23c..d329f011 100644
     fn a_node_that_loses_its_accessibility_id_loses_its_slot() {
        let mut patches = Patches {
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 20ba30d3..9e1ed190 100644
+index a8845a53..3269cf79 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -146,7 +146,7 @@ impl Patches {
+@@ -182,7 +182,7 @@ impl Patches {
     }
  
     /// Opens `target`'s slot for the anchor `id` and draws into it. Returns
@@ -572,7 +484,7 @@ index 20ba30d3..9e1ed190 100644
     pub fn place(&mut self, target: Target, id: i32, out: &mut Vec<Op>) -> Option<i32> {
        if !self
           .contributions
-@@ -164,10 +164,11 @@ impl Patches {
+@@ -210,10 +210,11 @@ impl Patches {
           .position(|slot| slot.parent == placement.parent && slot.kind == SlotKind::Target(target))
        {
           let slot = &mut self.slots[index];
@@ -585,25 +497,3 @@ index 20ba30d3..9e1ed190 100644
           }
           // A recycled row keeps its container, so the slot follows the
           // message its new anchor names instead of showing the old one's. A
-diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index f1c27e2c..75bb3cd7 100644
---- a/crates/runtime-mobile/src/patches/targets.rs
-+++ b/crates/runtime-mobile/src/patches/targets.rs
-@@ -36,6 +36,8 @@ use crate::patches::{
- const DANGER: i64 = 4_294_475_386;
- const MUTED: i64 = 4_288_059_294;
- const DEFAULT_ICON: &str = "res://ic_mana_puzzle_piece_plus";
-+/// How many levels under a user row its name can be.
-+pub const USER_NAME_DEPTH: usize = 4;
- 
- /// Where a contribution goes, next to one of Phoenix's own nodes.
- #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-@@ -172,7 +174,7 @@ impl Target {
-          },
-          Self::UserName => {
-             let (kind, user) = user_row(aid)?;
--            let name = first_text(mirror, id, 4)?;
-+            let name = first_text(mirror, id, USER_NAME_DEPTH)?;
-             let node = if kind == UserRow::Friend {
-                mirror.parent(name)?
-             } else {

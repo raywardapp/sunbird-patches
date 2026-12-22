@@ -1,7 +1,7 @@
-From c7b7d10620c9b4bb338e58b98c7566db90476636 Mon Sep 17 00:00:00 2001
+From 79401073960f1d3e62fba9bde0d66eb40bc1bd5b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:32:25 +0000
-Subject: [PATCH 043/137] runtime: a stalled download of a Rayward file starts
+Subject: [PATCH 043/135] runtime: a stalled download of a Rayward file starts
  again where it stopped
 
 A rebuild downloads the runtime libraries, the notices and the plugin
@@ -23,8 +23,8 @@ Rayward files loaded so far.
  crates/runtime-mobile/src/fetch.rs   |  42 ++--
  crates/runtime-mobile/src/rebuild.rs |  71 ++++--
  crates/runtime/phoenix.d.ts          |   9 +-
- crates/runtime/src/fetch.rs          | 338 +++++++++++++++++++++++++++
- 4 files changed, 414 insertions(+), 46 deletions(-)
+ crates/runtime/src/fetch.rs          | 323 +++++++++++++++++++++++++++
+ 4 files changed, 399 insertions(+), 46 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/fetch.rs b/crates/runtime-mobile/src/fetch.rs
 index e0b4d840..cdeb9e74 100644
@@ -265,10 +265,10 @@ index 1c7693d2..98fbfe0d 100644
           split,
           loaded,
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index b2d67ee2..02ef177a 100644
+index 33a96703..362961cc 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1075,10 +1075,13 @@ declare namespace Phoenix {
+@@ -1102,10 +1102,13 @@ declare namespace Phoenix {
      onProgress?(event: RebuildProgress): void;
    }
  
@@ -286,7 +286,7 @@ index b2d67ee2..02ef177a 100644
      | { kind: "download"; split: string; loaded: number; size: number }
      | { kind: "verified"; split: string }
 diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
-index 356c4bbd..d5488210 100644
+index 1aad440d..8a746562 100644
 --- a/crates/runtime/src/fetch.rs
 +++ b/crates/runtime/src/fetch.rs
 @@ -1,10 +1,18 @@
@@ -308,11 +308,10 @@ index 356c4bbd..d5488210 100644
  
  #[derive(Debug, flub::Error)]
  pub enum FetchError {
-@@ -160,3 +168,333 @@ fn resolve(base: &str, location: &str) -> String {
-    let dir = path.rfind('/').map_or("/", |at| &path[..=at]);
+@@ -251,6 +259,99 @@ fn resolve(base: &str, location: &str) -> String {
     format!("{scheme}://{authority}{dir}{location}")
  }
-+
+ 
 +/// What a streamed GET answered.
 +pub struct Head {
 +   pub status:  i32,
@@ -406,19 +405,13 @@ index 356c4bbd..d5488210 100644
 +      .ok()
 +}
 +
-+#[cfg(test)]
-+mod tests {
-+   use std::{
-+      ops::ControlFlow,
-+      time::Duration,
-+   };
-+
-+   use super::{
-+      FetchError,
-+      Head,
-+      RETRIES,
-+      resume,
-+   };
+ #[cfg(test)]
+ mod tests {
+    use super::*;
+@@ -407,4 +508,226 @@ mod tests {
+          assert!(!local_http(url), "{url}");
+       }
+    }
 +
 +   const URL: &str = "https://rayward.app/sunbird/runtime/0/libphoenix-arm64-v8a.so";
 +
@@ -641,4 +634,4 @@ index 356c4bbd..d5488210 100644
 +      assert_eq!(body, Err(format!("{URL} answered 404.")));
 +      assert_eq!(attempts, 1);
 +   }
-+}
+ }

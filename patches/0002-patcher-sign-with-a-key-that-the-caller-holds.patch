@@ -1,7 +1,7 @@
-From 5d92184c03dc7dc472569ac9851bd1a26fe1a834 Mon Sep 17 00:00:00 2001
+From 70e8cbf81ca751d6ff687decca60f54120640ad9 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:14:48 +0000
-Subject: [PATCH 002/137] patcher: sign with a key that the caller holds
+Subject: [PATCH 002/135] patcher: sign with a key that the caller holds
 
 The patcher signed every APK with Sunbird's key and its proof of
 rotation, which a Rayward build must not use. SigningKey::generate makes
@@ -29,7 +29,7 @@ it in place, so the next APK can install over the last one.
  12 files changed, 542 insertions(+), 280 deletions(-)
 
 diff --git a/AGENTS.md b/AGENTS.md
-index bf465112..2138d906 100644
+index f6888edf..0a8452b3 100644
 --- a/AGENTS.md
 +++ b/AGENTS.md
 @@ -10,7 +10,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
@@ -42,7 +42,7 @@ index bf465112..2138d906 100644
  - Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files. The one exception is `enum event` in `wit/gateway.wit`, the events whose payloads the SDK types. The host still checks each against the live registry when a plugin subscribes, and `subscribe-raw` reaches the rest by registry name.
  - No committed build output: `web/plugins/lib*.so` and `web/pkg/` are built by `scripts/site.nu`, plugin bundles by `web/tools/bundle-plugins.ts`. The Frida gadgets in `web/plugins/frida-*` are the one exception (kept for x86 WSA debugging).
 diff --git a/Cargo.lock b/Cargo.lock
-index 6f53764b..c61c1ed1 100644
+index 7f7400af..34780eb5 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -159,7 +159,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -253,7 +253,7 @@ index 6f53764b..c61c1ed1 100644
 +
  [[package]]
  name = "patcher"
- version = "0.8.4"
+ version = "0.8.7"
 @@ -1124,22 +1207,25 @@ dependencies = [
   "crc32fast",
   "flate2",
@@ -275,13 +275,13 @@ index 6f53764b..c61c1ed1 100644
  
  [[package]]
  name = "patcher-web"
- version = "0.8.4"
+ version = "0.8.7"
  dependencies = [
 + "getrandom",
   "js-sys",
   "patcher",
   "wasm-bindgen",
-@@ -1309,16 +1395,6 @@ version = "0.2.18"
+@@ -1312,16 +1398,6 @@ version = "0.2.18"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
  
@@ -298,7 +298,7 @@ index 6f53764b..c61c1ed1 100644
  [[package]]
  name = "pkcs8"
  version = "0.11.0"
-@@ -1427,6 +1503,33 @@ dependencies = [
+@@ -1429,6 +1505,33 @@ dependencies = [
   "syn 3.0.10",
  ]
  
@@ -332,7 +332,7 @@ index 6f53764b..c61c1ed1 100644
  [[package]]
  name = "proc-macro-crate"
  version = "3.5.0"
-@@ -1551,6 +1654,16 @@ dependencies = [
+@@ -1553,6 +1656,16 @@ dependencies = [
   "serde_core",
  ]
  
@@ -348,8 +348,8 @@ index 6f53764b..c61c1ed1 100644
 +
  [[package]]
  name = "rquickjs"
- version = "0.14.0"
-@@ -1597,27 +1710,6 @@ dependencies = [
+ version = "0.15.0"
+@@ -1599,27 +1712,6 @@ dependencies = [
   "cc",
  ]
  
@@ -377,7 +377,7 @@ index 6f53764b..c61c1ed1 100644
  [[package]]
  name = "rusqlite"
  version = "0.43.0"
-@@ -1668,6 +1760,20 @@ version = "1.2.0"
+@@ -1670,6 +1762,20 @@ version = "1.2.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
  
@@ -398,7 +398,7 @@ index 6f53764b..c61c1ed1 100644
  [[package]]
  name = "semver"
  version = "1.0.28"
-@@ -1741,6 +1847,17 @@ dependencies = [
+@@ -1743,6 +1849,17 @@ dependencies = [
   "serde",
  ]
  
@@ -414,9 +414,9 @@ index 6f53764b..c61c1ed1 100644
 +]
 +
  [[package]]
- name = "sha1_smol"
- version = "1.0.1"
-@@ -1858,6 +1975,12 @@ dependencies = [
+ name = "sha2"
+ version = "0.10.9"
+@@ -1854,6 +1971,12 @@ dependencies = [
   "misstep",
  ]
  
@@ -428,8 +428,8 @@ index 6f53764b..c61c1ed1 100644
 +
  [[package]]
  name = "sunbird-sdk"
- version = "0.8.4"
-@@ -1964,6 +2087,27 @@ dependencies = [
+ version = "0.8.7"
+@@ -1960,6 +2083,27 @@ dependencies = [
   "syn 3.0.10",
  ]
  
@@ -457,7 +457,7 @@ index 6f53764b..c61c1ed1 100644
  [[package]]
  name = "toml_datetime"
  version = "1.1.3+spec-1.1.0"
-@@ -2538,6 +2682,32 @@ dependencies = [
+@@ -2534,6 +2678,32 @@ dependencies = [
   "wasmparser 0.264.0",
  ]
  
@@ -491,10 +491,10 @@ index 6f53764b..c61c1ed1 100644
  name = "zeroize"
  version = "1.9.2"
 diff --git a/README.md b/README.md
-index a702c976..e2101add 100644
+index a0c8ddb7..a6d63080 100644
 --- a/README.md
 +++ b/README.md
-@@ -331,7 +331,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
+@@ -344,7 +344,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
  - **Runtime:** [`crates/runtime`](crates/runtime) starts QuickJS, gives each plugin its permission-scoped `phoenix` object, and evaluates the bundled and installed plugin files. The mobile and desktop runtime crates provide the platform settings, UI, and transport pieces behind that API.
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
@@ -1515,10 +1515,10 @@ index 853b2313..2ce1ccf6 100644
        for (name, data) in &payloads {
           let entry = Entry::stored(name.clone(), &data[..]).unwrap();
 diff --git a/scripts/dev.ps1 b/scripts/dev.ps1
-index 16393e27..0d254296 100644
+index 2e58c6d1..3e05f14e 100644
 --- a/scripts/dev.ps1
 +++ b/scripts/dev.ps1
-@@ -362,7 +362,10 @@ try {
+@@ -422,7 +422,10 @@ try {
        (Join-Path $SplitDir "config.xxhdpi.apk"),
        (Join-Path $SplitDir "config.en.apk")
     ) | Where-Object { Test-Path $_ }

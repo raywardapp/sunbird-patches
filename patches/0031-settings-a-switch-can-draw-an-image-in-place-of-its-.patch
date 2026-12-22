@@ -1,7 +1,7 @@
-From e9225fbbf38ac779be9efcff433c5757fdd44780 Mon Sep 17 00:00:00 2001
+From 75a1b73d45ba95424dabb3e32eeb85f2f543af85 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 02:19:17 +0000
-Subject: [PATCH 031/137] settings: a switch can draw an image in place of its
+Subject: [PATCH 031/135] settings: a switch can draw an image in place of its
  title
 
 A plugin could name a switch only in text, so a switch for a brand drew
@@ -15,17 +15,47 @@ a switch. It also throws for an aspect ratio that is not a finite
 positive number. It throws for an image off Discord's CDN when the
 plugin lacks the http permission.
 ---
- crates/runtime-mobile/src/settings/plugin.rs | 14 +++----
- crates/runtime-mobile/src/settings/rows.rs   | 36 ++++++++++++++++
- crates/runtime/phoenix.d.ts                  | 10 ++++-
- crates/runtime/src/js/mod.rs                 |  1 +
- crates/runtime/src/js/settings.rs            | 44 ++++++++++++++++++++
- crates/runtime/src/lib.rs                    |  9 ++++
- crates/runtime/src/wasm/imports.rs           |  2 +
- 7 files changed, 107 insertions(+), 9 deletions(-)
+ .../runtime-desktop/src/gpui/plugin_page.rs   |  3 ++
+ crates/runtime-mobile/src/settings/plugin.rs  | 14 +++---
+ crates/runtime-mobile/src/settings/rows.rs    | 34 ++++++++++++++
+ crates/runtime/phoenix.d.ts                   | 10 ++++-
+ crates/runtime/src/js/mod.rs                  |  1 +
+ crates/runtime/src/js/settings.rs             | 44 +++++++++++++++++++
+ crates/runtime/src/lib.rs                     |  9 ++++
+ crates/runtime/src/plugin_list.rs             |  1 +
+ crates/runtime/src/wasm/imports.rs            |  2 +
+ 9 files changed, 109 insertions(+), 9 deletions(-)
 
+diff --git a/crates/runtime-desktop/src/gpui/plugin_page.rs b/crates/runtime-desktop/src/gpui/plugin_page.rs
+index 8160d84c..1686b45c 100644
+--- a/crates/runtime-desktop/src/gpui/plugin_page.rs
++++ b/crates/runtime-desktop/src/gpui/plugin_page.rs
+@@ -713,6 +713,7 @@ mod tests {
+          multiline:   false,
+          section:     None,
+          page:        None,
++         image:       None,
+       };
+       assert_eq!(
+          button_labels(&setting),
+@@ -737,6 +738,7 @@ mod tests {
+          multiline:   false,
+          section:     None,
+          page:        None,
++         image:       None,
+       };
+       let super::ModalSection::Tree { root, page, .. } = setting_section("test", &setting, 7, 8)
+       else {
+@@ -762,6 +764,7 @@ mod tests {
+             multiline:   false,
+             section:     None,
+             page:        None,
++            image:       None,
+          };
+          assert!(matches!(setting_section("test", &setting, 0, 0),
+             super::ModalSection::Secret { set, editor: None, .. } if set != value.is_empty()));
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 0850f6bc..b76c2745 100644
+index b4cd66fa..dbea54a8 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
 @@ -26,6 +26,7 @@ use crate::{
@@ -36,7 +66,7 @@ index 0850f6bc..b76c2745 100644
           value_row,
           view_row,
        },
-@@ -182,14 +183,11 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+@@ -192,14 +193,11 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
     match &setting.control {
        Control::Switch(on) => {
           let press = Press::Switch(name.to_owned(), setting.key.clone());
@@ -45,10 +75,10 @@ index 0850f6bc..b76c2745 100644
 -            &setting.title,
 -            description,
 -            *on,
--            press.clone(),
 -            press,
+-            None,
 -         )]
-+         let mut row = switch_row(None, &setting.title, description, *on, press.clone(), press);
++         let mut row = switch_row(None, &setting.title, description, *on, press, None);
 +         if let Some(image) = &setting.image {
 +            title_image(&mut row, image);
 +         }
@@ -57,28 +87,24 @@ index 0850f6bc..b76c2745 100644
        Control::Button { value, pressable } => {
           let press = pressable.then(|| Press::Button(name.to_owned(), setting.key.clone()));
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 9b42ec98..b0caeebf 100644
+index 0b804f95..9200034d 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
-@@ -1,12 +1,16 @@
+@@ -1,10 +1,12 @@
  //! Sections, rows and text fields built from Phoenix's captured layouts.
  
+ pub use phoenix_ui_mobile::is_radius;
 +use phoenix_runtime::SettingImage;
  use phoenix_ui_mobile::{
     Prop,
     Props,
-+   ViewKind,
+    ViewKind,
 +   get_prop,
     motion::{
        Spring,
        Worklet,
-    },
-+   prop,
-    templates,
- };
- use phoenix_wire::Value;
-@@ -260,6 +264,38 @@ pub fn switch_row(
-    root
+@@ -312,6 +314,38 @@ fn configure_switch(track: &mut Tree, on: bool, toggle: Press) {
+    }
  }
  
 +/// Draws `image` in place of the title of a switch row without an icon,
@@ -117,10 +143,10 @@ index 9b42ec98..b0caeebf 100644
  /// worklet to spring between both states.
  fn animate(node: &mut Tree, worklet: &'static Worklet, off: &Props, on: bool) {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index d235defd..3a7546b1 100644
+index 6e7ee301..8ea19ac6 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -976,7 +976,15 @@ declare namespace Phoenix {
+@@ -983,7 +983,15 @@ declare namespace Phoenix {
  
    type SettingSpec =
      /// On or off. The plugin may assign it itself, which skips `onChange`.
@@ -138,10 +164,10 @@ index d235defd..3a7546b1 100644
          type: "text";
          default?: string;
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index ee23603f..dd6e2501 100644
+index 57230aa6..dbefa16c 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -516,6 +516,7 @@ impl Engine {
+@@ -595,6 +595,7 @@ impl Engine {
                          multiline:   definition.multiline,
                          section:     definition.section.clone(),
                          page:        definition.page.clone(),
@@ -150,15 +176,14 @@ index ee23603f..dd6e2501 100644
                    })
                    .collect();
 diff --git a/crates/runtime/src/js/settings.rs b/crates/runtime/src/js/settings.rs
-index 9e4d8113..f1a26298 100644
+index e7bc72ee..0162d63d 100644
 --- a/crates/runtime/src/js/settings.rs
 +++ b/crates/runtime/src/js/settings.rs
-@@ -21,11 +21,13 @@ use crate::{
+@@ -21,10 +21,12 @@ use crate::{
     Choice,
     Chosen,
     Control,
 +   SettingImage,
-    View,
     js::{
        Engine,
        Registry,
@@ -167,7 +192,7 @@ index 9e4d8113..f1a26298 100644
     },
     permissions::Permission,
     platform,
-@@ -134,6 +136,7 @@ pub struct Definition<'js> {
+@@ -121,6 +123,7 @@ pub struct Definition<'js> {
     pub multiline:   bool,
     pub section:     Option<String>,
     pub page:        Option<String>,
@@ -175,8 +200,8 @@ index 9e4d8113..f1a26298 100644
     on_change:       Option<Function<'js>>,
  }
  
-@@ -426,6 +429,46 @@ fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: Chosen) -> rquickjs::Re
-    Ok(())
+@@ -359,6 +362,46 @@ const fn writable(control: &Control) -> bool {
+    )
  }
  
 +/// A switch's `image`, refused unless its aspect ratio is a finite positive
@@ -186,12 +211,12 @@ index 9e4d8113..f1a26298 100644
 +   plugin: &str,
 +   key: &str,
 +   spec: &Object<'js>,
-+   kind: &Kind<'js>,
++   kind: &Control,
 +) -> rquickjs::Result<Option<SettingImage>> {
 +   let Some(image) = spec.get::<_, Option<Object<'js>>>("image")? else {
 +      return Ok(None);
 +   };
-+   if !matches!(kind, Kind::Switch(_)) {
++   if !matches!(kind, Control::Switch(_)) {
 +      return Err(Exception::throw_type(
 +         ctx,
 +         &format!("setting {key}: only a switch takes an image"),
@@ -222,19 +247,19 @@ index 9e4d8113..f1a26298 100644
  /// Refuses a page setting on a page, and a setting on a page that is not a
  /// page setting.
  fn check_pages(ctx: &Ctx<'_>, definitions: &[Definition<'_>]) -> rquickjs::Result<()> {
-@@ -480,6 +523,7 @@ fn define<'js>(
+@@ -413,6 +456,7 @@ fn define<'js>(
              .unwrap_or_default(),
           section: spec.get("section")?,
           page: spec.get("page")?,
 +         image: setting_image(ctx, plugin, &key, &spec, &kind)?,
           on_change: spec.get("onChange")?,
-          kind,
-          key,
+          on_press: if matches!(kind, Control::Button { .. }) {
+             spec.get("onPress")?
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 65117d65..a4d198a2 100644
+index e6adc625..fa89f6e8 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -408,6 +408,15 @@ pub struct Setting {
+@@ -442,6 +442,15 @@ pub struct Setting {
     pub section:     Option<String>,
     /// The key of the page setting it draws on, instead of the plugin's page.
     pub page:        Option<String>,
@@ -249,20 +274,32 @@ index 65117d65..a4d198a2 100644
 +   pub aspect_ratio: f64,
  }
  
- #[derive(Clone, Debug)]
+ #[derive(Clone, Debug, PartialEq)]
+diff --git a/crates/runtime/src/plugin_list.rs b/crates/runtime/src/plugin_list.rs
+index fa6108c2..7664a61c 100644
+--- a/crates/runtime/src/plugin_list.rs
++++ b/crates/runtime/src/plugin_list.rs
+@@ -352,6 +352,7 @@ mod tests {
+          multiline: false,
+          section: None,
+          page: None,
++         image: None,
+       }
+    }
+ 
 diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
-index e3b26e3f..6fab0ac5 100644
+index 437df81d..ac7e4c77 100644
 --- a/crates/runtime/src/wasm/imports.rs
 +++ b/crates/runtime/src/wasm/imports.rs
-@@ -477,6 +477,7 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
-       multiline: matches!(spec.kind, settings::Kind::Multiline(_)),
-       section: None,
-       page: None,
-+      image: None,
-    }
- }
- 
-@@ -512,6 +513,7 @@ pub fn shortcut_setting(spec: &settings::Shortcut, chosen: Option<&Chosen>) -> S
+@@ -516,6 +516,7 @@ impl Definition {
+             multiline,
+             section: None,
+             page: None,
++            image: None,
+          },
+          hold,
+       })
+@@ -570,6 +571,7 @@ pub fn shortcut_setting(spec: &settings::Shortcut, chosen: Option<&Chosen>) -> S
        multiline:   false,
        section:     None,
        page:        None,

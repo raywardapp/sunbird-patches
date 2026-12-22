@@ -1,7 +1,7 @@
-From d4f759dddb125f4971694257680eeea487760228 Mon Sep 17 00:00:00 2001
+From ab8312655c6c34c10b63ac0785f3173ef4749d6a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 17:27:57 +0000
-Subject: [PATCH 020/137] runtime: a mount's replace swaps a keyed node's
+Subject: [PATCH 020/135] runtime: a mount's replace swaps a keyed node's
  children in place
 
 A plugin can give a mounted node a key and later replace the children of
@@ -9,31 +9,37 @@ that node with MountRemover.replace. The keyed node and the rest of the
 tree stay, so a scroll view above the node keeps its position. The
 runtime drops the callbacks of the old children, and a key that occurs
 twice in one mount makes mount and replace throw a TypeError.
+
+Once replace changed a mount, update draws nothing, and once update
+changed it, replace finds no key. Both log a warning and change no
+callback.
 ---
  crates/runtime-mobile/src/js/mod.rs         |   2 +-
- crates/runtime-mobile/src/js/mount.rs       | 174 ++++++++++++++-
+ crates/runtime-mobile/src/js/mount.rs       | 260 +++++++++++++++++++-
+ crates/runtime-mobile/src/js/page.rs        |   5 +-
  crates/runtime-mobile/src/patches/mod.rs    |   3 +
- crates/runtime-mobile/src/patches/mount.rs  | 221 +++++++++++++++++++-
- crates/runtime-mobile/src/patches/slots.rs  |   8 +-
- crates/runtime-mobile/src/patches/worker.rs |   8 +
- crates/runtime/phoenix.d.ts                 |  12 +-
- 7 files changed, 416 insertions(+), 12 deletions(-)
+ crates/runtime-mobile/src/patches/mount.rs  | 227 ++++++++++++++++-
+ crates/runtime-mobile/src/patches/pages.rs  |   4 +-
+ crates/runtime-mobile/src/patches/slots.rs  |   1 +
+ crates/runtime-mobile/src/patches/worker.rs |   7 +
+ crates/runtime/phoenix.d.ts                 |  15 +-
+ 9 files changed, 501 insertions(+), 23 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/mod.rs b/crates/runtime-mobile/src/js/mod.rs
-index 433a0d20..cade028c 100644
+index e4780a96..03d8a5df 100644
 --- a/crates/runtime-mobile/src/js/mod.rs
 +++ b/crates/runtime-mobile/src/js/mod.rs
-@@ -68,7 +68,7 @@ pub struct Mobile<'js> {
+@@ -70,7 +70,7 @@ pub struct Mobile<'js> {
     pub banners:        RefCell<HashMap<u32, (String, Function<'js>)>>,
     /// Active raw JS-mounted subtrees (`phoenix.ui.mount`) and their callbacks,
     /// by mount id.
 -   pub mounts:         RefCell<HashMap<u32, (String, Vec<Function<'js>>)>>,
 +   pub mounts:         RefCell<HashMap<u32, (String, mount::Callbacks<'js>)>>,
- }
- 
- // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
+    /// Pages drawn from a plugin's own tree (`openPage({ view })`): the mount
+    /// id their callbacks live under and their `onClose`, by page id.
+    pub view_pages:     RefCell<HashMap<u32, (u32, Option<Function<'js>>)>>,
 diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
-index 847cc3dd..12b699c1 100644
+index 776d47d6..7f071f18 100644
 --- a/crates/runtime-mobile/src/js/mount.rs
 +++ b/crates/runtime-mobile/src/js/mount.rs
 @@ -1,5 +1,10 @@
@@ -59,22 +65,89 @@ index 847cc3dd..12b699c1 100644
        }) else {
           return;
        };
-@@ -46,6 +50,131 @@ pub fn mount_closed(engine: &Engine, mount: u32) {
-    });
+@@ -53,18 +57,23 @@ pub fn next_mount_id() -> u32 {
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
  }
  
+-/// Keeps `handlers` as the callbacks of mount `id`, replacing older ones.
++/// Keeps `handlers` as the callbacks of mount `id` drawn as `root` by `edit`,
++/// replacing older ones.
+ pub fn keep_handlers<'js>(
+    ctx: &Ctx<'js>,
+    plugin: &str,
+    id: u32,
+    handlers: Vec<Function<'js>>,
++   root: &patches::mount::MountNode,
++   edit: Edit,
+ ) -> rquickjs::Result<()> {
++   let callbacks =
++      Callbacks::new(handlers, root, edit).map_err(|err| Exception::throw_type(ctx, &err))?;
+    ctx.userdata::<Mobile<'js>>()
+       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?
+       .mounts
+       .borrow_mut()
+-      .insert(id, (plugin.to_owned(), handlers));
++      .insert(id, (plugin.to_owned(), callbacks));
+    Ok(())
+ }
+ 
+@@ -75,9 +84,13 @@ fn mount_handle<'js>(ctx: &Ctx<'js>, plugin: &str, id: u32) -> rquickjs::Result<
+    handle.set(
+       "update",
+       Function::new(ctx.clone(), move |ctx: Ctx<'js>, node: Object<'js>| {
++         if !allows(&ctx, id, Edit::Updated)? {
++            log::warn!("mount {id}: update draws nothing after replace");
++            return Ok(());
++         }
+          let mut handlers = Vec::new();
+          let tree = parse_mount_node(&ctx, &node, &mut handlers)?;
+-         keep_handlers(&ctx, &owner, id, handlers)?;
++         keep_handlers(&ctx, &owner, id, handlers, &tree, Edit::Updated)?;
+          patches::mount::redraw(id, tree);
+          Ok::<_, rquickjs::Error>(())
+       })?,
+@@ -85,6 +98,168 @@ fn mount_handle<'js>(ctx: &Ctx<'js>, plugin: &str, id: u32) -> rquickjs::Result<
+    Ok(handle)
+ }
+ 
++/// Whether mount `id` still takes `edit`.
++fn allows(ctx: &Ctx<'_>, id: u32, edit: Edit) -> rquickjs::Result<bool> {
++   let registry = ctx
++      .userdata::<Mobile<'_>>()
++      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
++   let mounts = registry.mounts.borrow();
++   Ok(mounts
++      .get(&id)
++      .is_none_or(|(_, callbacks)| callbacks.allows(edit)))
++}
++
++/// What last drew a mount. The worker follows only the first of `update` and
++/// `replace`: a redraw forgets the keys, and a replace forgets the tree that a
++/// redraw compares with.
++#[derive(Clone, Copy, PartialEq, Eq)]
++pub enum Edit {
++   Drawn,
++   Updated,
++   Replaced,
++}
++
 +/// A mount's callbacks by index, with the node tree that holds them, so a
 +/// replace frees what the replaced children held.
 +pub struct Callbacks<'js> {
 +   by_index: HashMap<u32, Function<'js>>,
 +   next:     u32,
 +   tree:     Holder,
++   edit:     Edit,
 +}
 +
 +impl<'js> Callbacks<'js> {
 +   /// Fails when two nodes of `root` share a key, which the worker would
 +   /// resolve to a different node than [`Holder::find`].
-+   fn new(handlers: Vec<Function<'js>>, root: &patches::mount::MountNode) -> Result<Self, String> {
++   fn new(
++      handlers: Vec<Function<'js>>,
++      root: &patches::mount::MountNode,
++      edit: Edit,
++   ) -> Result<Self, String> {
 +      if let Some(key) = duplicate_key(root, &mut HashSet::new()) {
 +         return Err(used_twice(&key));
 +      }
@@ -87,7 +160,17 @@ index 847cc3dd..12b699c1 100644
 +         by_index: (0..).zip(handlers).collect(),
 +         next,
 +         tree: Holder::of(root),
++         edit,
 +      })
++   }
++
++   /// Whether `edit` still changes the mount: once `update` or `replace`
++   /// changed it, the other one does nothing.
++   const fn allows(&self, edit: Edit) -> bool {
++      !matches!(
++         (self.edit, edit),
++         (Edit::Updated, Edit::Replaced) | (Edit::Replaced, Edit::Updated)
++      )
 +   }
 +
 +   /// Frees the callbacks under the node keyed `key` and holds `added` for
@@ -131,6 +214,7 @@ index 847cc3dd..12b699c1 100644
 +      let count = added.len() as u32;
 +      self.by_index.extend((self.next..).zip(added));
 +      self.next += count;
++      self.edit = Edit::Replaced;
 +      Ok(true)
 +   }
 +}
@@ -191,26 +275,24 @@ index 847cc3dd..12b699c1 100644
  pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
     let owner = plugin.to_owned();
     ui.set(
-@@ -100,13 +229,47 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
+@@ -138,9 +313,45 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
              let mut handlers = Vec::new();
              let parsed = parse_mount_node(&ctx, &node, &mut handlers)?;
-             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-+            let callbacks = Callbacks::new(handlers, &parsed)
-+               .map_err(|err| Exception::throw_type(&ctx, &err))?;
-             ctx.userdata::<Mobile<'js>>()
-                .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
-                .mounts
-                .borrow_mut()
--               .insert(id, (owner.clone(), handlers));
-+               .insert(id, (owner.clone(), callbacks));
+             let id = next_mount_id();
+-            keep_handlers(&ctx, &owner, id, handlers)?;
++            keep_handlers(&ctx, &owner, id, handlers, &parsed, Edit::Drawn)?;
              patches::mount::mount(id, parent_id, before, parsed);
--            remover(&ctx, move |_| patches::mount::unmount(id), None)
-+            let remove = remover(&ctx, move |_| patches::mount::unmount(id), None)?;
-+            remove.set(
+-            mount_handle(&ctx, &owner, id)
++            let handle = mount_handle(&ctx, &owner, id)?;
++            handle.set(
 +               "replace",
 +               Function::new(
 +                  ctx.clone(),
 +                  move |ctx: Ctx<'js>, key: String, kids: Vec<Object<'js>>| {
++                     if !allows(&ctx, id, Edit::Replaced)? {
++                        log::warn!("mount {id}: replace finds no key after update");
++                        return Ok(());
++                     }
 +                     let mut added = Vec::new();
 +                     let mut kids = kids
 +                        .iter()
@@ -237,11 +319,29 @@ index 847cc3dd..12b699c1 100644
 +                  },
 +               )?,
 +            )?;
-+            Ok(remove)
++            Ok(handle)
           },
        )?,
     )?;
-@@ -164,6 +327,7 @@ pub(super) fn parse_mount_node<'js>(
+@@ -168,7 +379,7 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
+                }
+             })?;
+             let tree = with_dismiss(content, &mut handlers, dismissed.clone());
+-            keep_handlers(&ctx, &owner, id, handlers)?;
++            keep_handlers(&ctx, &owner, id, handlers, &tree, Edit::Drawn)?;
+             patches::mount::mount(id, None, patches::mount::MountBefore::End, tree);
+             let handle = remover(&ctx, move |_| patches::mount::unmount(id), None)?;
+             // A redraw keeps the dismiss callback, which comes last.
+@@ -179,7 +390,7 @@ pub fn add_mount<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickj
+                   let mut handlers = Vec::new();
+                   let content = parse_mount_node(&ctx, &node, &mut handlers)?;
+                   let tree = with_dismiss(content, &mut handlers, dismissed.clone());
+-                  keep_handlers(&ctx, &owner, id, handlers)?;
++                  keep_handlers(&ctx, &owner, id, handlers, &tree, Edit::Updated)?;
+                   patches::mount::redraw(id, tree);
+                   Ok::<_, rquickjs::Error>(())
+                })?,
+@@ -257,6 +468,7 @@ pub fn parse_mount_node<'js>(
        kids,
        on_press,
        on_dismiss,
@@ -249,11 +349,73 @@ index 847cc3dd..12b699c1 100644
     })
  }
  
+@@ -278,3 +490,31 @@ fn wire_event(props: &mut phoenix_ui_mobile::Props, event: &str) {
+       Some(phoenix_wire::Value::Arr(on)),
+    );
+ }
++
++#[cfg(test)]
++mod tests {
++   use phoenix_ui_mobile::ViewKind;
++
++   use super::*;
++
++   #[test]
++   fn update_and_replace_leave_a_mount_alone_once_the_other_changed_it() {
++      let root = patches::mount::MountNode {
++         kind:       ViewKind::View,
++         props:      Vec::new(),
++         kids:       Vec::new(),
++         on_press:   None,
++         on_dismiss: None,
++         key:        Some("list".to_owned()),
++      };
++      let mut replaced = Callbacks::new(Vec::new(), &root, Edit::Drawn).unwrap();
++      assert!(replaced.allows(Edit::Replaced));
++      assert_eq!(replaced.replace("list", Vec::new(), &mut []), Ok(true));
++      assert!(replaced.allows(Edit::Replaced));
++      assert!(!replaced.allows(Edit::Updated));
++
++      let updated = Callbacks::new(Vec::new(), &root, Edit::Updated).unwrap();
++      assert!(updated.allows(Edit::Updated));
++      assert!(!updated.allows(Edit::Replaced));
++   }
++}
+diff --git a/crates/runtime-mobile/src/js/page.rs b/crates/runtime-mobile/src/js/page.rs
+index bb8c7bd6..67d87bc1 100644
+--- a/crates/runtime-mobile/src/js/page.rs
++++ b/crates/runtime-mobile/src/js/page.rs
+@@ -23,6 +23,7 @@ use crate::{
+    js::{
+       Mobile,
+       mount::{
++         Edit,
+          keep_handlers,
+          next_mount_id,
+          parse_mount_node,
+@@ -96,7 +97,7 @@ fn open_view<'js>(
+    let mut handlers = Vec::new();
+    let node = parse_mount_node(ctx, view, &mut handlers)?;
+    let mount = next_mount_id();
+-   keep_handlers(ctx, owner, mount, handlers)?;
++   keep_handlers(ctx, owner, mount, handlers, &node, Edit::Drawn)?;
+    {
+       let registry = ctx
+          .userdata::<Mobile<'js>>()
+@@ -123,7 +124,7 @@ fn open_view<'js>(
+       Function::new(ctx.clone(), move |ctx: Ctx<'js>, view: Object<'js>| {
+          let mut handlers = Vec::new();
+          let node = parse_mount_node(&ctx, &view, &mut handlers)?;
+-         keep_handlers(&ctx, &owner, mount, handlers)?;
++         keep_handlers(&ctx, &owner, mount, handlers, &node, Edit::Updated)?;
+          patches::pages::redraw_view(id, mount, node);
+          Ok::<_, rquickjs::Error>(())
+       })?,
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 0eaee069..ef5c14d1 100644
+index 2d2770a4..c1b5123a 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -445,6 +445,9 @@ struct Patches {
+@@ -461,6 +461,9 @@ struct Patches {
     /// id).
     patched_lists:  HashMap<i32, HashSet<u64>>,
     slots:          Vec<Slot>,
@@ -264,7 +426,7 @@ index 0eaee069..ef5c14d1 100644
     handlers:       HashMap<i32, Handler>,
     results:        HashMap<(ContributionId, Place), Outcome>,
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index b888b912..7d21cf06 100644
+index 8c34329d..c08aa6ac 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
 @@ -1,6 +1,9 @@
@@ -317,25 +479,28 @@ index b888b912..7d21cf06 100644
        let draft = to_draft(id, node);
        let before = match before {
           MountBefore::Start => Before::Start,
-@@ -87,6 +108,7 @@ impl Patches {
-       let mut out = Vec::new();
+@@ -88,6 +109,7 @@ impl Patches {
        let mut all = Vec::new();
        let root = self.emit(draft, None, &mut out, &mut all);
+       self.remember_mount(id, &out, root);
 +      self.keep_keys(id, keys, &all);
        self.slots.push(Slot {
           kind: SlotKind::Mounted(id),
           anchor: parent,
-@@ -103,6 +125,64 @@ impl Patches {
+@@ -104,6 +126,67 @@ impl Patches {
        out
     }
  
 +   /// Swaps the children of a keyed node for `kids`. The keyed node and its
-+   /// ancestors stay, so a scroll view above it keeps its offset.
++   /// ancestors stay, so a scroll view above it keeps its offset. The views
++   /// [`Self::redraw_mount`] would diff against are gone after it, so a later
++   /// redraw of this mount draws nothing.
 +   pub fn replace_mount(&mut self, id: u32, key: &str, kids: Vec<MountNode>) -> Vec<Op> {
 +      let Some((container, old)) = self.keyed.get(&(id, key.to_owned())).cloned() else {
 +         log::warn!("mount {id}: no node keyed {key}");
 +         return Vec::new();
 +      };
++      self.mounted.remove(&id);
 +      let retired = old.iter().copied().collect::<HashSet<_>>();
 +      self
 +         .keyed
@@ -390,15 +555,15 @@ index b888b912..7d21cf06 100644
     fn close_mount(&mut self, id: u32) -> Vec<Op> {
        let Some(at) = self
           .slots
-@@ -113,6 +193,7 @@ impl Patches {
-       };
+@@ -115,6 +198,7 @@ impl Patches {
        let slot = self.slots.remove(at);
+       self.mounted.remove(&id);
        self.forget_ids(&slot.all);
 +      self.keyed.retain(|(mount, _), _| *mount != id);
        let mut out = Vec::new();
        if self.mirror.has_kids(slot.parent) {
           out.push(Op::Children {
-@@ -125,6 +206,18 @@ impl Patches {
+@@ -127,14 +211,29 @@ impl Patches {
     }
  }
  
@@ -414,29 +579,79 @@ index b888b912..7d21cf06 100644
 +   out
 +}
 +
- fn to_draft(mount: u32, node: MountNode) -> Draft {
-    let press = (node.on_press.is_some() || node.on_dismiss.is_some()).then_some(Handler::Mounted {
-       mount,
-@@ -151,3 +244,129 @@ pub fn close(id: u32) -> Vec<Op> {
-    }
-    ops
+ /// Redraws mounted subtree `id` as `node`, in place where the kinds match.
+ pub fn redraw(id: u32, node: MountNode) {
+    queue(Job::Remount { id, node });
  }
-+
-+#[cfg(test)]
-+mod tests {
-+   use phoenix_ui_mobile::Op;
-+
-+   use crate::patches::{
-+      Patches,
-+      mount::{
-+         MountBefore,
-+         MountNode,
-+      },
-+   };
+ 
+-/// The ops for [`redraw`], on the worker.
++/// The ops for [`redraw`], on the worker. The redraw can give keyed nodes new
++/// views, so [`Patches::replace_mount`] finds none of this mount's keys after it.
+ pub fn redrawn(id: u32, node: MountNode) -> Vec<Op> {
+-   patches().replace_mount(id, to_draft(id, node))
++   let mut state = patches();
++   state.keyed.retain(|(mount, _), _| *mount != id);
++   state.redraw_mount(id, to_draft(id, node))
+ }
+ 
+ /// Discord's own bottom sheet (scrim, handle, rounded top, swipe to dismiss),
+@@ -147,6 +246,7 @@ pub fn sheet(content: MountNode, on_dismiss: Option<u32>) -> MountNode {
+          kids:       node.kids.iter().map(from).collect(),
+          on_press:   None,
+          on_dismiss: None,
++         key:        None,
+       }
+    }
+    let mut shell = from(&phoenix_ui_mobile::templates().sheet);
+@@ -204,6 +304,7 @@ mod tests {
+          kids:       Vec::new(),
+          on_press:   None,
+          on_dismiss: None,
++         key:        None,
+       }
+    }
+ 
+@@ -214,6 +315,7 @@ mod tests {
+          kids,
+          on_press: None,
+          on_dismiss: None,
++         key: None,
+       }
+    }
+ 
+@@ -243,7 +345,7 @@ mod tests {
+             .any(|op| matches!(op, Op::Children { id: 1, .. }))
+       );
+ 
+-      let redrawn = state.replace_mount(9, to_draft(9, column(vec![text("a"), text("c")])));
++      let redrawn = state.redraw_mount(9, to_draft(9, column(vec![text("a"), text("c")])));
+       assert!(
+          !redrawn.iter().any(|op| matches!(op, Op::Create { .. })),
+          "same kinds keep their nodes"
+@@ -253,13 +355,13 @@ mod tests {
+             if props.contains(&(Prop::TEXT, Value::Str("c".to_owned()))))
+       }));
+ 
+-      let shrunk = state.replace_mount(9, to_draft(9, column(vec![text("a")])));
++      let shrunk = state.redraw_mount(9, to_draft(9, column(vec![text("a")])));
+       assert!(shrunk.iter().any(|op| matches!(op, Op::Delete { .. })));
+ 
+       let closed = state.close_mount(9);
+       assert!(closed.iter().any(|op| matches!(op, Op::Delete { .. })));
+       assert!(
+-         state.replace_mount(9, to_draft(9, text("x"))).is_empty(),
++         state.redraw_mount(9, to_draft(9, text("x"))).is_empty(),
+          "a closed mount redraws nothing"
+       );
+    }
+@@ -275,4 +377,117 @@ mod tests {
+       }
+       assert_eq!(inner.kind, ViewKind::Text);
+    }
 +
 +   fn node(key: Option<&str>, kids: Vec<MountNode>) -> MountNode {
 +      MountNode {
-+         kind: "view".to_owned().into(),
++         kind: ViewKind::View,
 +         props: Vec::new(),
 +         kids,
 +         on_press: None,
@@ -540,40 +755,55 @@ index b888b912..7d21cf06 100644
 +      let opened = patches.open_mount(7, Some(1), MountBefore::End, node(Some("body"), Vec::new()));
 +      assert_eq!(children(&opened), [(1, vec![100])]);
 +      let (_, deleted) = patches.mirror.apply(&[Op::Delete { ids: vec![1] }], false);
-+      assert_eq!(patches.drop_deleted(&deleted), [100]);
++      assert_eq!(patches.drop_deleted(&deleted).0, [100]);
 +      assert_eq!(
 +         patches.replace_mount(7, "body", vec![node(None, Vec::new())]),
 +         []
 +      );
 +   }
-+}
+ }
+diff --git a/crates/runtime-mobile/src/patches/pages.rs b/crates/runtime-mobile/src/patches/pages.rs
+index b39f286b..0b530e39 100644
+--- a/crates/runtime-mobile/src/patches/pages.rs
++++ b/crates/runtime-mobile/src/patches/pages.rs
+@@ -145,7 +145,7 @@ impl Patches {
+    }
+ 
+    /// Keeps mounted subtree `id`'s views as `ops` built them from `root`, so
+-   /// [`Self::replace_mount`] can redraw it in place.
++   /// [`Self::redraw_mount`] can redraw it in place.
+    pub fn remember_mount(&mut self, id: u32, ops: &[Op], root: i32) {
+       if let Some(placed) = Placed::from_ops(ops, root) {
+          self.mounted.insert(id, placed);
+@@ -154,7 +154,7 @@ impl Patches {
+ 
+    /// Draws `root` in place of mounted subtree `id`, keeping every view whose
+    /// kind did not change, so a sheet stays open and a list keeps its scroll.
+-   pub fn replace_mount(&mut self, id: u32, root: Draft) -> Vec<Op> {
++   pub fn redraw_mount(&mut self, id: u32, root: Draft) -> Vec<Op> {
+       let Some(old) = self.mounted.remove(&id) else {
+          return Vec::new();
+       };
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 9693c5fd..cc88348f 100644
+index 7dcbf6c4..05bd8353 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -50,10 +50,10 @@ impl Patches {
-                   self.trees.remove(&page);
-                   queue(Job::ClosePage(page));
-                },
--               SlotKind::Target(_)
--               | SlotKind::Suggestions
--               | SlotKind::Banner(_)
--               | SlotKind::Mounted(_) => {},
-+               SlotKind::Mounted(mount) => {
-+                  self.keyed.retain(|(owner, _), _| *owner != mount);
-+               },
-+               SlotKind::Target(_) | SlotKind::Suggestions | SlotKind::Banner(_) => {},
-             }
-             self.forget_slot(&slot);
-             orphans.extend(slot.all);
+@@ -99,6 +99,7 @@ impl Patches {
+             },
+             SlotKind::Mounted(mount) => {
+                self.mounted.remove(&mount);
++               self.keyed.retain(|(owner, _), _| *owner != mount);
+             },
+             SlotKind::Target(_) | SlotKind::Suggestions | SlotKind::Banner(_) => {},
+          }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 1cb31bbb..aba36985 100644
+index 68b8830c..78cb8090 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -238,6 +238,12 @@ pub enum Job {
+@@ -247,6 +247,12 @@ pub enum Job {
+       id:   u32,
+       node: MountNode,
     },
-    /// Unmount a raw JS-built subtree.
-    Unmount(u32),
 +   /// Replace the children of the node keyed `key` in raw JS mount `id`.
 +   Replace {
 +      id:   u32,
@@ -583,27 +813,19 @@ index 1cb31bbb..aba36985 100644
     /// Run callback `callback` for raw JS mount `mount`.
     MountCallback {
        mount:    u32,
-@@ -278,6 +284,7 @@ pub fn queue(job: Job) {
- 
- /// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
- /// The engine and the patch state are never held together.
-+#[expect(clippy::too_many_lines, reason = "one arm per job")]
- pub fn run(job: Job) -> Vec<Op> {
-    match job {
-       Job::Refresh(target) => patches().redraw(target),
-@@ -376,6 +383,7 @@ pub fn run(job: Job) -> Vec<Op> {
-          node,
+@@ -390,6 +396,7 @@ pub fn run(job: Job) -> Vec<Op> {
        } => patches().open_mount(id, parent, before, node),
        Job::Unmount(id) => mount::close(id),
+       Job::Remount { id, node } => mount::redrawn(id, node),
 +      Job::Replace { id, key, kids } => patches().replace_mount(id, &key, kids),
        Job::MountCallback {
           mount,
           callback: id,
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index e5b35ff7..38d6aeab 100644
+index f814396a..fe3db029 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1422,6 +1422,9 @@ declare namespace Phoenix {
+@@ -1523,6 +1523,9 @@ declare namespace Phoenix {
      onPress?(): void;
      /// Dismiss handler for overlays like `"sheet"` (`on: ["dismiss"]` is added automatically).
      onDismiss?(): void;
@@ -613,26 +835,29 @@ index e5b35ff7..38d6aeab 100644
    }
  
    interface MountOptions {
-@@ -1511,6 +1514,13 @@ declare namespace Phoenix {
+@@ -1625,6 +1628,14 @@ declare namespace Phoenix {
      update?(id?: string): void;
    }
  
-+  interface MountRemover extends Remover {
++  interface MountRemover extends MountHandle {
 +    /// Replaces the children of the node keyed `key` in this mount. That node and the rest of
 +    /// the tree stay, so a scroll view above it keeps its position. Does nothing once unmounted.
-+    /// The replaced children's callbacks are dropped.
++    /// The replaced children's callbacks are dropped. `update` draws nothing after it, and it
++    /// finds no key after `update`.
 +    replace(key: string, children: MountNode[]): void;
 +  }
 +
    interface ProfileTabRemover extends Remover {
      /// Mobile only. Opens the tab's page on the profile of `userId`, when that profile is on
      /// screen.
-@@ -1874,7 +1884,7 @@ declare namespace Phoenix {
-     root(): number | null;
+@@ -2216,8 +2227,8 @@ declare namespace Phoenix {
      /// Mounts a raw Phoenix UI subtree onto `parentId` (or `"root"` for the root view). Returns a
-     /// function that unmounts and deletes all created nodes.
--    mount(parentId: number | "root", node: MountNode, options?: MountOptions): Remover;
+     /// function that unmounts and deletes all created nodes, with `update(node)` that redraws the
+     /// subtree in place: views whose kind did not change keep their node, so a list keeps its
+-    /// scroll and nothing flickers (absent on runtimes from before it).
+-    mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountHandle;
++    /// scroll and nothing flickers (absent on runtimes from before it), and `replace`.
 +    mount(parentId: number | "root", node: MountNode, options?: MountOptions): MountRemover;
-     /// Shows a native Discord in-app notification banner at the top of the screen, or in the
-     /// bottom right corner on desktop, under the plugin's name. Desktop shows the three newest at
-     /// once and the others after one is closed. Returns a function that dismisses it early.
+     /// Shows `view` in Discord's own bottom sheet, with its scrim, drag handle and rounded top,
+     /// over everything else. A swipe down or a tap on the scrim closes it and calls `onDismiss`.
+     /// Android only; absent elsewhere and on runtimes from before it.

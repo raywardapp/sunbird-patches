@@ -1,7 +1,7 @@
-From 2c5de40430b3ac690b5ab9c425981461f93f0289 Mon Sep 17 00:00:00 2001
+From a919660a0f24aa91d1a3aa8d1c37c0044a9587d5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 06:06:42 +0000
-Subject: [PATCH 018/137] runtime: add phoenix.ui.openUrl on mobile
+Subject: [PATCH 018/135] runtime: add phoenix.ui.openUrl on mobile
 
 On mobile, phoenix.ui.openUrl gives an https URL to Phoenix's
 Linking.openURL, which opens it in the app that takes it or in the
@@ -20,10 +20,10 @@ when no activity in this app takes the link.
 ---
  crates/runtime-mobile/src/install.rs     | 29 ++++++++++++++++++------
  crates/runtime-mobile/src/js/messages.rs | 10 ++------
- crates/runtime-mobile/src/js/ui.rs       | 26 ++++++++++++++++++---
+ crates/runtime-mobile/src/js/ui.rs       | 26 +++++++++++++++++++--
  crates/runtime-mobile/src/picker.rs      | 18 +++++++++++++++
  crates/runtime/phoenix.d.ts              |  9 ++++++--
- 5 files changed, 72 insertions(+), 20 deletions(-)
+ 5 files changed, 73 insertions(+), 19 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
 index 9e1c1dd0..65feb205 100644
@@ -96,12 +96,12 @@ index 9e1c1dd0..65feb205 100644
        jni!(env, PopLocalFrame, ptr::null_mut());
        result
 diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
-index 8f584890..28ad3bd6 100644
+index ecd5bfde..69867a2c 100644
 --- a/crates/runtime-mobile/src/js/messages.rs
 +++ b/crates/runtime-mobile/src/js/messages.rs
-@@ -9,10 +9,7 @@ use phoenix_runtime::{
+@@ -8,10 +8,7 @@ use phoenix_runtime::{
+       Registry,
        checked_icon,
-       restart_budget,
     },
 -   permissions::{
 -      Permission,
@@ -111,7 +111,7 @@ index 8f584890..28ad3bd6 100644
  };
  use rquickjs::{
     CatchResultExt,
-@@ -270,10 +267,7 @@ pub fn patch_api<'js>(
+@@ -251,10 +248,7 @@ pub fn patch_api<'js>(
           },
        )?,
     )?;
@@ -124,7 +124,7 @@ index 8f584890..28ad3bd6 100644
  }
  
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 5e35b973..9d7c1bed 100644
+index ba6e61a8..82f32a16 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -14,6 +14,10 @@ use phoenix_runtime::{
@@ -136,17 +136,17 @@ index 5e35b973..9d7c1bed 100644
 +      Permissions,
 +   },
  };
+ use phoenix_ui_mobile::recolor::ColorMap;
  use rquickjs::{
-    CatchResultExt,
-@@ -361,9 +365,14 @@ pub fn remover<'js>(
-    Ok(function)
+@@ -411,8 +415,15 @@ fn shortcut_fallbacks<'js>(ctx: &Ctx<'js>, ui: &Object<'js>) -> rquickjs::Result
+    })?)
  }
  
--/// `phoenix.ui`, the UI patch targets.
 -/// `phoenix.ui`, with the raw view tree only when `tree` grants it.
 -pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Result<Object<'js>> {
 +/// `phoenix.ui`, the UI patch targets, with the raw view tree only for `hooks`
 +/// and `openUrl` only for `http`.
++#[expect(clippy::too_many_lines, reason = "one property per ui function")]
 +pub fn ui_object<'js>(
 +   ctx: &Ctx<'js>,
 +   plugin: &str,
@@ -154,9 +154,9 @@ index 5e35b973..9d7c1bed 100644
 +) -> rquickjs::Result<Object<'js>> {
 +   let tree = permissions.allows(Permission::Hooks);
     let ui = Object::new(ctx.clone())?;
+    shortcut_fallbacks(ctx, &ui)?;
     for (method, target) in [
-       ("addHeaderButton", Target::Header),
-@@ -441,6 +450,17 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
+@@ -515,6 +526,17 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
           }
        })?,
     )?;
@@ -204,13 +204,13 @@ index 8e46cbbf..63a43511 100644
  pub fn open(url: &str) -> Result<(), String> {
     host::send(
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 1bf9be39..15329258 100644
+index edf82603..cfddaef7 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1906,8 +1906,13 @@ declare namespace Phoenix {
-     patchView?(name: string, patch: ViewPatch): ViewPatchHandle;
-     /// Copies `text` to the device clipboard.
-     copy(text: string): void;
+@@ -2270,8 +2270,13 @@ declare namespace Phoenix {
+     /// Last measured window size in floating-panel points, or null if unavailable.
+     /// On Linux the measurement updates on pointer movement. Desktop only.
+     windowSize?(): { width: number; height: number } | null;
 -    /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
 -    /// anything else. Links off Discord need `http`. Desktop only for now.
 +    /// Opens a link. On desktop, an `https://`, `http://` or `discord://` link opens in the default
@@ -221,5 +221,5 @@ index 1bf9be39..15329258 100644
 +    /// Mobile throws for a URL that does not start with `https://`, or if the runtime cannot give
 +    /// the URL to the system. The system can still fail to open it after that.
      openUrl?(url: string): void;
-     /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
-     /// in the bottom right corner on desktop.
+     /// Discord's own text for its intl key `key` (like `ROLE_PERMISSIONS_BAN_MEMBERS_DESCRIPTION`) in
+     /// the language Discord shows, as it is stored, with any markdown and `{placeholders}`.

@@ -1,7 +1,7 @@
-From 9cbd63ea7e11225103587ce212eb793358429f07 Mon Sep 17 00:00:00 2001
+From 759d66336a6660e0c1b64845ba2ce4a4f606cc59 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:13:31 +0000
-Subject: [PATCH 005/137] runtime: a message accessory can be a pill or follow
+Subject: [PATCH 005/135] runtime: a message accessory can be a pill or follow
  the author's name
 
 An accessory with a background or an icon draws as a pill. The pill can
@@ -11,18 +11,19 @@ draws the accessory directly after the author's name. An icon off
 Discord's CDN draws only for a plugin with the http permission, as the
 other icons do.
 ---
- crates/runtime-mobile/src/js/ui.rs           | 37 +++++----
- crates/runtime-mobile/src/patches/mod.rs     | 18 +++--
- crates/runtime-mobile/src/patches/targets.rs | 84 +++++++++++++++++---
- crates/runtime-mobile/src/patches/wasm.rs    | 15 +++-
+ crates/runtime-mobile/src/js/ui.rs           | 36 ++++----
+ crates/runtime-mobile/src/patches/mod.rs     | 20 +++--
+ crates/runtime-mobile/src/patches/slots.rs   |  1 +
+ crates/runtime-mobile/src/patches/targets.rs | 88 ++++++++++++++++----
+ crates/runtime-mobile/src/patches/wasm.rs    | 12 ++-
  crates/runtime/phoenix.d.ts                  | 16 +++-
- 5 files changed, 130 insertions(+), 40 deletions(-)
+ 6 files changed, 128 insertions(+), 45 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index d582db61..6f12cefa 100644
+index 9d3d5b08..f43c77b0 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
-@@ -232,10 +232,8 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+@@ -233,11 +233,8 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
        }
        if let Some(text) = value.as_string() {
           return Some(Rendered {
@@ -30,12 +31,13 @@ index d582db61..6f12cefa 100644
 -            color: None,
 -            tint:  None,
 -            icons: Vec::new(),
+-            icon_tint: None,
 +            text: text.to_string().ok()?,
 +            ..Rendered::default()
           });
        }
        if let Some(object) = value.as_object() {
-@@ -251,15 +249,15 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+@@ -253,15 +250,15 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                 })
           };
           return Some(Rendered {
@@ -55,10 +57,12 @@ index d582db61..6f12cefa 100644
                 .get::<_, Option<Vec<Object<'_>>>>("icons")
                 .ok()
                 .flatten()
-@@ -268,13 +266,19 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+@@ -270,15 +267,20 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                 .filter_map(|icon| icon.get::<_, Option<String>>("uri").ok().flatten())
                 .filter(|uri| image_allowed(ctx, plugin, uri))
                 .collect(),
+-            icon_tint: None,
++            icon_tint:  None,
 +            background: argb("background"),
 +            icon:       object
 +               .get::<_, Option<String>>("icon")
@@ -74,12 +78,13 @@ index d582db61..6f12cefa 100644
 -         color: None,
 -         tint:  None,
 -         icons: Vec::new(),
+-         icon_tint: None,
 +         text: value.as_number()?.to_string(),
 +         ..Rendered::default()
        })
     });
     Outcome::Text(rendered)
-@@ -608,6 +612,7 @@ fn add_contribution<'js>(
+@@ -684,6 +686,7 @@ fn add_contribution<'js>(
     let placement = options.get::<_, Option<String>>("placement")?;
     let target = match (target, placement.as_deref()) {
        (Target::Content, Some("header")) => Target::Timestamp,
@@ -87,27 +92,22 @@ index d582db61..6f12cefa 100644
        _ => target,
     };
     let press = options.get::<_, Option<Function<'js>>>("onPress")?;
-@@ -624,9 +629,11 @@ fn add_contribution<'js>(
-       Target::Header | Target::Composer | Target::Action | Target::GifPicker => {
-          (label.is_some(), "label and onPress")
-       },
--      Target::Content | Target::Timestamp | Target::Member | Target::Author => {
--         (evaluate.is_some(), "render")
--      },
-+      Target::Content
-+      | Target::Timestamp
-+      | Target::Member
+@@ -709,7 +712,8 @@ fn add_contribution<'js>(
+       | Target::Mark
+       | Target::Member
+       | Target::ProfileName
+-      | Target::Author => (evaluate.is_some(), "render"),
 +      | Target::Author
 +      | Target::AuthorName => (evaluate.is_some(), "render"),
        Target::Profile | Target::Tab | Target::TabPage => {
           (label.is_some() && evaluate.is_some(), "title and render")
        },
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 262066aa..fd52a83a 100644
+index 9514e3b9..aef6e69c 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -151,15 +151,23 @@ pub enum Place {
-    Channel(String),
+@@ -159,19 +159,27 @@ pub enum Place {
+    Guild(Option<String>),
  }
  
 -#[derive(Clone)]
@@ -121,9 +121,14 @@ index 262066aa..fd52a83a 100644
     /// ARGB).
 -   pub tint:  Option<i64>,
 +   pub tint:       Option<i64>,
-    /// Images drawn after names by member and header decorations.
+    /// Images drawn after names by member and header decorations, and as a
+    /// message's mark.
 -   pub icons: Vec<String>,
 +   pub icons:      Vec<String>,
+    /// The color a message's mark fills its images with (32-bit ARGB), which
+    /// other places show as they are.
+-   pub icon_tint: Option<i64>,
++   pub icon_tint:  Option<i64>,
 +   /// Draws the text as a pill on this fill (32-bit ARGB).
 +   pub background: Option<i64>,
 +   /// An image URL before the text, tinted with `color`.
@@ -135,62 +140,81 @@ index 262066aa..fd52a83a 100644
  }
  
  /// A plugin's answer for one place: the text it renders, or whether its row
+diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
+index c5f80a8a..baaebae6 100644
+--- a/crates/runtime-mobile/src/patches/slots.rs
++++ b/crates/runtime-mobile/src/patches/slots.rs
+@@ -579,6 +579,7 @@ mod tests {
+             tint:      None,
+             icons:     vec!["res://icon".to_owned()],
+             icon_tint: Some(BLUE),
++            ..Rendered::default()
+          })),
+       );
+ 
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index 28a0649f..f3990e4a 100644
+index d2035c0a..c9ea9b59 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
-@@ -44,6 +44,8 @@ pub enum Target {
-    Content,
-    /// After a message's timestamp.
-    Timestamp,
+@@ -48,6 +48,8 @@ pub enum Target {
+    /// A message's mark: after its timestamp, or without a header, in the
+    /// gutter at the side of its text.
+    Mark,
 +   /// After a message author's name.
 +   AuthorName,
     /// The message long-press menu, above Delete.
     Action,
-    /// The end of a profile's main tab.
-@@ -67,6 +69,7 @@ impl Target {
+    /// The first rows of the message long-press menu.
+@@ -75,12 +77,13 @@ pub enum Target {
+ }
+ 
+ impl Target {
+-   pub const ALL: [Self; 16] = [
++   pub const ALL: [Self; 17] = [
+       Self::Header,
        Self::Composer,
        Self::Content,
        Self::Timestamp,
+       Self::Mark,
 +      Self::AuthorName,
        Self::Action,
-       Self::Profile,
-       Self::Tab,
-@@ -90,6 +93,7 @@ impl Target {
-          Self::Composer => aid == aids::COMPOSER_EXPRESSIONS,
-          Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
-          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
+       Self::ActionTop,
+       Self::ChannelAction,
+@@ -115,6 +118,7 @@ impl Target {
+                Some((MessagePart::Timestamp | MessagePart::Content, _))
+             )
+          },
 +         Self::AuthorName => matches!(message_part(aid), Some((MessagePart::Author, _))),
-          Self::Action => aid == aids::MESSAGE_ACTIONS,
-          Self::Profile | Self::Tab | Self::TabPage => aid == aids::PROFILE_TAB_PAGES,
-          Self::Member => {
-@@ -125,6 +129,9 @@ impl Target {
-                place:  Place::Message(message_part(aid)?.1.to_owned()),
+          Self::Action | Self::ActionTop => aid == aids::MESSAGE_ACTIONS,
+          // Discord names nothing in this menu, so its sheet is the anchor.
+          Self::ChannelAction => aid.is_empty(),
+@@ -156,6 +160,9 @@ impl Target {
              })
           },
+          Self::Mark => place_mark(mirror, id, aid),
 +         Self::AuthorName | Self::Author => {
 +            after(mirror, id, Place::Message(message_part(aid)?.1.to_owned()))
 +         },
           Self::Action => {
              let groups = *mirror.kids(id).last()?;
              let delete = mirror.kids(groups).iter().copied().find(|group| {
-@@ -175,7 +182,6 @@ impl Target {
+@@ -218,7 +225,6 @@ impl Target {
              };
-             after(mirror, member_name(mirror, id)?.0, place)
+             after(mirror, member_name(mirror, id, aid)?.0, place)
           },
 -         Self::Author => after(mirror, id, Place::Message(message_part(aid)?.1.to_owned())),
           Self::GifPicker => {
              Some(Placement {
                 parent: mirror.parent(mirror.parent(id)?)?,
-@@ -192,6 +198,7 @@ impl Target {
-          self,
+@@ -258,6 +264,7 @@ impl Target {
           Self::Content
              | Self::Timestamp
+             | Self::Mark
 +            | Self::AuthorName
              | Self::Profile
+             | Self::ProfileName
              | Self::TabPage
-             | Self::Member
-@@ -386,10 +393,8 @@ impl Templates {
+@@ -513,11 +520,8 @@ impl Templates {
              .and_then(|inner| inner.kids.get(1))
        {
           let mut head = text(&sample.props, &Rendered {
@@ -198,12 +222,13 @@ index 28a0649f..f3990e4a 100644
 -            color: None,
 -            tint:  None,
 -            icons: Vec::new(),
+-            icon_tint: None,
 +            text: title.to_owned(),
 +            ..Rendered::default()
           });
           head.set(Prop::MARGIN, Some(Value::Rect([4.0, 0.0, 4.0, 8.0])));
           head.set(prop!("fontWeight"), Some(Value::I32(700)));
-@@ -544,17 +549,19 @@ impl Templates {
+@@ -673,17 +677,19 @@ impl Templates {
              Self::icon_buttons(self.header.as_ref(), contributions, place)
           },
           Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
@@ -226,7 +251,7 @@ index 28a0649f..f3990e4a 100644
                    let mut node = text(&self.accessory_props(), &rendered);
                    if target == Target::Content {
                       node.set(Prop::MARGIN, Some(Value::Rect([0.0, 2.0, 0.0, 0.0])));
-@@ -609,10 +616,8 @@ impl Templates {
+@@ -752,11 +758,8 @@ impl Templates {
                    };
                    let mut node = Draft::from_node(section);
                    let mut head = text(&section.kids[0].props, &Rendered {
@@ -234,12 +259,13 @@ index 28a0649f..f3990e4a 100644
 -                     color: None,
 -                     tint:  None,
 -                     icons: Vec::new(),
+-                     icon_tint: None,
 +                     text: contribution.label.clone(),
 +                     ..Rendered::default()
                    });
                    head.set(
                       Prop::ACCESSIBILITY_LABEL,
-@@ -901,6 +906,61 @@ fn decoration(rendered: &Rendered, text: bool) -> Option<Draft> {
+@@ -1115,6 +1118,61 @@ fn mark(rendered: &Rendered) -> Option<Draft> {
     Some(row)
  }
  
@@ -302,40 +328,44 @@ index 28a0649f..f3990e4a 100644
     let mut node = Draft {
        kind:  ViewKind::Text,
 diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
-index 73cc6efb..291e7fb9 100644
+index 0bcc2cb2..609b7456 100644
 --- a/crates/runtime-mobile/src/patches/wasm.rs
 +++ b/crates/runtime-mobile/src/patches/wasm.rs
-@@ -357,14 +357,21 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
-       .and_then(|id| Some((id, phoenix_runtime::wasm_decorate_with(decorator, id)?)))
-       .map(|(id, rendered)| {
-          Rendered {
--            text:  if is_markup {
-+            text:       if is_markup {
-                plain_markup(&rendered.text(), id)
-             } else {
-                rendered.text()
-             },
--            color: rendered.color().map(i64::from),
--            tint:  rendered.tint.map(i64::from),
--            icons: rendered.icons().filter_map(|icon| icon.uri.clone()).collect(),
-+            color:      rendered.color().map(i64::from),
-+            tint:       rendered.tint.map(i64::from),
-+            icons:      rendered
-+               .icons()
-+               .filter_map(|icon| icon.uri.clone())
-+               .collect(),
-+            background: None,
-+            icon:       None,
-+            detail:     None,
-+            label:      None,
-          }
-       });
+@@ -414,14 +414,14 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
+    };
+    let rendered = rendered.map(|rendered| {
+       Rendered {
+-         text:  if is_markup {
++         text:       if is_markup {
+             plain_markup(&rendered.text(), id)
+          } else {
+             rendered.text()
+          },
+-         color: rendered.color().map(i64::from),
+-         tint:  rendered.tint.map(i64::from),
+-         icons: rendered
++         color:      rendered.color().map(i64::from),
++         tint:       rendered.tint.map(i64::from),
++         icons:      rendered
+             .icons()
+             .filter_map(|icon| icon.uri.clone())
+             .collect(),
+@@ -430,6 +430,10 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
+             .next()
+             .and_then(|icon| icon.color)
+             .map(i64::from),
++         background: None,
++         icon:       None,
++         detail:     None,
++         label:      None,
+       }
+    });
     Some(Outcome::Text(rendered))
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 834e3fe7..e18354d4 100644
+index 12b04b86..a088c607 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1469,7 +1469,9 @@ declare namespace Phoenix {
+@@ -1583,7 +1583,9 @@ declare namespace Phoenix {
    /// decorations), and `text` shows everywhere else. With `markup`, a message accessory's `text`
    /// is Discord markup (mentions, emojis, `<t:...>` timestamps and markdown) drawn like a message
    /// in its server and channel, `color` the text markdown leaves alone; Desktop Phoenix draws it,
@@ -346,7 +376,7 @@ index 834e3fe7..e18354d4 100644
    type Rendered =
      | string
      | {
-@@ -1479,6 +1481,11 @@ declare namespace Phoenix {
+@@ -1593,6 +1595,11 @@ declare namespace Phoenix {
          textColor?: number;
          icons?: RenderedIcon[];
          markup?: boolean;
@@ -358,7 +388,7 @@ index 834e3fe7..e18354d4 100644
        }
      | null
      | undefined
-@@ -1644,10 +1651,11 @@ declare namespace Phoenix {
+@@ -1914,10 +1921,11 @@ declare namespace Phoenix {
      /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
      /// elsewhere it does nothing.
      addAccountButton(options: ButtonOptions): ButtonRemover;

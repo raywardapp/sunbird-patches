@@ -1,7 +1,7 @@
-From c39bf81bbcb0e05ada3fb92dcd5ce0c54772d27b Mon Sep 17 00:00:00 2001
+From 997e4341d978dbc0a8c6148d53ba28097aeaefa8 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 05:07:23 +0000
-Subject: [PATCH 038/137] runtime: show a crash report that users can share in
+Subject: [PATCH 038/135] runtime: show a crash report that users can share in
  one tap
 
 The runtime writes its log to a file that stays after a crash. On
@@ -33,8 +33,8 @@ Discord channel. On Android, the crash report replaces it.
  crates/runtime-mobile/src/patches/banners.rs  |   5 +
  crates/runtime-mobile/src/settings/actions.rs |   4 +
  crates/runtime-mobile/src/settings/mod.rs     |   1 +
- crates/runtime-mobile/src/settings/pages.rs   |  10 +-
- crates/runtime-mobile/src/settings/render.rs  |   4 +-
+ crates/runtime-mobile/src/settings/pages.rs   |  11 +-
+ crates/runtime-mobile/src/settings/render.rs  |   3 +-
  crates/runtime/src/console.rs                 | 157 ++++-
  crates/runtime/src/crash.rs                   | 664 ++++++++++++++++++
  crates/runtime/src/js/mod.rs                  |   2 +-
@@ -722,10 +722,10 @@ index 2e7d322e..cc7c40b4 100644
     unsafe { jvm::take_exception(env) }
        .map_or_else(|| what.to_owned(), |thrown| format!("{what}: {thrown}"))
 diff --git a/crates/runtime-mobile/src/js/messages.rs b/crates/runtime-mobile/src/js/messages.rs
-index 62803d2a..ce6a66bf 100644
+index 60d85159..6345d563 100644
 --- a/crates/runtime-mobile/src/js/messages.rs
 +++ b/crates/runtime-mobile/src/js/messages.rs
-@@ -83,19 +83,6 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
+@@ -80,19 +80,6 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
              command.execute.clone(),
           ))
        });
@@ -746,7 +746,7 @@ index 62803d2a..ce6a66bf 100644
           match run_command(&ctx, &argument, &name, parsed, &plugin, &execute) {
              Some(outgoing) => value = outgoing,
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index d416f76f..f34d7efc 100644
+index 85d2ce05..b91f4aef 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
 @@ -6,6 +6,7 @@
@@ -757,7 +757,7 @@ index d416f76f..f34d7efc 100644
  mod debug;
  mod discord;
  #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
-@@ -194,6 +195,7 @@ impl Platform for Mobile {
+@@ -197,6 +198,7 @@ impl Platform for Mobile {
  
     #[cfg(target_os = "android")]
     fn before_plugins(&self, home: &Path) {
@@ -765,7 +765,7 @@ index d416f76f..f34d7efc 100644
        // Still inside the loader's constructor, before the guest renders.
        if let Some(state) = phoenix_runtime::state() {
           themes::start(&state.image, home);
-@@ -211,7 +213,10 @@ impl Platform for Mobile {
+@@ -214,7 +216,10 @@ impl Platform for Mobile {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
        #[cfg(target_os = "android")]
@@ -777,7 +777,7 @@ index d416f76f..f34d7efc 100644
        std::thread::spawn(|| {
           match host::load() {
              Ok(()) => themes::names_loaded(),
-@@ -220,12 +225,6 @@ impl Platform for Mobile {
+@@ -223,12 +228,6 @@ impl Platform for Mobile {
        });
        settings::start();
        patches::start();
@@ -790,7 +790,7 @@ index d416f76f..f34d7efc 100644
        bridge::install(Box::new(socket::Socket));
     }
  
-@@ -432,33 +431,29 @@ impl Platform for Mobile {
+@@ -442,33 +441,29 @@ impl Platform for Mobile {
        debug::ROUTES
     }
  
@@ -868,10 +868,10 @@ index f31d6e6f..41c2fa7a 100644
           if let Some(engine) = phoenix_runtime::engine() {
              banner_press(&engine, id);
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index a9eec647..04fd5220 100644
+index 195d7ead..f1a9dd49 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
-@@ -210,6 +210,10 @@ fn press(pressed: &Press) {
+@@ -269,6 +269,10 @@ fn press(pressed: &Press) {
           let mut settings = settings();
           settings.hide_installed = !settings.hide_installed;
        },
@@ -880,25 +880,33 @@ index a9eec647..04fd5220 100644
 +         crate::crash::share_in_background();
 +      },
        Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
+       Press::PluginEntry(id) => crate::js::settings_entry_pressed(*id),
        Press::OpenMain
-       | Press::OpenThemes
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index 3bd1bb87..72587407 100644
+index 4f732d68..c43bf3b5 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
-@@ -129,6 +129,7 @@ enum Press {
-    ToggleRemoteShell,
-    /// Whether the install page leaves out the plugins that are already on.
+@@ -157,6 +157,7 @@ enum Press {
     ToggleHideInstalled,
+    /// A plugin's row under Sunbird's in Discord's Settings list, by its id.
+    PluginEntry(u64),
 +   ShareCrashReport,
     Back,
  }
  
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 42f8100c..e8397d7a 100644
+index 080c2bff..033272d8 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -269,7 +269,7 @@ fn listed_row(title: &str, subtitle: &str, trailing: Tree) -> Tree {
+@@ -17,6 +17,7 @@ use phoenix_wire::Value;
+ use crate::settings::{
+    Field,
+    ICON_CHECK,
++   ICON_CONSOLE,
+    ICON_EXPORT,
+    ICON_FILE,
+    ICON_PLUGIN,
+@@ -442,7 +443,7 @@ fn plugin_row(
  }
  
  fn debug_section() -> Tree {
@@ -907,8 +915,8 @@ index 42f8100c..e8397d7a 100644
        switch_row(
           None,
           "Staff unlock",
-@@ -294,6 +294,14 @@ fn debug_section() -> Tree {
-          Press::ToggleRemoteShell,
+@@ -467,6 +468,14 @@ fn debug_section() -> Tree {
+          None,
        ),
     ];
 +   if cfg!(target_os = "android") {
@@ -923,20 +931,19 @@ index 42f8100c..e8397d7a 100644
  }
  
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index e91844e0..3b655a48 100644
+index 739b834a..c148dc79 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
-@@ -272,7 +272,9 @@ impl Settings {
-             ops
-          },
-          Job::Submit(Field::Code(_))
--         | Job::Press(Press::PickFile | Press::PickTheme | Press::CheckUpdates) => Vec::new(),
-+         | Job::Press(
-+            Press::PickFile | Press::PickTheme | Press::CheckUpdates | Press::ShareCrashReport,
-+         ) => Vec::new(),
+@@ -345,7 +345,8 @@ impl Settings {
+             | Press::PickTheme
+             | Press::PickIcon
+             | Press::CheckUpdates
+-            | Press::PluginEntry(_),
++            | Press::PluginEntry(_)
++            | Press::ShareCrashReport,
+          ) => Vec::new(),
           Job::Refresh
           | Job::Press(
-             Press::SaveCode(_)
 diff --git a/crates/runtime/src/console.rs b/crates/runtime/src/console.rs
 index 9e27eb0d..fdd030c4 100644
 --- a/crates/runtime/src/console.rs
@@ -1798,10 +1805,10 @@ index 00000000..901efd17
 +   }
 +}
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index dd6e2501..1cb20f23 100644
+index dbefa16c..e00be7e4 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -580,7 +580,7 @@ impl Engine {
+@@ -669,7 +669,7 @@ impl Engine {
              None
           },
           Err(err) => {
@@ -1811,7 +1818,7 @@ index dd6e2501..1cb20f23 100644
              Some(err)
           },
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index a4d198a2..93e6b4ab 100644
+index fa89f6e8..b7e890fc 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -48,6 +48,7 @@ mod atomic_file;

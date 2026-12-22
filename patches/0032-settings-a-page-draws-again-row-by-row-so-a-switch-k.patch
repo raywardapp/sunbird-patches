@@ -1,7 +1,7 @@
-From 4b727d267ba6b94c452309b2db62401191cee28d Mon Sep 17 00:00:00 2001
+From 8ca643c352e288da40336d2290e34985080fb795 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:27:44 +0000
-Subject: [PATCH 032/137] settings: a page draws again row by row, so a switch
+Subject: [PATCH 032/135] settings: a page draws again row by row, so a switch
  keeps its node
 
 A page drew again in place only when every section kept its shape. In
@@ -41,30 +41,30 @@ title in another language.
 ---
  crates/runtime-mobile/src/settings/cards.rs  |   1 +
  crates/runtime-mobile/src/settings/mod.rs    |  54 +-
- crates/runtime-mobile/src/settings/pages.rs  |   7 +-
+ crates/runtime-mobile/src/settings/pages.rs  |   2 +
  crates/runtime-mobile/src/settings/plugin.rs |  71 ++-
- crates/runtime-mobile/src/settings/render.rs | 199 +++++--
+ crates/runtime-mobile/src/settings/render.rs | 191 +++++--
  crates/runtime-mobile/src/settings/rows.rs   |   3 +
  crates/runtime-mobile/src/settings/tests.rs  | 536 +++++++++++++++++++
  crates/runtime-mobile/src/settings/tree.rs   |  48 +-
  crates/runtime/phoenix.d.ts                  |   2 +
- 9 files changed, 806 insertions(+), 115 deletions(-)
+ 9 files changed, 801 insertions(+), 107 deletions(-)
  create mode 100644 crates/runtime-mobile/src/settings/tests.rs
 
 diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
-index b8d867b0..ab7580f6 100644
+index e33481be..4933cd55 100644
 --- a/crates/runtime-mobile/src/settings/cards.rs
 +++ b/crates/runtime-mobile/src/settings/cards.rs
-@@ -186,6 +186,7 @@ pub fn grow(mut tree: Tree) -> Tree {
- pub const fn node(kind: ViewKind, props: Props, kids: Vec<Tree>) -> Tree {
+@@ -209,6 +209,7 @@ pub const fn node(kind: ViewKind, props: Props, kids: Vec<Tree>) -> Tree {
     Tree {
+       filter: None,
        id: 0,
 +      key: None,
        kind,
        props,
        kids,
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index 9fb1969e..3bd1bb87 100644
+index 18c07ac3..4f732d68 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
 @@ -15,6 +15,7 @@ mod pages;
@@ -75,7 +75,7 @@ index 9fb1969e..3bd1bb87 100644
  pub mod theme;
  mod themes;
  mod tree;
-@@ -192,10 +193,13 @@ struct Page {
+@@ -244,9 +245,12 @@ struct Page {
     root:     i32,
     ids:      Vec<i32>,
     kind:     PageKind,
@@ -83,14 +83,13 @@ index 9fb1969e..3bd1bb87 100644
 +   /// The header's title node, which a rerender gives a changed title.
 +   title_id: Option<i32>,
     content:  i32,
-    sections: Vec<i32>,
     slots:    Vec<(i32, Slot)>,
 -   /// The built sections, to update in place when a rerender keeps their shape.
 +   /// The built sections, which the next rerender matches its nodes to.
     trees:    Vec<Tree>,
  }
  
-@@ -256,28 +260,32 @@ struct Settings {
+@@ -307,28 +311,32 @@ struct Settings {
     hide_installed: bool,
  }
  
@@ -146,38 +145,27 @@ index 9fb1969e..3bd1bb87 100644
  static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
  /// Set while a [`Job::Log`] is queued, so a burst of lines costs one update.
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 0540105d..42f8100c 100644
+index 43afdd80..080c2bff 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -44,6 +44,7 @@ use crate::settings::{
+@@ -56,6 +56,7 @@ use crate::settings::{
     },
-    theme::Color,
     tree::{
+       Filter,
 +      Key,
        Tree,
        text,
     },
-@@ -69,14 +70,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
-                .error()
-                .map(|error| format!("Failed: {error}"))
-                .or_else(|| plugin.header.description.clone());
--            switch_row(
-+            let mut row = switch_row(
-                Some(ICON_PLUGIN),
-                &plugin.name,
-                subtitle.as_deref(),
-                plugin.state.is_on(),
-                Press::OpenPlugin(plugin.name.clone()),
-                Press::Toggle(plugin.name.clone()),
--            )
-+            );
-+            row.key = Some(Key::Plugin(plugin.name.clone()));
-+            row
-          })
-          .collect()
-    };
+@@ -195,6 +196,7 @@ fn plugin_card(plugin: &PluginInfo) -> Tree {
+       Prop::ACCESSIBILITY_ID,
+       Some(text(&format!("phoenix-{} card", plugin.name))),
+    );
++   tile.key = Some(Key::Plugin(plugin.name.clone()));
+    tile
+ }
+ 
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index b76c2745..b49c3009 100644
+index dbea54a8..24ba3a50 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
 @@ -31,7 +31,10 @@ use crate::{
@@ -213,8 +201,8 @@ index b76c2745..b49c3009 100644
 +      }
        let is_field = matches!(
           setting.control,
-          Control::Text(_) | Control::Secret(_) | Control::Number(_) | Control::Notice { .. }
-@@ -139,35 +146,51 @@ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
+          Control::Text(_)
+@@ -144,35 +151,51 @@ pub fn setting_sections(plugin: &PluginInfo, page: Option<&str>) -> Vec<Tree> {
           );
        let joined = setting.section.as_deref().filter(|_| !is_field);
        if group.as_ref().map(|(title, _)| *title) != joined
@@ -283,7 +271,7 @@ index b76c2745..b49c3009 100644
  /// The rows a setting of plugin `name` draws as.
  fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
     let description = setting.description.as_deref();
-@@ -221,11 +244,13 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
+@@ -231,11 +254,13 @@ fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
           options
              .iter()
              .map(|choice| {
@@ -300,7 +288,7 @@ index b76c2745..b49c3009 100644
              .collect()
        },
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index 623a91f1..e91844e0 100644
+index b96f4de5..739b834a 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -1,12 +1,16 @@
@@ -321,9 +309,9 @@ index 623a91f1..e91844e0 100644
     Op,
     Prop,
     Props,
-@@ -44,7 +48,8 @@ use crate::settings::{
-    themes,
+@@ -48,7 +52,8 @@ use crate::settings::{
     tree::{
+       Filter,
        Tree,
 -      same_shape,
 +      same_key,
@@ -331,19 +319,10 @@ index 623a91f1..e91844e0 100644
        text,
     },
  };
-@@ -405,17 +410,9 @@ impl Settings {
+@@ -507,8 +512,9 @@ impl Settings {
        }
     }
  
--   fn build_sections(&mut self, sections: &mut [Tree], ops: &mut Vec<Op>) -> (Vec<i32>, Vec<i32>) {
--      let roots = sections
--         .iter_mut()
--         .map(|section| self.build(section, None, ops))
--         .collect();
--      let ids = sections.iter().flat_map(Tree::ids).collect();
--      (roots, ids)
--   }
--
 -   /// Rebuilds every open page. The switches `flipped` targets spring from
 -   /// their old state.
 +   /// Draws every open page again, updating the nodes that keep their place
@@ -352,13 +331,13 @@ index 623a91f1..e91844e0 100644
     fn rerender_all(&mut self, flipped: Option<&Press>) -> Vec<Op> {
        let mut ops = Vec::new();
        if let Some(gone) = self.screen.as_ref().and_then(|screen| {
-@@ -444,59 +441,146 @@ impl Settings {
+@@ -537,62 +543,144 @@ impl Settings {
           if matches!(kind, PageKind::Console | PageKind::Code(_)) {
              continue;
           }
 -         let (_, mut sections) = self.render(&kind);
 +         let (title, mut sections) = self.render(&kind);
-          self.apply_drafts(&mut sections);
+          self.apply_drafts(&kind, &mut sections);
 -         // Same layout: update the changed nodes and spring the flipped switch,
 -         // so the other rows are not rebuilt (and do not flicker).
 -         let old = self
@@ -366,26 +345,25 @@ index 623a91f1..e91844e0 100644
 -            .as_mut()
 -            .and_then(|screen| screen.stack.get_mut(position))
 -            .map_or_default(|page| std::mem::take(&mut page.trees));
--         if old.len() == sections.len() && old.iter().zip(&sections).all(|(a, b)| same_shape(a, b))
--         {
--            for (old, new) in old.iter().zip(&mut sections) {
--               self.patch(old, new, &mut ops);
+-         // Keep the matching prefix mounted. A catalog response or a new
+-         // install can change the results below a focused input.
+-         let mut kept = 0;
+-         for (before, after) in old.iter().zip(&mut sections) {
+-            if !same_shape(before, after) {
+-               break;
 -            }
--            if let Some(page) = self
--               .screen
--               .as_mut()
--               .and_then(|screen| screen.stack.get_mut(position))
--            {
--               page.trees = sections;
--            }
--            continue;
+-            self.patch(before, after, &mut ops);
+-            kept += 1;
 -         }
-          if let Some(press) = flipped {
-             for section in &mut sections {
+-         let changed = kept != old.len() || kept != sections.len();
+-         for section in &mut sections[kept..] {
+-            if let Some(press) = flipped {
++         if let Some(press) = flipped {
++            for section in &mut sections {
                 section.flip(press, false);
              }
+-            self.build(section, None, &mut ops);
           }
--         let (roots, ids) = self.build_sections(&mut sections, &mut ops);
 -         let Some(page) = self
 +         let page = &mut self
              .screen
@@ -394,9 +372,6 @@ index 623a91f1..e91844e0 100644
 -         else {
 -            continue;
 -         };
--         page.slots = sections.iter().flat_map(Tree::slots).collect();
--         page.trees = sections;
--         let old = std::mem::replace(&mut page.sections, ids.clone());
 +            .expect("the kinds came from the screen")
 +            .stack[position];
 +         let (content, old) = (page.content, std::mem::take(&mut page.trees));
@@ -407,32 +382,37 @@ index 623a91f1..e91844e0 100644
 +            .expect("the kinds came from the screen")
 +            .stack[position];
 +         let ids = sections.iter().flat_map(Tree::ids).collect::<Vec<i32>>();
-+         let old = std::mem::replace(&mut page.sections, ids.clone())
-+            .into_iter()
-+            .collect::<HashSet<i32>>();
-          page.ids.retain(|id| !old.contains(id));
-          page.ids.extend(ids);
--         ops.push(Op::Children {
--            id:  page.content,
--            ids: roots,
--         });
--         ops.push(Op::Delete { ids: old.clone() });
--         self.forget(&old);
++         let old = old.iter().flat_map(Tree::ids).collect::<HashSet<i32>>();
++         page.ids.retain(|id| !old.contains(id));
++         page.ids.extend(ids);
 +         page.slots = sections.iter().flat_map(Tree::slots).collect();
-+         page.trees = sections;
+          page.trees = sections;
+-         if changed {
+-            page.slots = page.trees.iter().flat_map(Tree::slots).collect();
+-            let removed = old[kept..].iter().flat_map(Tree::ids).collect::<Vec<_>>();
+-            page.ids.retain(|id| !removed.contains(id));
+-            page
+-               .ids
+-               .extend(page.trees[kept..].iter().flat_map(Tree::ids));
+-            ops.push(Op::Children {
+-               id:  page.content,
+-               ids: page.trees.iter().map(|tree| tree.id).collect(),
 +         if page.title != title {
 +            ops.push(Op::Update {
 +               id:    page.root,
 +               props: vec![(Prop::PANE_TITLE, text(&title))],
-+            });
+             });
+-            if !removed.is_empty() {
+-               self.forget(&removed);
+-               ops.push(Op::Delete { ids: removed });
 +            if let Some(id) = page.title_id {
 +               ops.push(Op::Update {
 +                  id,
 +                  props: vec![(Prop::TEXT, text(&title))],
 +               });
-+            }
+             }
 +            page.title = title;
-+         }
+          }
        }
        ops
     }
@@ -537,8 +517,8 @@ index 623a91f1..e91844e0 100644
 +   fn patch_node(&mut self, old: &Tree, new: &mut Tree, ops: &mut Vec<Op>) {
        new.id = old.id;
        if let Some(animate) = &new.animate {
-          if old.props != new.props
-@@ -523,9 +607,6 @@ impl Settings {
+          // The motion worklet only updates visual channels.
+@@ -628,9 +716,6 @@ impl Settings {
              });
           }
        }
@@ -548,10 +528,10 @@ index 623a91f1..e91844e0 100644
     }
  
     /// Restores unsubmitted text when a page with inputs is rebuilt.
-@@ -563,12 +644,11 @@ impl Settings {
+@@ -689,12 +774,11 @@ impl Settings {
        let header = screen.header.clone();
        let (title, mut sections) = self.render(&kind);
-       self.apply_drafts(&mut sections);
+       self.apply_drafts(&kind, &mut sections);
 -      let title = title.as_str();
  
        let mut page = Tree::from_template(&templates().page);
@@ -563,7 +543,7 @@ index 623a91f1..e91844e0 100644
        }
        if let Some(header) = header {
           let value = |key: Prop| {
-@@ -601,6 +681,7 @@ impl Settings {
+@@ -727,6 +811,7 @@ impl Settings {
        let root = self.build(&mut page, None, &mut ops);
        let ids = page.ids();
        let slots = page.slots();
@@ -571,20 +551,20 @@ index 623a91f1..e91844e0 100644
        let Some(content) = page.find(PAGE_CONTENT) else {
           log::warn!("settings: the page layout has no content node");
           return Vec::new();
-@@ -613,6 +694,8 @@ impl Settings {
+@@ -738,6 +823,8 @@ impl Settings {
              root,
              ids,
              kind,
 +            title,
 +            title_id,
              content,
-             sections,
              slots,
+             trees,
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index b0caeebf..642242e6 100644
+index 9200034d..f3347167 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
-@@ -29,6 +29,7 @@ use crate::{
+@@ -38,6 +38,7 @@ use crate::{
        },
        tree::{
           Animate,
@@ -592,7 +572,7 @@ index b0caeebf..642242e6 100644
           Tree,
           text,
        },
-@@ -65,6 +66,7 @@ fn section_with_title(title: &str, rows: Vec<Tree>, title_color: Option<i64>) ->
+@@ -62,6 +63,7 @@ fn section_with_title(title: &str, rows: Vec<Tree>, title_color: Option<i64>) ->
     }
     if !rows.is_empty() {
        let mut group = Tree::from_template(&layouts.group);
@@ -600,7 +580,7 @@ index b0caeebf..642242e6 100644
        group.kids = rows
           .into_iter()
           .enumerate()
-@@ -75,6 +77,7 @@ fn section_with_title(title: &str, rows: Vec<Tree>, title_color: Option<i64>) ->
+@@ -72,6 +74,7 @@ fn section_with_title(title: &str, rows: Vec<Tree>, title_color: Option<i64>) ->
           .collect();
        section.kids.push(group);
     }
@@ -1151,12 +1131,12 @@ index 00000000..14f0641c
 +   assert_eq!(deletes(&ops), shown);
 +}
 diff --git a/crates/runtime-mobile/src/settings/tree.rs b/crates/runtime-mobile/src/settings/tree.rs
-index 05a82c15..da50ab45 100644
+index 6380e3b4..7fb80bdb 100644
 --- a/crates/runtime-mobile/src/settings/tree.rs
 +++ b/crates/runtime-mobile/src/settings/tree.rs
-@@ -26,6 +26,9 @@ use crate::{
- 
+@@ -33,6 +33,9 @@ pub enum Filter {
  pub struct Tree {
+    pub filter:  Option<Filter>,
     pub id:      i32,
 +   /// Which setting or section the node draws, so a rerender finds it among
 +   /// its siblings.
@@ -1164,7 +1144,7 @@ index 05a82c15..da50ab45 100644
     pub kind:    ViewKind,
     pub props:   Props,
     pub kids:    Vec<Self>,
-@@ -35,6 +38,36 @@ pub struct Tree {
+@@ -42,6 +45,36 @@ pub struct Tree {
     pub animate: Option<Animate>,
  }
  
@@ -1201,23 +1181,23 @@ index 05a82c15..da50ab45 100644
  /// A node the host animates between two prop sets, like a switch's knob.
  pub struct Animate {
     pub worklet: &'static Worklet,
-@@ -51,6 +84,7 @@ impl Tree {
-       template_props(&mut props);
+@@ -59,6 +92,7 @@ impl Tree {
        Self {
+          filter: None,
           id: 0,
 +         key: None,
           kind: node.kind.clone(),
           props,
           kids: node.kids.iter().map(Self::from_template).collect(),
-@@ -65,6 +99,7 @@ impl Tree {
-    pub fn from_mount(node: &MountNode) -> Self {
+@@ -74,6 +108,7 @@ impl Tree {
        Self {
+          filter:  None,
           id:      0,
 +         key:     node.key.clone().map(Key::Mount),
           kind:    node.kind.clone(),
           props:   node.props.clone(),
           kids:    node.kids.iter().map(Self::from_mount).collect(),
-@@ -115,9 +150,10 @@ impl Tree {
+@@ -124,9 +159,10 @@ impl Tree {
     }
  }
  
@@ -1231,7 +1211,7 @@ index 05a82c15..da50ab45 100644
     old.kind == new.kind
        && old.press == new.press
        && old.slot == new.slot
-@@ -130,12 +166,6 @@ pub fn same_shape(old: &Tree, new: &Tree) -> bool {
+@@ -139,12 +175,6 @@ pub fn same_shape(old: &Tree, new: &Tree) -> bool {
           (Some(a), Some(b)) => std::ptr::eq(a.worklet, b.worklet),
           _ => false,
        }
@@ -1245,10 +1225,10 @@ index 05a82c15..da50ab45 100644
  
  pub fn text(value: &str) -> Value {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 3a7546b1..d4bd70c3 100644
+index 8ea19ac6..f27b1fb3 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1497,6 +1497,8 @@ declare namespace Phoenix {
+@@ -1596,6 +1596,8 @@ declare namespace Phoenix {
      kind?: string;
      props?: Record<string, unknown>;
      children?: SettingViewNode[];

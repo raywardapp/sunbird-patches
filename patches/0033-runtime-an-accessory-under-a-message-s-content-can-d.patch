@@ -1,7 +1,7 @@
-From 8963f3e7409a2dc76f7170085b0c51a403c8a883 Mon Sep 17 00:00:00 2001
+From bfcdbc12e36c6a0b35e0f7aed456cea00bafa535 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 07:13:10 +0000
-Subject: [PATCH 033/137] runtime: an accessory under a message's content can
+Subject: [PATCH 033/135] runtime: an accessory under a message's content can
  draw a view
 
 A message accessory could only draw text or a pill. A hint for the
@@ -27,10 +27,10 @@ plugin with the hooks permission can draw a view there.
  9 files changed, 146 insertions(+), 36 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
-index b4cb1c31..dfb2aaad 100644
+index cd20a8f8..c9dca1a2 100644
 --- a/crates/runtime-mobile/src/js/mount.rs
 +++ b/crates/runtime-mobile/src/js/mount.rs
-@@ -292,14 +292,7 @@ pub fn setting_view<'js>(ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result
+@@ -433,14 +433,7 @@ pub fn setting_view<'js>(ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result
           _ => node.kids.iter().find_map(unknown_kind),
        }
     }
@@ -46,7 +46,7 @@ index b4cb1c31..dfb2aaad 100644
     if let Some(kind) = unknown_kind(&node) {
        return Err(Exception::throw_type(
           ctx,
-@@ -309,6 +302,22 @@ pub fn setting_view<'js>(ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result
+@@ -450,6 +443,22 @@ pub fn setting_view<'js>(ctx: &Ctx<'js>, view: &Object<'js>) -> rquickjs::Result
     Ok(View(Arc::new(node)))
  }
  
@@ -66,11 +66,11 @@ index b4cb1c31..dfb2aaad 100644
 +   Ok(node)
 +}
 +
- pub(super) fn parse_mount_node<'js>(
+ pub fn parse_mount_node<'js>(
     ctx: &Ctx<'js>,
     object: &Object<'js>,
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index f60bf18c..85101cd0 100644
+index d01c2d9e..4d61b996 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -11,6 +11,7 @@ use phoenix_runtime::{
@@ -81,7 +81,7 @@ index f60bf18c..85101cd0 100644
        image_allowed,
     },
     local,
-@@ -32,7 +33,10 @@ use serde_json::value::RawValue;
+@@ -33,7 +34,10 @@ use serde_json::value::RawValue;
  use crate::{
     js::{
        Mobile,
@@ -93,7 +93,7 @@ index f60bf18c..85101cd0 100644
        page::{
           add_page,
           page_of,
-@@ -51,6 +55,7 @@ use crate::{
+@@ -52,6 +56,7 @@ use crate::{
        Rendered,
        TintChange,
        UiContext,
@@ -101,7 +101,7 @@ index f60bf18c..85101cd0 100644
        targets::Target,
     },
  };
-@@ -288,6 +293,16 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+@@ -290,6 +295,16 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                 .filter(|uri| image_allowed(ctx, plugin, uri)),
              detail:     object.get::<_, Option<String>>("detail").ok().flatten(),
              label:      object.get::<_, Option<String>>("label").ok().flatten(),
@@ -118,7 +118,7 @@ index f60bf18c..85101cd0 100644
           });
        }
        Some(Rendered {
-@@ -298,6 +313,23 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+@@ -300,6 +315,23 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
     Outcome::Text(rendered)
  }
  
@@ -143,10 +143,10 @@ index f60bf18c..85101cd0 100644
  /// message accessory or profile tab, `update(id)` redraws one message or
  /// profile, and a profile tab's `open(id)` opens its page on that profile.
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index e8c78c46..b83872e5 100644
+index 531667de..b9610eb4 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -173,7 +173,7 @@ impl Place {
+@@ -181,7 +181,7 @@ impl Place {
     }
  }
  
@@ -155,7 +155,7 @@ index e8c78c46..b83872e5 100644
  pub struct Rendered {
     pub text:       String,
     pub color:      Option<i64>,
-@@ -190,6 +190,8 @@ pub struct Rendered {
+@@ -202,6 +202,8 @@ pub struct Rendered {
     pub detail:     Option<String>,
     /// What a screen reader announces for a pill, for one drawn without text.
     pub label:      Option<String>,
@@ -165,7 +165,7 @@ index e8c78c46..b83872e5 100644
  
  /// A plugin's answer for one place: the text it renders, or whether its row
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index 8d353817..50a3649e 100644
+index e5a8e659..a0c6535c 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
 @@ -39,7 +39,7 @@ pub enum MountBefore {
@@ -177,10 +177,10 @@ index 8d353817..50a3649e 100644
  pub struct MountNode {
     pub kind:       ViewKind,
     pub props:      Props,
-@@ -263,21 +263,28 @@ fn keys_of(node: &MountNode) -> Vec<(Option<String>, usize)> {
+@@ -304,21 +304,28 @@ pub fn sheet(content: MountNode, on_dismiss: Option<u32>) -> MountNode {
  }
  
- fn to_draft(mount: u32, node: MountNode) -> Draft {
+ pub fn to_draft(mount: u32, node: MountNode) -> Draft {
 -   let press = (node.on_press.is_some() || node.on_dismiss.is_some()).then_some(Handler::Mounted {
 -      mount,
 -      press: node.on_press,
@@ -217,10 +217,10 @@ index 8d353817..50a3649e 100644
  }
  
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 58a5539f..f0e69aa4 100644
+index 3e0f92d5..d8cf12a0 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
-@@ -779,6 +779,7 @@ mod tests {
+@@ -913,6 +913,7 @@ mod tests {
        Slot,
        SlotKind,
        mention_icons::SPANS,
@@ -228,7 +228,7 @@ index 58a5539f..f0e69aa4 100644
        slots::FIRST_LINE_INDENT,
        targets::Target,
     };
-@@ -1034,6 +1035,58 @@ mod tests {
+@@ -1168,6 +1169,58 @@ mod tests {
        }));
     }
  
@@ -328,7 +328,7 @@ index a1184e83..ee88ad2c 100644
  
  fn entry_head(
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index c18d4450..f1c27e2c 100644
+index dcd3f9b1..cb014924 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
 @@ -29,6 +29,7 @@ use crate::patches::{
@@ -336,10 +336,10 @@ index c18d4450..f1c27e2c 100644
     },
     menu::SheetBody,
 +   mount,
+    profile::profile_avatar,
     tabs,
  };
- 
-@@ -716,6 +717,7 @@ impl Templates {
+@@ -847,6 +848,7 @@ impl Templates {
                    let Some(Outcome::Text(Some(mut rendered))) = outcome(contribution) else {
                       return None;
                    };
@@ -347,7 +347,7 @@ index c18d4450..f1c27e2c 100644
                    if compact {
                       rendered.icon.as_ref()?;
                       let text = std::mem::take(&mut rendered.text);
-@@ -725,10 +727,12 @@ impl Templates {
+@@ -856,10 +858,12 @@ impl Templates {
                       };
                       rendered.label.get_or_insert(label);
                    }
@@ -363,22 +363,22 @@ index c18d4450..f1c27e2c 100644
                       if matches!(target, Target::ProfileName | Target::UserName) {
                          node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
 diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
-index e1cfe57c..c38b6ffd 100644
+index 85d93f11..435efa85 100644
 --- a/crates/runtime-mobile/src/patches/wasm.rs
 +++ b/crates/runtime-mobile/src/patches/wasm.rs
-@@ -376,6 +376,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
-             icon:       None,
-             detail:     None,
-             label:      None,
-+            view:       None,
-          }
-       });
+@@ -438,6 +438,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
+          icon:       None,
+          detail:     None,
+          label:      None,
++         view:       None,
+       }
+    });
     Some(Outcome::Text(rendered))
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index d4bd70c3..54381071 100644
+index f27b1fb3..e86f70a2 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1561,6 +1561,12 @@ declare namespace Phoenix {
+@@ -1673,6 +1673,12 @@ declare namespace Phoenix {
    /// and runtimes without it show the text as it is. `background` or `icon` (an image URL tinted
    /// with `color`) draw the text as a pill, with `detail` after it in a lighter weight. `label` is
    /// what a screen reader announces for the pill, which a pill with an icon and no text needs.
@@ -391,7 +391,7 @@ index d4bd70c3..54381071 100644
    type Rendered =
      | string
      | {
-@@ -1575,6 +1581,7 @@ declare namespace Phoenix {
+@@ -1687,6 +1693,7 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;

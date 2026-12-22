@@ -1,7 +1,7 @@
-From cd0f0c57df6e6c4e0732de65f6072ca6c270111d Mon Sep 17 00:00:00 2001
+From c568f7aa6ad647916e4ff40e797f4a6c4353f019 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 17:17:43 +0000
-Subject: [PATCH 012/137] update: plugins come from Rayward's index, and every
+Subject: [PATCH 012/135] update: plugins come from Rayward's index, and every
  download is checked by sha256
 
 The update check and the install page read the plugin list from
@@ -10,41 +10,47 @@ sha256. The runtime refuses a bundle whose sha256 is not the value in
 the index, and it offers updates only from an index for this runtime. A
 newer runtime needs a new APK, so the update check never applies one.
 Plugin repositories that the user adds and Sunbird's plugin registry are
-not available, so the desktop catalog lists only Rayward's index.
+not available on Android or desktop, so the install page and the desktop
+catalog list only Rayward's index. An imported plugin list installs from
+Rayward's index too.
+
 Installed wasm plugins no longer get updates. An update that adds a
 permission now asks first, also when the running copy declares no
 permissions. Only the bundled copy can grant what an update adds without
 a prompt.
 ---
- Cargo.lock                                    |   3 -
+ Cargo.lock                                    |   2 -
  README.md                                     |   6 +-
- crates/runtime-desktop/Cargo.toml             |   1 -
- crates/runtime-desktop/src/gpui.rs            |  56 +-
- crates/runtime-desktop/src/gpui/catalog.rs    | 230 ++----
+ crates/runtime-desktop/src/gpui.rs            |  99 +--
+ crates/runtime-desktop/src/gpui/catalog.rs    | 240 ++----
  crates/runtime-desktop/src/gpui/general.rs    |   2 +-
  crates/runtime-desktop/src/lib.rs             |   2 +-
  crates/runtime-mobile/src/lib.rs              |   2 +-
- crates/runtime-mobile/src/settings/actions.rs |   3 +-
- crates/runtime-mobile/src/settings/pages.rs   |  29 +-
+ crates/runtime-mobile/src/settings/actions.rs | 162 +---
+ crates/runtime-mobile/src/settings/mod.rs     |  14 -
+ crates/runtime-mobile/src/settings/pages.rs   | 151 +---
+ crates/runtime-mobile/src/settings/render.rs  |   7 +-
  crates/runtime/Cargo.toml                     |   2 -
  crates/runtime/build.rs                       |   5 +
  crates/runtime/src/fetch.rs                   |   2 +-
  crates/runtime/src/lib.rs                     |  96 +--
- crates/runtime/src/plugin_registry.rs         | 177 ----
+ crates/runtime/src/plugin_list.rs             |  18 +-
+ crates/runtime/src/plugin_platform.rs         |   6 +-
+ crates/runtime/src/plugin_registry.rs         | 195 -----
  crates/runtime/src/remote.rs                  |  19 +-
- crates/runtime/src/repos.rs                   | 753 ------------------
- crates/runtime/src/update.rs                  | 543 ++++---------
+ crates/runtime/src/repos.rs                   | 758 ------------------
+ crates/runtime/src/update.rs                  | 564 ++++---------
  crates/runtime/src/wasm/mod.rs                |  43 +-
- 19 files changed, 278 insertions(+), 1696 deletions(-)
+ 22 files changed, 317 insertions(+), 2078 deletions(-)
  delete mode 100644 crates/runtime/src/plugin_registry.rs
  delete mode 100644 crates/runtime/src/repos.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index c61c1ed1..7d648d37 100644
+index 34780eb5..08bb1af9 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1285,7 +1285,6 @@ name = "phoenix-runtime"
- version = "0.8.4"
+ version = "0.8.7"
  dependencies = [
   "base64",
 - "crc32fast",
@@ -59,19 +65,11 @@ index c61c1ed1..7d648d37 100644
   "serde",
   "serde_json",
   "sha2 0.11.3",
-@@ -1307,7 +1305,6 @@ dependencies = [
- name = "phoenix-runtime-desktop"
- version = "0.8.4"
- dependencies = [
-- "crc32fast",
-  "libc",
-  "log",
-  "phoenix-hook",
 diff --git a/README.md b/README.md
-index e2101add..fdffb431 100644
+index a6d63080..5f0402f2 100644
 --- a/README.md
 +++ b/README.md
-@@ -55,9 +55,9 @@ On mobile, remove the Sunbird app as you would any other app.
+@@ -57,9 +57,9 @@ On mobile, remove the Sunbird app as you would any other app.
  
  Plugins are how Sunbird changes Discord. Bundled plugins are Rust compiled to WebAssembly against `sunbird-sdk`, and custom plugins can also be JavaScript bundles that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
  
@@ -83,7 +81,7 @@ index e2101add..fdffb431 100644
  
  <details>
  <summary>Bundled plugins</summary>
-@@ -332,7 +332,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
+@@ -345,7 +345,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
  - **Signing:** Android builds are signed with an ECDSA P-256 key that the user holds, using APK Signature Scheme v3, so a build installs over an earlier one only when the same key signed both.
@@ -92,26 +90,14 @@ index e2101add..fdffb431 100644
  
  ## Building from source
  
-diff --git a/crates/runtime-desktop/Cargo.toml b/crates/runtime-desktop/Cargo.toml
-index 3c52b248..38a99b85 100644
---- a/crates/runtime-desktop/Cargo.toml
-+++ b/crates/runtime-desktop/Cargo.toml
-@@ -6,7 +6,6 @@ license.workspace = true
- version.workspace = true
- 
- [target.'cfg(any(windows, target_os = "macos", target_os = "linux"))'.dependencies]
--crc32fast          = { workspace = true }
- log                = { workspace = true }
- phoenix-hook       = { workspace = true }
- phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 387293cd..ec20aa57 100644
+index 57a5c1fe..246e013c 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -666,11 +666,7 @@ enum Action {
-    OpenInstallUrl,
+@@ -687,11 +687,7 @@ enum Action {
     InstallFromFile,
-    UninstallPlugin(String),
+    ExportPlugins,
+    ImportPlugins,
 -   InstallCatalog(String),
 -   /// A plugin a repository lists: the repository's index URL and the name.
 -   InstallFromRepo(String, String),
@@ -121,7 +107,7 @@ index 387293cd..ec20aa57 100644
     ToggleTheme(String),
     ImportThemeFile,
     ImportThemeUrl,
-@@ -792,7 +788,6 @@ unsafe extern "C" fn button_callback(
+@@ -819,7 +815,6 @@ unsafe extern "C" fn button_callback(
  /// Runs a pressed button's or element's action. `window` and `app` are the
  /// live GPUI handles from the callback; actions that do not open a page or
  /// touch GPUI pass null for both.
@@ -129,7 +115,7 @@ index 387293cd..ec20aa57 100644
  fn run(action: Action, window: *mut c_void, app: *mut c_void) {
     let _ = std::panic::catch_unwind(move || {
        match action {
-@@ -839,17 +834,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+@@ -866,17 +861,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
           Action::RestartWithoutPlugins => {
              std::thread::spawn(crate::safe_mode::restart_without_plugins);
           },
@@ -148,8 +134,8 @@ index 387293cd..ec20aa57 100644
           Action::EditPluginCode(name) => {
              let Some(source) = phoenix_runtime::source(&name) else {
                 phoenix_ui_desktop::toast(&format!("Could not read source for {name}"));
-@@ -890,45 +875,16 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
-          Action::ThemeSettings(file) => themes::open_settings(file),
+@@ -918,88 +903,16 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+          Action::DeleteIconPack(folder) => themes::confirm_delete_icon_pack(&folder),
           Action::OpenThemesFolder => themes::open_folder(),
           Action::OpenPluginsFolder => plugins::open_folder(),
 -         Action::InstallCatalog(name) => {
@@ -171,19 +157,62 @@ index 387293cd..ec20aa57 100644
 -fn open_add_repository() {
 -   crate::modal::open_prompt(crate::modal::Prompt {
 -      title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
--      on_submit: Arc::new(|text| {
--         match phoenix_runtime::repos::add(&text) {
--            Ok(url) => {
--               let label = phoenix_runtime::repos::label(&url);
--               phoenix_ui_desktop::toast(&format!("Added repository {label}"));
--            },
--            Err(err) => {
--               log::warn!("sunbird settings: add repository: {err}");
--               phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
--            },
--         }
--      }),
+-      on_submit: Arc::new(confirm_repository),
 -   });
+-}
+-
+-/// Asks before adding repository `text`, since its plugins run with the
+-/// user's Discord session and nobody has checked them.
+-fn confirm_repository(text: String) {
+-   use crate::modal::{
+-      ModalButton,
+-      ModalSection,
+-      PageModalSpec,
+-   };
+-
+-   let page_id = Arc::new(OnceLock::<u64>::new());
+-   let close_id = Arc::clone(&page_id);
+-   let body = format!(
+-      "Plugins from {text} run inside Discord as you: they can read your messages, send messages \
+-       and change your account. Sunbird does not review them.\n\nAdd it only if you trust whoever \
+-       runs it."
+-   );
+-   let id = crate::modal::open_page(PageModalSpec {
+-      title:    "Add this repository?".to_owned(),
+-      sections: vec![
+-         ModalSection::Text {
+-            title: Some("Unreviewed plugins".to_owned()),
+-            text:  body,
+-         },
+-         ModalSection::Footer(vec![ModalButton {
+-            label:    "Add Repository".to_owned(),
+-            icon:     None,
+-            size:     None,
+-            danger:   true,
+-            primary:  false,
+-            on_press: Arc::new(move || {
+-               if let Some(&id) = close_id.get() {
+-                  crate::modal::close_page(id);
+-               }
+-               let text = text.clone();
+-               std::thread::spawn(move || {
+-                  match phoenix_runtime::repos::add(&text) {
+-                     Ok(url) => {
+-                        let label = phoenix_runtime::repos::label(&url);
+-                        phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+-                     },
+-                     Err(err) => {
+-                        log::warn!("sunbird settings: add repository: {err}");
+-                        phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
+-                     },
+-                  }
+-               });
+-            }),
+-         }]),
+-      ],
+-      frames:   Vec::new(),
+-   });
+-   let _ = page_id.set(id);
 -}
 -
 -/// Installs plugin `name` as repository `repo` last listed it.
@@ -199,7 +228,7 @@ index 387293cd..ec20aa57 100644
  fn announce_install(
     name: &str,
 diff --git a/crates/runtime-desktop/src/gpui/catalog.rs b/crates/runtime-desktop/src/gpui/catalog.rs
-index 8ae86bf5..ea9f543c 100644
+index 230631af..cd45d0ee 100644
 --- a/crates/runtime-desktop/src/gpui/catalog.rs
 +++ b/crates/runtime-desktop/src/gpui/catalog.rs
 @@ -1,19 +1,11 @@
@@ -238,34 +267,42 @@ index 8ae86bf5..ea9f543c 100644
  pub(super) fn render_tab(
     b: &Builder,
     root: RawDiv,
-@@ -61,58 +53,63 @@ pub(super) fn render_tab(
+@@ -61,61 +53,67 @@ pub(super) fn render_tab(
           })
           .collect(),
     };
--   let mut buttons = b.h_row(6.0, false);
--   buttons = b.push_button(
--      buttons,
--      "sunbird-catalog-add-repo",
--      "+ Repository",
--      BtnVariant::Secondary,
--      BtnSize::Small,
--      Action::AddRepository,
--   );
--   buttons = b.push_button(
--      buttons,
-+   let mut actions = b.h_row(12.0, false);
-+   actions = hide_installed(b, actions, ui.catalog_installed);
-+   actions = b.push_button(
-+      actions,
-       "sunbird-catalog-refresh",
-       "Refresh",
-       BtnVariant::Secondary,
-       BtnSize::Small,
-       Action::RefreshCatalog,
-    );
--   let mut actions = b.h_row(12.0, false);
--   actions = hide_installed(b, actions, ui.catalog_installed);
--   actions = b.push_div(actions, buttons);
+-   // Icons with tooltips, like the plugins page's.
++   // An icon with a tooltip, like the plugins page's.
+    let mut buttons = b.h_row(2.0, false);
+-   for (id, icon, label, action) in [
+-      (
+-         "sunbird-catalog-add-repo",
+-         "PlusLarge",
+-         "Add Repository",
+-         Action::AddRepository,
+-      ),
+-      (
+-         "sunbird-catalog-refresh",
+-         "Refresh",
+-         "Refresh",
+-         Action::RefreshCatalog,
+-      ),
+-   ] {
+-      if let Some(mut tool) = b.tool_button(id, icon, label, b.theme.muted, action) {
+-         b.push_any(&mut buttons, &mut tool);
+-      }
++   if let Some(mut tool) = b.tool_button(
++      "sunbird-catalog-refresh",
++      "Refresh",
++      "Refresh",
++      b.theme.muted,
++      Action::RefreshCatalog,
++   ) {
++      b.push_any(&mut buttons, &mut tool);
+    }
+    let mut actions = b.h_row(12.0, false);
+    actions = hide_installed(b, actions, ui.catalog_installed);
+    actions = b.push_div(actions, buttons);
 -   let (mut root, query) = super::page::toolbar(b, root, search, &dropdown, actions);
 -
 -   repos::fetch_all(false);
@@ -339,7 +376,7 @@ index 8ae86bf5..ea9f543c 100644
           (!ours || ui.catalog_installed == Installed::Shown).then(|| item_card(b, item, ours))
        })
        .collect();
-@@ -163,131 +160,17 @@ fn hide_installed(b: &Builder, row: RawDiv, installed: Installed) -> RawDiv {
+@@ -167,132 +165,17 @@ fn hide_installed(b: &Builder, row: RawDiv, installed: Installed) -> RawDiv {
     )
  }
  
@@ -426,14 +463,15 @@ index 8ae86bf5..ea9f543c 100644
 -      });
 -      let mut row = b.h_row(12.0, true);
 -      row = b.push_div(row, text);
--      row = b.push_button(
--         row,
+-      if let Some(mut remove) = b.tool_button(
 -         &format!("sunbird-repo-remove-{index}"),
--         "Remove",
--         BtnVariant::Critical,
--         BtnSize::Small,
+-         "Trash",
+-         "Remove Repository",
+-         b.theme.danger,
 -         Action::RemoveRepository(repo.url.clone()),
--      );
+-      ) {
+-         b.push_any(&mut row, &mut remove);
+-      }
 -      card = b.push_div(card, row);
 -   }
 -   card
@@ -476,7 +514,7 @@ index 8ae86bf5..ea9f543c 100644
  
     let variant = if installed {
        BtnVariant::Secondary
-@@ -303,10 +186,7 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
+@@ -308,10 +191,7 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
           if installed { "Reinstall" } else { "Install" },
           variant,
           BtnSize::Small,
@@ -502,10 +540,10 @@ index 09ed42dc..1bd889ca 100644
           BtnVariant::Primary,
           Action::ApplyUpdates,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 726ee529..e5b4b51c 100644
+index 8b77fdd7..ba7aa942 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -1445,7 +1445,7 @@ impl Platform for Desktop {
+@@ -1774,7 +1774,7 @@ impl Platform for Desktop {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
@@ -515,10 +553,10 @@ index 726ee529..e5b4b51c 100644
           },
           Notice::PluginsUpdated(names) if !names.is_empty() => {
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 0dd81c82..225588a9 100644
+index c907ef93..15a9d8f2 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -392,7 +392,7 @@ impl Platform for Mobile {
+@@ -402,7 +402,7 @@ impl Platform for Mobile {
           Notice::UpdateAvailable(update) => {
              let body = format!(
                 "Updated plugins: {}, tap to update now",
@@ -528,31 +566,388 @@ index 0dd81c82..225588a9 100644
              banners::show_banner(
                 "Plugin updates available".to_owned(),
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index a49d1f69..f61e5dba 100644
+index 92db0f68..a1c1c72f 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
-@@ -311,6 +311,7 @@ fn listed(index: usize) {
+@@ -7,11 +7,6 @@ use phoenix_runtime::{
+    Control,
+    PluginInfo,
+    installer::Installed,
+-   repos::{
+-      self,
+-      Fetch,
+-      Repo,
+-   },
+    update::Catalog,
+ };
+ use phoenix_themes::{
+@@ -102,7 +97,6 @@ const fn feedback(pressed: Press) -> bool {
+          | Press::ToggleHideInstalled
+          | Press::OpenPlugin(_)
+          | Press::Listed(_)
+-         | Press::RepoListed(..)
+    )
+ }
+ 
+@@ -131,7 +125,6 @@ fn submit(field: Field) {
+       Field::ThemeUrl if !input.is_empty() => theme_status(crate::themes::looks::download(input)),
+       Field::IconUrl if !input.is_empty() => icon_status(download_icon(input)),
+       Field::ThemeParam(theme, at) => pick_param(theme, at, |param, _| typed(param, input)),
+-      Field::Repository if !input.is_empty() => add_repo(draft.clone()),
+       Field::Setting(index, at) => {
+          let Some(plugin) = plugin(index) else {
+             return;
+@@ -169,7 +162,6 @@ fn submit(field: Field) {
+       | Field::Install
+       | Field::ThemeUrl
+       | Field::IconUrl
+-      | Field::Repository
+       | Field::Search(_)
+       | Field::Code(_) => {},
+    }
+@@ -250,9 +242,6 @@ fn press(pressed: Press) {
+          }
+       },
+       Press::Listed(index) => listed(index),
+-      Press::RepoListed(repo, index) => repo_listed(repo, index),
+-      Press::RemoveRepo(index) => remove_repo(index),
+-      Press::RefetchRepos => repos::fetch_all(true),
+       Press::CheckUpdates => phoenix_runtime::update::check_now(),
+       Press::ApplyUpdate => {
+          phoenix_runtime::update::apply();
+@@ -270,10 +259,7 @@ fn press(pressed: Press) {
+          let mut settings = settings();
+          settings.hide_installed = !settings.hide_installed;
+       },
+-      Press::OpenInstall => {
+-         phoenix_runtime::update::fetch_catalog();
+-         repos::fetch_all(false);
+-      },
++      Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
+       Press::PluginEntry(id) => crate::js::settings_entry_pressed(id),
+       Press::OpenMain
+       | Press::OpenPlugins
+@@ -499,157 +485,17 @@ fn listed(index: usize) {
        .cloned();
     match present {
        None => {
 +         let plugin = plugin.clone();
           let name = plugin.name.clone();
-          {
-             let mut state = settings();
-@@ -322,7 +323,7 @@ fn listed(index: usize) {
-          // Off the worker, so the page shows the download while it runs and
-          // a second tap finds it underway.
-          std::thread::spawn(move || {
--            installed(phoenix_runtime::update::install_listed(&name), &name);
-+            installed(phoenix_runtime::update::install_listed(&plugin), &name);
-             settings().installing.retain(|other| *other != name);
-             if let Some(worker) = WORKER.get() {
-                let _ = worker.send(Job::Refresh);
+          download(plugin.name.clone(), move || {
+-            phoenix_runtime::update::install_listed(&name)
++            phoenix_runtime::update::install_listed(&plugin)
+          });
+       },
+-      Some(info) if info.installed && !repos::sources().contains_key(&info.name) => {
+-         uninstall_listed(&info.name);
+-      },
++      Some(info) if info.installed => uninstall_listed(&info.name),
+       Some(_) => {},
+    }
+ }
+ 
+-/// The same for a plugin a repository lists. Only a copy that came from that
+-/// repository is its to uninstall.
+-fn repo_listed(repo: usize, index: usize) {
+-   let Some(Repo {
+-      url,
+-      state: Fetch::Loaded(listed),
+-   }) = repos::list().into_iter().nth(repo)
+-   else {
+-      return;
+-   };
+-   let Some(plugin) = listed.into_iter().nth(index) else {
+-      return;
+-   };
+-   let present = settings()
+-      .plugins
+-      .iter()
+-      .find(|other| other.name == plugin.name)
+-      .cloned();
+-   match (present, plugin.download) {
+-      (None, Some(from)) => {
+-         let name = plugin.name.clone();
+-         download(plugin.name, move || repos::install(&url, &name, &from));
+-      },
+-      (Some(info), _) if info.installed && repos::sources().get(&info.name) == Some(&url) => {
+-         uninstall_listed(&info.name);
+-      },
+-      _ => {},
+-   }
+-}
+-
+-fn remove_repo(index: usize) {
+-   let Some(repo) = repos::list().into_iter().nth(index) else {
+-      return;
+-   };
+-   let status = match repos::remove(&repo.url) {
+-      Ok(()) => {
+-         (
+-            format!("Removed repository {}.", repo.label()),
+-            Color::String.argb(),
+-         )
+-      },
+-      Err(err) => {
+-         log::error!("removing repository {}: {err}", repo.url);
+-         (
+-            format!("Could not remove the repository: {err}"),
+-            Color::Error.argb(),
+-         )
+-      },
+-   };
+-   settings().install_status = Some(status);
+-}
+-
+-/// Adds the repository typed as `draft` once the user confirms it, off the
+-/// worker, since the sheet waits for an answer and adding one downloads its
+-/// plugin list. A failed or canceled add puts the text back as the field's
+-/// draft, so submitting it again tries again. One submitted while another is
+-/// still being added stays the field's draft, to submit once that one is done.
+-fn add_repo(draft: String) {
+-   {
+-      let mut state = settings();
+-      if state.adding_repo {
+-         state.drafts.insert(Field::Repository, draft);
+-         return;
+-      }
+-      state.adding_repo = true;
+-   }
+-   std::thread::spawn(move || {
+-      let input = draft.trim();
+-      if !confirm_repo(input) {
+-         let mut state = settings();
+-         state.adding_repo = false;
+-         state.drafts.entry(Field::Repository).or_insert(draft);
+-         drop(state);
+-         return;
+-      }
+-      settings().install_status =
+-         Some(("Adding the repository...".to_owned(), Color::Muted.argb()));
+-      if let Some(worker) = WORKER.get() {
+-         let _ = worker.send(Job::Refresh);
+-      }
+-      let added = repos::add(input);
+-      if let Err(err) = &added {
+-         log::error!("adding repository {input}: {err}");
+-      }
+-      let mut state = settings();
+-      state.adding_repo = false;
+-      state.install_status = Some(match added {
+-         Ok(url) => {
+-            (
+-               format!("Added repository {}.", repos::label(&url)),
+-               Color::String.argb(),
+-            )
+-         },
+-         Err(err) => {
+-            let status = (
+-               format!("Could not add the repository: {err}"),
+-               Color::Error.argb(),
+-            );
+-            state.drafts.entry(Field::Repository).or_insert(draft);
+-            status
+-         },
+-      });
+-      drop(state);
+-      if let Some(worker) = WORKER.get() {
+-         let _ = worker.send(Job::Refresh);
+-      }
+-   });
+-}
+-
+-/// Asks before adding repository `input`, since its plugins run with the
+-/// user's Discord session and nobody has checked them.
+-fn confirm_repo(input: &str) -> bool {
+-   use crate::patches::menu::{
+-      MenuItem,
+-      SheetBody,
+-      show,
+-   };
+-   let item = |label: &str, danger| {
+-      MenuItem {
+-         label: label.to_owned(),
+-         icon: None,
+-         danger,
+-      }
+-   };
+-   let body = SheetBody {
+-      text:      format!(
+-         "Plugins from {input} run inside Discord as you: they can read your messages, send \
+-          messages and change your account. Sunbird does not review them. Add it only if you \
+-          trust whoever runs it."
+-      ),
+-      monospace: false,
+-      highlight: false,
+-   };
+-   show(Some("Add this repository?".to_owned()), Some(body), vec![
+-      item("Add repository", true),
+-      item("Cancel", false),
+-   ]) == Some(0)
+-}
+-
+ /// Runs `install` for plugin `name` off the worker, so the page shows the
+ /// download while it runs and a second tap finds it underway.
+ fn download(
+diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
+index d5042c7d..aa4102d2 100644
+--- a/crates/runtime-mobile/src/settings/mod.rs
++++ b/crates/runtime-mobile/src/settings/mod.rs
+@@ -115,13 +115,6 @@ enum Press {
+    /// Installs or uninstalls a plugin the site lists, by its index in
+    /// [`phoenix_runtime::update::catalog`].
+    Listed(usize),
+-   /// The same for a plugin one of [`phoenix_runtime::repos::list`] lists, by
+-   /// the repository's index there and the plugin's in its index.
+-   RepoListed(usize, usize),
+-   /// Removes a repository, by its index in [`phoenix_runtime::repos::list`].
+-   RemoveRepo(usize),
+-   /// Fetches every repository's plugin list again.
+-   RefetchRepos,
+    Toggle(usize),
+    Reload(usize),
+    Uninstall(usize),
+@@ -201,7 +194,6 @@ enum Import {
+    Plugin,
+    Theme,
+    Icons,
+-   Repositories,
+ }
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+@@ -220,8 +212,6 @@ enum Field {
+    Search(Search),
+    /// A number or color `@param`, indexed like [`Press::ThemeParam`].
+    ThemeParam(usize, usize),
+-   /// A plugin repository to add.
+-   Repository,
+    /// A text or number setting, indexed like [`Press::Setting`].
+    Setting(usize, usize),
+    /// A plugin's code, by its index in [`phoenix_runtime::plugins`].
+@@ -307,8 +297,6 @@ struct Settings {
+    installing:     Vec<String>,
+    /// Whether the install page leaves out the plugins that are already installed.
+    hide_installed: bool,
+-   /// Whether a repository is being added now. Only one is at a time.
+-   adding_repo:    bool,
+ }
+ 
+ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
+@@ -331,7 +319,6 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
+       theme_status:   None,
+       installing:     Vec::new(),
+       hide_installed: false,
+-      adding_repo:    false,
+    })
+ });
+ 
+@@ -394,7 +381,6 @@ pub fn start() {
+                   match *field {
+                      Field::Eval
+                      | Field::Install
+-                     | Field::Repository
+                      | Field::ThemeUrl
+                      | Field::IconUrl
+                      | Field::Search(_)
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index ac4f86f1..efe0883c 100644
+index 7df386ad..fffc0e3b 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -144,7 +144,7 @@ fn sunbird_item() -> Option<Tree> {
+@@ -2,10 +2,6 @@
+ 
+ use phoenix_runtime::{
+    PluginInfo,
+-   repos::{
+-      self,
+-      Fetch,
+-   },
+    update::{
+       Catalog,
+       Listed,
+@@ -27,7 +23,6 @@ use crate::settings::{
+    ICON_RELOAD,
+    ICON_SEARCH,
+    ICON_SETTINGS,
+-   ICON_UNINSTALL,
+    Import,
+    Press,
+    Search,
+@@ -109,7 +104,6 @@ impl Import {
+          Self::Plugin => "Install from a link",
+          Self::Theme => "Import a theme",
+          Self::Icons => "Import an icon pack",
+-         Self::Repositories => "Repositories",
+       }
+    }
+ 
+@@ -118,29 +112,11 @@ impl Import {
+          Self::Plugin => (Field::Install, "https://example.com/plugin.js", "Install"),
+          Self::Theme => (Field::ThemeUrl, "https://.../name.theme.css", "Import"),
+          Self::Icons => (Field::IconUrl, "https://.../manifest.json", "Import"),
+-         Self::Repositories => {
+-            (
+-               Field::Repository,
+-               "owner/repo or an https:// index URL",
+-               "Add repository",
+-            )
+-         },
+       };
+-      let mut form = vec![text_field(
+-         field,
+-         Some(ICON_LINK),
+-         hint,
+-         "",
+-         InputKind::Text,
+-      )];
+-      if self == Self::Repositories {
+-         form.push(line(
+-            "Sunbird does not review plugins from repositories. Add only those of people you \
+-             trust.",
+-            Color::Muted.argb(),
+-         ));
+-      }
+-      form.push(button(action, Press::Submit(field)));
++      let form = vec![
++         text_field(field, Some(ICON_LINK), hint, "", InputKind::Text),
++         button(action, Press::Submit(field)),
++      ];
+       let mut sections = vec![column(12.0, form)];
+       if matches!(self, Self::Theme | Self::Icons) {
+          let press = if self == Self::Theme {
+@@ -158,33 +134,6 @@ impl Import {
+       if let Some((message, color)) = status {
+          sections.push(line(message, *color));
+       }
+-      if self == Self::Repositories {
+-         for (at, repo) in repos::list().iter().enumerate() {
+-            let mut rows = Vec::new();
+-            match &repo.state {
+-               Fetch::Failed(err) => {
+-                  rows.push(load_failed(err));
+-                  rows.push(button_row(
+-                     "Try again",
+-                     ICON_RELOAD,
+-                     Some(Press::RefetchRepos),
+-                     false,
+-                  ));
+-               },
+-               Fetch::Unfetched | Fetch::Loading => {
+-                  rows.push(line("Loading the plugin list...", Color::Muted.argb()));
+-               },
+-               Fetch::Loaded(_) => {},
+-            }
+-            rows.push(button_row(
+-               "Remove repository",
+-               ICON_UNINSTALL,
+-               Some(Press::RemoveRepo(at)),
+-               false,
+-            ));
+-            sections.push(section(&repo.label(), rows));
+-         }
+-      }
+       sections
+    }
+ }
+@@ -361,7 +310,7 @@ fn sunbird_item() -> Option<Tree> {
     let subtitle = if busy {
        status.unwrap_or_else(|| "Updating...".to_owned())
     } else {
@@ -560,8 +955,8 @@ index ac4f86f1..efe0883c 100644
 +      summary(&update.plugin_names())
     };
     let trailing = if busy {
-       label("Updating", 14.0, 700, BLURPLE)
-@@ -164,23 +164,20 @@ fn sunbird_item() -> Option<Tree> {
+       label("Updating", 14.0, 700, Role::Brand.argb())
+@@ -381,28 +330,24 @@ fn sunbird_item() -> Option<Tree> {
  }
  
  /// "a, b and 3 more have updates".
@@ -584,42 +979,190 @@ index ac4f86f1..efe0883c 100644
     }
  }
  
--/// The site's plugins, each with an Install button, or Uninstall once
--/// downloaded, under a switch that leaves out the ones already installed when
--/// `hide_installed`. One bundled in the APK cannot go.
-+/// The plugins in Rayward's index, each with an Install button, or Uninstall
-+/// once downloaded, under a switch that leaves out the ones already installed
-+/// when `hide_installed`. One bundled in the APK cannot go.
- fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bool) -> Vec<Tree> {
+-/// The site's plugins as cards with their install buttons, filtered by the
+-/// search box and, when `hide_installed`, leaving out the ones installed. A
+-/// bundled one cannot go.
++/// The plugins in Rayward's index as cards with their install buttons, filtered
++/// by the search box and, when `hide_installed`, leaving out the ones
++/// installed. A bundled one cannot go.
+ fn listed_sections(
+    plugins: &[PluginInfo],
+    installing: &[String],
+    hide_installed: bool,
+-   sources: &repos::Sources,
+ ) -> Vec<Tree> {
     let listed = match phoenix_runtime::update::catalog() {
        Catalog::Unfetched | Catalog::Loading => {
-@@ -213,14 +210,14 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bo
-    rows.extend(listed.iter().enumerate().filter_map(|(index, plugin)| {
-       let present = plugins.iter().find(|other| other.name == plugin.name);
-       if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
--         return Some(value_row(&plugin.name, "Unsupported"));
-+         return Some(value_row(&plugin.title, "Unsupported"));
+@@ -419,14 +364,7 @@ fn listed_sections(
+       Catalog::Loaded(listed) => listed,
+    };
+    let mut sections = vec![section("From Sunbird", Vec::new())];
+-   sections.extend(catalog_cards(
+-      &listed,
+-      plugins,
+-      installing,
+-      hide_installed,
+-      sources,
+-      None,
+-   ));
++   sections.extend(catalog_cards(&listed, plugins, installing, hide_installed));
+    sections
+ }
+ 
+@@ -435,8 +373,6 @@ fn catalog_cards(
+    plugins: &[PluginInfo],
+    installing: &[String],
+    hide_installed: bool,
+-   sources: &repos::Sources,
+-   repo: Option<usize>,
+ ) -> Vec<Tree> {
+    let mut cards = Vec::new();
+    let mut skipped_installed = false;
+@@ -451,12 +387,12 @@ fn catalog_cards(
+          skipped_installed = true;
+          continue;
        }
-       if present.is_some() && hide_installed {
-          return None;
-       }
--      let subtitle = plugin.warning.as_ref().map_or_else(
-+      let subtitle = plugin.disclosure.as_ref().map_or_else(
-          || plugin.description.clone(),
--         |warning| format!("{} \u{26A0} {warning}", plugin.description),
-+         |disclosure| format!("{} \u{26A0} {disclosure}", plugin.description),
-       );
-       let trailing = match present {
-          None if installing.contains(&plugin.name) => {
-@@ -235,7 +232,7 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bo
+-      // The same name can appear in multiple sources. Only the source the
+-      // copy came from can offer to uninstall it.
+-      let ours = sources.get(&plugin.name) == plugin.repo.as_ref();
+-      let press = repo.map_or(Press::Listed(index), |at| Press::RepoListed(at, index));
+       cards.push(plugin_row(
+-         plugin, present, installing, ours, supported, press,
++         plugin,
++         present,
++         installing,
++         supported,
++         Press::Listed(index),
+       ));
+    }
+    cards.push(if skipped_installed && cards.is_empty() {
+@@ -478,7 +414,6 @@ fn plugin_row(
+    plugin: &Listed,
+    present: Option<&PluginInfo>,
+    installing: &[String],
+-   ours: bool,
+    supported: bool,
+    press: Press,
+ ) -> Tree {
+@@ -494,19 +429,17 @@ fn plugin_row(
+    };
+    let trailing = match present {
+       None if supported && !installing => Some(pill("Install", press)),
+-      Some(other) if other.installed && ours && !installing => {
+-         Some(small_button("Uninstall", press, true))
+-      },
++      Some(other) if other.installed && !installing => Some(small_button("Uninstall", press, true)),
+       _ => None,
+    };
+    plugin_tile(
+-      &plugin.name,
+-      plugin.version.as_deref(),
++      &plugin.title,
++      None,
+       &plugin.description,
+       subtitle,
+       supported,
+       trailing,
+-      plugin.warning.as_deref(),
++      plugin.disclosure.as_deref(),
+    )
+ }
+ 
+@@ -539,7 +472,7 @@ fn debug_section() -> Tree {
+    section("Debug", debug_rows)
+ }
+ 
+-fn install_controls(repositories: usize) -> Tree {
++fn install_controls() -> Tree {
+    let list_button = |title, icon, press| {
+       let mut group = Tree::from_template(&templates().group);
+       group.kids.push(button_row(title, icon, Some(press), false));
+@@ -559,12 +492,6 @@ fn install_controls(repositories: usize) -> Tree {
+             Some(Press::PickFile),
+             false,
+          ),
+-         button_row(
+-            &format!("{} ({repositories})", Import::Repositories.title()),
+-            ICON_PLUGIN,
+-            Some(Press::OpenImport(Import::Repositories)),
+-            true,
+-         ),
+       ]),
+       row(6.0, vec![
+          list_button("Copy list", ICON_EXPORT, Press::ExportList),
+@@ -579,9 +506,8 @@ pub fn install_sections(
+    installing: &[String],
+    hide_installed: bool,
+ ) -> Vec<Tree> {
+-   let added = repos::list();
+    let mut sections = vec![
+-      install_controls(added.len()),
++      install_controls(),
+       search_section(Search::Catalog),
+       section("", vec![switch_row(
+          None,
+@@ -595,31 +521,6 @@ pub fn install_sections(
+    if let Some((message, color)) = status {
+       sections.push(line(message, *color));
+    }
+-   let sources = repos::sources();
+-   sections.extend(listed_sections(
+-      plugins,
+-      installing,
+-      hide_installed,
+-      &sources,
+-   ));
+-   for (at, repo) in added.iter().enumerate() {
+-      sections.push(section(&repo.label(), Vec::new()));
+-      match &repo.state {
+-         Fetch::Unfetched | Fetch::Loading => {
+-            sections.push(line("Loading the plugin list...", Color::Muted.argb()));
+-         },
+-         Fetch::Failed(err) => sections.push(load_failed(err)),
+-         Fetch::Loaded(listed) => {
+-            sections.extend(catalog_cards(
+-               listed,
+-               plugins,
+-               installing,
+-               hide_installed,
+-               &sources,
+-               Some(at),
+-            ));
+-         },
+-      }
+-   }
++   sections.extend(listed_sections(plugins, installing, hide_installed));
+    sections
+ }
+diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
+index d1330e8a..e7972ea0 100644
+--- a/crates/runtime-mobile/src/settings/render.rs
++++ b/crates/runtime-mobile/src/settings/render.rs
+@@ -313,14 +313,11 @@ impl Settings {
+          ) => Vec::new(),
+          Job::Refresh
+          | Job::Press(
+-            Press::Submit(Field::Repository | Field::Setting(..) | Field::ThemeParam(..))
++            Press::Submit(Field::Setting(..) | Field::ThemeParam(..))
+             | Press::SaveCode(_)
+             | Press::Reload(_)
+             | Press::ApplyUpdate
+             | Press::Listed(_)
+-            | Press::RepoListed(..)
+-            | Press::RemoveRepo(_)
+-            | Press::RefetchRepos
+             | Press::ThemeParam(..),
+          )
+          | Job::Picked(_)
+@@ -404,7 +401,7 @@ impl Settings {
+             let status = match page {
+                Import::Theme => &self.theme_status,
+                Import::Icons => &None,
+-               Import::Plugin | Import::Repositories => &self.install_status,
++               Import::Plugin => &self.install_status,
+             };
+             (page.title().to_owned(), page.sections(status.as_ref()))
           },
-          Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
-       };
--      Some(listed_row(&plugin.name, &subtitle, trailing))
-+      Some(listed_row(&plugin.title, &subtitle, trailing))
-    }));
-    if hide_installed && rows.len() == 1 {
-       rows.push(button_row(
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
 index 30571987..77d6de3a 100644
 --- a/crates/runtime/Cargo.toml
@@ -655,20 +1198,20 @@ index c9cbca04..f54a94dc 100644
 +   println!("cargo:rustc-env=RAYWARD_PUBLIC_BASE={public_base}");
  }
 diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
-index b1c0ca73..9c9625b2 100644
+index 1bc4ec24..9fb7ccf9 100644
 --- a/crates/runtime/src/fetch.rs
 +++ b/crates/runtime/src/fetch.rs
-@@ -133,7 +133,7 @@ fn origin(url: &str) -> String {
+@@ -221,7 +221,7 @@ fn origin(url: &str) -> String {
  }
  
  /// `location` read against `base`, per RFC 3986's reference forms.
 -pub(crate) fn resolve(base: &str, location: &str) -> String {
 +fn resolve(base: &str, location: &str) -> String {
-    if location.starts_with("http://") || location.starts_with("https://") {
-       return location.to_owned();
-    }
+    for scheme in ["http://", "https://"] {
+       if location.get(..scheme.len()).is_some_and(|it| it.eq_ignore_ascii_case(scheme)) {
+          return format!("{scheme}{}", &location[scheme.len()..]);
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 48ad46b5..9e2a623b 100644
+index b5e5b6b8..14ccbb10 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -16,7 +16,6 @@ use std::{
@@ -688,18 +1231,18 @@ index 48ad46b5..9e2a623b 100644
  pub mod account;
  pub mod arguments;
  mod atomic_file;
-@@ -61,10 +58,8 @@ pub mod native;
- pub mod permissions;
+@@ -63,10 +60,8 @@ pub mod permissions;
  mod platform;
+ pub mod plugin_list;
  mod plugin_platform;
 -mod plugin_registry;
  pub mod presence;
  pub mod remote;
 -pub mod repos;
+ mod settings;
  pub mod store;
  pub mod traffic;
- pub mod update;
-@@ -186,11 +181,15 @@ pub enum Error {
+@@ -215,11 +210,15 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -720,7 +1263,7 @@ index 48ad46b5..9e2a623b 100644
     },
     #[error("{url}: the download's sha256 is {actual}, not {expected}")]
     Checksum {
-@@ -565,11 +564,6 @@ pub fn intercept_response(
+@@ -619,11 +618,6 @@ pub fn intercept_response(
     }
  }
  
@@ -732,7 +1275,7 @@ index 48ad46b5..9e2a623b 100644
  /// `bytes` as lowercase hex.
  #[must_use]
  pub fn hex(bytes: &[u8]) -> String {
-@@ -581,47 +575,15 @@ pub fn hex(bytes: &[u8]) -> String {
+@@ -635,47 +629,15 @@ pub fn hex(bytes: &[u8]) -> String {
        })
  }
  
@@ -783,7 +1326,7 @@ index 48ad46b5..9e2a623b 100644
  }
  
  /// Whether a wasm plugin wants to see outgoing messages.
-@@ -980,7 +942,7 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+@@ -1073,7 +1035,7 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
        installer::Link::Gist { id, anchor } => installer::gist(url, &id, anchor.as_deref())?,
     };
     let bytes = fetch::get(&download)?;
@@ -792,7 +1335,7 @@ index 48ad46b5..9e2a623b 100644
  }
  
  /// [`install`] for a plugin updating itself.
-@@ -997,7 +959,7 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -1090,7 +1052,7 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
                 "{name} was removed or replaced before its update finished"
              ));
           }
@@ -801,7 +1344,7 @@ index 48ad46b5..9e2a623b 100644
              update::Outcome::Installed => Ok(()),
              update::Outcome::Declined(adds) => {
                 Err(format!(
-@@ -1023,6 +985,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -1116,6 +1078,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
     }
  }
  
@@ -818,7 +1361,7 @@ index 48ad46b5..9e2a623b 100644
  /// The text at `url`, refused unless its sha256 is `sha256`.
  fn verified(url: &str, sha256: &str) -> Result<String, Error> {
     let bytes = fetch::get(url)?;
-@@ -1059,24 +1031,18 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
+@@ -1152,24 +1124,18 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
           other => other,
        }
     })?;
@@ -846,7 +1389,7 @@ index 48ad46b5..9e2a623b 100644
           needs_restart(&name);
           return Ok(installer::Installed { name, replaced });
        }
-@@ -1089,7 +1055,6 @@ fn add(
+@@ -1182,7 +1148,6 @@ fn add(
     installer::check(&name, &source)?;
     let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
     save_source(&name, source)?;
@@ -854,7 +1397,7 @@ index 48ad46b5..9e2a623b 100644
     needs_restart(&name);
     Ok(installer::Installed { name, replaced })
  }
-@@ -1107,10 +1072,6 @@ pub(crate) fn file_lock() -> std::sync::MutexGuard<'static, ()> {
+@@ -1200,10 +1165,6 @@ pub(crate) fn file_lock() -> std::sync::MutexGuard<'static, ()> {
  /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
  pub fn save_wasm(name: &str, bytes: &[u8]) -> Result<(), Error> {
     let _guard = file_lock();
@@ -865,7 +1408,7 @@ index 48ad46b5..9e2a623b 100644
     let state = STATE.get().ok_or(Error::NotStarted)?;
     let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
     let dir = state.plugins_dir();
-@@ -1133,7 +1094,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+@@ -1226,7 +1187,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
     host.load_checked(
        name,
        wasm::Source::file(file, bytes),
@@ -873,7 +1416,7 @@ index 48ad46b5..9e2a623b 100644
        choices,
        checked,
        state.storage_path(name),
-@@ -1240,7 +1200,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+@@ -1333,7 +1293,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
        let file = state.plugins_dir().join(format!("{name}.wasm"));
        std::fs::remove_file(&file).map_err(io_error(&file))?;
        native::forget(name);
@@ -881,7 +1424,7 @@ index 48ad46b5..9e2a623b 100644
        let Some(prepared) = prepared else {
           host.unload(name);
           return Ok(Uninstalled::Removed);
-@@ -1251,7 +1210,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+@@ -1344,7 +1303,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
     let file = state.plugins_dir().join(format!("{name}.js"));
     std::fs::remove_file(&file).map_err(io_error(&file))?;
     native::forget(name);
@@ -889,12 +1432,93 @@ index 48ad46b5..9e2a623b 100644
     Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
  }
  
+diff --git a/crates/runtime/src/plugin_list.rs b/crates/runtime/src/plugin_list.rs
+index 7f82fa6b..1a12bc43 100644
+--- a/crates/runtime/src/plugin_list.rs
++++ b/crates/runtime/src/plugin_list.rs
+@@ -168,7 +168,7 @@ fn parse(bytes: &[u8]) -> Result<List, ListError> {
+ pub struct Imported {
+    pub applied:   usize,
+    pub installed: Vec<String>,
+-   /// Not installed here and not in Sunbird's catalog for this build.
++   /// Not installed here and not in Rayward's catalog for this build.
+    pub missing:   Vec<String>,
+    pub failed:    Vec<String>,
+    /// Settings this install's plugins don't have, or values they don't take.
+@@ -197,7 +197,7 @@ impl fmt::Display for Imported {
+ 
+ /// Applies a plugin list, `None` when the user declined.
+ ///
+-/// Installs the list's plugins this install lacks from Sunbird's catalog,
++/// Installs the list's plugins this install lacks from Rayward's catalog,
+ /// then sets each plugin's switch and settings as the list has them. Plugins
+ /// and settings this install can't take are counted and skipped. Asks first,
+ /// so it blocks.
+@@ -207,7 +207,7 @@ pub fn import(bytes: &[u8]) -> Result<Option<Imported>, ListError> {
+    let have = crate::plugins();
+    let mut wanted = Vec::new();
+    for entry in &list.plugins {
+-      if !crate::repos::plugin_name(&entry.name) {
++      if !plugin_name(&entry.name) {
+          done.missing.push(entry.name.chars().take(64).collect());
+       } else if !have.iter().any(|plugin| plugin.name == entry.name) {
+          wanted.push(entry.name.as_str());
+@@ -232,7 +232,7 @@ pub fn import(bytes: &[u8]) -> Result<Option<Imported>, ListError> {
+       return Ok(None);
+    }
+    for item in install {
+-      match crate::update::install_item(item) {
++      match crate::update::install_listed(item) {
+          Ok(_) => done.installed.push(item.name.clone()),
+          Err(err) => {
+             log::warn!("plugin list: install {}: {err}", item.name);
+@@ -268,6 +268,14 @@ pub fn import(bytes: &[u8]) -> Result<Option<Imported>, ListError> {
+    Ok(Some(done))
+ }
+ 
++/// Whether `name` is safe as a file stem under `plugins/`.
++fn plugin_name(name: &str) -> bool {
++   (1..=64).contains(&name.len())
++      && name
++         .bytes()
++         .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
++}
++
+ /// Whether the user wants a list of `count` plugins applied, which installs
+ /// `install`. A platform with no dialog goes ahead, as its user just picked
+ /// the file.
+@@ -280,7 +288,7 @@ fn confirmed(count: usize, install: &[&crate::update::Listed]) -> bool {
+          .map(|item| item.name.as_str())
+          .collect::<Vec<_>>()
+          .join(", ");
+-      message = format!("{message} Installs {names} from Sunbird's catalog.");
++      message = format!("{message} Installs {names} from Rayward's catalog.");
+    }
+    let choices = [
+       ChoiceSpec::new("Import", false),
+diff --git a/crates/runtime/src/plugin_platform.rs b/crates/runtime/src/plugin_platform.rs
+index 93301563..6a30699a 100644
+--- a/crates/runtime/src/plugin_platform.rs
++++ b/crates/runtime/src/plugin_platform.rs
+@@ -85,8 +85,10 @@ mod tests {
+ 
+    #[test]
+    fn android_catalog_only_excludes_known_mismatches() {
+-      let missing: crate::update::Listed =
+-         serde_json::from_str(r#"{"name":"legacy","description":""}"#).unwrap();
++      let missing: crate::update::Listed = serde_json::from_str(
++         r#"{"name":"legacy","title":"Legacy","description":"","path":"legacy.js","sha256":""}"#,
++      )
++      .unwrap();
+       assert!(missing.platform.matches("android", "aarch64", true));
+       for (json, arm64, armv7, runs_on_arm64) in [
+          (r#""mobile""#, true, true, true),
 diff --git a/crates/runtime/src/plugin_registry.rs b/crates/runtime/src/plugin_registry.rs
 deleted file mode 100644
-index ce9d7b91..00000000
+index 8f74a862..00000000
 --- a/crates/runtime/src/plugin_registry.rs
 +++ /dev/null
-@@ -1,177 +0,0 @@
+@@ -1,195 +0,0 @@
 -//! Releases from the official plugins repository. The site archive
 -//! remains the fallback for older loaders and offline registries.
 -
@@ -937,6 +1561,8 @@ index ce9d7b91..00000000
 -   crc32:   u32,
 -   #[serde(rename = "min-sunbird")]
 -   minimum: Option<String>,
+-   #[serde(rename = "min-discord")]
+-   discord: Option<String>,
 -}
 -
 -pub struct Release {
@@ -947,10 +1573,12 @@ index ce9d7b91..00000000
 -
 -#[derive(Default)]
 -pub struct Releases {
--   pub available: BTreeMap<String, Release>,
+-   pub available:   BTreeMap<String, Release>,
+-   /// Only for the Android catalog, and only if no release explicitly matches.
+-   pub unconfirmed: BTreeMap<String, Release>,
 -   // Old site archives can also list registry plugins. An incompatible
 -   // release must not make the installer fall back to that older copy.
--   pub names:     BTreeSet<String>,
+-   pub names:       BTreeSet<String>,
 -}
 -
 -fn parse(bytes: &[u8], origin: &str, loader: &str) -> Option<Releases> {
@@ -968,6 +1596,7 @@ index ce9d7b91..00000000
 -      sha256,
 -      crc32,
 -      minimum,
+-      discord,
 -   } in index.plugins
 -   {
 -      let name = item.name.clone();
@@ -980,21 +1609,30 @@ index ce9d7b91..00000000
 -         return None;
 -      }
 -      releases.names.insert(name.clone());
--      if !item.platform.supported()
--         || loader < index.minimum.as_str()
+-      let candidates = if item.platform.supported() {
+-         &mut releases.available
+-      } else if item.platform.catalog_candidate() {
+-         &mut releases.unconfirmed
+-      } else {
+-         continue;
+-      };
+-      if loader < index.minimum.as_str()
 -         || minimum.as_deref().is_some_and(|min| loader < min)
--         || releases
--            .available
+-         || discord
+-            .as_deref()
+-            .is_some_and(crate::update::discord_outdated)
+-         || candidates
 -            .get(&name)
 -            .is_some_and(|old| !version.cmp_precedence(&old.version).is_gt())
 -      {
 -         continue;
 -      }
+-      item.version = Some(version.to_string());
 -      item.download = Some(Download {
 -         url:    format!("{origin}/{name}/{version}/plugin.wasm"),
 -         sha256: Some(sha256),
 -      });
--      releases.available.insert(name, Release {
+-      candidates.insert(name, Release {
 -         item,
 -         version,
 -         crc: crc32,
@@ -1035,6 +1673,10 @@ index ce9d7b91..00000000
 -      let loader = "2026.12.06.2239-ad03d8db";
 -      let releases = parse(valid.as_bytes(), ORIGINS[0], loader).expect("valid index");
 -      assert_eq!(releases.available["test"].version, Version::new(1, 10, 0));
+-      assert_eq!(
+-         releases.available["test"].item.version.as_deref(),
+-         Some("1.10.0")
+-      );
 -      let prerelease = valid.replace("1.9.0", "1.10.0-rc.1");
 -      let selected = parse(prerelease.as_bytes(), ORIGINS[0], loader).expect("prerelease");
 -      assert_eq!(selected.available["test"].version, Version::new(1, 10, 0));
@@ -1073,10 +1715,10 @@ index ce9d7b91..00000000
 -   }
 -}
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index 729dd885..a20d4598 100644
+index f1098b09..e253c24d 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -1024,7 +1024,11 @@ fn update_state() -> Reply {
+@@ -1047,7 +1047,11 @@ fn update_state() -> Reply {
        status:  crate::update::status(),
        found:   crate::update::found().map(|found| {
           Found {
@@ -1089,7 +1731,7 @@ index 729dd885..a20d4598 100644
           }
        }),
     })
-@@ -1195,7 +1199,18 @@ fn catalog_install(body: &[u8]) -> Reply {
+@@ -1218,7 +1222,18 @@ fn catalog_install(body: &[u8]) -> Reply {
        return err("400 Bad Request", "expected JSON with a name or a url");
     };
     let outcome = match (req.name, req.url) {
@@ -1111,10 +1753,10 @@ index 729dd885..a20d4598 100644
     };
 diff --git a/crates/runtime/src/repos.rs b/crates/runtime/src/repos.rs
 deleted file mode 100644
-index c84aca93..00000000
+index 61d80856..00000000
 --- a/crates/runtime/src/repos.rs
 +++ /dev/null
-@@ -1,753 +0,0 @@
+@@ -1,758 +0,0 @@
 -//! Plugin repositories the user adds beside the official catalog.
 -//!
 -//! A repository is an https URL to a JSON array of plugins, shaped like the
@@ -1221,6 +1863,8 @@ index c84aca93..00000000
 -struct Entry {
 -   name:        String,
 -   #[serde(default)]
+-   version:     Option<String>,
+-   #[serde(default)]
 -   description: String,
 -   #[serde(default)]
 -   warning:     Option<String>,
@@ -1268,6 +1912,7 @@ index c84aca93..00000000
 -         .transpose()?;
 -      Ok(Listed {
 -         name: self.name,
+-         version: self.version,
 -         description: self.description,
 -         warning: self.warning.filter(|warning| !warning.is_empty()),
 -         platform: self.platform,
@@ -1771,12 +2416,14 @@ index c84aca93..00000000
 -   #[test]
 -   fn reads_site_and_release_indexes() {
 -      let site = br#"[
--         {"name": "translate", "description": "Translates", "warning": ""},
+-         {"name": "translate", "description": "Translates", "warning": "", "version": "1.2.3"},
 -         {"name": "shader", "description": "Shades", "format": "wasm",
 -          "platform": ["linux-x86_64"]}
 -      ]"#;
 -      let listed = parse_index(INDEX, site).unwrap();
 -      assert_eq!(listed.len(), 2);
+-      assert_eq!(listed[0].version.as_deref(), Some("1.2.3"));
+-      assert_eq!(listed[1].version, None);
 -      assert_eq!(listed[0].warning, None);
 -      assert_eq!(listed[0].repo.as_deref(), Some(INDEX));
 -      assert_eq!(
@@ -1869,7 +2516,7 @@ index c84aca93..00000000
 -   }
 -}
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index ae73fccc..93289e55 100644
+index a830100e..56d409ac 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -1,11 +1,12 @@
@@ -1891,7 +2538,7 @@ index ae73fccc..93289e55 100644
     sync::{
        Mutex,
        MutexGuard,
-@@ -24,107 +25,51 @@ use crate::{
+@@ -24,113 +25,51 @@ use crate::{
  };
  /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
  pub const VERSION: &str = env!("PHOENIX_VERSION");
@@ -1914,6 +2561,10 @@ index ae73fccc..93289e55 100644
 -   /// Each plugin's `version`, which decides whether it updates.
 -   #[serde(default)]
 -   plugin_versions: BTreeMap<String, String>,
+-   /// Each plugin's `min-discord`, so an update the running Discord is too
+-   /// old for waits instead of replacing a copy that runs.
+-   #[serde(default, rename = "plugin_min_discord")]
+-   min_discord:     BTreeMap<String, String>,
 -}
 -
 -impl Site {
@@ -1987,6 +2638,8 @@ index ae73fccc..93289e55 100644
  #[derive(Clone, serde::Deserialize, serde::Serialize)]
  pub struct Listed {
     pub name:        String,
+-   #[serde(default, skip_serializing_if = "Option::is_none")]
+-   pub version:     Option<String>,
 +   pub title:       String,
     pub description: String,
 -   #[serde(default)]
@@ -2027,36 +2680,40 @@ index ae73fccc..93289e55 100644
  }
  
  /// The site's plugin list, fetched when the install page first opens.
-@@ -266,26 +211,12 @@ pub fn fetch_catalog() {
-       *catalog = Catalog::Loading;
-    }
-    thread::spawn(|| {
--      let fetched = crate::fetch::get(&format!("{ASSETS}plugins/index.json"))
--         .map_err(|err| err.to_string())
--         .and_then(|body| {
--            serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string())
--         });
--      let releases = crate::plugin_registry::fetch();
--      let fetched = if releases.names.is_empty() {
--         fetched
--      } else {
--         let mut listed = fetched.unwrap_or_default();
--         listed.retain(|item| !releases.names.contains(&item.name));
--         listed.extend(releases.available.into_values().map(|release| release.item));
--         listed.sort_by(|a, b| a.name.cmp(&b.name));
--         Ok(listed)
--      };
-+      let fetched = fetch_plugins();
-       *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = match fetched {
-          Ok(listed) => Catalog::Loaded(listed),
-          Err(err) => {
-             log::info!("plugin list: {err}");
--            Catalog::Failed(err)
-+            Catalog::Failed(err.to_string())
-          },
-       };
-       crate::refresh_settings();
-@@ -293,26 +224,26 @@ pub fn fetch_catalog() {
+@@ -284,30 +223,11 @@ pub fn catalog_now() -> Catalog {
+ }
+ 
+ fn load_catalog() -> Catalog {
+-   let fetched = crate::fetch::get(&format!("{ASSETS}plugins/index.json"))
+-      .map_err(|err| err.to_string())
+-      .and_then(|body| serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string()));
+-   let mut releases = crate::plugin_registry::fetch();
+-   let fetched = if releases.names.is_empty() {
+-      fetched
+-   } else {
+-      let mut listed = fetched.unwrap_or_default();
+-      listed.retain(|item| !releases.names.contains(&item.name));
+-      releases.unconfirmed.append(&mut releases.available);
+-      listed.extend(
+-         releases
+-            .unconfirmed
+-            .into_values()
+-            .map(|release| release.item),
+-      );
+-      listed.sort_by(|a, b| a.name.cmp(&b.name));
+-      Ok(listed)
+-   };
+-   let catalog = match fetched {
++   let catalog = match fetch_plugins() {
+       Ok(listed) => Catalog::Loaded(listed),
+       Err(err) => {
+          log::info!("plugin list: {err}");
+-         Catalog::Failed(err)
++         Catalog::Failed(err.to_string())
+       },
+    };
+    *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = catalog.clone();
+@@ -316,26 +236,26 @@ fn load_catalog() -> Catalog {
  }
  
  /// Installs a plugin the site lists.
@@ -2102,7 +2759,7 @@ index ae73fccc..93289e55 100644
  }
  
  /// Whether a plugin that needs loader `min_sunbird` is held back on this one.
-@@ -326,67 +257,21 @@ pub fn outdated(min_sunbird: &str) -> bool {
+@@ -387,76 +307,21 @@ fn is_day(date: &str) -> bool {
  
  /// Asks the site what this install lacks, and remembers it for [`found`].
  /// `None` means up to date.
@@ -2149,15 +2806,8 @@ index ae73fccc..93289e55 100644
 -      ) else {
 -         continue;
 -      };
--      if component {
--         wasm.insert(plugin.name.clone());
--      }
--      plugin_crcs.insert(plugin.name.clone(), crc);
--      plugins.push(plugin.name);
--   }
--   for newer in crate::repos::updates(&from_repos) {
--      if newer.wasm {
--         wasm.insert(newer.name.clone());
+-      if let Some(min) = site.min_discord.get(&plugin.name)
+-         && discord_outdated(min)
 +   for plugin in crate::plugins()
 +      .into_iter()
 +      .filter(|plugin| plugin.state.supported())
@@ -2165,13 +2815,28 @@ index ae73fccc..93289e55 100644
 +      if let Some(entry) = listed.iter().find(|entry| entry.name == plugin.name)
 +         && crate::source(&plugin.name)
 +            .is_some_and(|source| crate::sha256_hex(source.as_bytes()) != entry.sha256)
-+      {
+       {
+-         log::info!(
+-            "{}'s update needs a Discord build from {min}, held back",
+-            plugin.name
+-         );
+-         continue;
+-      }
+-      if component {
+-         wasm.insert(plugin.name.clone());
 +         plugins.push(entry.clone());
        }
+-      plugin_crcs.insert(plugin.name.clone(), crc);
+-      plugins.push(plugin.name);
+    }
+-   for newer in crate::repos::updates(&from_repos) {
+-      if newer.wasm {
+-         wasm.insert(newer.name.clone());
+-      }
 -      plugin_crcs.insert(newer.name.clone(), newer.crc);
 -      origins.insert(newer.name.clone(), newer.download);
 -      plugins.push(newer.name);
-    }
+-   }
 -   let update = (!plugins.is_empty()).then_some(Update {
 -      plugins,
 -      plugin_crcs,
@@ -2182,7 +2847,7 @@ index ae73fccc..93289e55 100644
     FOUND
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
-@@ -395,64 +280,13 @@ fn query() -> Result<Option<Update>, String> {
+@@ -465,64 +330,13 @@ fn query() -> Result<Option<Update>, String> {
     Ok(update)
  }
  
@@ -2248,7 +2913,7 @@ index ae73fccc..93289e55 100644
     let answer = query();
     match &answer {
        Ok(Some(_)) => {},
-@@ -463,7 +297,7 @@ fn query_logged() -> Result<Option<Update>, String> {
+@@ -533,7 +347,7 @@ fn query_logged() -> Result<Option<Update>, String> {
  }
  
  fn announce(update: &Update) {
@@ -2257,7 +2922,7 @@ index ae73fccc..93289e55 100644
     if let Some(platform) = crate::platform() {
        platform.notify(Notice::UpdateAvailable(update));
     }
-@@ -523,15 +357,24 @@ pub fn apply() {
+@@ -593,15 +407,24 @@ pub fn apply() {
     thread::spawn(move || {
        // The last check ran when Discord started, and the site may have shipped
        // since, so what it found can be out of date by the time this runs.
@@ -2291,7 +2956,7 @@ index ae73fccc..93289e55 100644
        };
        let mut updated_plugins = Vec::new();
        let mut failed = Vec::new();
-@@ -541,9 +384,10 @@ pub fn apply() {
+@@ -611,9 +434,10 @@ pub fn apply() {
           update.plugins.len(),
           if update.plugins.len() == 1 { "" } else { "s" }
        ));
@@ -2305,7 +2970,7 @@ index ae73fccc..93289e55 100644
           match installed {
              Ok(Outcome::Installed) => {
                 log::info!("ota updated plugin {name}");
-@@ -584,12 +428,9 @@ pub fn apply() {
+@@ -654,12 +478,9 @@ pub fn apply() {
  fn forget_updated(updated: &[String]) {
     let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(pending) = guard.as_mut() {
@@ -2320,7 +2985,7 @@ index ae73fccc..93289e55 100644
        if pending.plugins.is_empty() {
           *guard = None;
        }
-@@ -597,7 +438,8 @@ fn forget_updated(updated: &[String]) {
+@@ -667,7 +488,8 @@ fn forget_updated(updated: &[String]) {
  }
  
  /// Copies from before the `@permissions` line load with no permissions, so an
@@ -2330,7 +2995,7 @@ index ae73fccc..93289e55 100644
  fn restore_permissions(update: &Update) -> Vec<String> {
     let declares = |source: &str| {
        source
-@@ -605,22 +447,20 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -675,22 +497,20 @@ fn restore_permissions(update: &Update) -> Vec<String> {
           .is_ok_and(|permissions| !permissions.declared().is_empty())
     };
     let mut restored = Vec::new();
@@ -2365,7 +3030,7 @@ index ae73fccc..93289e55 100644
        match installed {
           Ok(true) => restored.push(name.clone()),
           Ok(false) => {},
-@@ -630,114 +470,62 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -700,122 +520,69 @@ fn restore_permissions(update: &Update) -> Vec<String> {
     restored
  }
  
@@ -2408,6 +3073,15 @@ index ae73fccc..93289e55 100644
        && outdated(&min)
     {
        return Err(format!("needs Sunbird {min}, update Sunbird first"));
+    }
+-   if let Fetched::Js(source) = &fetched
+-      && let Some(min) = crate::Header::from(source.as_str()).min_discord
++   if let Some(min) = crate::Header::from(source.as_str()).min_discord
+       && discord_outdated(&min)
+    {
+       return Err(format!(
+          "needs a Discord build from {min} or later, update Discord first"
+       ));
     }
 -   let adds = vet(name, &fetched)?;
 +   let adds = match crate::source(name) {
@@ -2505,8 +3179,8 @@ index ae73fccc..93289e55 100644
  }
  
  #[cfg(test)]
-@@ -745,64 +533,19 @@ mod tests {
-    use super::*;
+@@ -844,64 +611,19 @@ mod tests {
+    }
  
     #[test]
 -   fn compares_plugin_versions() {
@@ -2546,19 +3220,19 @@ index ae73fccc..93289e55 100644
 -         site.update_for("member-count", Some("1.0.0"), Some(2), true),
 -         None
 -      );
+-      assert_eq!(
+-         site.update_for("member-count", Some("1.1.0"), Some(1), true),
+-         None
+-      );
 +   fn an_update_asks_for_what_it_adds_to_a_plugin_that_declares_nothing() {
 +      let current = "// @name quiet\n";
 +      let newer = "// @name quiet\n// @permissions http\n";
        assert_eq!(
--         site.update_for("member-count", Some("1.1.0"), Some(1), true),
+-         site.update_for("member-count", Some("1.0.0"), None, true),
 -         None
 +         same_reach(current, Some(current), newer),
 +         Ok(vec![Permission::Http])
        );
--      assert_eq!(
--         site.update_for("member-count", Some("1.0.0"), None, true),
--         None
--      );
 -      assert_eq!(site.update_for("js-only", None, Some(1), true), None);
 -      assert_eq!(
 -         site.update_for("js-only", None, Some(1), false),
@@ -2581,10 +3255,10 @@ index ae73fccc..93289e55 100644
     }
  }
 diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
-index 17bb0d81..9e7e16ef 100644
+index 43f1bff1..816cc76c 100644
 --- a/crates/runtime/src/wasm/mod.rs
 +++ b/crates/runtime/src/wasm/mod.rs
-@@ -369,8 +369,6 @@ impl Source {
+@@ -402,8 +402,6 @@ impl Source {
  pub(crate) struct Plugin {
     shared: Arc<Shared>,
     source: Source,
@@ -2593,7 +3267,7 @@ index 17bb0d81..9e7e16ef 100644
     header: Header,
     state:  Mutex<Lifecycle>,
  }
-@@ -383,7 +381,6 @@ pub(super) struct Checked {
+@@ -416,7 +414,6 @@ pub(super) struct Checked {
  
  pub(super) struct PreparedBundled {
     source:  Source,
@@ -2601,7 +3275,7 @@ index 17bb0d81..9e7e16ef 100644
     choices: Choices,
     checked: Checked,
  }
-@@ -730,7 +727,7 @@ impl Host {
+@@ -790,7 +787,7 @@ impl Host {
     ) -> Result<bool, WasmError> {
        let state = crate::state().ok_or(WasmError::NotStarted)?;
        let checked = self.check_for_choices(name, bytes, &choices)?;
@@ -2610,7 +3284,7 @@ index 17bb0d81..9e7e16ef 100644
     }
  
     fn check_for_choices(
-@@ -763,7 +760,6 @@ impl Host {
+@@ -823,7 +820,6 @@ impl Host {
        &'static self,
        name: &str,
        source: Source,
@@ -2618,8 +3292,8 @@ index 17bb0d81..9e7e16ef 100644
        choices: Choices,
        checked: Checked,
        storage: PathBuf,
-@@ -784,8 +780,6 @@ impl Host {
-          min_sunbird: manifest.min_sunbird,
+@@ -845,8 +841,6 @@ impl Host {
+          min_discord: manifest.min_discord,
           restart:     manifest.restart,
        };
 -      let crc = crc32fast::hash(bytes);
@@ -2627,7 +3301,7 @@ index 17bb0d81..9e7e16ef 100644
        let token = token();
        let (state, pre) = match code {
           Code::Foreign => (Lifecycle::Unsupported { requested }, None),
-@@ -805,8 +799,6 @@ impl Host {
+@@ -866,8 +860,6 @@ impl Host {
              io:          Mutex::default(),
           }),
           source,
@@ -2636,7 +3310,7 @@ index 17bb0d81..9e7e16ef 100644
           header,
           state: Mutex::new(state),
        });
-@@ -941,7 +933,6 @@ impl Host {
+@@ -1002,7 +994,6 @@ impl Host {
        let checked = self.check_for_choices(name, &bytes, &choices)?;
        Ok(Some(PreparedBundled {
           source,
@@ -2644,7 +3318,7 @@ index 17bb0d81..9e7e16ef 100644
           choices,
           checked,
        }))
-@@ -956,37 +947,12 @@ impl Host {
+@@ -1017,37 +1008,12 @@ impl Host {
        self.load_checked(
           name,
           prepared.source,
@@ -2682,7 +3356,7 @@ index 17bb0d81..9e7e16ef 100644
     #[must_use]
     pub fn owns(&self, name: &str) -> bool {
        lock(&self.plugins).contains_key(name)
-@@ -1426,9 +1392,8 @@ pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
+@@ -1496,9 +1462,8 @@ pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
  
  /// What a component would be granted as plugin `name`.
  ///
@@ -2694,7 +3368,7 @@ index 17bb0d81..9e7e16ef 100644
  pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
     let broken = |err: wasmparser::BinaryReaderError| {
        WasmError::Compile {
-@@ -1550,7 +1515,6 @@ mod platform_tests {
+@@ -1629,7 +1594,6 @@ mod platform_tests {
        assert!(!host.load_checked(
           name,
           Source::Bytes(bytes.clone().into()),
@@ -2702,7 +3376,7 @@ index 17bb0d81..9e7e16ef 100644
           choices,
           checked,
           dir.join("storage.json"),
-@@ -1588,7 +1552,6 @@ mod platform_tests {
+@@ -1678,7 +1642,6 @@ mod platform_tests {
        let info = host.plugin(name).unwrap().info();
        assert!(info.state.error().is_some());
        assert_eq!(info.header.version.as_deref(), Some("1.0.0"));

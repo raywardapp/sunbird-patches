@@ -1,0 +1,89 @@
+From 659675fe925fd47d18cb1fb112be13c75ede5244 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 16:50:38 +0000
+Subject: [PATCH 096/135] runtime-desktop: go back a page on Escape
+
+On desktop, Escape on a page that has a back row closed the whole
+plugin page. For example, Escape on the Sources page that the
+rayward-dev settings page opens closed rayward-dev too.
+
+Escape now does what the back row does. It goes back to the page the
+back row names, and that page keeps its scroll position. Escape still
+closes a page that has no back row.
+---
+ crates/runtime-desktop/src/modal.rs | 43 +++++++++++++++++++++++++++--
+ 1 file changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 1e6734ec..ad1e966e 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -1143,6 +1143,21 @@ impl ModalState {
+       }
+    }
+ 
++   /// What the back row of the page on screen runs, which Escape runs too.
++   fn back(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
++      match &self.active {
++         Some(ActiveModal::Page {
++            spec:
++               PageModalSpec {
++                  back: Some((_, back)),
++                  ..
++               },
++            ..
++         }) => Some(Arc::clone(back)),
++         _ => None,
++      }
++   }
++
+    /// Closes the active modal and unmounts it if it is a sheet. A sheet that
+    /// is not dismissible stays.
+    fn dismiss(&mut self, now: Instant) -> Dismissed {
+@@ -2321,14 +2336,23 @@ static THUMB_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(thumb_press as *const c_void);
+ pub const PHASE_BUBBLE: u8 = 0;
+ pub const PHASE_CAPTURE: u8 = 1;
+ 
+-/// Closes the open modal when mana's dismiss stack picks it, on Escape.
++/// Goes back a page, or closes the open modal on a page without a back row,
++/// when mana's dismiss stack picks it on Escape.
+ ///
+ /// Rust ABI like [`scrim_press`]: `call(self, window, cx)`.
+ unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_void) {
+    // A stale entry lives until the next frame, so this may find none open.
+    let _ = std::panic::catch_unwind(|| {
+-      if !panes::close_menu() {
+-         close_active();
++      if panes::close_menu() {
++         return;
++      }
++      let guard = active_modal();
++      match guard.back() {
++         Some(back) => {
++            drop(guard);
++            page_work(move || back());
++         },
++         None => close_shown(guard),
+       }
+    });
+ }
+@@ -8793,6 +8817,19 @@ mod tests {
+       }
+    }
+ 
++   #[test]
++   fn escape_goes_back_only_from_a_page_with_a_back_row() {
++      let now = std::time::Instant::now();
++      let mut state = super::ModalState::empty();
++      state.open(page_modal(), now);
++      assert!(state.back().is_none());
++      assert!(state.swap_page(1, subpage(), true));
++      assert!(state.back().is_some());
++      let [choice, ..] = covering(Some((1, subpage())));
++      state.open(choice, now);
++      assert!(state.back().is_none());
++   }
++
+    #[test]
+    fn back_shows_the_root_page_instance_again() {
+       let mut state = super::ModalState::empty();
