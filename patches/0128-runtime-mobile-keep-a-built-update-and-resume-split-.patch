@@ -1,4 +1,4 @@
-From 38b446fef8f8afaf4ed3c803de827fea46d03d47 Mon Sep 17 00:00:00 2001
+From 87ca39e5c42aedfc5377e78d41ecea445ad80217 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 10:37:29 +0000
 Subject: [PATCH 128/135] runtime-mobile: keep a built update and resume split
@@ -45,7 +45,7 @@ makes RETRIES and fetch::offset public.
  3 files changed, 498 insertions(+), 91 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
-index d849908e..59c5bd80 100644
+index 3edc067c..c2137aed 100644
 --- a/crates/runtime-mobile/src/rebuild.rs
 +++ b/crates/runtime-mobile/src/rebuild.rs
 @@ -5,9 +5,12 @@
@@ -240,7 +240,7 @@ index d849908e..59c5bd80 100644
        &mut mapped,
        &prepared,
        &package,
-@@ -386,19 +409,113 @@ fn build(
+@@ -387,19 +410,113 @@ fn build(
     )
     .map_err(|err| format!("Patching failed: {err}"))?;
     drop(key);
@@ -361,7 +361,7 @@ index d849908e..59c5bd80 100644
  }
  
  /// The account's key from Rayward's API, once its certificate is the one this
-@@ -480,7 +597,12 @@ fn fetch_pinned(url: &str, sha256: &str, progress: &mut dyn FnMut(u64)) -> Resul
+@@ -481,7 +598,12 @@ fn fetch_pinned(url: &str, sha256: &str, progress: &mut dyn FnMut(u64)) -> Resul
              progress(loaded);
           }
        },
@@ -375,7 +375,7 @@ index d849908e..59c5bd80 100644
     )?;
     if phoenix_runtime::sha256_hex(&body) != sha256 {
        return Err(format!("{url} is not the pinned file."));
-@@ -572,25 +694,45 @@ fn download_split(
+@@ -573,25 +695,45 @@ fn download_split(
     progress: &mut dyn FnMut(Progress),
  ) -> Result<File, String> {
     let partial = path.with_extension("part");
@@ -426,7 +426,7 @@ index d849908e..59c5bd80 100644
     let file = File::options()
        .read(true)
        .write(true)
-@@ -602,8 +744,27 @@ fn save_split(
+@@ -603,8 +745,27 @@ fn save_split(
     let mut hash = Sha256::new();
     let mut loaded = 0_u64;
     let mut reported = 0_u64;
@@ -456,7 +456,7 @@ index d849908e..59c5bd80 100644
           loaded += chunk.len() as u64;
           if loaded > pin.size {
              return ControlFlow::Break("is larger than the pinned version".to_owned());
-@@ -621,45 +782,73 @@ fn save_split(
+@@ -622,45 +783,73 @@ fn save_split(
              });
           }
           ControlFlow::Continue(())
@@ -564,7 +564,7 @@ index d849908e..59c5bd80 100644
  }
  
  /// Whether `url` is https on Google Play's tracker or download hosts.
-@@ -682,11 +871,13 @@ fn allowed(url: &str) -> bool {
+@@ -683,11 +872,13 @@ fn allowed(url: &str) -> bool {
           .is_some_and(|sub| sub.split('.').all(label))
  }
  
@@ -581,7 +581,7 @@ index d849908e..59c5bd80 100644
        // A runtime that kept splits under `files` leaves them there if Android
        // stops it during a rebuild.
        let _ = fs::remove_dir_all(files.join(SPLITS_DIR));
-@@ -848,17 +1039,30 @@ mod tests {
+@@ -849,17 +1040,30 @@ mod tests {
     use std::{
        collections::BTreeMap,
        fs,
@@ -612,7 +612,7 @@ index d849908e..59c5bd80 100644
     };
  
     const SPLIT: &[u8] = b"split bytes";
-@@ -926,6 +1130,206 @@ mod tests {
+@@ -927,6 +1131,206 @@ mod tests {
        fs::remove_dir_all(dir).expect("fixture cleanup");
     }
  
@@ -820,10 +820,10 @@ index d849908e..59c5bd80 100644
     fn downloads_stay_on_https_play_hosts() {
        for url in [
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index f3aecb27..df67aa2f 100644
+index e65896a1..f6d6fe8e 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1204,12 +1204,14 @@ declare namespace Phoenix {
+@@ -1209,12 +1209,14 @@ declare namespace Phoenix {
      /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google
      /// Play or the last rebuild's copies, the runtime files, the notice files and the plugin from
      /// their URLs, each checked against its pin, merged under this install's package and signed
@@ -842,7 +842,7 @@ index f3aecb27..df67aa2f 100644
      /// The app's theme. Ash, Dark and Onyx are all `"dark"`. On desktop it is present only
      /// when the theme detour is installed.
 diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
-index 8a746562..f32b42dc 100644
+index d6369a3e..4810f4b3 100644
 --- a/crates/runtime/src/fetch.rs
 +++ b/crates/runtime/src/fetch.rs
 @@ -10,9 +10,9 @@ use std::{
@@ -858,7 +858,7 @@ index 8a746562..f32b42dc 100644
  
  #[derive(Debug, flub::Error)]
  pub enum FetchError {
-@@ -339,7 +339,8 @@ pub fn resume(
+@@ -356,7 +356,8 @@ pub fn resume(
  }
  
  /// Where a 2xx answer's body starts in the file.

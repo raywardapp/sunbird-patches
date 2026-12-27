@@ -1,4 +1,4 @@
-From b4fee27bca00c017e93df6a31011a89e5999e2ba Mon Sep 17 00:00:00 2001
+From 91e39aa92906959ee516a7ef884e130f8303e074 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 20:39:55 +0000
 Subject: [PATCH 045/135] runtime: author accessories draw after the name in
@@ -23,19 +23,19 @@ pill. A press on a pill does nothing. Builds that cannot draw the pill
 draw only the text of an author accessory under the content.
 ---
  crates/runtime-desktop/src/gpui.rs    |   2 +-
- crates/runtime-desktop/src/headers.rs | 438 ++++++++++++++++++++++++--
+ crates/runtime-desktop/src/headers.rs | 441 ++++++++++++++++++++++++--
  crates/runtime-desktop/src/js/mod.rs  |   3 +-
- crates/runtime-desktop/src/js/ui.rs   | 193 ++++++++++--
+ crates/runtime-desktop/src/js/ui.rs   | 193 +++++++++--
  crates/runtime/phoenix.d.ts           |   5 +-
- crates/sigs/src/locate/header.rs      | 254 +++++++++++++++
+ crates/sigs/src/locate/header.rs      | 223 +++++++++++++
  crates/sigscan/src/main.rs            |  19 ++
- 7 files changed, 868 insertions(+), 46 deletions(-)
+ 7 files changed, 838 insertions(+), 48 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 246e013c..485ec501 100644
+index 84bfd6fc..26912afa 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1120,7 +1120,7 @@ impl Style {
+@@ -1154,7 +1154,7 @@ impl Style {
     fn put<T>(&self, field: usize, value: T) {
        if field + size_of::<T>() <= self.at.bytes {
           // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
@@ -45,7 +45,7 @@ index 246e013c..485ec501 100644
        }
     }
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 6ad151d0..33903ab2 100644
+index c9e83afe..bc02b97f 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -12,6 +12,11 @@
@@ -72,7 +72,7 @@ index 6ad151d0..33903ab2 100644
        mpsc,
     },
  };
-@@ -30,6 +40,7 @@ use phoenix_hook::image::Image;
+@@ -30,10 +40,10 @@ use phoenix_hook::image::Image;
  use phoenix_runtime::Decoration;
  use phoenix_sigs::locate::{
     Frame,
@@ -80,7 +80,11 @@ index 6ad151d0..33903ab2 100644
     header,
  };
  
-@@ -41,8 +52,12 @@ use crate::{
+-#[cfg(x86_desktop)] use crate::gpui::SharedString;
+ use crate::{
+    accessories::{
+       self,
+@@ -42,8 +52,12 @@ use crate::{
     },
     cache::BoundedCache,
     gpui::{
@@ -93,7 +97,7 @@ index 6ad151d0..33903ab2 100644
     },
     members::{
        HEADERS,
-@@ -72,9 +87,15 @@ type SkipFn = unsafe extern "C" fn() -> bool;
+@@ -73,9 +87,15 @@ type SkipFn = unsafe extern "C" fn() -> bool;
  type ReadFn = unsafe extern "C" fn(*const c_void) -> f32;
  /// `line_height(node, px) -> node`.
  type LineHeightFn = unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void;
@@ -112,7 +116,7 @@ index 6ad151d0..33903ab2 100644
  const LEAF_WORDS: usize = 32;
  /// The box each header icon gets, in px, where the name's line height
  /// ([`header::NameStyle::height`]) is unknown. Icons get the line height
-@@ -87,11 +108,21 @@ const LEAF_WORDS: usize = 32;
+@@ -88,11 +108,21 @@ const LEAF_WORDS: usize = 32;
  const ICON_SIZE: f32 = 22.0;
  /// One detour per header builder.
  const SITES: usize = header::MAX_HEADER_BUILDERS;
@@ -134,7 +138,7 @@ index 6ad151d0..33903ab2 100644
  }
  
  /// Discord's node builders that decorations are drawn with.
-@@ -104,6 +135,17 @@ struct Nodes {
+@@ -105,6 +135,17 @@ struct Nodes {
     text:       Option<TextFns>,
  }
  
@@ -152,16 +156,16 @@ index 6ad151d0..33903ab2 100644
  struct TextFns {
     new:   NodeNewFn,
     color: TextColorFn,
-@@ -228,6 +270,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
+@@ -256,6 +297,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
  }
  
  static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
 +/// Whether every header name site calls `name_detour`.
 +static HOOKED: AtomicBool = AtomicBool::new(false);
  
- /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
- /// the color.
-@@ -341,6 +385,8 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+ /// The name style's scale, which Discord gives its chrome too: px times the
+ /// zoom, without the chat font size the rem size also carries.
+@@ -427,6 +470,8 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        return;
     }
     let frame = frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
@@ -170,7 +174,7 @@ index 6ad151d0..33903ab2 100644
     for (site, detour) in sites.into_iter().zip(detours) {
        // SAFETY: runs from `prepare` before Discord threads execute; the island
        // only sets the third argument register, which the two-argument
-@@ -348,12 +394,14 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -434,12 +479,14 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        // stored above.
        match unsafe { image.hook_call(site, &frame, detour) } {
           Ok(target) if target == child_node => {
@@ -185,7 +189,7 @@ index 6ad151d0..33903ab2 100644
     install_name_tint(image, &tinted);
  }
  
-@@ -371,6 +419,45 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -551,6 +598,45 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
     if svg.size > LEAF_WORDS * 8 {
        return Err(format!("the node SVG leaf is {:#x} bytes", svg.size));
     }
@@ -231,7 +235,7 @@ index 6ad151d0..33903ab2 100644
     // SAFETY: decoded from Discord's own calls with these signatures: two
     // handles; `out`, path and the float size; the handle and the leaf's
     // address.
-@@ -381,9 +468,10 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -561,9 +647,10 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
              svg_new:    std::mem::transmute::<usize, SvgNewFn>(svg.new),
              push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
              svg_color:  svg.color,
@@ -243,14 +247,15 @@ index 6ad151d0..33903ab2 100644
        }
     };
     let sites = found.sites.iter().map(|site| site.site).collect();
-@@ -607,15 +695,246 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
-       .collect()
+@@ -757,15 +844,246 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
+    drawn
  }
  
--/// What the header decorations drew for the author of the message at
--/// `frame`, queueing what is unknown.
--fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<RenderedAccessory> {
+-/// The message at `frame`, and what the header decorations drew for its
+-/// author, queueing what is unknown.
+-fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> (u64, Vec<RenderedAccessory>) {
 -   let Some(&slot) = symbols.slots.get(site) else {
+-      return (0, Vec::new());
 +/// One `placement: "author"` accessory as drawn.
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct Pill {
@@ -395,7 +400,7 @@ index 6ad151d0..33903ab2 100644
 +/// The pills drawn for `message_id`, queueing the plugins when unknown.
 +fn pills_for(message_id: u64) -> Vec<Pill> {
 +   if message_id < MIN_SNOWFLAKE || AUTHOR_COUNT.load(Ordering::Relaxed) == 0 {
-       return Vec::new();
++      return Vec::new();
 +   }
 +   if let Some(pills) = PILLS.read().ok().and_then(|map| {
 +      let drawn = map.get(message_id)?;
@@ -434,7 +439,7 @@ index 6ad151d0..33903ab2 100644
     };
 -   // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
 -   let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
--   drawn_for_message(message_id)
+-   (message_id, drawn_for_message(message_id))
 +   // SAFETY: Discord's constructor of an empty node.
 +   let mut row = unsafe { (nodes.node_new)() };
 +   if row.is_null() {
@@ -496,8 +501,8 @@ index 6ad151d0..33903ab2 100644
 +   unsafe { (symbols.nodes.child_node)(node, row) }
  }
  
- /// Appends `icons` to `node`, each in a `size` px box.
-@@ -699,8 +1018,9 @@ fn append_text(
+ /// Only a clickable header needs a holder around its icons. The holder's
+@@ -874,8 +1192,9 @@ fn append_text(
  }
  
  /// `child_node` adding the name wrapper, then the decorations' icons, or
@@ -509,7 +514,7 @@ index 6ad151d0..33903ab2 100644
  unsafe extern "C" fn name_detour<const SITE: usize>(
     node: *mut c_void,
     child: *mut c_void,
-@@ -710,21 +1030,34 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -885,21 +1204,34 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
        return node;
     };
     // SAFETY: forwards `child_node`'s own arguments.
@@ -520,7 +525,7 @@ index 6ad151d0..33903ab2 100644
 +   if node.is_null() || frame.is_null() {
        return node;
     }
--   let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
+-   let Ok((message, drawn)) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
 +   let Some(&slot) = symbols.slots.get(SITE) else {
        return node;
     };
@@ -529,7 +534,7 @@ index 6ad151d0..33903ab2 100644
 -      node,
 -      drawn,
 -      header_icon_size(&symbols.nodes),
--      true,
+-      NameRow::Message(message),
 -   )
 +   // SAFETY: the builder keeps the message id at `[frame+slot]` at the call.
 +   let message_id = unsafe { frame.add(slot).cast::<u64>().read_unaligned() };
@@ -541,7 +546,7 @@ index 6ad151d0..33903ab2 100644
 +         node,
 +         drawn,
 +         header_icon_size(&symbols.nodes),
-+         true,
++         NameRow::Message(message_id),
 +      );
 +      if node.is_null() {
 +         return node;
@@ -554,7 +559,7 @@ index 6ad151d0..33903ab2 100644
  }
  
  /// The box header icons get: the name's line height, or [`ICON_SIZE`] where
-@@ -1123,4 +1456,63 @@ mod tests {
+@@ -1311,4 +1643,63 @@ mod tests {
        let len = usize::from_ne_bytes(cut.0[16..].try_into().unwrap());
        assert_eq!(len, SmolStr::MAX);
     }
@@ -619,10 +624,10 @@ index 6ad151d0..33903ab2 100644
 +   }
  }
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index ebb6e729..edb863bb 100644
+index e37a25ee..5b477434 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
-@@ -196,8 +196,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+@@ -198,8 +198,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
     let before = list.len();
     list.retain(|entry| entry.plugin != name);
     if list.len() != before {
@@ -634,7 +639,7 @@ index ebb6e729..edb863bb 100644
     }
     drop(list);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index e298c704..24e79e5a 100644
+index 86a6a61d..f6e88846 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -54,6 +54,7 @@ use phoenix_runtime::{
@@ -642,11 +647,11 @@ index e298c704..24e79e5a 100644
        checked_icon,
        granted,
 +      image_allowed,
+       messages::cancel_on_error,
        restart_budget,
     },
-    permissions::{
-@@ -97,6 +98,10 @@ use crate::{
-    emoji,
+@@ -99,6 +100,10 @@ use crate::{
+    folder_icons,
     forward,
     gpui::BtnSize,
 +   headers::{
@@ -656,7 +661,7 @@ index e298c704..24e79e5a 100644
     holds::{
        self,
        Hold,
-@@ -147,6 +152,16 @@ pub struct DesktopAccessory<'js> {
+@@ -149,6 +154,16 @@ pub struct DesktopAccessory<'js> {
     pub plugin:   String,
     pub priority: i32,
     pub render:   Function<'js>,
@@ -673,7 +678,7 @@ index e298c704..24e79e5a 100644
  }
  
  /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
-@@ -368,6 +383,16 @@ fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon
+@@ -374,6 +389,16 @@ fn parse_icons(obj: &Object<'_>, may_load: MayLoad<'_>) -> Vec<crate::gpui::Icon
        .collect()
  }
  
@@ -690,7 +695,7 @@ index e298c704..24e79e5a 100644
  fn evaluate_accessories_in_ctx<'js>(
     ctx: &Ctx<'js>,
     message_id: u64,
-@@ -376,7 +401,7 @@ fn evaluate_accessories_in_ctx<'js>(
+@@ -382,7 +407,7 @@ fn evaluate_accessories_in_ctx<'js>(
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return Vec::new();
     };
@@ -699,7 +704,7 @@ index e298c704..24e79e5a 100644
     drop(registry);
     if snapshot.is_empty() {
        return Vec::new();
-@@ -437,7 +462,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
+@@ -443,7 +468,7 @@ fn evaluate_sync_only<'js>(ctx: &Ctx<'js>, message_id: u64) -> Vec<RenderedAcces
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return out;
     };
@@ -708,7 +713,7 @@ index e298c704..24e79e5a 100644
     drop(registry);
  
     let id_str = message_id.to_string();
-@@ -469,6 +494,121 @@ pub fn render_accessories(
+@@ -475,6 +500,121 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -830,7 +835,7 @@ index e298c704..24e79e5a 100644
  /// The plugin API name registering `place`'s decorations.
  const fn api_name(place: Place) -> &'static str {
     match place {
-@@ -723,9 +863,19 @@ fn add_message_accessory<'js>(
+@@ -729,9 +869,19 @@ fn add_message_accessory<'js>(
  
     let render = options.get::<_, Function<'js>>("render")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
@@ -851,7 +856,7 @@ index e298c704..24e79e5a 100644
        let registry = ctx
           .userdata::<Desktop<'js>>()
           .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
-@@ -735,34 +885,37 @@ fn add_message_accessory<'js>(
+@@ -741,34 +891,37 @@ fn add_message_accessory<'js>(
           plugin: plugin.to_owned(),
           priority,
           render,
@@ -907,10 +912,10 @@ index e298c704..24e79e5a 100644
     Ok(remove)
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 876eea65..5f2777bf 100644
+index e0ba4606..7a48bf8c 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2073,7 +2073,10 @@ declare namespace Phoenix {
+@@ -2095,7 +2095,10 @@ declare namespace Phoenix {
      /// draws only its icon inline after that mention, and its `name` in place of the one the
      /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
@@ -923,14 +928,26 @@ index 876eea65..5f2777bf 100644
        placement?: "content" | "header" | "author" | "reply" | "mention";
        priority?: number;
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index 03b15b30..0c2056be 100644
+index 2fb17982..e48f7fbc 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -1350,3 +1350,257 @@ pub fn node_style(ix: &Index<'_>, text: &NodeText, text_color: usize) -> Found<u
-       .collect();
+@@ -26,9 +26,12 @@ use crate::{
+       },
+    },
+    locate::{
++      arg_offset,
+       clears,
++      copies,
+       regs_of,
+       rows,
++      seeded_steps,
+       settings,
+    },
+    one,
+@@ -1502,6 +1505,226 @@ pub fn node_style(ix: &Index<'_>, text: &NodeText, text_color: usize) -> Found<u
     only(getters, "the node style getter")
  }
-+
+ 
 +/// Discord's node builders a header accessory is drawn with, beside
 +/// [`NodeText`].
 +#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -978,7 +995,7 @@ index 03b15b30..0c2056be 100644
 +   Ok(HeaderNodes {
 +      style_mut,
 +      text_color,
-+      image: node_image(ix, header.child_node)?,
++      image: node_image(ix, header.svg.push)?,
 +   })
 +}
 +
@@ -1086,25 +1103,22 @@ index 03b15b30..0c2056be 100644
 +
 +/// Locates [`NodeImage`] from the cozy header's avatar.
 +///
-+/// The avatar draws its image with `movss xmm0, size; call avatar; lea arg1,
-+/// leaf; mov arg0, node; call push_image`. `avatar` builds the leaf with
-+/// `image_new` on both of its paths and copies it to the caller with `mov ecx,
-+/// size; mov rdi, out; mov rsi, leaf; rep movsb; mov rax, out`, or jumps to
-+/// the other path's `rep movsb`, which gives the leaf's size.
-+fn node_image(ix: &Index<'_>, child_node: usize) -> Found<NodeImage> {
-+   const RAX: Reg = 0;
-+   const RCX: Reg = 1;
-+   const RSI: Reg = 6;
-+   const RDI: Reg = 7;
++/// The avatar draws its image with `movss xmm0, size` or `movd`, then `call
++/// avatar; lea arg1, leaf; mov arg0, node; call push_image`. `avatar` builds
++/// the leaf with `image_new` on both of its paths and copies it to the caller,
++/// which gives the leaf's size.
++fn node_image(ix: &Index<'_>, push_svg: usize) -> Found<NodeImage> {
 +   let (Some(arg0), Some(arg1)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
 +      return Err("no argument registers".to_owned());
 +   };
 +   let anchor = one("avatar trigger template", &ix.text(AVATAR_TRIGGER))?;
 +   let last_call = |func: usize| straight_calls(ix, func).last().map(|&(_, callee)| callee);
-+   let add_child = last_call(child_node).ok_or("header child_node adds no child")?;
++   let add_leaf = last_call(push_svg).ok_or("header push_svg adds no leaf")?;
 +   let sets_xmm0 = |step: &Step| {
-+      matches!(step.native, Native::X86(iced_x86::Mnemonic::Movss))
-+         && decode(ix, step).is_some_and(|insn| insn.op0_register() == iced_x86::Register::XMM0)
++      matches!(
++         step.native,
++         Native::X86(iced_x86::Mnemonic::Movss | iced_x86::Mnemonic::Movd)
++      ) && decode(ix, step).is_some_and(|insn| insn.op0_register() == iced_x86::Register::XMM0)
 +   };
 +   let mut images = Vec::new();
 +   for builder in ix.loaders(anchor..anchor + 1).iter() {
@@ -1117,7 +1131,7 @@ index 03b15b30..0c2056be 100644
 +            matches!(five[2].op, Op::Offset { reg, .. } | Op::Addr { reg, .. } if reg == arg1);
 +         let node = matches!(five[3].op, Op::Move { dst, .. } if dst == arg0)
 +            || matches!(five[3].op, Op::Load { reg, .. } if reg == arg0);
-+         if !sets_xmm0(&five[0]) || !leaf || !node || last_call(push) != Some(add_child) {
++         if !sets_xmm0(&five[0]) || !leaf || !node || last_call(push) != Some(add_leaf) {
 +            continue;
 +         }
 +         let calls = straight_calls(ix, avatar);
@@ -1136,46 +1150,15 @@ index 03b15b30..0c2056be 100644
 +                  .is_some_and(|(base, offset)| base == arg0 && offset > 0)
 +            })
 +            .count();
-+         let body = ix.func(avatar)?.steps();
-+         let rep_movsb = |at: usize| {
-+            body.iter().position(|step| {
-+               step.at == at
-+                  && matches!(step.native, Native::X86(iced_x86::Mnemonic::Movsb))
-+                  && decode(ix, step).is_some_and(|insn| insn.has_rep_prefix())
-+            })
-+         };
-+         let mut copies = body
-+            .windows(4)
-+            .filter_map(|four| {
-+               let (
-+                  Op::Imm {
-+                     reg: RCX,
-+                     value: size,
-+                  },
-+                  Op::Move { dst: RDI, src: out },
-+               ) = (four[0].op, four[1].op)
-+               else {
-+                  return None;
-+               };
-+               if !matches!(
-+                  four[2].op,
-+                  Op::Move { dst: RSI, .. } | Op::Load { reg: RSI, .. }
-+               ) {
-+                  return None;
-+               }
-+               let rep = match four[3].op {
-+                  Op::Jump(target) => target,
-+                  _ => four[3].at,
-+               };
-+               let at = rep_movsb(rep)?;
-+               (body.get(at + 1)?.op == Op::Move { dst: RAX, src: out })
-+                  .then(|| usize::try_from(size).ok())
-+                  .flatten()
-+            })
++         let body = seeded_steps(ix, ix.func(avatar)?.steps(), &[(arg0, 0)]);
++         let mut copied = copies(ix, &body, &regs_of(ix, &body))
++            .into_iter()
++            .filter(|copy| arg_offset(copy.dest) == Some(0))
++            .map(|copy| copy.len)
 +            .collect::<Vec<_>>();
-+         copies.sort_unstable();
-+         copies.dedup();
-+         if let (2, &[size]) = (sizes, copies.as_slice()) {
++         copied.sort_unstable();
++         copied.dedup();
++         if let (2, &[size]) = (sizes, copied.as_slice()) {
 +            images.push(NodeImage { new, push, size });
 +         }
 +      }
@@ -1184,11 +1167,15 @@ index 03b15b30..0c2056be 100644
 +   images.dedup();
 +   one("header image leaf", &images)
 +}
++
+ #[cfg(test)]
+ mod tests {
+    use super::{
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 7f1be88b..b217da49 100644
+index 156301e8..5d6b86af 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -693,6 +693,25 @@ fn check(
+@@ -706,6 +706,25 @@ fn check(
                 let text = locate::header::node_text(ix, header)?;
                 locate::header::node_style(ix, &text, layout.style.text_color).map(at)
              });

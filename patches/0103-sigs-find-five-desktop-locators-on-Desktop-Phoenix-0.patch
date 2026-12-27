@@ -1,4 +1,4 @@
-From dc1e322130732f95aa25ff1869210a49d2ce5099 Mon Sep 17 00:00:00 2001
+From 41a45916177bd90a272741939b75378562f38c76 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 06:47:38 +0000
 Subject: [PATCH 103/135] sigs: find five desktop locators on Desktop Phoenix
@@ -23,12 +23,12 @@ desktop locators read:
   calls the lock step's walk, so the Tab method search ignores the
   listener, and a thunk that adds constants counts as a thunk.
 ---
- crates/sigs/src/locate/focus.rs        | 156 ++++++++++++++++++++---
- crates/sigs/src/locate/header.rs       | 163 +++++++++++++++++++++++--
- crates/sigs/src/locate/message.rs      | 161 +++++++++++++++++++-----
- crates/sigs/src/locate/mouse_up.rs     |  25 +++-
- crates/sigs/src/locate/scroll_wheel.rs |   7 ++
- 5 files changed, 450 insertions(+), 62 deletions(-)
+ crates/sigs/src/locate/focus.rs        | 156 +++++++++++++++---
+ crates/sigs/src/locate/header.rs       | 165 +++++++++++++++++--
+ crates/sigs/src/locate/message.rs      | 219 +++++++++++++++++++------
+ crates/sigs/src/locate/mouse_up.rs     |  25 ++-
+ crates/sigs/src/locate/scroll_wheel.rs |   7 +
+ 5 files changed, 491 insertions(+), 81 deletions(-)
 
 diff --git a/crates/sigs/src/locate/focus.rs b/crates/sigs/src/locate/focus.rs
 index ae0c2da6..1ebc1dee 100644
@@ -287,10 +287,10 @@ index ae0c2da6..1ebc1dee 100644
     fn the_tab_listener_takes_no_other_call_for_the_lock_step() {
        assert!(listener_shape(ISA, &listener(0, false), locks).is_none());
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index 760038ba..a92a70e0 100644
+index 9ef39320..7f00fb17 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -1491,19 +1491,50 @@ fn text_color_setter(ix: &Index<'_>, name: usize) -> Found<(usize, usize)> {
+@@ -1645,19 +1645,50 @@ fn text_color_setter(ix: &Index<'_>, name: usize) -> Found<(usize, usize)> {
     colors.sort_unstable();
     colors.dedup();
     let (style_mut, text_color) = one("header text color setter", &colors)?;
@@ -348,22 +348,28 @@ index 760038ba..a92a70e0 100644
 +
  /// Locates [`NodeImage`] from the cozy header's avatar.
  ///
- /// The avatar draws its image with `movss xmm0, size; call avatar; lea arg1,
-@@ -1684,3 +1715,119 @@ pub fn reply_name(ix: &Index<'_>) -> Found<ReplySite> {
-          .map_err(|_| format!("reply message id below the frame ({id:#x})"))?,
-    })
- }
-+
-+#[cfg(test)]
-+mod tests {
-+   use super::passes_a_field;
+ /// The avatar draws its image with `movss xmm0, size` or `movd`, then `call
+@@ -1814,13 +1845,125 @@ mod tests {
+       Scale,
+       Zoom,
+       node_style,
++      passes_a_field,
+       zoom,
+    };
+-   use crate::index::test_image::{
+-      BASE,
+-      macho,
 +   use crate::index::{
 +      Native,
 +      Op,
 +      Reg,
 +      Step,
-+   };
-+
++      test_image::{
++         BASE,
++         macho,
++      },
+    };
+ 
 +   const RAX: Reg = 0;
 +   const RBX: Reg = 3;
 +   const RDI: Reg = 7;
@@ -468,9 +474,12 @@ index 760038ba..a92a70e0 100644
 +         RAX
 +      ));
 +   }
-+}
++
+    #[test]
+    fn rejects_distinct_style_getters_in_one_setter() {
+       // Two calls in the setter each store a tag at the same field of their result.
 diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
-index b25df437..e9c41b1e 100644
+index b9fac517..e8c5aeb7 100644
 --- a/crates/sigs/src/locate/message.rs
 +++ b/crates/sigs/src/locate/message.rs
 @@ -33,6 +33,7 @@ use crate::{
@@ -481,7 +490,7 @@ index b25df437..e9c41b1e 100644
  };
  
  /// Where a row or a message keeps a field the locators read.
-@@ -773,8 +774,9 @@ struct Call {
+@@ -1032,8 +1033,9 @@ struct Call {
  /// The vtable of the closure formatting the template is stored by one setter,
  /// which the text builder calls on a user mention's item. Every item leaves the
  /// builder through one call after the handler's setter, taking the item and a
@@ -493,16 +502,36 @@ index b25df437..e9c41b1e 100644
  pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
     let vtable = handler_vtable(ix)?;
     // A vtable keeps its closure's size in its second word.
-@@ -813,6 +815,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
-          call.index > setter_call.index
-             && same_item(call, setter_call)
-             && matches!(call.out, Arg::Slot(_))
-+            && call.child != setter_call.out
-             && !calls
-                .iter()
-                .any(|other| other.target == call.target && other.out == setter_call.out)
-@@ -824,10 +827,14 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
-    };
+@@ -1052,7 +1054,8 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+       ix.isa.arg(2).ok_or("no third argument register")?,
+    ];
+    let steps = builder.flat_steps();
+-   let calls = calls_of(ix.isa, &steps, args, &super::regs_of(ix, &steps));
++   let regs = super::regs_of(ix, &steps);
++   let calls = calls_of(ix.isa, &steps, args, &regs);
+    let setter_call = calls
+       .iter()
+       .find(|call| call.target == setter.start)
+@@ -1066,27 +1069,17 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    if press == handler {
+       return Err("the press handler shares the id handler's state field".to_owned());
+    }
+-   let pushes = calls
+-      .iter()
+-      .filter(|call| {
+-         call.index > setter_call.index
+-            && same_item(call, setter_call)
+-            && matches!(call.out, Arg::Slot(_))
+-            && !calls
+-               .iter()
+-               .any(|other| other.target == call.target && other.out == setter_call.out)
+-      })
+-      .map(|call| call.at)
+-      .collect::<Vec<_>>();
+-   let [push_site] = pushes[..] else {
+-      return Err(format!("{} item pushes in the text builder", pushes.len()));
+-   };
++   let push_site = push_site(ix, &steps, &regs, &calls, setter_call)?;
  
     let icon = ix.text(b"game-mention-icon");
 -   let icon_load = steps
@@ -520,7 +549,7 @@ index b25df437..e9c41b1e 100644
     let (first_call, _) = steps
        .iter()
        .enumerate()
-@@ -838,7 +845,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1097,7 +1090,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
        .iter()
        .find(|call| call.index == first_call)
        .ok_or("the first call after the game mention icon id has no known target")?;
@@ -529,7 +558,7 @@ index b25df437..e9c41b1e 100644
        return Err("the call after the game mention icon id does not take the item".to_owned());
     }
     let (child_bytes, child_text_at) = child_copy(ix, add_child.target)?;
-@@ -849,7 +856,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1108,7 +1101,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
        child_tags,
        child_url,
        child_icon_size,
@@ -538,7 +567,54 @@ index b25df437..e9c41b1e 100644
  
     Ok(MessageMentions {
        push_site,
-@@ -1147,21 +1154,23 @@ fn item_layout(
+@@ -1128,6 +1121,46 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+    })
+ }
+ 
++/// The call that takes each item out of the builder, after the id handler's
++/// setter. It can take the item from another slot than the setters do, so its
++/// item is known by the slot both were copied from.
++fn push_site(
++   ix: &Index<'_>,
++   steps: &[Step],
++   regs: &[Regs],
++   calls: &[Call],
++   setter_call: &Call,
++) -> Found<usize> {
++   let copied = super::copies(ix, steps, regs);
++   let source = |call: &Call| {
++      matches!(call.item_val, Val::Stack(_))
++         .then(|| {
++            copied
++               .iter()
++               .rfind(|copy| copy.step < call.index && copy.dest == call.item_val)
++         })?
++         .map(|copy| copy.src)
++   };
++   let from = source(setter_call).ok_or("the user mention setter's item is not a copy")?;
++   let pushes = calls
++      .iter()
++      .filter(|call| {
++         call.index > setter_call.index
++            && source(call).is_some_and(|src| src == from)
++            && matches!(call.out, Arg::Slot(_))
++            && call.child != setter_call.out
++            && !calls
++               .iter()
++               .any(|other| other.target == call.target && other.out == setter_call.out)
++      })
++      .map(|call| call.at)
++      .collect::<Vec<_>>();
++   let [push_site] = pushes[..] else {
++      return Err(format!("{} item pushes in the text builder", pushes.len()));
++   };
++   Ok(push_site)
++}
++
+ /// The state field an item's press handler goes to.
+ ///
+ /// The press setter is the nearest call on the item before the id handler's
+@@ -1423,21 +1456,23 @@ fn item_layout(
        if !(start..add.index).contains(&index) {
           return;
        }
@@ -576,7 +652,7 @@ index b25df437..e9c41b1e 100644
           _ => {},
        }
     });
-@@ -1222,8 +1231,9 @@ fn icon_fields(
+@@ -1498,8 +1533,9 @@ fn icon_fields(
     child_bytes: usize,
  ) -> Found<(Vec<u64>, usize, usize)> {
     let sp = ix.isa.sp();
@@ -587,7 +663,7 @@ index b25df437..e9c41b1e 100644
        .collect::<Vec<_>>();
     let store = vectors
        .iter()
-@@ -1248,14 +1258,15 @@ fn icon_fields(
+@@ -1524,14 +1560,15 @@ fn icon_fields(
     }
     let mut child_tags = steps[..load.index]
        .iter()
@@ -605,7 +681,7 @@ index b25df437..e9c41b1e 100644
              _ => None,
           }
        })
-@@ -1267,15 +1278,16 @@ fn icon_fields(
+@@ -1543,15 +1580,16 @@ fn icon_fields(
     child_tags.dedup();
     let mut urls = steps[..load.index]
        .iter()
@@ -625,7 +701,7 @@ index b25df437..e9c41b1e 100644
                    .ok()
                    .filter(|at| (8..16).contains(at))
              },
-@@ -1317,20 +1329,21 @@ struct VectorMove {
+@@ -1593,20 +1631,21 @@ struct VectorMove {
  }
  
  /// `step`, at `index`, as a [`VectorMove`], when it is one.
@@ -651,7 +727,7 @@ index b25df437..e9c41b1e 100644
        size: insn.memory_size().size(),
        xmm,
        store,
-@@ -1424,7 +1437,15 @@ fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs
+@@ -1700,7 +1739,15 @@ fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs
              },
              item: set_by(sp, before, item),
              item_val: regs[index][usize::from(item)],
@@ -668,7 +744,7 @@ index b25df437..e9c41b1e 100644
           })
        })
        .collect()
-@@ -1439,6 +1460,50 @@ fn same_item(call: &Call, other: &Call) -> bool {
+@@ -1715,6 +1762,50 @@ fn same_item(call: &Call, other: &Call) -> bool {
     }
  }
  
@@ -719,9 +795,9 @@ index b25df437..e9c41b1e 100644
  fn set_by(sp: Reg, before: &[Step], reg: Reg) -> Arg {
     before
        .iter()
-@@ -1601,4 +1666,34 @@ mod tests {
-       assert_eq!(calls[0].item, calls[1].item);
-       assert!(!same_item(&calls[0], &calls[1]));
+@@ -1917,4 +2008,34 @@ mod tests {
+       assert_eq!(fields(0, 33), None);
+       assert_eq!(fields(56, 32), Some((8, 32)));
     }
 +
 +   #[test]
@@ -755,18 +831,18 @@ index b25df437..e9c41b1e 100644
 +   }
  }
 diff --git a/crates/sigs/src/locate/mouse_up.rs b/crates/sigs/src/locate/mouse_up.rs
-index 37feb27e..27fcc102 100644
+index dd258971..19f77a6b 100644
 --- a/crates/sigs/src/locate/mouse_up.rs
 +++ b/crates/sigs/src/locate/mouse_up.rs
-@@ -10,6 +10,7 @@
- use std::collections::HashMap;
+@@ -11,6 +11,7 @@ use std::collections::HashMap;
  
  use super::{
+    modal::ListenerPush,
 +   rows::same_code,
     scroll::{
        LISTENERS,
        x86,
-@@ -106,7 +107,10 @@ pub fn mouse_up(
+@@ -108,7 +109,10 @@ pub fn mouse_up(
     let [(listeners, button)] = fields[..] else {
        return Err(format!("mouse-up wrappers disagree: {fields:x?}"));
     };
@@ -777,8 +853,8 @@ index 37feb27e..27fcc102 100644
 +   )?;
     Ok(MouseUp {
        listeners,
-       push,
-@@ -134,6 +138,25 @@ pub(super) fn most_called(targets: impl IntoIterator<Item = usize>, what: &str)
+       push: listener_push(ix, push),
+@@ -155,6 +159,25 @@ pub(super) fn most_called(targets: impl IntoIterator<Item = usize>, what: &str)
     }
  }
  
@@ -802,21 +878,21 @@ index 37feb27e..27fcc102 100644
 +}
 +
  /// Where the listener `wrapper` is pushed: the `Interactivity` `Vec` it goes
- /// into, which fits in `interactivity_size` bytes, and the `push` called.
- pub(super) fn pushes(
+ /// into, which fits in `interactivity_size` bytes, and the function called,
+ /// `push` or the `grow_one` of an inlined one, which takes no vtable.
 diff --git a/crates/sigs/src/locate/scroll_wheel.rs b/crates/sigs/src/locate/scroll_wheel.rs
-index 67043f30..b608fcc0 100644
+index 23ab1b9c..80115625 100644
 --- a/crates/sigs/src/locate/scroll_wheel.rs
 +++ b/crates/sigs/src/locate/scroll_wheel.rs
-@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
- 
+@@ -13,6 +13,7 @@ use std::collections::BTreeSet;
  use super::{
+    modal::ListenerPush,
     mouse_up::{
 +      copies,
+       listener_push,
        most_called,
        pushes,
-    },
-@@ -75,6 +76,12 @@ pub fn scroll_wheel(
+@@ -77,6 +78,12 @@ pub fn scroll_wheel(
           );
        }
     }
@@ -826,6 +902,6 @@ index 67043f30..b608fcc0 100644
 +      .zip(pushes)
 +      .map(|((check, field, _), push)| (check, field, push))
 +      .collect::<Vec<_>>();
-    one_list(&found, taken)
- }
- 
+    let (listeners, push, should_scroll) = one_list(&found, taken)?;
+    Ok(ScrollWheel {
+       listeners,

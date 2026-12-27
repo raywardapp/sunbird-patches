@@ -1,4 +1,4 @@
-From 31c97b96c515d840932e71ee1a9090a399e1ca13 Mon Sep 17 00:00:00 2001
+From 6fe0da986b8d1049d4c1bded996565e26031180b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 13:29:57 +0000
 Subject: [PATCH 039/135] update: the index is used only when its Ed25519
@@ -21,14 +21,14 @@ installs no update until a later check passes. build.rs refuses a
 RAYWARD_INDEX_PUBLIC_KEY that is not an Ed25519 public key in SPKI PEM.
 ---
  Cargo.lock                   |  65 ++++++++++++++
- crates/runtime/Cargo.toml    |  30 ++++---
+ crates/runtime/Cargo.toml    |  34 ++++----
  crates/runtime/build.rs      |  21 ++++-
  crates/runtime/src/lib.rs    |   2 +
  crates/runtime/src/update.rs | 159 ++++++++++++++++++++++++++++++++++-
- 5 files changed, 260 insertions(+), 17 deletions(-)
+ 5 files changed, 262 insertions(+), 19 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 1a83bfd7..ef3041db 100644
+index 75fdb735..73f4d630 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -503,6 +503,32 @@ dependencies = [
@@ -93,7 +93,7 @@ index 1a83bfd7..ef3041db 100644
  [[package]]
  name = "either"
  version = "1.19.0"
-@@ -663,6 +711,12 @@ dependencies = [
+@@ -672,6 +720,12 @@ dependencies = [
   "subtle",
  ]
  
@@ -106,16 +106,16 @@ index 1a83bfd7..ef3041db 100644
  [[package]]
  name = "filetime"
  version = "0.2.30"
-@@ -1285,6 +1339,8 @@ name = "phoenix-runtime"
- version = "0.8.7"
+@@ -1326,6 +1380,8 @@ name = "phoenix-runtime"
+ version = "0.8.8"
  dependencies = [
   "base64",
 + "base64ct",
 + "ed25519-dalek",
   "flub",
   "futures",
-  "libc",
-@@ -1737,6 +1793,15 @@ version = "2.1.3"
+  "getrandom",
+@@ -1794,6 +1850,15 @@ version = "2.1.3"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
  
@@ -132,22 +132,24 @@ index 1a83bfd7..ef3041db 100644
  name = "rustix"
  version = "1.1.6"
 diff --git a/crates/runtime/Cargo.toml b/crates/runtime/Cargo.toml
-index 77d6de3a..7e823259 100644
+index 4456c536..f1f42659 100644
 --- a/crates/runtime/Cargo.toml
 +++ b/crates/runtime/Cargo.toml
-@@ -6,20 +6,22 @@ license.workspace = true
+@@ -6,22 +6,24 @@ license.workspace = true
  version.workspace = true
  
  [dependencies]
 -base64       = { workspace = true }
 -flub         = { workspace = true }
 -futures      = { workspace = true }
+-getrandom    = "0.4"
 -log          = { workspace = true }
 -phoenix-hook = { workspace = true }
 -phoenix-sigs = { workspace = true }
 -regress      = { workspace = true }
 -rquickjs     = { workspace = true }
--rusqlite     = { optional = true, workspace = true }
+-rusqlite     = { features = [ "hooks", "limits" ], workspace = true }
+-semver       = "1"
 -serde        = { workspace = true }
 -serde_json   = { workspace = true }
 -sha2         = { default-features = false, version = "0.11" }
@@ -158,12 +160,14 @@ index 77d6de3a..7e823259 100644
 +ed25519-dalek = { default-features = false, features = [ "pkcs8" ], version = "3" }
 +flub          = { workspace = true }
 +futures       = { workspace = true }
++getrandom     = "0.4"
 +log           = { workspace = true }
 +phoenix-hook  = { workspace = true }
 +phoenix-sigs  = { workspace = true }
 +regress       = { workspace = true }
 +rquickjs      = { workspace = true }
-+rusqlite      = { optional = true, workspace = true }
++rusqlite      = { features = [ "hooks", "limits" ], workspace = true }
++semver        = "1"
 +serde         = { workspace = true }
 +serde_json    = { workspace = true }
 +sha2          = { default-features = false, version = "0.11" }
@@ -208,10 +212,10 @@ index 4b304bc7..47fe8e6e 100644
 +   println!("cargo:rustc-env=RAYWARD_INDEX_PUBLIC_KEY={der}");
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index b7e890fc..a313e47a 100644
+index 3c5e2cc6..657b41ea 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -218,6 +218,8 @@ pub enum Error {
+@@ -223,6 +223,8 @@ pub enum Error {
     Fetch(#[from] fetch::FetchError),
     #[error("index.json: {0}")]
     PluginIndex(#[source] serde_json::Error),
@@ -221,7 +225,7 @@ index b7e890fc..a313e47a 100644
        "the plugin list is for runtime {index}, and this is runtime {runtime}. Rebuild Rayward \
         Phoenix on rayward.app/access/discord to get runtime {index}"
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 7c9bbb3a..695cd2fa 100644
+index 031e506c..b8146fec 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -15,9 +15,20 @@ use std::{
@@ -306,7 +310,7 @@ index 7c9bbb3a..695cd2fa 100644
  /// Whether a plugin that needs loader `min_sunbird` is held back on [`BASE`].
  /// Versions are `<UTC date>-<hash>`, which sort by date first as strings.
  #[must_use]
-@@ -595,8 +651,109 @@ pub fn download_plugin(listed: &Listed) -> Result<String, String> {
+@@ -619,8 +675,109 @@ pub fn download_plugin(listed: &Listed) -> Result<String, String> {
  
  #[cfg(test)]
  mod tests {

@@ -1,61 +1,53 @@
-From 93e97d0f1826f7a3e22aff6cfac8b83c614ea2c3 Mon Sep 17 00:00:00 2001
+From eff94be570ea5c2f8ed6184c28a4d89481225952 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 08:33:10 +0000
 Subject: [PATCH 126/135] runtime-desktop: open mailto links from plugins with
  http
 
-On desktop, phoenix.ui.openUrl opened only https, http and discord
-links, so it refused a mailto link.
+On desktop, the URL opener accepted only https, http, discord and magnet
+links, so phoenix.ui.openUrl refused a mailto link.
 
 openUrl now gives a mailto link to the OS. A mailto link can carry an
-address, a subject and a body. Thus the error for a refused URL and the
-log line for a URL that does not open no longer contain the URL. When no
-handler opens a URL, xdg-open prints it to standard error. The Linux
-host discards that output for all targets, including the plugins
-directory.
+address, a subject and a body, and xdg-open prints a URL that no handler
+opens to standard error. The Linux host discards that output for all
+targets, including the plugins directory.
 ---
- crates/runtime-desktop/src/lib.rs | 2 +-
- crates/ui-desktop/src/lib.rs      | 6 ++++--
- crates/ui-desktop/src/linux.rs    | 2 +-
- 3 files changed, 6 insertions(+), 4 deletions(-)
+ crates/ui-desktop/src/lib.rs   | 4 +++-
+ crates/ui-desktop/src/linux.rs | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
 
-diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 54e15417..cf34262d 100644
---- a/crates/runtime-desktop/src/lib.rs
-+++ b/crates/runtime-desktop/src/lib.rs
-@@ -2451,7 +2451,7 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
-          .map_err(|_| UiRefusal::Failed);
-    }
-    link::open_url(url).map_err(|err| {
--      log::warn!("open {url}: {err}");
-+      log::warn!("open url: {err}");
-       UiRefusal::Failed
-    })
- }
 diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
-index 725e55cd..acef2d6f 100644
+index 4d74e1d0..d3c7ca64 100644
 --- a/crates/ui-desktop/src/lib.rs
 +++ b/crates/ui-desktop/src/lib.rs
-@@ -488,10 +488,12 @@ pub fn pick_plugin_file() -> Option<(String, Vec<u8>)> {
- 
- /// Opens `url` in the system's default browser / handler.
- pub fn open_url(url: &str) -> Result<(), Error> {
--   if !url.starts_with("https://") && !url.starts_with("http://") && !url.starts_with("discord://")
-+   if !["https://", "http://", "discord://", "mailto:"]
-+      .iter()
-+      .any(|scheme| url.starts_with(scheme))
+@@ -564,12 +564,13 @@ fn validate_url(url: &str) -> Result<(), Error> {
+    if starts("https://")
+       || starts("http://")
+       || starts("discord://")
++      || starts("mailto:")
+       || starts("magnet:?") && !url.chars().any(|c| c.is_control() || c.is_whitespace())
     {
-       return Err(Error::Platform {
--         message: format!("refusing to open non-web URL: {url}"),
+       Ok(())
+    } else {
+       Err(Error::Platform {
+-         message: "refusing to open non-web URL".to_owned(),
 +         message: "refusing to open a URL with an unsupported scheme".to_owned(),
-       });
+       })
     }
-    Os::open(url)
+ }
+@@ -718,6 +719,7 @@ mod tests {
+       assert!(open_url("file:///C:/Windows/notepad.exe").is_err());
+       assert!(open_url("javascript:alert(1)").is_err());
+       assert!(validate_url("HTTPS://example.invalid").is_ok());
++      assert!(validate_url("mailto:contact@example.com").is_ok());
+       assert!(validate_url("magnet:?bad arg").is_err());
+       assert!(
+          !open_url("file:///private")
 diff --git a/crates/ui-desktop/src/linux.rs b/crates/ui-desktop/src/linux.rs
-index bcf2ef86..9fd8d091 100644
+index a7de793a..dee7df07 100644
 --- a/crates/ui-desktop/src/linux.rs
 +++ b/crates/ui-desktop/src/linux.rs
-@@ -398,7 +398,7 @@ impl DesktopHost for Host {
+@@ -482,7 +482,7 @@ impl DesktopHost for Host {
     }
  
     fn open(target: &str) -> Result<(), Error> {
@@ -63,4 +55,4 @@ index bcf2ef86..9fd8d091 100644
 +      spawn_reaped(Command::new("xdg-open").arg(target).stderr(Stdio::null()))
     }
  
-    fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+    fn set_app_icon(icon: Option<&std::path::Path>) -> Result<(), Error> {

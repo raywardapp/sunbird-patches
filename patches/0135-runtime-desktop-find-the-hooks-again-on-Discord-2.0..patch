@@ -1,4 +1,4 @@
-From dc495fd25f09e8c13f8336dcf88a790ffc4dd55f Mon Sep 17 00:00:00 2001
+From 7a3c9cd1d963b00044863235c062348cc525721c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 16 Dec 2026 04:11:44 +0000
 Subject: [PATCH 135/135] runtime-desktop: find the hooks again on Discord
@@ -22,10 +22,11 @@ other two, the mention text and the member list, drew the wrong thing.
 - Message mentions: the setter gets its output slot in a register that
   holds a stack address, which the locator now follows. The source of
   a game mention icon with a URL is now an image source that a Discord
-  function makes from the URL, as an owned String, and the scaled icon
-  size. The locator gives this function, its kind argument, the scale
-  function and the offset of the URL's SharedString. The runtime calls
-  the same functions to make the icon after a user mention.
+  function makes from the URL, as an owned String, and a size in pixels.
+  The locator gives this function, its kind argument and the offset of
+  the URL's SharedString. The runtime calls it with 32 px, twice the icon
+  size, to make the icon after a user mention. It reads the offset before
+  it hooks the item push, so an unknown layout only skips the mentions.
 - Profile name: the display name does not join its row through
   Div::child. Discord makes it an element, gives it the id
   profile-name, and adds it to a row that the runtime cannot append to.
@@ -44,20 +45,20 @@ The locators still find the earlier code.
 ---
  crates/runtime-desktop/src/gpui.rs        |  29 ++++
  crates/runtime-desktop/src/gpui/hosted.rs |   2 +-
- crates/runtime-desktop/src/members.rs     | 125 +++++++++++++---
- crates/runtime-desktop/src/mentions.rs    | 102 ++++++++++---
+ crates/runtime-desktop/src/members.rs     | 125 ++++++++++++---
+ crates/runtime-desktop/src/mentions.rs    |  95 ++++++++---
  crates/runtime-desktop/src/users.rs       |  45 ++++--
- crates/sigs/src/locate/focus.rs           |  93 +++++++++---
+ crates/sigs/src/locate/focus.rs           |  93 ++++++++---
  crates/sigs/src/locate/header.rs          |  18 ++-
- crates/sigs/src/locate/message.rs         | 148 +++++++++++++++++-
- crates/sigs/src/locate/rows.rs            | 175 +++++++++++++++-------
- 9 files changed, 597 insertions(+), 140 deletions(-)
+ crates/sigs/src/locate/message.rs         | 147 ++++++++++++++++-
+ crates/sigs/src/locate/rows.rs            | 186 +++++++++++++++-------
+ 9 files changed, 600 insertions(+), 140 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 9e962f51..f4b739fb 100644
+index ce0af680..866e9dca 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -3103,6 +3103,35 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], name_gap: Option<f32>)
+@@ -3157,6 +3157,35 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], name_gap: Option<f32>)
     true
  }
  
@@ -94,10 +95,10 @@ index 9e962f51..f4b739fb 100644
  /// each row its pieces side by side, like Vencord's lines at the bottom of a
  /// tooltip, their text at `weight`. Without `drawn`, `sret` holds no element
 diff --git a/crates/runtime-desktop/src/gpui/hosted.rs b/crates/runtime-desktop/src/gpui/hosted.rs
-index 6e9bbef2..5ad97ee6 100644
+index b461b153..ad732c20 100644
 --- a/crates/runtime-desktop/src/gpui/hosted.rs
 +++ b/crates/runtime-desktop/src/gpui/hosted.rs
-@@ -872,7 +872,7 @@ pub fn has_radio() -> bool {
+@@ -889,7 +889,7 @@ pub fn has_radio() -> bool {
  
  /// `text` as a `String` on Discord's heap, which a builder moving it in
  /// frees.
@@ -107,7 +108,7 @@ index 6e9bbef2..5ad97ee6 100644
        return Some([0, 1, 0]);
     }
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
-index d0bdb011..ac4e961c 100644
+index 7dad8281..e49f540e 100644
 --- a/crates/runtime-desktop/src/members.rs
 +++ b/crates/runtime-desktop/src/members.rs
 @@ -40,6 +40,7 @@ use phoenix_sigs::locate::{
@@ -118,7 +119,7 @@ index d0bdb011..ac4e961c 100644
        ProfileNameRow,
        Recipient,
     },
-@@ -469,7 +470,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -471,7 +472,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
        ..
     }) = &member
     {
@@ -134,7 +135,7 @@ index d0bdb011..ac4e961c 100644
     }
     if !gpui::supports_accessories() {
        log::warn!("desktop members: GPUI text/push primitives unavailable, skipping");
-@@ -771,28 +779,43 @@ const ICON_SIZE: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);
+@@ -796,28 +804,43 @@ const ICON_SIZE: f32 = gpui::icon_px(gpui::NAME_PIECE_PX);
  const DM_LEAD: f32 = 4.0;
  
  static ORIG_PROFILE_CHILD: OnceLock<NameChildFn> = OnceLock::new();
@@ -190,7 +191,7 @@ index d0bdb011..ac4e961c 100644
        Ok(_) => {
           users::set_hooked(image, users::Kind::ProfileName);
           log::info!(
-@@ -818,18 +841,54 @@ unsafe extern "C" fn profile_child_detour(
+@@ -843,18 +866,54 @@ unsafe extern "C" fn profile_child_detour(
     if !users::PROFILE_NAMES.active() || row.is_null() || frame.is_null() {
        return row;
     }
@@ -252,7 +253,7 @@ index d0bdb011..ac4e961c 100644
  }
  
  /// The space between the profile's display name and its first pill.
-@@ -913,6 +972,7 @@ fn install_builder(
+@@ -938,6 +997,7 @@ fn install_builder(
     sites: &[usize],
     stack_args: usize,
     adds: &[usize],
@@ -260,7 +261,7 @@ index d0bdb011..ac4e961c 100644
  ) {
     let registers = phoenix_hook::x86::Abi::of(image).arg_regs().len();
     if registers + stack_args > 8 {
-@@ -925,6 +985,9 @@ fn install_builder(
+@@ -950,6 +1010,9 @@ fn install_builder(
        log::warn!("desktop members: {} member name adds, skipping", adds.len());
        return;
     }
@@ -270,7 +271,7 @@ index d0bdb011..ac4e961c 100644
     // SAFETY: `builder` returns a node handle and reads at most the eight
     // arguments `BuilderFn` forwards, checked above.
     let _ = ORIG_BUILDER.set(unsafe { std::mem::transmute::<usize, BuilderFn>(builder) });
-@@ -955,7 +1018,12 @@ fn install_builder(
+@@ -980,7 +1043,12 @@ fn install_builder(
        // SAFETY: runs from `prepare` before Discord threads execute, with no
        // island code; the detour forwards both arguments.
        match unsafe { image.hook_call(site, &[], detour) } {
@@ -284,7 +285,7 @@ index d0bdb011..ac4e961c 100644
           Err(err) => log::warn!("desktop members: member name add hook failed: {err}"),
        }
     }
-@@ -1043,7 +1111,8 @@ unsafe extern "C" fn node_add_detour(
+@@ -1070,7 +1138,8 @@ unsafe extern "C" fn node_add_detour(
  }
  
  /// Adds the built name to the row, then the decorations for the user id the
@@ -294,7 +295,7 @@ index d0bdb011..ac4e961c 100644
  #[cfg(x86_desktop)]
  unsafe extern "C" fn add_name_detour<const SITE: usize>(
     row: *mut c_void,
-@@ -1055,7 +1124,17 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
+@@ -1082,7 +1151,17 @@ unsafe extern "C" fn add_name_detour<const SITE: usize>(
     // SAFETY: forwards the add's own arguments.
     let row = unsafe { orig(row, parts) };
     let user_id = BUILT_FOR.replace(0);
@@ -314,7 +315,7 @@ index d0bdb011..ac4e961c 100644
     }
     match std::panic::catch_unwind(|| MEMBERS.lookup(user_id)) {
 diff --git a/crates/runtime-desktop/src/mentions.rs b/crates/runtime-desktop/src/mentions.rs
-index ae96bb74..8ea6434b 100644
+index ae96bb74..81ba055e 100644
 --- a/crates/runtime-desktop/src/mentions.rs
 +++ b/crates/runtime-desktop/src/mentions.rs
 @@ -30,6 +30,7 @@ use std::{
@@ -325,7 +326,7 @@ index ae96bb74..8ea6434b 100644
     MessageMentions,
  };
  
-@@ -43,9 +44,15 @@ use crate::{
+@@ -43,9 +44,14 @@ use crate::{
  type PushFn = unsafe extern "C" fn(items: *mut c_void, item: *mut c_void);
  type AddChildFn =
     unsafe extern "C" fn(out: *mut c_void, item: *mut c_void, child: *const c_void) -> *mut c_void;
@@ -336,7 +337,6 @@ index ae96bb74..8ea6434b 100644
 +/// takes.
 +type BuildFn =
 +   unsafe extern "C" fn(out: *mut u8, url: *mut [usize; 3], kind: u64, size: f32) -> *mut u8;
-+type ScaleFn = unsafe extern "C" fn(size: f32) -> f32;
 +
 +/// An inline item's text, a `SharedString`, follows the tag of the enum it
 +/// starts.
@@ -344,7 +344,16 @@ index ae96bb74..8ea6434b 100644
  /// The id handler's closure, the 8 bytes of the user id it formats, follows
  /// the two counts of its `Rc` allocation.
  const HANDLER_USER: usize = 16;
-@@ -98,7 +105,18 @@ struct Symbols {
+@@ -67,6 +73,8 @@ const CHILD_MARGIN: usize = 0x88;
+ /// What an unset label or id holds.
+ const UNSET: u8 = 0xFF;
+ const ICON_SIZE: f32 = 16.0;
++/// The size Discord decodes the icon at, enough for a display scale of 2.
++const ICON_PIXELS: f32 = 2.0 * ICON_SIZE;
+ /// The margin after the icon. The mention's highlight reaches 2px past the
+ /// item, so the highlight ends at the icon, as on phones. Discord gives the
+ /// dot before a role mention the same margin on its outer side.
+@@ -98,7 +106,17 @@ struct Symbols {
     handler:   usize,
     vtable:    usize,
     press:     usize,
@@ -358,7 +367,6 @@ index ae96bb74..8ea6434b 100644
 +   Built {
 +      build: BuildFn,
 +      kind:  u64,
-+      scale: ScaleFn,
 +      url:   usize,
 +   },
  }
@@ -380,7 +388,7 @@ index ae96bb74..8ea6434b 100644
        || child_id != CHILD_ID
        || child_margin != CHILD_MARGIN
        || child_bytes != CHILD_BYTES
-@@ -176,10 +196,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -176,13 +196,32 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
        || child_icon_size != CHILD_ICON_SIZE
     {
        log::warn!(
@@ -396,25 +404,15 @@ index ae96bb74..8ea6434b 100644
        );
        return;
     }
-@@ -193,6 +214,30 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-          return;
-       },
-    };
 +   let source = match child_source {
 +      IconSource::Tag(tag) => Source::Tag(tag),
-+      IconSource::Built {
-+         build,
-+         kind,
-+         scale,
-+         url,
-+      } if url + size_of::<SharedString>() <= CHILD_LABEL => {
-+         // SAFETY: the calls the game mention's builder makes its icon's
-+         // source with, `scale` on the icon size and `build` on the URL.
++      IconSource::Built { build, kind, url } if url + size_of::<SharedString>() <= CHILD_LABEL => {
++         // SAFETY: the call the game mention's builder makes its icon's
++         // source with.
 +         unsafe {
 +            Source::Built {
 +               build: std::mem::transmute::<usize, BuildFn>(build),
 +               kind,
-+               scale: std::mem::transmute::<usize, ScaleFn>(scale),
 +               url,
 +            }
 +         }
@@ -424,10 +422,10 @@ index ae96bb74..8ea6434b 100644
 +         return;
 +      },
 +   };
-    // SAFETY: `target` is the push the site called, and `add_child` the call
-    // the text builder adds the game mention's icon with, both found by their
-    // calls in the text builder.
-@@ -204,7 +249,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    // SAFETY: runs from `prepare` before Discord threads execute; the detour
+    // takes the push's two arguments and calls the original push itself.
+    let target = match unsafe { image.hook_call(push_site, &[], push_detour as *const () as usize) }
+@@ -204,7 +243,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
           handler,
           vtable,
           press,
@@ -436,7 +434,7 @@ index ae96bb74..8ea6434b 100644
        }
     };
     let _ = SYMBOLS.set(symbols);
-@@ -489,27 +534,45 @@ unsafe fn mention_text(symbols: &Symbols, item: *const u8) -> Option<(DrawnMenti
+@@ -489,27 +528,44 @@ unsafe fn mention_text(symbols: &Symbols, item: *const u8) -> Option<(DrawnMenti
     }
  }
  
@@ -465,14 +463,13 @@ index ae96bb74..8ea6434b 100644
 +      Source::Built {
 +         build,
 +         kind,
-+         scale,
 +         url: at,
 +      } => {
 +         let mut owned = crate::gpui::hosted::host_string(url)?;
-+         // SAFETY: the calls the game mention's builder makes its source with,
++         // SAFETY: the call the game mention's builder makes its source with,
 +         // `build` writing it to the child's first bytes and taking the
 +         // `String`.
-+         unsafe { build(child.0.as_mut_ptr(), &raw mut owned, kind, scale(ICON_SIZE)) };
++         unsafe { build(child.0.as_mut_ptr(), &raw mut owned, kind, ICON_PIXELS) };
 +         at
 +      },
 +   };
@@ -490,7 +487,7 @@ index ae96bb74..8ea6434b 100644
  }
  
  unsafe extern "C" fn push_detour(items: *mut c_void, item: *mut c_void) {
-@@ -528,12 +591,11 @@ unsafe extern "C" fn push_detour(items: *mut c_void, item: *mut c_void) {
+@@ -528,12 +584,11 @@ unsafe extern "C" fn push_detour(items: *mut c_void, item: *mut c_void) {
           .flatten()
           .map(|icon| (icon, len))
     });
@@ -504,7 +501,7 @@ index ae96bb74..8ea6434b 100644
     let mut out = Item([0; ITEM_BYTES]);
     // SAFETY: `add_child` moves the item into `out`, an item's size checked at
     // install, with the child added, and the push moves `out` in its place.
-@@ -816,7 +878,7 @@ mod tests {
+@@ -816,7 +871,7 @@ mod tests {
  
     #[test]
     fn an_icon_child_ends_the_highlight_at_the_icon() {
@@ -737,10 +734,10 @@ index 1ebc1dee..516aa3a5 100644
     fn a_flag_store_on_another_base_points_nowhere() {
        let lea = [0x48, 0x8D, 0x44, 0x24, 0x4C];
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index a92a70e0..349277df 100644
+index 7f00fb17..e9ee7c83 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -1505,7 +1505,7 @@ fn text_color_setter(ix: &Index<'_>, name: usize) -> Found<(usize, usize)> {
+@@ -1659,7 +1659,7 @@ fn text_color_setter(ix: &Index<'_>, name: usize) -> Found<(usize, usize)> {
  }
  
  /// Whether `head` passes a field of what its first call returns to its next
@@ -749,7 +746,7 @@ index a92a70e0..349277df 100644
  fn passes_a_field(head: &[Step], arg0: Reg, ret: Reg) -> bool {
     let mut result = 0u32;
     let mut field = 0u32;
-@@ -1519,7 +1519,7 @@ fn passes_a_field(head: &[Step], arg0: Reg, ret: Reg) -> bool {
+@@ -1673,7 +1673,7 @@ fn passes_a_field(head: &[Step], arg0: Reg, ret: Reg) -> bool {
        result &= !step.writes;
        field &= !step.writes;
        match step.op {
@@ -758,7 +755,7 @@ index a92a70e0..349277df 100644
           Op::Call(_) => {
              called = true;
              result = 1 << ret;
-@@ -1790,6 +1790,20 @@ mod tests {
+@@ -1923,6 +1923,20 @@ mod tests {
        ));
     }
  
@@ -780,10 +777,10 @@ index a92a70e0..349277df 100644
     fn copies_out_of_order_pass_no_field() {
        assert!(!passes_a_field(
 diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
-index 4a891d24..c4eea030 100644
+index 9ad195ff..cd016188 100644
 --- a/crates/sigs/src/locate/message.rs
 +++ b/crates/sigs/src/locate/message.rs
-@@ -707,6 +707,23 @@ fn message_base(ix: &Index<'_>, code: &[Step]) -> Option<(usize, Reg)> {
+@@ -966,6 +966,22 @@ fn message_base(ix: &Index<'_>, code: &[Step]) -> Option<(usize, Reg)> {
     })
  }
  
@@ -793,13 +790,12 @@ index 4a891d24..c4eea030 100644
 +   /// The tag the builder stores in the icon's first word, with the URL at
 +   /// [`MessageMentions::child_url`].
 +   Tag(u64),
-+   /// `build(out, url, kind, scale(size))` writes the image source to the
-+   /// icon's first bytes, from `url`, an owned `String`. The URL's
-+   /// `SharedString` follows at `url`.
++   /// `build(out, url, kind, pixels)` writes the image source to the icon's
++   /// first bytes, from `url`, an owned `String`. The URL's `SharedString`
++   /// follows at `url`.
 +   Built {
 +      build: usize,
 +      kind:  u64,
-+      scale: usize,
 +      url:   usize,
 +   },
 +}
@@ -807,7 +803,7 @@ index 4a891d24..c4eea030 100644
  /// The user mentions in a message's text.
  ///
  /// The text builder pushes each inline item through one call, an item takes
-@@ -734,6 +751,8 @@ pub struct MessageMentions {
+@@ -993,6 +1009,8 @@ pub struct MessageMentions {
     /// An item's size, the bytes the builder copies out of `add_child`'s
     /// `out`.
     pub item_bytes:      usize,
@@ -816,7 +812,7 @@ index 4a891d24..c4eea030 100644
     /// `child + child_id` holds an inline child's id, and the id's text pointer
     /// is its second word. It is read from the game mention icon's child.
     pub child_id:        usize,
-@@ -742,10 +761,9 @@ pub struct MessageMentions {
+@@ -1001,10 +1019,9 @@ pub struct MessageMentions {
     pub child_margin:    usize,
     /// An inline child's size, the bytes `add_child` copies from its child.
     pub child_bytes:     usize,
@@ -830,7 +826,7 @@ index 4a891d24..c4eea030 100644
     /// `child + child_url` holds the icon's URL, a `SharedString`. Its tag
     /// byte is the one byte the builder stores in the child's second word.
     pub child_url:       usize,
-@@ -850,6 +868,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1095,6 +1112,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
        return Err("the call after the game mention icon id does not take the item".to_owned());
     }
     let (child_bytes, child_text_at) = child_copy(ix, add_child.target)?;
@@ -838,7 +834,7 @@ index 4a891d24..c4eea030 100644
     let ItemLayout {
        item_bytes,
        child_id,
-@@ -867,6 +886,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1112,6 +1130,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
        vtable,
        press,
        item_bytes,
@@ -846,8 +842,8 @@ index 4a891d24..c4eea030 100644
        child_id,
        child_margin,
        child_bytes,
-@@ -1069,6 +1089,46 @@ fn child_copy(ix: &Index<'_>, add_child: usize) -> Found<(usize, usize)> {
-    Ok((bytes, text_at))
+@@ -1373,6 +1392,46 @@ fn child_copy(ix: &Index<'_>, add_child: usize) -> Found<(usize, usize)> {
+    ))
  }
  
 +/// The offset of an item's text, from the item's drop glue, the call of
@@ -893,7 +889,7 @@ index 4a891d24..c4eea030 100644
  /// The vtable of the closure formatting the `user-mention:{id}` template.
  fn handler_vtable(ix: &Index<'_>) -> Found<usize> {
     // Where a closure's vtable keeps `call_once`, `call_mut` and `call`.
-@@ -1230,7 +1290,7 @@ fn icon_fields(
+@@ -1532,7 +1591,7 @@ fn icon_fields(
     child: isize,
     child_margin: usize,
     child_bytes: usize,
@@ -902,7 +898,7 @@ index 4a891d24..c4eea030 100644
     let sp = ix.isa.sp();
     let regs = super::regs_of(ix, steps);
     let vectors = built
-@@ -1257,7 +1317,10 @@ fn icon_fields(
+@@ -1559,7 +1618,10 @@ fn icon_fields(
              .to_owned(),
        );
     }
@@ -914,7 +910,7 @@ index 4a891d24..c4eea030 100644
     let mut urls = steps[..load.index]
        .iter()
        .zip(&regs)
-@@ -1371,7 +1434,7 @@ struct ItemLayout {
+@@ -1673,7 +1735,7 @@ struct ItemLayout {
     item_bytes:      usize,
     child_id:        usize,
     child_margin:    usize,
@@ -923,7 +919,7 @@ index 4a891d24..c4eea030 100644
     child_url:       usize,
     child_icon_size: usize,
  }
-@@ -1415,6 +1478,10 @@ fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs
+@@ -1717,6 +1779,10 @@ fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs
                 regs[index][usize::from(sp)],
              ) {
                 (Arg::Reg(_), Val::Stack(at), Val::Stack(top)) => Arg::Slot(at - top),
@@ -934,7 +930,7 @@ index 4a891d24..c4eea030 100644
                 (arg, ..) => arg,
              },
              item: set_by(sp, before, item),
-@@ -1433,6 +1500,17 @@ fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs
+@@ -1735,6 +1801,17 @@ fn calls_of(isa: Isa, steps: &[Step], [out, item, child]: [Reg; 3], regs: &[Regs
        .collect()
  }
  
@@ -952,15 +948,14 @@ index 4a891d24..c4eea030 100644
  /// Whether two calls take the same item: the same stack address through any
  /// register, or else a copy of the same register.
  fn same_item(call: &Call, other: &Call) -> bool {
-@@ -1471,6 +1549,62 @@ fn game_mention_maker(
+@@ -1773,6 +1850,62 @@ fn game_mention_maker(
     Ok(Some((steps, calls)))
  }
  
 +/// The [`IconSource::Built`] that `steps` copy to the stack slot `at`
-+/// through `xmm` registers: the call whose output they copy to `at` is
-+/// `build`, it takes `kind` in its third argument, and the call right before
-+/// it is `scale`, on a size loaded into `xmm0`. The URL is where they copy
-+/// the output of another call that takes a `String`.
++/// through `xmm` registers and other slots: the call whose output they copy to
++/// `at` is `build`, and it takes `kind` in its third argument. The URL is where
++/// they copy the output of another call that takes a `String`.
 +fn built_source(ix: &Index<'_>, steps: &[Step], regs: &[Regs], at: isize) -> Option<IconSource> {
 +   let (Some(out), Some(kind_arg)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
 +      return None;
@@ -970,18 +965,26 @@ index 4a891d24..c4eea030 100644
 +      .enumerate()
 +      .filter_map(|(index, step)| vector_move(ix, &regs[index], index, step))
 +      .collect::<Vec<_>>();
-+   let made_by = |to: isize| {
-+      let store = moves
-+         .iter()
-+         .rposition(|copy| copy.store && copy.size == 16 && copy.offset == to)?;
-+      let from = moves[..store]
-+         .iter()
-+         .rev()
-+         .find(|copy| !copy.store && copy.xmm == moves[store].xmm)?
-+         .offset;
-+      (0..moves[store].index).rev().find(|&index| {
-+         flow::calls(&steps[index]) && slot(&regs[index], ix.isa.sp(), out, 0) == Some(from)
-+      })
++   let made_by = |mut to: isize| {
++      let mut end = steps.len();
++      loop {
++         let call = (0..end).rev().find(|&index| {
++            flow::calls(&steps[index]) && slot(&regs[index], ix.isa.sp(), out, 0) == Some(to)
++         });
++         let store = moves
++            .iter()
++            .rposition(|copy| {
++               copy.store && copy.size == 16 && copy.offset == to && copy.index < end
++            })
++            .filter(|&store| call.is_none_or(|call| call < moves[store].index));
++         let Some(store) = store else {
++            return call;
++         };
++         let load = moves[..store]
++            .iter()
++            .rfind(|copy| !copy.store && copy.xmm == moves[store].xmm)?;
++         (to, end) = (load.offset, load.index);
++      }
 +   };
 +   let build = made_by(at)?;
 +   let Op::Call(target) = steps[build].op else {
@@ -995,19 +998,12 @@ index 4a891d24..c4eea030 100644
 +   let Op::Imm { value: kind, .. } = kind.op else {
 +      return None;
 +   };
-+   let scale = (0..build).rev().find(|&index| flow::calls(&steps[index]))?;
-+   let (Op::Call(scale_target), Native::X86(Mnemonic::Movss)) =
-+      (steps[scale].op, steps[scale.checked_sub(1)?].native)
-+   else {
-+      return None;
-+   };
 +   let url = (1..4)
 +      .map(|word| word * 16)
 +      .find(|&url| made_by(at + url).is_some_and(|call| call != build))?;
 +   Some(IconSource::Built {
 +      build: target,
 +      kind,
-+      scale: scale_target,
 +      url: usize::try_from(url).ok()?,
 +   })
 +}
@@ -1016,7 +1012,7 @@ index 4a891d24..c4eea030 100644
  fn icon_load(steps: &[Step], icon: &[usize]) -> Option<usize> {
     steps
 diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
-index 4b3fdbda..503e68c0 100644
+index b25c691a..9eb9db8c 100644
 --- a/crates/sigs/src/locate/rows.rs
 +++ b/crates/sigs/src/locate/rows.rs
 @@ -48,6 +48,7 @@ const DM_STATUS: &[u8] = b"dm-status";
@@ -1036,7 +1032,7 @@ index 4b3fdbda..503e68c0 100644
        },
        _ => call,
     };
-@@ -981,21 +982,34 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
+@@ -987,21 +988,34 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
  /// The function gives the names the element id `profile-name-text`. After the
  /// username line (`profile-username-line`), it copies the display name's
  /// element (`mov ecx, 88h; rep movsb` into the third argument) and adds it to
@@ -1076,7 +1072,7 @@ index 4b3fdbda..503e68c0 100644
  /// Locates [`ProfileNameRow`], in x86-64 System V code only.
  pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
     let isa = ix.isa;
-@@ -1006,8 +1020,19 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
+@@ -1012,8 +1026,19 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
     let (Some(view_arg), Some(child_arg), Some(dest)) = (isa.arg(1), isa.arg(2), isa.arg(0)) else {
        return Err("no argument registers".to_owned());
     };
@@ -1098,7 +1094,7 @@ index 4b3fdbda..503e68c0 100644
     let view = steps
        .iter()
        .take(16)
-@@ -1018,37 +1043,8 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
+@@ -1024,37 +1049,8 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
           }
        })
        .ok_or("profile name view register not found")?;
@@ -1137,7 +1133,7 @@ index 4b3fdbda..503e68c0 100644
     }
     let slots = steps[..call]
        .windows(2)
-@@ -1073,8 +1069,8 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
+@@ -1079,8 +1075,8 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
           let read = steps[stored + 1..].windows(2).any(|pair| {
              matches!(
                 (load(&pair[0]), load(&pair[1])),
@@ -1148,7 +1144,7 @@ index 4b3fdbda..503e68c0 100644
              )
           });
           stores == 1 && read
-@@ -1085,28 +1081,97 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
+@@ -1091,28 +1087,108 @@ pub fn profile_name_row(ix: &Index<'_>) -> Found<ProfileNameRow> {
     Ok(ProfileNameRow {
        func: func.start,
        site: steps[call].at,
@@ -1191,7 +1187,7 @@ index 4b3fdbda..503e68c0 100644
 +/// The call turning the display name into the element that the function
 +/// gives the id `profile-name`: the last call before the wrapping call that
 +/// writes the wrapper's fourth argument, right after the name's `0x88` bytes
-+/// are copied (`mov ecx, 88h; rep movsb`) into its second.
++/// are copied into its second.
 +fn profile_element(ix: &Index<'_>, code: &Code) -> Found<usize> {
 +   let (Some(out), Some(name), Some(element)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(3))
 +   else {
@@ -1199,6 +1195,16 @@ index 4b3fdbda..503e68c0 100644
 +   };
 +   let ids = ix.text(PROFILE_NAME_ID);
 +   let steps = &code.steps;
++   let copied = crate::locate::copies(ix, steps, &code.regs)
++      .into_iter()
++      .filter(|copy| copy.len == 0x88)
++      .filter_map(|copy| {
++         match copy.dest {
++            Val::Stack(name) => Some(name),
++            _ => None,
++         }
++      })
++      .collect::<Vec<_>>();
 +   let wraps = steps
 +      .iter()
 +      .enumerate()
@@ -1210,8 +1216,9 @@ index 4b3fdbda..503e68c0 100644
 +         (anchor.saturating_sub(NEAR)..anchor).rev().find(|&at| {
 +            flow::calls(&steps[at])
 +               && code.stack(at, out, 0) == Some(made)
-+               && code.stack(at, name, 0).is_some()
-+               && copies(ix, &steps[at.saturating_sub(NEAR)..at])
++               && code
++                  .stack(at, name, 0)
++                  .is_some_and(|name| copied.contains(&name))
 +         })
 +      })
 +      .collect::<Vec<_>>();

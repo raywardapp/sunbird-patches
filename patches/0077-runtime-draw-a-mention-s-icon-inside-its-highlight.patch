@@ -1,4 +1,4 @@
-From 81276557f33098148045647b0ceb738a6abdeb6a Mon Sep 17 00:00:00 2001
+From e6fc27aa14eb8262e2004dd7bb7c1ce3ade9cf3d Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 01:10:18 +0000
 Subject: [PATCH 077/135] runtime: draw a mention's icon inside its highlight
@@ -12,12 +12,12 @@ same background. The mention and its icon thus show in one highlight, as
 on Desktop Phoenix for Linux x86_64. A press on the icon is a press on
 the mention.
 ---
- .../src/patches/mention_icons.rs              | 81 +++++++++++++------
+ .../src/patches/mention_icons.rs              | 89 +++++++++++++------
  crates/runtime/phoenix.d.ts                   | 20 ++---
- 2 files changed, 68 insertions(+), 33 deletions(-)
+ 2 files changed, 71 insertions(+), 38 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/mention_icons.rs b/crates/runtime-mobile/src/patches/mention_icons.rs
-index 1f57c64b..098f9197 100644
+index 65828ae9..4f416f86 100644
 --- a/crates/runtime-mobile/src/patches/mention_icons.rs
 +++ b/crates/runtime-mobile/src/patches/mention_icons.rs
 @@ -232,9 +232,23 @@ pub(super) fn hidden(span: &Value) -> bool {
@@ -46,14 +46,14 @@ index 1f57c64b..098f9197 100644
  fn marked(props: &Props, marks: &Marks, mut seen: HashMap<String, usize>) -> Props {
     let mut props = props.clone();
     for (prop, value) in &mut props {
-@@ -263,33 +277,25 @@ fn marked(props: &Props, marks: &Marks, mut seen: HashMap<String, usize>) -> Pro
+@@ -263,38 +277,28 @@ fn marked(props: &Props, marks: &Marks, mut seen: HashMap<String, usize>) -> Pro
           {
              *text = format!("{}@{name}{}", ISOLATES[0], ISOLATES[1]);
           }
 -         out.push(span);
 -         let Rendered {
 -            icon: Some(icon),
--            text,
+-            pieces,
 -            label,
 -            ..
 -         } = mark
@@ -69,13 +69,21 @@ index 1f57c64b..098f9197 100644
 -         out.push(Value::Obj(vec![
 -            (
 -               Prop::TEXT.key(),
--               Value::Str(label.clone().unwrap_or_else(|| text.clone())),
+-               Value::Str(label.clone().unwrap_or_else(|| {
+-                  pieces
+-                     .first()
+-                     .map(|piece| piece.text.clone())
+-                     .unwrap_or_default()
+-               })),
 -            ),
 -            (
 +         let gap = inside(&span, " ".to_owned());
 +         let mut image = inside(
 +            &span,
-+            mark.label.clone().unwrap_or_else(|| mark.text.clone()),
++            mark
++               .label
++               .clone()
++               .unwrap_or_else(|| mark.pieces[0].text.clone()),
 +         );
 +         if let Value::Obj(fields) = &mut image {
 +            fields.push((
@@ -92,7 +100,7 @@ index 1f57c64b..098f9197 100644
        }
        *spans = out;
     }
-@@ -348,12 +354,17 @@ mod tests {
+@@ -354,7 +358,11 @@ mod tests {
     }
  
     fn user(name: &str, bg: i64) -> Value {
@@ -105,13 +113,15 @@ index 1f57c64b..098f9197 100644
     }
  
     fn marks() -> Marks {
-       HashMap::from([(("Poster".to_owned(), 0), Rendered {
-          text: "Unsafe".to_owned(),
+@@ -364,6 +372,7 @@ mod tests {
+             color: Some(RED),
+             ..Piece::default()
+          }],
 +         label: Some("Unsafe account".to_owned()),
-          color: Some(RED),
           icon: Some("https://example.test/unsafe.png".to_owned()),
           ..Rendered::default()
-@@ -411,6 +422,30 @@ mod tests {
+       })])
+@@ -420,6 +429,30 @@ mod tests {
        );
     }
  
@@ -143,10 +153,10 @@ index 1f57c64b..098f9197 100644
        span.field(Prop::COLOR.key())
     }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index ba952fb3..e03783a9 100644
+index 1dba9363..9104a7cd 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2071,16 +2071,16 @@ declare namespace Phoenix {
+@@ -2093,16 +2093,16 @@ declare namespace Phoenix {
      /// after the name in the message's reply preview, its text becoming the accessibility label
      /// unless `label` is set. With `placement: "mention"` it runs once for each user mention in the
      /// message's text, given as `ctx.mention`, `ctx.mentionIndex` and `ctx.mentionCount`, and

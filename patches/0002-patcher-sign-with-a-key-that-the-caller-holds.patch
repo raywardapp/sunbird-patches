@@ -1,4 +1,4 @@
-From 70e8cbf81ca751d6ff687decca60f54120640ad9 Mon Sep 17 00:00:00 2001
+From c18b898d2f05f8ed1f8500e99fa5a7b134252c61 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:14:48 +0000
 Subject: [PATCH 002/135] patcher: sign with a key that the caller holds
@@ -21,15 +21,15 @@ it in place, so the next APK can install over the last one.
  crates/patcher-web/src/lib.rs |  39 +++-
  crates/patcher/Cargo.toml     |   6 +-
  crates/patcher/keys/README.md |  13 +-
- crates/patcher/src/lib.rs     |  52 ++---
- crates/patcher/src/main.rs    |  77 +++++--
+ crates/patcher/src/lib.rs     |  73 ++++---
+ crates/patcher/src/main.rs    |  73 +++++--
  crates/patcher/src/sign.rs    | 364 ++++++++++++++++++----------------
  scripts/dev.ps1               |   3 +
  scripts/phoenix.nu            |   4 +-
- 12 files changed, 542 insertions(+), 280 deletions(-)
+ 12 files changed, 561 insertions(+), 278 deletions(-)
 
 diff --git a/AGENTS.md b/AGENTS.md
-index f6888edf..0a8452b3 100644
+index e43966a2..8ed266d4 100644
 --- a/AGENTS.md
 +++ b/AGENTS.md
 @@ -10,7 +10,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
@@ -42,7 +42,7 @@ index f6888edf..0a8452b3 100644
  - Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files. The one exception is `enum event` in `wit/gateway.wit`, the events whose payloads the SDK types. The host still checks each against the live registry when a plugin subscribes, and `subscribe-raw` reaches the rest by registry name.
  - No committed build output: `web/plugins/lib*.so` and `web/pkg/` are built by `scripts/site.nu`, plugin bundles by `web/tools/bundle-plugins.ts`. The Frida gadgets in `web/plugins/frida-*` are the one exception (kept for x86 WSA debugging).
 diff --git a/Cargo.lock b/Cargo.lock
-index 7f7400af..34780eb5 100644
+index 8a96ed8f..f475f480 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -159,7 +159,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -168,9 +168,9 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "embedded-io"
  version = "0.4.0"
-@@ -613,6 +653,16 @@ version = "0.1.9"
- source = "registry+https://github.com/rust-lang/crates.io-index"
- checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
+@@ -622,6 +662,16 @@ dependencies = [
+  "simd-adler32",
+ ]
  
 +[[package]]
 +name = "ff"
@@ -185,7 +185,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "filetime"
  version = "0.2.30"
-@@ -629,6 +679,12 @@ version = "0.1.15"
+@@ -638,6 +688,12 @@ version = "0.1.15"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
  
@@ -198,7 +198,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "flate2"
  version = "1.1.11"
-@@ -773,6 +829,7 @@ dependencies = [
+@@ -784,6 +840,7 @@ dependencies = [
   "js-sys",
   "libc",
   "r-efi",
@@ -206,7 +206,7 @@ index 7f7400af..34780eb5 100644
   "wasm-bindgen",
  ]
  
-@@ -794,6 +851,17 @@ version = "0.3.4"
+@@ -805,6 +862,17 @@ version = "0.3.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
  
@@ -224,7 +224,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "hashbrown"
  version = "0.16.1"
-@@ -846,7 +914,9 @@ version = "0.4.15"
+@@ -857,7 +925,9 @@ version = "0.4.15"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
  dependencies = [
@@ -234,7 +234,7 @@ index 7f7400af..34780eb5 100644
  ]
  
  [[package]]
-@@ -1116,6 +1186,19 @@ version = "1.21.4"
+@@ -1147,6 +1217,19 @@ version = "1.21.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
  
@@ -253,8 +253,8 @@ index 7f7400af..34780eb5 100644
 +
  [[package]]
  name = "patcher"
- version = "0.8.7"
-@@ -1124,22 +1207,25 @@ dependencies = [
+ version = "0.8.8"
+@@ -1155,24 +1238,27 @@ dependencies = [
   "crc32fast",
   "flate2",
   "flub",
@@ -264,8 +264,10 @@ index 7f7400af..34780eb5 100644
   "misstep",
   "object 0.41.0",
 + "p256",
+  "phoenix-icon",
   "phoenix-sigs",
   "phoenix-wire",
+  "png",
 - "rsa",
   "serde",
   "serde_json",
@@ -275,13 +277,13 @@ index 7f7400af..34780eb5 100644
  
  [[package]]
  name = "patcher-web"
- version = "0.8.7"
+ version = "0.8.8"
  dependencies = [
 + "getrandom",
   "js-sys",
   "patcher",
   "wasm-bindgen",
-@@ -1312,16 +1398,6 @@ version = "0.2.18"
+@@ -1355,16 +1441,6 @@ version = "0.2.18"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
  
@@ -298,7 +300,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "pkcs8"
  version = "0.11.0"
-@@ -1429,6 +1505,33 @@ dependencies = [
+@@ -1485,6 +1561,33 @@ dependencies = [
   "syn 3.0.10",
  ]
  
@@ -332,7 +334,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "proc-macro-crate"
  version = "3.5.0"
-@@ -1553,6 +1656,16 @@ dependencies = [
+@@ -1609,6 +1712,16 @@ dependencies = [
   "serde_core",
  ]
  
@@ -349,7 +351,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "rquickjs"
  version = "0.15.0"
-@@ -1599,27 +1712,6 @@ dependencies = [
+@@ -1655,27 +1768,6 @@ dependencies = [
   "cc",
  ]
  
@@ -376,8 +378,8 @@ index 7f7400af..34780eb5 100644
 -
  [[package]]
  name = "rusqlite"
- version = "0.43.0"
-@@ -1670,6 +1762,20 @@ version = "1.2.0"
+ version = "0.44.0"
+@@ -1726,6 +1818,20 @@ version = "1.2.0"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
  
@@ -398,7 +400,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "semver"
  version = "1.0.28"
-@@ -1743,6 +1849,17 @@ dependencies = [
+@@ -1799,6 +1905,17 @@ dependencies = [
   "serde",
  ]
  
@@ -416,7 +418,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "sha2"
  version = "0.10.9"
-@@ -1854,6 +1971,12 @@ dependencies = [
+@@ -1916,6 +2033,12 @@ dependencies = [
   "misstep",
  ]
  
@@ -428,8 +430,8 @@ index 7f7400af..34780eb5 100644
 +
  [[package]]
  name = "sunbird-sdk"
- version = "0.8.7"
-@@ -1960,6 +2083,27 @@ dependencies = [
+ version = "0.8.8"
+@@ -2022,6 +2145,27 @@ dependencies = [
   "syn 3.0.10",
  ]
  
@@ -457,7 +459,7 @@ index 7f7400af..34780eb5 100644
  [[package]]
  name = "toml_datetime"
  version = "1.1.3+spec-1.1.0"
-@@ -2534,6 +2678,32 @@ dependencies = [
+@@ -2596,6 +2740,32 @@ dependencies = [
   "wasmparser 0.264.0",
  ]
  
@@ -491,10 +493,10 @@ index 7f7400af..34780eb5 100644
  name = "zeroize"
  version = "1.9.2"
 diff --git a/README.md b/README.md
-index a0c8ddb7..a6d63080 100644
+index e262a189..e4fcd8d7 100644
 --- a/README.md
 +++ b/README.md
-@@ -344,7 +344,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
+@@ -350,7 +350,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
  - **Runtime:** [`crates/runtime`](crates/runtime) starts QuickJS, gives each plugin its permission-scoped `phoenix` object, and evaluates the bundled and installed plugin files. The mobile and desktop runtime crates provide the platform settings, UI, and transport pieces behind that API.
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
@@ -517,7 +519,7 @@ index 74d9aec2..1ceaf54c 100644
  patcher      = { path = "../patcher" }
  wasm-bindgen = "=0.2.130"
 diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
-index 286a4f3d..3c9b0910 100644
+index bc907384..152db806 100644
 --- a/crates/patcher-web/src/lib.rs
 +++ b/crates/patcher-web/src/lib.rs
 @@ -12,7 +12,10 @@ use std::{
@@ -531,7 +533,7 @@ index 286a4f3d..3c9b0910 100644
     Uint8Array,
  };
  use patcher::{
-@@ -26,6 +29,7 @@ use patcher::{
+@@ -27,6 +30,7 @@ use patcher::{
     Payload,
     Prepared,
     Runtime,
@@ -539,7 +541,7 @@ index 286a4f3d..3c9b0910 100644
     ios::Part,
     zip::Source,
  };
-@@ -126,8 +130,9 @@ impl Build {
+@@ -135,8 +139,9 @@ impl Build {
        Ok(())
     }
  
@@ -551,7 +553,7 @@ index 286a4f3d..3c9b0910 100644
     #[expect(
        clippy::needless_pass_by_value,
        reason = "wasm-bindgen hands strings over owned"
-@@ -136,8 +141,11 @@ impl Build {
+@@ -145,8 +150,11 @@ impl Build {
        &mut self,
        package: Option<String>,
        label: Option<String>,
@@ -563,15 +565,15 @@ index 286a4f3d..3c9b0910 100644
        let (package, prepared) = self.prepare_merge(package)?;
        let prepared = self.prepared.insert(prepared);
        let mut log = |line: &str| {
-@@ -148,6 +156,7 @@ impl Build {
-          prepared,
+@@ -158,6 +166,7 @@ impl Build {
           &package,
           label.as_deref(),
+          self.icon.as_ref(),
 +         &key,
           &mut log,
        )?;
        Ok(apk
-@@ -165,7 +174,8 @@ impl Build {
+@@ -175,7 +184,8 @@ impl Build {
     }
  
     /// Patches, merges and signs the splits added through [`Self::add_apk_blob`]
@@ -581,7 +583,7 @@ index 286a4f3d..3c9b0910 100644
     /// `FileReaderSync` (worker-only) and reuses unchanged slices of the input
     /// `Blob`s, keeping peak wasm memory to one patched file at a time.
     #[expect(
-@@ -177,8 +187,11 @@ impl Build {
+@@ -187,8 +197,11 @@ impl Build {
        &mut self,
        package: Option<String>,
        label: Option<String>,
@@ -593,15 +595,15 @@ index 286a4f3d..3c9b0910 100644
        let (package, prepared) = self.prepare_merge(package)?;
        let blobs = std::mem::take(&mut self.blobs);
        let reader = FileReaderSync::new().map_err(|err| page_error("FileReaderSync", &err))?;
-@@ -197,6 +210,7 @@ impl Build {
-          &prepared,
+@@ -208,6 +221,7 @@ impl Build {
           &package,
           label.as_deref(),
+          self.icon.as_ref(),
 +         &key,
           &mut log,
           |part| {
              match part {
-@@ -405,3 +419,22 @@ impl Source for PageBlob<'_> {
+@@ -430,3 +444,22 @@ impl Source for PageBlob<'_> {
  fn page_error(what: &str, err: &JsValue) -> Error {
     Error::Input(format!("{what}: {err:?}"))
  }
@@ -625,10 +627,10 @@ index 286a4f3d..3c9b0910 100644
 +   Ok(pair)
 +}
 diff --git a/crates/patcher/Cargo.toml b/crates/patcher/Cargo.toml
-index cd8c20a7..23d02828 100644
+index 25fa69af..44c3fea0 100644
 --- a/crates/patcher/Cargo.toml
 +++ b/crates/patcher/Cargo.toml
-@@ -10,16 +10,18 @@ base64       = { workspace = true }
+@@ -10,17 +10,19 @@ base64       = { workspace = true }
  crc32fast    = { workspace = true }
  flate2       = { default-features = false, features = [ "zlib-rs" ], version = "1" }
  flub         = { workspace = true }
@@ -638,6 +640,7 @@ index cd8c20a7..23d02828 100644
  misstep      = { workspace = true }
  object       = { workspace = true }
 +p256         = { default-features = false, features = [ "ecdsa", "pkcs8", "std" ], version = "0.14" }
+ phoenix-icon = { workspace = true }
  phoenix-sigs = { features = [ "file" ], workspace = true }
  phoenix-wire = { workspace = true }
 -rsa          = { default-features = false, features = [ "encoding", "pkcs1v15", "std" ], version = "0.10" }
@@ -647,8 +650,8 @@ index cd8c20a7..23d02828 100644
 +sha2         = { default-features = false, features = [ "oid" ], version = "0.11" }
 +x509-cert    = { features = [ "builder" ], version = "0.3" }
  
- [lints]
- workspace = true
+ [dev-dependencies]
+ png = { workspace = true }
 diff --git a/crates/patcher/keys/README.md b/crates/patcher/keys/README.md
 index 864a8e82..62993fa6 100644
 --- a/crates/patcher/keys/README.md
@@ -668,7 +671,7 @@ index 864a8e82..62993fa6 100644
 +These are Sunbird's historical APK signing files. No build reads them. Each build signs the APK
 +with the key and certificate that the caller supplies.
 diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
-index ab47b073..dfb39621 100644
+index e2f0c33b..45e131a3 100644
 --- a/crates/patcher/src/lib.rs
 +++ b/crates/patcher/src/lib.rs
 @@ -8,9 +8,9 @@
@@ -684,7 +687,7 @@ index ab47b073..dfb39621 100644
  
  mod arsc;
  mod bytes;
-@@ -52,6 +52,7 @@ use phoenix_sigs::{
+@@ -55,6 +55,7 @@ use phoenix_sigs::{
        Machine,
     },
  };
@@ -692,7 +695,7 @@ index ab47b073..dfb39621 100644
  
  use crate::{
     icon_aliases::Format,
-@@ -179,12 +180,6 @@ pub fn manifest_info(apk: &[u8]) -> Result<manifest::Info, Error> {
+@@ -182,12 +183,6 @@ pub fn manifest_info(apk: &[u8]) -> Result<manifest::Info, Error> {
     manifest::read(&record.entry(apk).data()?)
  }
  
@@ -705,7 +708,7 @@ index ab47b073..dfb39621 100644
  /// The loader's name in the APK.
  pub const LOADER: &str = host::INJECTED;
  
-@@ -605,7 +600,11 @@ impl<'a> Apk<'a> {
+@@ -610,7 +605,11 @@ impl<'a> Apk<'a> {
  
  /// Swaps the loader of an APK this patcher made, one merged from the splits,
  /// for `loader` and signs it again, so the install updates in place.
@@ -718,7 +721,7 @@ index ab47b073..dfb39621 100644
     let mut swapped = false;
     let mut entries = Vec::new();
     for record in zip::read(apk)? {
-@@ -630,12 +629,12 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
+@@ -635,12 +634,12 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
           "no {LOADER} for this machine in the APK"
        )));
     }
@@ -734,7 +737,7 @@ index ab47b073..dfb39621 100644
     Ok(Apk(archive.parts))
  }
  
-@@ -644,6 +643,7 @@ fn signed(entries: Vec<Entry<'_>>) -> Result<Apk<'_>, Error> {
+@@ -649,6 +648,7 @@ fn signed(entries: Vec<Entry<'_>>) -> Result<Apk<'_>, Error> {
  pub fn splits<'a>(
     apks: &'a mut [(String, Vec<u8>)],
     prepared: &'a Prepared,
@@ -742,7 +745,7 @@ index ab47b073..dfb39621 100644
     log: &mut dyn FnMut(&str),
  ) -> Result<Vec<(&'a str, Apk<'a>)>, Error> {
     let mut progress = Progress::default();
-@@ -665,7 +665,7 @@ pub fn splits<'a>(
+@@ -670,7 +670,7 @@ pub fn splits<'a>(
     patched
        .into_iter()
        .map(|(name, entries)| {
@@ -751,16 +754,16 @@ index ab47b073..dfb39621 100644
           log(&format!("signed {name}"));
           Ok((name, apk))
        })
-@@ -702,6 +702,7 @@ pub fn merge<'a>(
-    prepared: &'a Prepared,
+@@ -736,6 +736,7 @@ pub fn merge<'a>(
     package: &PackageName,
     label: Option<&str>,
+    icon: Option<&Icon>,
 +   key: &SigningKey,
     log: &mut dyn FnMut(&str),
  ) -> Result<Apk<'a>, Error> {
     let (mut base, mut abi, mut configs) = (None, None, Vec::new());
-@@ -800,7 +801,7 @@ pub fn merge<'a>(
-    ));
+@@ -840,7 +841,7 @@ pub fn merge<'a>(
+    icons.report(log);
  
     log("signing");
 -   signed(out)
@@ -768,7 +771,7 @@ index ab47b073..dfb39621 100644
  }
  
  /// A piece of a streamed merged APK, in file order.
-@@ -811,24 +812,24 @@ pub enum MergePart<'a> {
+@@ -851,24 +852,24 @@ pub enum MergePart<'a> {
     Bytes(Cow<'a, [u8]>),
  }
  
@@ -800,24 +803,34 @@ index ab47b073..dfb39621 100644
     }
  
     fn emit_bytes(&mut self, bytes: Cow<'a, [u8]>) -> Result<(), Error> {
-@@ -894,6 +895,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+@@ -929,12 +930,17 @@ where
+ /// Streams a merged, signed APK from `apks` to `emit` in file order, holding
+ /// only one patched file in memory at a time so a phone's browser can patch
+ /// without copying every split into wasm memory.
++#[expect(
++   clippy::too_many_arguments,
++   reason = "each one is a choice of the caller"
++)]
+ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+    apks: &[&S],
     prepared: &'a Prepared,
     package: &PackageName,
     label: Option<&str>,
+    icon: Option<&Icon>,
 +   key: &SigningKey,
     log: &mut dyn FnMut(&str),
     emit: impl FnMut(MergePart<'a>) -> Result<(), Error>,
  ) -> Result<(), Error> {
-@@ -921,7 +923,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
-       Some(names) => format!("plugins: {}", names.join(", ")),
-    });
- 
+@@ -987,7 +993,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+       },
+       None => icon::Plan::default(),
+    };
 -   let mut stream = ApkStream::new(emit)?;
 +   let mut stream = ApkStream::new(key, emit);
     let mut progress = Progress::default();
     let mut names = emit_base_split(
        &mut stream,
-@@ -970,7 +972,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+@@ -1042,7 +1048,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
     reason = "streams the base split alongside the config tables it merges"
  )]
  fn emit_base_split<'a, S, F>(
@@ -826,7 +839,7 @@ index ab47b073..dfb39621 100644
     apks: &[&S],
     base_idx: usize,
     records: &[Record],
-@@ -1073,7 +1075,7 @@ where
+@@ -1138,7 +1144,7 @@ where
     reason = "streams the ABI split's libraries and appended payload"
  )]
  fn emit_abi_split<'a, S, F>(
@@ -835,11 +848,52 @@ index ab47b073..dfb39621 100644
     abi_idx: usize,
     abi_src: &S,
     records: &[Record],
+@@ -1220,10 +1226,23 @@ where
+ 
+ #[cfg(test)]
+ mod icon_tests {
+-   use std::collections::HashMap;
++   use std::{
++      collections::HashMap,
++      sync::OnceLock,
++      time::Duration,
++   };
+ 
+    use super::*;
+ 
++   fn key() -> &'static SigningKey {
++      static KEY: OnceLock<SigningKey> = OnceLock::new();
++      KEY.get_or_init(|| {
++         let (pkcs8, certificate) =
++            SigningKey::generate(Duration::from_secs(1_700_000_000)).unwrap();
++         SigningKey::new(&pkcs8, certificate).unwrap()
++      })
++   }
++
+    fn crcs(apk: &[u8]) -> HashMap<String, u32> {
+       zip::read(apk)
+          .unwrap()
+@@ -1259,6 +1278,7 @@ mod icon_tests {
+             &package,
+             None,
+             icon,
++            key(),
+             &mut |line| {
+                println!("{line}");
+             },
+@@ -1277,6 +1297,7 @@ mod icon_tests {
+          &package,
+          None,
+          Some(&icon),
++         key(),
+          &mut |_| {},
+          |part| {
+             match part {
 diff --git a/crates/patcher/src/main.rs b/crates/patcher/src/main.rs
-index 52e05514..71be2107 100644
+index 4b05bd64..7bbb25db 100644
 --- a/crates/patcher/src/main.rs
 +++ b/crates/patcher/src/main.rs
-@@ -1,18 +1,20 @@
+@@ -1,18 +1,21 @@
 -//! `patcher --out <dir> [--loader <libphoenix.so> [--lib
 -//! [<name>=]<extra.so>]... [--plugin <name.js|name.wasm>]...] [--frida
 -//! <gadget.so[.gz]> --frida-bootstrap <bootstrap.js> [--frida-script
@@ -851,11 +905,11 @@ index 52e05514..71be2107 100644
  //!
  //! Writes the signed splits to `<dir>`, for `adb install-multiple <dir>/*.apk`.
  //! With `--merge`, `--out` names one APK merged from the splits instead, which
- //! `--package` and `--label` install next to Discord. Without `--loader` only
- //! the access patches go in, and `--stock` leaves those out too: Discord as it
--//! ships, merged and signed.
-+//! ships, merged and signed. `--key` and `--certificate` are created on first
-+//! use, and every later build must reuse them to install as an update.
+ //! `--package` and `--label` install next to Discord and `--icon` gives a PNG
+ //! as its launcher icon. Without `--loader` only the access patches go in, and
+ //! `--stock` leaves those out too: Discord as it ships, merged and signed.
++//! `--key` and `--certificate` are created on first use, and every later build
++//! must reuse them to install as an update.
  //!
 -//! `patcher --swap --loader <libphoenix.so> --out <file.apk> <patched.apk>`
 -//! replaces the loader in an APK this patcher merged, such as the one installed
@@ -869,7 +923,7 @@ index 52e05514..71be2107 100644
  //!
  //! `patcher --check-host <base.apk>` fails unless the APK's host name table
  //! numbers every host call, event and field the runtime uses, which CI checks
-@@ -24,6 +26,7 @@ use std::{
+@@ -24,6 +27,7 @@ use std::{
     fs::{
        self,
        File,
@@ -877,7 +931,7 @@ index 52e05514..71be2107 100644
     },
     io::{
        BufWriter,
-@@ -33,6 +36,10 @@ use std::{
+@@ -33,6 +37,10 @@ use std::{
        Path,
        PathBuf,
     },
@@ -888,7 +942,7 @@ index 52e05514..71be2107 100644
  };
  
  use misstep::{
-@@ -51,18 +58,22 @@ use patcher::{
+@@ -52,18 +60,23 @@ use patcher::{
     PackageName,
     Payload,
     Runtime,
@@ -896,18 +950,17 @@ index 52e05514..71be2107 100644
  };
  
 -const USAGE: &str = "usage: patcher --out <dir or file.apk> [--merge [--package <name>] [--label \
--                     <name>]] [--stock | --loader <libphoenix.so> [--lib [<name>=]<extra.so>]... \
--                     [--plugin <name.js|name.wasm>]...] [--frida <gadget.so[.gz]> \
--                     --frida-bootstrap <bootstrap.js> [--frida-script <x.js>]...] \
--                     <split.apk>...\n       patcher --swap --loader <libphoenix.so> --out \
--                     <file.apk> <patched.apk>\n       patcher --check-host <base.apk>";
-+const USAGE: &str =
-+   "usage: patcher --out <dir or file.apk> --key <key.pk8> --certificate <certificate.der> \
-+    [--merge [--package <name>] [--label <name>]] [--stock | --loader <libphoenix.so> [--lib \
-+    [<name>=]<extra.so>]... [--plugin <name.js|name.wasm>]...] [--frida <gadget.so[.gz]> \
-+    --frida-bootstrap <bootstrap.js> [--frida-script <x.js>]...] <split.apk>...\n       patcher \
-+    --swap --key <key.pk8> --certificate <certificate.der> --loader <libphoenix.so> --out \
-+    <file.apk> <patched.apk>\n       patcher --check-host <base.apk>";
+-                     <name>] [--icon <image.png>]] [--stock | --loader <libphoenix.so> [--lib \
++const USAGE: &str = "usage: patcher --out <dir or file.apk> --key <key.pk8> --certificate \
++                     <certificate.der> [--merge [--package <name>] [--label <name>] [--icon \
++                     <image.png>]] [--stock | --loader <libphoenix.so> [--lib \
+                      [<name>=]<extra.so>]... [--plugin <name.js|name.wasm>]...] [--frida \
+                      <gadget.so[.gz]> --frida-bootstrap <bootstrap.js> [--frida-script \
+-                     <x.js>]...] <split.apk>...\n       patcher --swap --loader <libphoenix.so> \
+-                     --out <file.apk> <patched.apk>\n       patcher --check-host <base.apk>";
++                     <x.js>]...] <split.apk>...\n       patcher --swap --key <key.pk8> \
++                     --certificate <certificate.der> --loader <libphoenix.so> --out <file.apk> \
++                     <patched.apk>\n       patcher --check-host <base.apk>";
  
  #[derive(Default)]
  struct Args {
@@ -917,7 +970,7 @@ index 52e05514..71be2107 100644
     merge:     bool,
     swap:      bool,
     check:     bool,
-@@ -86,6 +97,8 @@ impl Args {
+@@ -88,6 +101,8 @@ impl Args {
           let mut value = || args.next().map(PathBuf::from).context(USAGE);
           match arg.to_str() {
              Some("--out") => parsed.out = Some(value()?),
@@ -926,7 +979,7 @@ index 52e05514..71be2107 100644
              Some("--merge") => parsed.merge = true,
              Some("--swap") => parsed.swap = true,
              Some("--check-host") => parsed.check = true,
-@@ -109,7 +122,13 @@ impl Args {
+@@ -112,7 +127,13 @@ impl Args {
           );
           return Ok(parsed);
        }
@@ -939,9 +992,9 @@ index 52e05514..71be2107 100644
 +         "{USAGE}"
 +      );
        ensure!(
-          parsed.merge || (parsed.package.is_none() && parsed.label.is_none()),
-          "--package and --label need --merge"
-@@ -121,6 +140,26 @@ impl Args {
+          parsed.merge
+             || (parsed.package.is_none() && parsed.label.is_none() && parsed.icon.is_none()),
+@@ -125,6 +146,26 @@ impl Args {
        Ok(parsed)
     }
  
@@ -968,7 +1021,7 @@ index 52e05514..71be2107 100644
     fn payload(&self) -> misstep::Result<Payload> {
        let runtime = self
           .loader
-@@ -207,11 +246,12 @@ fn main() -> misstep::Result<()> {
+@@ -211,11 +252,12 @@ fn main() -> misstep::Result<()> {
     if args.check {
        return check_host(&args.apks[0]);
     }
@@ -982,15 +1035,15 @@ index 52e05514..71be2107 100644
        println!("wrote {}", out.display());
        return Ok(());
     }
-@@ -233,6 +273,7 @@ fn main() -> misstep::Result<()> {
-          &prepared,
+@@ -242,6 +284,7 @@ fn main() -> misstep::Result<()> {
           &package,
           args.label.as_deref(),
+          icon.as_ref(),
 +         &key,
           &mut log,
        )?;
        save(out, &apk)?;
-@@ -245,7 +286,7 @@ fn main() -> misstep::Result<()> {
+@@ -254,7 +297,7 @@ fn main() -> misstep::Result<()> {
        .iter()
        .map(|path| Ok((file_name(path)?, read(path)?)))
        .collect::<misstep::Result<Vec<(String, Vec<u8>)>>>()?;

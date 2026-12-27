@@ -1,4 +1,4 @@
-From f0a1bc50a2e46e946403d6513933d611012c0200 Mon Sep 17 00:00:00 2001
+From b3286bbd85baf6cb8d294cd319fa161c286bf2c5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 7 Dec 2026 01:56:56 +0000
 Subject: [PATCH 115/135] runtime: share phoenix.theme between mobile and
@@ -31,7 +31,7 @@ handler could cause the runtime to stop the handlers after it.
  create mode 100644 crates/runtime/src/js/theme.rs
 
 diff --git a/crates/runtime-desktop/src/js/mod.rs b/crates/runtime-desktop/src/js/mod.rs
-index 572771e6..f4bf6cf1 100644
+index bc9ac3e3..2008cc63 100644
 --- a/crates/runtime-desktop/src/js/mod.rs
 +++ b/crates/runtime-desktop/src/js/mod.rs
 @@ -5,7 +5,6 @@ pub mod commands;
@@ -51,7 +51,7 @@ index 572771e6..f4bf6cf1 100644
     /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
     pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
     /// `phoenix.ui.addComposerButton` presses by id and plugin.
-@@ -306,11 +303,6 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
+@@ -308,11 +305,6 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
     registry.row_clicks.borrow_mut().retain(|(_, plugin, _)| plugin != name);
     ui::refresh_row_clicks(&registry);
  
@@ -153,10 +153,10 @@ index 6fb7ce38..00000000
 -   });
 -}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index bbb81f37..6ccb9e14 100644
+index e0b38838..2ccdf4d0 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -4193,7 +4193,10 @@ pub fn desktop_patch_api<'js>(
+@@ -4274,7 +4274,10 @@ pub fn desktop_patch_api<'js>(
     api.set("commands", commands::object(ctx, plugin)?)?;
     api.set("fonts", crate::js::fonts::object(ctx, plugin)?)?;
     if crate::mana_theme::hooked() {
@@ -169,10 +169,10 @@ index bbb81f37..6ccb9e14 100644
     api.set("themes", crate::js::themes::object(ctx, plugin)?)?;
     api.set("spotify", spotify_object(ctx, plugin)?)?;
 diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
-index f2d4aac7..011284af 100644
+index ba54ab15..bb24deab 100644
 --- a/crates/runtime-desktop/src/mana_theme.rs
 +++ b/crates/runtime-desktop/src/mana_theme.rs
-@@ -1923,7 +1923,7 @@ fn set_active_mode(state: &mut ThemeState, mode: ThemeMode) {
+@@ -1742,7 +1742,7 @@ fn set_active_mode(state: &mut ThemeState, mode: ThemeMode) {
     state.active_mode = mode;
     std::thread::spawn(|| {
        if let Some(engine) = phoenix_runtime::engine() {
@@ -337,10 +337,10 @@ index af720db5..00000000
 -   });
 -}
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index bb81639c..be185e09 100644
+index 1ea2bb65..7818621b 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -173,7 +173,10 @@ impl Platform for Mobile {
+@@ -186,7 +186,10 @@ impl Platform for Mobile {
     ) -> rquickjs::Result<()> {
        js::messages::patch_api(ctx, plugin, permissions, api, messages)?;
        api.set("themes", js::themes::object(ctx, plugin)?)?;
@@ -353,7 +353,7 @@ index bb81639c..be185e09 100644
           api.set("bridge", js::bridge::bridge_object(ctx)?)?;
        }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index fa6acd8b..76bd4ef0 100644
+index 2b17a08d..e77eef6a 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -21,7 +21,10 @@ use phoenix_runtime::{
@@ -376,9 +376,9 @@ index fa6acd8b..76bd4ef0 100644
        ui::{
           ui_evaluate,
           ui_press,
-@@ -309,7 +311,7 @@ pub fn run(job: Job) {
+@@ -329,7 +331,7 @@ pub fn run(job: Job) {
     match job {
-       Job::Refresh(target) => draw(|state| state.redraw(target)),
+       Job::Refresh(target) => draw(|state| state.refreshed(target)),
        Job::ConfirmDelete(id, on) => delete_confirm::answer(id, on),
 -      Job::Theme(dark) => callback(|engine| theme::theme_changed(engine, dark)),
 +      Job::Theme(dark) => callback(|engine| theme::changed(engine, || dark)),
@@ -386,10 +386,10 @@ index fa6acd8b..76bd4ef0 100644
           pager,
           contribution,
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 0181e384..5bc512d6 100644
+index 2f13bb69..43ac9f1b 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -8,6 +8,7 @@ pub mod messages;
+@@ -9,6 +9,7 @@ pub mod messages;
  mod settings;
  mod source_error;
  mod storage;
@@ -397,19 +397,19 @@ index 0181e384..5bc512d6 100644
  
  use std::{
     borrow::Cow,
-@@ -396,6 +397,8 @@ pub struct Registry<'js> {
-    seen:               RefCell<SeenUrls>,
-    /// `phoenix.messages.onSend` interceptors in registration order, by id.
-    pub interceptors:   RefCell<Vec<(u64, String, Function<'js>)>>,
+@@ -408,6 +409,8 @@ pub struct Registry<'js> {
+    /// `phoenix.messages.onSend` interceptors in registration order, by id, and
+    /// whether the message is cancelled when the interceptor fails.
+    pub interceptors:   RefCell<Vec<(u64, String, Function<'js>, bool)>>,
 +   /// `phoenix.theme.onChange` handlers in registration order, by id.
 +   theme_watchers:     RefCell<Vec<(u64, String, Function<'js>)>>,
  }
  
  // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
-@@ -743,6 +746,10 @@ impl Engine {
+@@ -766,6 +769,10 @@ impl Engine {
              .interceptors
              .borrow_mut()
-             .retain(|(_, plugin, _)| plugin != name);
+             .retain(|(_, plugin, ..)| plugin != name);
 +         registry
 +            .theme_watchers
 +            .borrow_mut()
@@ -417,7 +417,7 @@ index 0181e384..5bc512d6 100644
           if let Some(platform) = crate::platform() {
              platform.unload(&ctx, name);
           }
-@@ -1087,6 +1094,7 @@ fn registry<'js>(
+@@ -1149,6 +1156,7 @@ fn registry<'js>(
        granted: RefCell::default(),
        seen: RefCell::default(),
        interceptors: RefCell::default(),

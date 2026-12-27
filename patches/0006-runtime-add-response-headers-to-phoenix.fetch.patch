@@ -1,4 +1,4 @@
-From 32f723b43ea567c0a76591708284b8a458cf4019 Mon Sep 17 00:00:00 2001
+From 266cacccf91d0a34e7f5e543419205664c93c235 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:14:27 +0000
 Subject: [PATCH 006/135] runtime: add response headers to phoenix.fetch
@@ -10,14 +10,14 @@ platform's transport reads.
 ---
  crates/runtime/phoenix.d.ts         |  3 +++
  crates/runtime/src/js/background.rs |  4 ++--
- crates/runtime/src/js/http.rs       | 16 ++++++++++++++--
- 3 files changed, 19 insertions(+), 4 deletions(-)
+ crates/runtime/src/js/http.rs       | 19 ++++++++++++++++---
+ 3 files changed, 21 insertions(+), 5 deletions(-)
 
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index a088c607..da7ad7ee 100644
+index 58efbf80..25acc552 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2400,6 +2400,9 @@ declare namespace Phoenix {
+@@ -2443,6 +2443,9 @@ declare namespace Phoenix {
    interface FetchResponse {
      readonly status: number;
      readonly ok: boolean;
@@ -26,9 +26,9 @@ index a088c607..da7ad7ee 100644
 +    readonly headers: { get(name: string): string | undefined };
      text(): string;
      json<T = unknown>(): T;
-   }
+     /// The body as it came. `text` replaces what is not UTF-8.
 diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
-index b19c2d2c..bcfdaf0b 100644
+index 189bdc52..997a4ecd 100644
 --- a/crates/runtime/src/js/background.rs
 +++ b/crates/runtime/src/js/background.rs
 @@ -53,7 +53,7 @@ impl Engine {
@@ -50,15 +50,16 @@ index b19c2d2c..bcfdaf0b 100644
              Settlement::Bool(Ok(value)) => Ok(Ok(Value::new_bool(ctx.clone(), value))),
              Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
 diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
-index 695bcc4d..89acd1c7 100644
+index b4da287b..2bae61c5 100644
 --- a/crates/runtime/src/js/http.rs
 +++ b/crates/runtime/src/js/http.rs
-@@ -35,14 +35,26 @@ use crate::{
+@@ -36,14 +36,27 @@ use crate::{
     store,
  };
  
--/// `{status, ok, text(), json()}`, a subset of the web's `Response`.
-+/// `{status, ok, headers, text(), json()}`, a subset of the web's `Response`.
+-/// `{status, ok, text(), json(), bytes()}`, a subset of the web's `Response`.
++/// `{status, ok, headers, text(), json(), bytes()}`, a subset of the web's
++/// `Response`.
  pub fn response_object<'js>(
     ctx: &Ctx<'js>,
 -   response: &fetch::Response,
@@ -79,6 +80,15 @@ index 695bcc4d..89acd1c7 100644
 +      })?,
 +   )?;
 +   object.set("headers", headers)?;
-    let text = String::from_utf8_lossy(&response.body).into_owned();
-    let json_text = text.clone();
-    object.set("text", Function::new(ctx.clone(), move || text.clone())?)?;
+    let body = Arc::<[u8]>::from(response.body.as_slice());
+    let text = Arc::clone(&body);
+    object.set(
+@@ -398,7 +411,7 @@ mod tests {
+                headers: Vec::new(),
+                body:    body.to_vec(),
+             };
+-            response_object(&ctx, &response).unwrap()
++            response_object(&ctx, response).unwrap()
+          };
+          let check = |code: &str, body: &[u8]| {
+             let check = ctx.eval::<Function<'_>, _>(code).unwrap();

@@ -1,4 +1,4 @@
-From db9595d8679d232d9f7f4370861f29a248b6ed1e Mon Sep 17 00:00:00 2001
+From a806a3f9fcef17ea5c61bca326709f017625bdbf Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:57:28 +0000
 Subject: [PATCH 046/135] runtime: reply accessories draw their icon after the
@@ -30,7 +30,7 @@ as text under the content.
  5 files changed, 394 insertions(+), 138 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 33903ab2..02dc5bc0 100644
+index bc02b97f..24ca2ac4 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -17,6 +17,10 @@
@@ -70,16 +70,16 @@ index 33903ab2..02dc5bc0 100644
  struct PillNodes {
     node_new:   NodeNewFn,
     push_text:  PushTextFn,
-@@ -272,6 +286,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
+@@ -299,6 +313,8 @@ fn keep(text: &str, cap: usize) -> Option<&'static str> {
  static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
  /// Whether every header name site calls `name_detour`.
  static HOOKED: AtomicBool = AtomicBool::new(false);
 +/// Whether the reply preview's name site calls `reply_detour`.
 +static REPLY_HOOKED: AtomicBool = AtomicBool::new(false);
  
- /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
- /// the color.
-@@ -366,9 +382,10 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
+ /// The name style's scale, which Discord gives its chrome too: px times the
+ /// zoom, without the chat font size the rem size also carries.
+@@ -451,9 +467,10 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
     unsafe { orig(a0, a1, a2, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7) }
  }
  
@@ -92,7 +92,7 @@ index 33903ab2..02dc5bc0 100644
        Ok(found) => found,
        Err(err) => {
           log::warn!("desktop headers: {err}, skipping");
-@@ -402,12 +419,30 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -487,6 +504,17 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        }
     }
     HOOKED.store(hooked == count, Ordering::Release);
@@ -108,6 +108,10 @@ index 33903ab2..02dc5bc0 100644
 +      }
 +   }
     install_name_tint(image, &tinted);
+ }
+ 
+@@ -584,9 +612,16 @@ unsafe extern "C" fn timeout_text_detour(
+    unsafe { (TIMEOUT_TEXT.wait())(out, key, key_len, hash, default) }
  }
  
 -/// The symbols, the call adding the name in each header builder, what the
@@ -126,7 +130,7 @@ index 33903ab2..02dc5bc0 100644
  
  /// Finds [`Located`]. Runs before any hook goes in.
  pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
-@@ -455,9 +490,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -634,9 +669,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
                    }
                 })
              })
@@ -147,7 +151,7 @@ index 33903ab2..02dc5bc0 100644
     // SAFETY: decoded from Discord's own calls with these signatures: two
     // handles; `out`, path and the float size; the handle and the leaf's
     // address.
-@@ -471,6 +516,12 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -650,6 +695,12 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
              text,
           },
           slots: found.sites.iter().map(|site| site.slot).collect(),
@@ -160,7 +164,7 @@ index 33903ab2..02dc5bc0 100644
           pills,
        }
     };
-@@ -481,6 +532,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -660,6 +711,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
     Ok((
        symbols,
        sites,
@@ -168,8 +172,8 @@ index 33903ab2..02dc5bc0 100644
        Frame::of(phoenix_hook::x86::Abi::of(image)),
        tinted,
     ))
-@@ -695,7 +747,8 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
-       .collect()
+@@ -844,7 +896,8 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
+    drawn
  }
  
 -/// One `placement: "author"` accessory as drawn.
@@ -178,7 +182,7 @@ index 33903ab2..02dc5bc0 100644
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct Pill {
     pub text:       String,
-@@ -705,7 +758,19 @@ pub struct Pill {
+@@ -854,7 +907,19 @@ pub struct Pill {
     pub icon:       Option<String>,
  }
  
@@ -199,7 +203,7 @@ index 33903ab2..02dc5bc0 100644
  #[derive(Default)]
  struct Drawn {
     /// Whether the worker started the ask of this entry's revision, the only
-@@ -715,69 +780,89 @@ struct Drawn {
+@@ -864,69 +929,89 @@ struct Drawn {
     pills:   Vec<(u64, i32, Pill)>,
  }
  
@@ -318,7 +322,7 @@ index 33903ab2..02dc5bc0 100644
        claimed: true,
        pills,
     })?;
-@@ -785,15 +870,28 @@ fn claim(message_id: u64) -> Option<u64> {
+@@ -934,15 +1019,28 @@ fn claim(message_id: u64) -> Option<u64> {
     Some(revision)
  }
  
@@ -354,7 +358,7 @@ index 33903ab2..02dc5bc0 100644
           return false;
        };
        let mut pills = before.clone();
-@@ -804,7 +902,7 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
+@@ -953,7 +1051,7 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
        }
        pills != before
           && map
@@ -363,7 +367,7 @@ index 33903ab2..02dc5bc0 100644
                 claimed: true,
                 pills,
              })
-@@ -815,20 +913,20 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
+@@ -964,20 +1062,20 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
     }
  }
  
@@ -390,7 +394,7 @@ index 33903ab2..02dc5bc0 100644
                 }
              }
           });
-@@ -836,26 +934,26 @@ fn pill_worker() -> &'static mpsc::Sender<u64> {
+@@ -985,26 +1083,26 @@ fn pill_worker() -> &'static mpsc::Sender<u64> {
     })
  }
  
@@ -426,7 +430,7 @@ index 33903ab2..02dc5bc0 100644
     }
     Vec::new()
  }
-@@ -872,6 +970,20 @@ fn style(nodes: &PillNodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
+@@ -1021,6 +1119,20 @@ fn style(nodes: &PillNodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
     }
  }
  
@@ -447,7 +451,7 @@ index 33903ab2..02dc5bc0 100644
  fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut c_void {
     let Some(nodes) = &symbols.pills else {
        return node;
-@@ -910,16 +1022,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -1059,16 +1171,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           }
        });
        if let Some(icon) = &pill.icon {
@@ -465,7 +469,7 @@ index 33903ab2..02dc5bc0 100644
        }
        if !pill.text.is_empty() {
           let text = SmolStr::new(&pill.text);
-@@ -1054,7 +1157,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -1228,7 +1331,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
           return node;
        }
     }
@@ -474,7 +478,7 @@ index 33903ab2..02dc5bc0 100644
        Ok(pills) if !pills.is_empty() => append_pills(node, symbols, pills),
        _ => node,
     }
-@@ -1160,6 +1263,42 @@ fn append_drawn(
+@@ -1357,6 +1460,42 @@ fn append_drawn(
     node
  }
  
@@ -517,7 +521,7 @@ index 33903ab2..02dc5bc0 100644
  /// Message header decorations on arm64
  /// ([`phoenix_sigs::locate::header::message_header`]).
  #[cfg(arm64_desktop)]
-@@ -1466,8 +1605,8 @@ mod tests {
+@@ -1653,8 +1792,8 @@ mod tests {
        }
     }
  
@@ -528,7 +532,7 @@ index 33903ab2..02dc5bc0 100644
           drawn
              .pills
              .iter()
-@@ -1476,43 +1615,79 @@ mod tests {
+@@ -1663,43 +1802,79 @@ mod tests {
        })
     }
  
@@ -630,10 +634,10 @@ index 33903ab2..02dc5bc0 100644
     }
  }
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 24e79e5a..e643f24a 100644
+index f6e88846..834bb9f5 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -100,7 +100,9 @@ use crate::{
+@@ -102,7 +102,9 @@ use crate::{
     gpui::BtnSize,
     headers::{
        self,
@@ -643,7 +647,7 @@ index 24e79e5a..e643f24a 100644
     },
     holds::{
        self,
-@@ -152,16 +154,17 @@ pub struct DesktopAccessory<'js> {
+@@ -154,16 +156,17 @@ pub struct DesktopAccessory<'js> {
     pub plugin:   String,
     pub priority: i32,
     pub render:   Function<'js>,
@@ -668,7 +672,7 @@ index 24e79e5a..e643f24a 100644
  }
  
  /// A `phoenix.ui.addMemberDecoration` or `addMessageHeaderDecoration`
-@@ -388,7 +391,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
+@@ -394,7 +397,7 @@ fn content_accessories<'js>(registry: &Desktop<'js>) -> Vec<DesktopAccessory<'js
        .accessories
        .borrow()
        .iter()
@@ -677,7 +681,7 @@ index 24e79e5a..e643f24a 100644
        .cloned()
        .collect()
  }
-@@ -494,8 +497,8 @@ pub fn render_accessories(
+@@ -500,8 +503,8 @@ pub fn render_accessories(
     engine.with(|ctx| evaluate_accessories_in_ctx(&ctx, message_id, revision))
  }
  
@@ -688,7 +692,7 @@ index 24e79e5a..e643f24a 100644
  fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
     if let Some(text) = value.as_string() {
        let text = text.to_string().ok()?;
-@@ -537,9 +540,9 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
+@@ -543,9 +546,9 @@ fn parse_pill(ctx: &Ctx<'_>, plugin: &str, value: &Value<'_>) -> Option<Pill> {
     })
  }
  
@@ -701,7 +705,7 @@ index 24e79e5a..e643f24a 100644
     let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
        return;
     };
-@@ -547,14 +550,14 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -553,14 +556,14 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
        .accessories
        .borrow()
        .iter()
@@ -718,7 +722,7 @@ index 24e79e5a..e643f24a 100644
        return;
     };
     for acc in snapshot {
-@@ -567,18 +570,12 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -573,18 +576,12 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
              };
              let plugin = acc.plugin.clone();
              let resolved = Function::new(ctx.clone(), move |ctx: Ctx<'js>, value: Value<'js>| {
@@ -739,7 +743,7 @@ index 24e79e5a..e643f24a 100644
              });
              if let (Ok(then), Ok(resolved), Ok(rejected)) =
                 (promise.get::<_, Function<'_>>("then"), resolved, rejected)
-@@ -587,26 +584,20 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
+@@ -593,26 +590,20 @@ fn evaluate_author_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64, ask: u64) {
              }
           },
           Ok(val) => {
@@ -772,7 +776,7 @@ index 24e79e5a..e643f24a 100644
  }
  
  /// The plugin API name registering `place`'s decorations.
-@@ -863,12 +854,16 @@ fn add_message_accessory<'js>(
+@@ -869,12 +860,16 @@ fn add_message_accessory<'js>(
  
     let render = options.get::<_, Function<'js>>("render")?;
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
@@ -793,7 +797,7 @@ index 24e79e5a..e643f24a 100644
        } else {
           accessories::clear_cache();
        }
-@@ -885,7 +880,7 @@ fn add_message_accessory<'js>(
+@@ -891,7 +886,7 @@ fn add_message_accessory<'js>(
           plugin: plugin.to_owned(),
           priority,
           render,
@@ -802,7 +806,7 @@ index 24e79e5a..e643f24a 100644
        });
        count_accessories(&list);
     }
-@@ -905,7 +900,7 @@ fn add_message_accessory<'js>(
+@@ -911,7 +906,7 @@ fn add_message_accessory<'js>(
           ctx.clone(),
           move |ctx: Ctx<'js>, message_id: Opt<Option<String>>| {
              match message_id.0.flatten().and_then(|s| s.parse::<u64>().ok()) {
@@ -812,10 +816,10 @@ index 24e79e5a..e643f24a 100644
                    if let Some(revision) = accessories::begin_render(mid) {
                       let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 5f2777bf..233f2f8e 100644
+index 7a48bf8c..bdeb1588 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2075,8 +2075,10 @@ declare namespace Phoenix {
+@@ -2097,8 +2097,10 @@ declare namespace Phoenix {
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
      /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory draws its
      /// text, icon and background as a pill. The pill ignores `detail`, `label` and `onPress`, and
@@ -829,14 +833,13 @@ index 5f2777bf..233f2f8e 100644
        placement?: "content" | "header" | "author" | "reply" | "mention";
        priority?: number;
 diff --git a/crates/sigs/src/locate/header.rs b/crates/sigs/src/locate/header.rs
-index 0c2056be..760038ba 100644
+index e48f7fbc..9ef39320 100644
 --- a/crates/sigs/src/locate/header.rs
 +++ b/crates/sigs/src/locate/header.rs
-@@ -1604,3 +1604,83 @@ fn node_image(ix: &Index<'_>, child_node: usize) -> Found<NodeImage> {
-    images.dedup();
+@@ -1725,6 +1725,86 @@ fn node_image(ix: &Index<'_>, push_svg: usize) -> Found<NodeImage> {
     one("header image leaf", &images)
  }
-+
+ 
 +/// The element id templates of the reply preview's name and app tag.
 +const REPLY_NAME: &[u8] = b"\x0breply-name-\xc0\x00";
 +const REPLY_APP_TAG: &[u8] = b"\x0ereply-app-tag-\xc0\x00";
@@ -916,11 +919,15 @@ index 0c2056be..760038ba 100644
 +         .map_err(|_| format!("reply message id below the frame ({id:#x})"))?,
 +   })
 +}
++
+ #[cfg(test)]
+ mod tests {
+    use super::{
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index b217da49..848d1f95 100644
+index 5d6b86af..2f610173 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -694,6 +694,10 @@ fn check(
+@@ -707,6 +707,10 @@ fn check(
                 locate::header::node_style(ix, &text, layout.style.text_color).map(at)
              });
              if abi == x86::Abi::SysV {

@@ -1,4 +1,4 @@
-From d4bc028df26e7233ecd16752c3529a29851c413f Mon Sep 17 00:00:00 2001
+From e9de5f99aed9d7de59239e3941478ff807dc228a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:32:20 +0000
 Subject: [PATCH 036/135] patcher: a caller can add files to the APK's assets
@@ -26,18 +26,18 @@ files.
  6 files changed, 75 insertions(+), 19 deletions(-)
 
 diff --git a/crates/patcher-web/src/lib.rs b/crates/patcher-web/src/lib.rs
-index 4d8cf0b6..0a9b356a 100644
+index d2c8c941..c70d63d1 100644
 --- a/crates/patcher-web/src/lib.rs
 +++ b/crates/patcher-web/src/lib.rs
-@@ -63,6 +63,7 @@ pub struct Build {
-    scripts:   Vec<(String, String)>,
+@@ -65,6 +65,7 @@ pub struct Build {
     frida:     Option<Frida>,
     gate:      Gate,
+    icon:      Option<Icon>,
 +   assets:    BTreeMap<String, Vec<u8>>,
     prepared:  Option<Prepared>,
  }
  
-@@ -116,6 +117,12 @@ impl Build {
+@@ -118,6 +119,12 @@ impl Build {
        self.gate = Gate::Stock;
     }
  
@@ -50,7 +50,7 @@ index 4d8cf0b6..0a9b356a 100644
     #[wasm_bindgen(js_name = addFridaScript)]
     pub fn add_frida_script(&mut self, name: String, code: String) {
        self.scripts.push((name, code));
-@@ -249,6 +256,7 @@ impl Build {
+@@ -260,6 +267,7 @@ impl Build {
           runtime,
           frida: self.frida.take(),
           gate: self.gate,
@@ -59,7 +59,7 @@ index 4d8cf0b6..0a9b356a 100644
        Ok((package, payload.prepare()?))
     }
 diff --git a/crates/patcher/src/lib.rs b/crates/patcher/src/lib.rs
-index a3464140..f62cca3d 100644
+index e5a744b6..e03e3f09 100644
 --- a/crates/patcher/src/lib.rs
 +++ b/crates/patcher/src/lib.rs
 @@ -8,6 +8,7 @@
@@ -70,7 +70,7 @@ index a3464140..f62cca3d 100644
  //! - Output is signed with the caller's [`SigningKey`], either split by split
  //!   for `adb install-multiple` or merged into one APK, which is what a browser
  //!   download can install.
-@@ -320,6 +321,9 @@ pub struct Payload {
+@@ -325,6 +326,9 @@ pub struct Payload {
     pub runtime: Option<Runtime>,
     pub frida:   Option<Frida>,
     pub gate:    Gate,
@@ -80,7 +80,7 @@ index a3464140..f62cca3d 100644
  }
  
  /// An Android package name, which also has to fit the 127 UTF-16 units of a
-@@ -374,6 +378,7 @@ pub struct Prepared {
+@@ -379,6 +383,7 @@ pub struct Prepared {
     bundle:    Option<Vec<u8>>,
     plugins:   Option<Vec<String>>,
     frida:     Option<Frida>,
@@ -88,7 +88,7 @@ index a3464140..f62cca3d 100644
  }
  
  impl Prepared {
-@@ -401,6 +406,7 @@ impl Payload {
+@@ -406,6 +411,7 @@ impl Payload {
           runtime,
           frida,
           gate,
@@ -96,7 +96,7 @@ index a3464140..f62cca3d 100644
        } = self;
        if gate == Gate::Stock && (runtime.is_some() || frida.is_some()) {
           return Err(Error::Input(
-@@ -419,6 +425,7 @@ impl Payload {
+@@ -424,6 +430,7 @@ impl Payload {
              bundle: None,
              plugins: None,
              frida,
@@ -104,7 +104,7 @@ index a3464140..f62cca3d 100644
           });
        };
        if frida.is_some() {
-@@ -436,6 +443,7 @@ impl Payload {
+@@ -441,6 +448,7 @@ impl Payload {
           bundle: (!plugins.is_empty()).then(|| bundle(&plugins)).transpose()?,
           plugins: Some(plugins.into_keys().collect()),
           frida,
@@ -112,15 +112,15 @@ index a3464140..f62cca3d 100644
        })
     }
  }
-@@ -698,6 +706,7 @@ fn role(records: &[Record]) -> Role {
- /// It installs as `package` and, with `label`, shows under that name. The
- /// splits come in any order, told apart by their contents, and may be any
- /// writable bytes, such as a private file mapping.
+@@ -731,6 +739,7 @@ fn patch_manifest(
+ /// `icon`, shows that image as its launcher icon. The splits come in any order,
+ /// told apart by their contents, and may be any writable bytes, such as a
+ /// private file mapping.
 +#[expect(clippy::too_many_lines, reason = "one step per part of the APK")]
  pub fn merge<'a, Split: AsMut<[u8]>>(
     apks: &'a mut [Split],
     prepared: &'a Prepared,
-@@ -801,6 +810,13 @@ pub fn merge<'a, Split: AsMut<[u8]>>(
+@@ -840,6 +849,13 @@ pub fn merge<'a, Split: AsMut<[u8]>>(
     log(&format!(
        "resources: added {added} file(s) from config splits"
     ));
@@ -131,10 +131,10 @@ index a3464140..f62cca3d 100644
 +      }
 +      out.push(Entry::stored(path, &data[..])?);
 +   }
+    icons.report(log);
  
     log("signing");
-    signed(out, key)
-@@ -964,6 +980,13 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+@@ -1039,6 +1055,13 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
     log(&format!(
        "resources: added {added} file(s) from config splits"
     ));
@@ -145,14 +145,14 @@ index a3464140..f62cca3d 100644
 +      }
 +      stream.emit_entry(Entry::stored(path, &data[..])?)?;
 +   }
+    icons.report(log);
  
     log("signing");
-    stream.finish()
 diff --git a/crates/patcher/src/main.rs b/crates/patcher/src/main.rs
-index 71be2107..358be800 100644
+index 7bbb25db..74bc1076 100644
 --- a/crates/patcher/src/main.rs
 +++ b/crates/patcher/src/main.rs
-@@ -212,6 +212,7 @@ impl Args {
+@@ -218,6 +218,7 @@ impl Args {
           runtime,
           frida,
           gate: self.gate,
@@ -161,7 +161,7 @@ index 71be2107..358be800 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/rebuild.rs b/crates/runtime-mobile/src/rebuild.rs
-index 122fd98b..1c7693d2 100644
+index 89402695..919b4ef4 100644
 --- a/crates/runtime-mobile/src/rebuild.rs
 +++ b/crates/runtime-mobile/src/rebuild.rs
 @@ -1,13 +1,13 @@
@@ -239,7 +239,7 @@ index 122fd98b..1c7693d2 100644
     .prepare()
     .map_err(|err| err.to_string())?;
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index e86f70a2..f4948b8f 100644
+index 3eb554b0..40e2dee3 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -1088,6 +1088,10 @@ declare namespace Phoenix {
@@ -253,7 +253,7 @@ index e86f70a2..f4948b8f 100644
      /// Discord's release on Google Play and its splits by name (`base`, `config.arm64_v8a`, ...).
      /// Each `sha256` is 64 lowercase hex digits.
      discord: { versionCode: number; splits: Record<string, { size: number; sha256: string }> };
-@@ -1180,13 +1184,14 @@ declare namespace Phoenix {
+@@ -1185,13 +1189,14 @@ declare namespace Phoenix {
      /// again.
      installFromUrl(url: string, sha256: string): Promise<void>;
      /// Android only. Rebuilds this install as the patcher page does: Discord's splits from Google
@@ -276,7 +276,7 @@ index e86f70a2..f4948b8f 100644
      /// Mobile only. The app's theme. Ash, Dark and Onyx are all `"dark"`.
      readonly theme?: Theme;
 diff --git a/crates/runtime/src/fetch.rs b/crates/runtime/src/fetch.rs
-index c359324e..1aad440d 100644
+index 8acb0191..5e1c4dcd 100644
 --- a/crates/runtime/src/fetch.rs
 +++ b/crates/runtime/src/fetch.rs
 @@ -2,7 +2,7 @@

@@ -1,4 +1,4 @@
-From 78979aec3d50a0dcd54ddb50530337e21f3958e4 Mon Sep 17 00:00:00 2001
+From ee9eece55ab9783cbffa30d672b2fbce1cd8f05b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 14:47:07 +0000
 Subject: [PATCH 015/135] runtime: plugin answers are asked anew when Discord
@@ -15,21 +15,21 @@ account. If the cache still cannot be read after five seconds, the
 runtime logs the error and phoenix.discord.me() returns null.
 ---
  crates/runtime-mobile/src/js/ui.rs          | 11 ++-
- crates/runtime-mobile/src/patches/mod.rs    | 44 +++++++++--
- crates/runtime-mobile/src/patches/slots.rs  | 12 ++-
+ crates/runtime-mobile/src/patches/mod.rs    | 45 +++++++++--
+ crates/runtime-mobile/src/patches/slots.rs  | 37 +++++----
  crates/runtime-mobile/src/patches/tree.rs   | 35 ++++++---
- crates/runtime-mobile/src/patches/worker.rs | 85 +++++++++++++--------
+ crates/runtime-mobile/src/patches/worker.rs | 87 +++++++++++++--------
  crates/runtime-mobile/src/socket.rs         | 45 ++++++-----
- crates/runtime/src/discord.rs               | 82 ++++++++++++++++++++
+ crates/runtime/src/discord.rs               | 82 +++++++++++++++++++
  crates/runtime/src/js/http.rs               |  3 +-
  crates/runtime/src/store.rs                 | 16 +++-
- 9 files changed, 256 insertions(+), 77 deletions(-)
+ 9 files changed, 271 insertions(+), 90 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 432ae139..c02796b2 100644
+index 84870478..8e322a7f 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
-@@ -71,6 +71,7 @@ pub fn ui_evaluate(
+@@ -72,6 +72,7 @@ pub fn ui_evaluate(
     id: ContributionId,
     place: &Place,
     context: &UiContext,
@@ -37,7 +37,7 @@ index 432ae139..c02796b2 100644
  ) -> Option<Outcome> {
     engine.with(|ctx| {
        let (plugin, target, evaluate) = {
-@@ -112,21 +113,27 @@ pub fn ui_evaluate(
+@@ -113,21 +114,27 @@ pub fn ui_evaluate(
           let settled = place.clone();
           let owner = plugin.clone();
           let ok = Function::new(ctx.clone(), move |value: Value<'_>| {
@@ -68,10 +68,10 @@ index 432ae139..c02796b2 100644
           let then = promise.then()?;
           then.call::<_, ()>((rquickjs::function::This(promise.clone()), ok?, err?))
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 91585c14..4fc5e983 100644
+index f21c6efb..5ba3dbab 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -544,6 +544,9 @@ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new()
+@@ -567,6 +567,9 @@ static ORIGINALS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new()
  static GUARDING: AtomicBool = AtomicBool::new(false);
  const ORIGINALS_CAP: usize = 256;
  const USERNAMES_CAP: usize = 512;
@@ -81,16 +81,16 @@ index 91585c14..4fc5e983 100644
  
  /// Remembers that a plugin hook turned your message `original` into `shown`.
  pub fn remember_original(shown: String, original: String) {
-@@ -654,7 +657,7 @@ pub fn update(id: ContributionId, place: Option<Place>) {
-    let mut state = patches();
-    if let Some(place) = place {
-       if state.pending.insert((id, place.clone())) {
--         queue(Job::Evaluate(id, place));
-+         queue(Job::Evaluate(id, place, generation()));
-       }
-       return;
-    }
-@@ -720,23 +723,30 @@ pub fn update_user(id: ContributionId, user: &str) {
+@@ -690,7 +693,7 @@ pub fn update(id: ContributionId, place: Option<Place>) {
+          .collect::<Vec<_>>();
+       for place in std::iter::once(place).chain(near) {
+          if state.pending.insert((id, place.clone())) {
+-            queue(Job::Evaluate(id, place));
++            queue(Job::Evaluate(id, place, generation()));
+          } else {
+             state.stale.insert((id, place));
+          }
+@@ -759,23 +762,31 @@ pub fn update_user(id: ContributionId, user: &str) {
        .into_iter()
        .filter(|place| pending.insert((id, place.clone())))
        .collect::<Vec<_>>();
@@ -110,6 +110,7 @@ index 91585c14..4fc5e983 100644
 +   GENERATION.fetch_add(1, Ordering::Relaxed);
     state.results.clear();
 +   state.pending.clear();
++   state.stale.clear();
     let mut targets = Vec::new();
     for contribution in &state.contributions {
        if !targets.contains(&contribution.target) {
@@ -126,7 +127,7 @@ index 91585c14..4fc5e983 100644
     queue(Job::Theme(dark));
     for target in targets {
        queue(Job::Refresh(target));
-@@ -787,6 +797,19 @@ pub fn profile_fetched(username: String, id: String) {
+@@ -826,6 +837,19 @@ pub fn profile_fetched(username: String, id: String) {
     }
  }
  
@@ -146,7 +147,7 @@ index 91585c14..4fc5e983 100644
  /// What [`update_button`] does to a button's tint.
  #[derive(Clone, Copy)]
  pub enum TintChange {
-@@ -840,8 +863,13 @@ pub fn with_tree<R>(
+@@ -879,8 +903,13 @@ pub fn with_tree<R>(
  }
  
  /// A plugin settled a `render` or `visible` it returned as a promise.
@@ -163,10 +164,19 @@ index 91585c14..4fc5e983 100644
  
  /// How many `onSend` interceptors plugins hold, so sends are taken only
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index f26021ed..7dcbf6c4 100644
+index f9850fd6..ee7105f2 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -222,7 +222,11 @@ impl Patches {
+@@ -308,7 +308,7 @@ impl Patches {
+          .collect::<Vec<_>>();
+       for key in known {
+          if self.pending.insert(key.clone()) {
+-            queue(Job::Evaluate(key.0, key.1));
++            queue(Job::Evaluate(key.0, key.1, super::generation()));
+          } else {
+             // The answer on its way is an earlier opening's, so this one is
+             // asked when it comes.
+@@ -346,7 +346,11 @@ impl Patches {
              && !self.results.contains_key(&key)
              && self.pending.insert(key)
           {
@@ -179,7 +189,7 @@ index f26021ed..7dcbf6c4 100644
           }
        }
        let ids = contributions
-@@ -422,14 +426,18 @@ impl Patches {
+@@ -546,14 +550,18 @@ impl Patches {
        contribution: ContributionId,
        place: Place,
        outcome: Outcome,
@@ -198,12 +208,109 @@ index f26021ed..7dcbf6c4 100644
 +               queue(Job::Evaluate(key.0, key.1, generation));
                 return Vec::new();
              }
-             Outcome::Text(None)
+             // What it said last stands, and the next opening asks again. At a
+@@ -580,7 +588,7 @@ impl Patches {
+          return Vec::new();
+       };
+       if again && self.pending.insert(key.clone()) {
+-         queue(Job::Evaluate(key.0, key.1.clone()));
++         queue(Job::Evaluate(key.0, key.1.clone(), generation));
+       }
+       // This may be about the message that was that far before, so what is
+       // drawn waits for the next answer.
+@@ -681,6 +689,7 @@ mod tests {
+       Contribution,
+       Piece,
+       Rendered,
++      generation,
+       worker::queued,
+    };
+ 
+@@ -860,7 +869,7 @@ mod tests {
+          }))
+       };
+       for (place, column) in [(&first, 13), (&second, 23)] {
+-         let ops = patches.evaluated(id, place.clone(), hidden());
++         let ops = patches.evaluated(id, place.clone(), hidden(), generation());
+          assert!(
+             ops.iter()
+                .any(|op| matches!(op, Op::Children { id, .. } if *id == column)),
+@@ -908,13 +917,13 @@ mod tests {
+       // nothing and the row is asked about once more when it comes.
+       patches.settle_textless(&reused, &mut Vec::new(), &mut touched);
+       assert_eq!(asked(id, &second), 0);
+-      patches.evaluated(id, second.clone(), Outcome::Text(None));
++      patches.evaluated(id, second.clone(), Outcome::Text(None), generation());
+       assert_eq!(asked(id, &second), 1);
+       assert_eq!(patches.merged(23).len(), 1);
+ 
+       // A plugin that stays busy leaves no line that may be another's.
+       for _ in 0..BUSY_TRIES {
+-         patches.evaluated(id, second.clone(), Outcome::Busy);
++         patches.evaluated(id, second.clone(), Outcome::Busy, generation());
+       }
+       assert!(patches.merged(23).is_empty());
+ 
+@@ -945,7 +954,7 @@ mod tests {
+    fn asked(id: ContributionId, place: &Place) -> usize {
+       queued()
+          .iter()
+-         .filter(|job| matches!(job, Job::Evaluate(asked, at) if *asked == id && at == place))
++         .filter(|job| matches!(job, Job::Evaluate(asked, at, _) if *asked == id && at == place))
+          .count()
+    }
+ 
+@@ -974,11 +983,11 @@ mod tests {
+       assert_eq!(asked(id, &place), 1, "the first opening is asked");
+       patches.ask_again(Target::Action, &place);
+       assert_eq!(asked(id, &place), 0, "an answer is on its way");
+-      patches.evaluated(id, place.clone(), Outcome::Shown(false));
++      patches.evaluated(id, place.clone(), Outcome::Shown(false), generation());
+       assert!(patches.pending.contains(&key), "the second opening is asked");
+       assert_eq!(asked(id, &place), 1, "the second opening is asked");
+ 
+-      patches.evaluated(id, place.clone(), Outcome::Shown(true));
++      patches.evaluated(id, place.clone(), Outcome::Shown(true), generation());
+       assert_eq!(asked(id, &place), 0);
+       assert!(!patches.pending.contains(&key));
+       assert!(matches!(patches.results.get(&key), Some(Outcome::Shown(true))));
+@@ -1009,11 +1018,11 @@ mod tests {
+       assert_eq!(asked(id, &place), 1, "the first opening is asked");
+       patches.ask_again(Target::Action, &place);
+       assert_eq!(asked(id, &place), 0, "an answer is on its way");
+-      patches.evaluated(id, place.clone(), Outcome::Shown(false));
++      patches.evaluated(id, place.clone(), Outcome::Shown(false), generation());
+       assert!(patches.pending.contains(&key), "the second opening is asked");
+       assert_eq!(asked(id, &place), 1, "the second opening is asked");
+ 
+-      patches.evaluated(id, place.clone(), Outcome::Shown(true));
++      patches.evaluated(id, place.clone(), Outcome::Shown(true), generation());
+       assert_eq!(asked(id, &place), 0);
+       assert!(!patches.pending.contains(&key));
+    }
+@@ -1061,7 +1070,7 @@ mod tests {
+          assert_eq!(asked(id, &place), 1, "the first opening is asked");
+          assert!(patches.place(target, 20, &mut Vec::new()).is_some());
+          assert_eq!(asked(id, &place), 0, "an answer is on its way");
+-         patches.evaluated(id, place.clone(), Outcome::Shown(false));
++         patches.evaluated(id, place.clone(), Outcome::Shown(false), generation());
+          assert_eq!(asked(id, &place), 1, "the second opening is asked");
+       }
+    }
+@@ -1092,7 +1101,7 @@ mod tests {
+       assert!(patches.stale.contains(&key));
+       patches.contributions.clear();
+ 
+-      patches.evaluated(id, place.clone(), Outcome::Shown(true));
++      patches.evaluated(id, place.clone(), Outcome::Shown(true), generation());
+       assert_eq!(asked(id, &place), 0, "no one is left to ask");
+       assert!(!patches.pending.contains(&key));
+       assert!(!patches.stale.contains(&key));
 diff --git a/crates/runtime-mobile/src/patches/tree.rs b/crates/runtime-mobile/src/patches/tree.rs
-index 6216559b..c69eedbc 100644
+index ad4764a4..38d5d47f 100644
 --- a/crates/runtime-mobile/src/patches/tree.rs
 +++ b/crates/runtime-mobile/src/patches/tree.rs
-@@ -109,19 +109,29 @@ pub fn show_tab(tab: ContributionId, user: u64, id: u64, page: &PageSpec) {
+@@ -113,19 +113,29 @@ pub fn show_tab(tab: ContributionId, user: u64, id: u64, page: &PageSpec) {
        id,
        tab: Some((tab, place.clone())),
     });
@@ -241,7 +348,7 @@ index 6216559b..c69eedbc 100644
        },
        Some((phone, None)) => {
           queue(Job::ReplaceTree {
-@@ -141,7 +151,14 @@ pub fn close(id: u64) {
+@@ -145,7 +155,14 @@ pub fn close(id: u64) {
     pages.remove(&phone);
     match tab {
        Some(shown) if pages.values().any(|other| other.tab.as_ref() == Some(&shown)) => {},
@@ -258,7 +365,7 @@ index 6216559b..c69eedbc 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index b01c2b61..add716e6 100644
+index cd814343..b6f9dd89 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
 @@ -1,19 +1,26 @@
@@ -304,10 +411,10 @@ index b01c2b61..add716e6 100644
 -   Evaluated(ContributionId, Place, Outcome),
 +   Evaluate(ContributionId, Place, u64),
 +   Evaluated(ContributionId, Place, Outcome, u64),
-    Press(ContributionId, Place),
+    Press(ContributionId, Place, Option<u32>),
     Suggest,
-    Pick {
-@@ -334,9 +341,9 @@ pub fn run(job: Job) -> Vec<Op> {
+    /// Fits the message box to what is typed in it.
+@@ -354,9 +361,9 @@ pub fn run(job: Job) -> Vec<Op> {
           text,
           input,
        } => profile::block(contribution, &place, index, text, input),
@@ -318,9 +425,9 @@ index b01c2b61..add716e6 100644
 +      Job::Evaluated(contribution, place, outcome, generation) => {
 +         patches().evaluated(contribution, place, outcome, generation)
        },
-       Job::Press(contribution, place) => press(contribution, &place),
+       Job::Press(contribution, place, piece) => press(contribution, &place, piece),
        Job::Suggest => patches().suggested(),
-@@ -421,14 +428,17 @@ fn subject(place: &Place, context: &UiContext) -> Option<Subject> {
+@@ -442,14 +449,17 @@ fn subject(place: &Place, context: &UiContext) -> Option<Subject> {
     }
  }
  
@@ -340,7 +447,16 @@ index b01c2b61..add716e6 100644
     }
     // A wasm tab's page arrives later, when its plugin shows a tree.
     if let Place::User(Some(user)) = &place
-@@ -448,16 +458,16 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
+@@ -474,7 +484,7 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
+       Place::Message(id) | Place::User(Some(id)) => wasm::render(contribution, id),
+       Place::MessageNear { .. } => {
+          let Some(id) = &context.message_id else {
+-            return patches().evaluated(contribution, place, Outcome::Text(None));
++            return patches().evaluated(contribution, place, Outcome::Text(None), generation);
+          };
+          wasm::render(contribution, id)
+       },
+@@ -482,16 +492,16 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
     };
     let outcome = owned.or_else(|| {
        phoenix_runtime::engine()
@@ -360,7 +476,7 @@ index b01c2b61..add716e6 100644
     let known = patches().users.get(&place).cloned();
     let user = if let Some(user) = known {
        user
-@@ -471,7 +481,7 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
+@@ -505,7 +515,7 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
                 Recipient::Nobody => None,
                 // Left out of `users`, so the next redraw looks again.
                 Recipient::Uncached => {
@@ -369,7 +485,7 @@ index b01c2b61..add716e6 100644
                 },
              }
           },
-@@ -486,19 +496,19 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
+@@ -520,19 +530,19 @@ fn decorate(contribution: ContributionId, place: Place) -> Vec<Op> {
        user
     };
     let Some(user) = user else {
@@ -393,7 +509,7 @@ index b01c2b61..add716e6 100644
     })
  }
  
-@@ -625,10 +635,22 @@ impl From<Snowflake> for String {
+@@ -663,10 +673,22 @@ impl From<Snowflake> for String {
     }
  }
  
@@ -420,10 +536,10 @@ index b01c2b61..add716e6 100644
  }
  
  /// The `selected` row of Phoenix's `meta` table.
-@@ -649,8 +671,9 @@ pub fn open_guild() -> Option<String> {
- /// `ctx` for a press: the open channel, and the message when there is one.
- /// It reads Phoenix's cache, so it runs on the worker.
- pub fn press_context(place: &Place) -> UiContext {
+@@ -692,8 +714,9 @@ pub fn press_context(place: &Place) -> UiContext {
+       channel_id: String,
+    }
+ 
 -   let database =
 -      phoenix_runtime::state().and_then(|state| store::database(&state.files_dir()).ok());
 +   let viewer = phoenix_runtime::discord::viewer();
@@ -432,7 +548,7 @@ index b01c2b61..add716e6 100644
     let rows = |sql: &str, args: &[String]| {
        let database = database.as_ref()?;
        store::query(database, sql, args)
-@@ -718,9 +741,7 @@ pub fn press_context(place: &Place) -> UiContext {
+@@ -772,9 +795,7 @@ pub fn press_context(place: &Place) -> UiContext {
           .ok()
           .flatten()
     };
@@ -533,7 +649,7 @@ index 2e88dd8d..9cd94f3f 100644
                 .then(|| with_staff(intercepted.as_deref().unwrap_or(data)))
                 .flatten();
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index 9db0fb52..b56f2b7a 100644
+index c3efa6a4..0604152a 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
 @@ -13,6 +13,7 @@ use std::{
@@ -544,7 +660,7 @@ index 9db0fb52..b56f2b7a 100644
     sync::{
        Arc,
        Condvar,
-@@ -43,6 +44,10 @@ use crate::{
+@@ -46,6 +47,10 @@ use crate::{
        Permission,
        Permissions,
     },
@@ -555,7 +671,7 @@ index 9db0fb52..b56f2b7a 100644
  };
  
  pub const TIMEOUT: Duration = Duration::from_secs(30);
-@@ -1105,6 +1110,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
+@@ -1235,6 +1240,74 @@ pub fn authorize(request: &Authorization) -> Result<String, DiscordError> {
        .authorize(request)
  }
  
@@ -629,8 +745,8 @@ index 9db0fb52..b56f2b7a 100644
 +
  #[cfg(test)]
  mod tests {
-    use super::*;
-@@ -1381,6 +1454,15 @@ mod tests {
+    use rquickjs::{
+@@ -1629,6 +1702,15 @@ mod tests {
        remove_request_hook(id);
        remove_response_hook(id);
     }
@@ -647,18 +763,18 @@ index 9db0fb52..b56f2b7a 100644
  
  #[cfg(test)]
 diff --git a/crates/runtime/src/js/http.rs b/crates/runtime/src/js/http.rs
-index 89acd1c7..be454f42 100644
+index 2bae61c5..b6955eb7 100644
 --- a/crates/runtime/src/js/http.rs
 +++ b/crates/runtime/src/js/http.rs
-@@ -32,7 +32,6 @@ use crate::{
+@@ -33,7 +33,6 @@ use crate::{
        Permission,
        Permissions,
     },
 -   store,
  };
  
- /// `{status, ok, headers, text(), json()}`, a subset of the web's `Response`.
-@@ -283,7 +282,7 @@ pub fn discord_object<'js>(
+ /// `{status, ok, headers, text(), json(), bytes()}`, a subset of the web's
+@@ -319,7 +318,7 @@ pub fn discord_object<'js>(
           allow(&ctx, &granted, "GET", "/users/@me")?;
           let files = state().files_dir();
           in_background(&ctx, &owner, move || {
@@ -668,7 +784,7 @@ index 89acd1c7..be454f42 100644
        })?,
     )?;
 diff --git a/crates/runtime/src/store.rs b/crates/runtime/src/store.rs
-index 26575398..b33db943 100644
+index 9f15384a..4a8f0b61 100644
 --- a/crates/runtime/src/store.rs
 +++ b/crates/runtime/src/store.rs
 @@ -161,15 +161,23 @@ fn cache_of(files: &Path, front: Option<&str>) -> Result<PathBuf, StoreError> {

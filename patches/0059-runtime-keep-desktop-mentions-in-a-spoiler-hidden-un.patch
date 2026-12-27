@@ -1,4 +1,4 @@
-From 78f4408cc4a4848b4c3aacc8c33bfcef8d88b9af Mon Sep 17 00:00:00 2001
+From e783db8a2aa5120b41cdbf9f601837d5bd83b5e7 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 20:19:17 +0000
 Subject: [PATCH 059/135] runtime: keep desktop mentions in a spoiler hidden
@@ -22,14 +22,14 @@ The user mention locator now also finds the state field of that handler.
 ---
  crates/runtime-desktop/src/js/ui.rs    |   3 +-
  crates/runtime-desktop/src/mentions.rs | 324 +++++++++++++++++++++----
- crates/sigs/src/locate/message.rs      | 184 +++++++++++---
- 3 files changed, 425 insertions(+), 86 deletions(-)
+ crates/sigs/src/locate/message.rs      | 226 ++++++++++++++---
+ 3 files changed, 467 insertions(+), 86 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 43488bd0..bbe86264 100644
+index f53d8df0..e0b2f321 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -669,7 +669,8 @@ fn evaluate_mentions_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) {
+@@ -675,7 +675,8 @@ fn evaluate_mentions_in_ctx<'js>(ctx: &Ctx<'js>, message_id: u64) {
           return;
        },
     };
@@ -535,10 +535,18 @@ index 8dd70dec..8fc78fa5 100644
           "another name draws no icon"
        );
 diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
-index 521b6d54..22b47b75 100644
+index c17907d8..5ef9e7d5 100644
 --- a/crates/sigs/src/locate/message.rs
 +++ b/crates/sigs/src/locate/message.rs
-@@ -725,6 +725,10 @@ pub struct MessageMentions {
+@@ -15,6 +15,7 @@ use iced_x86::{
+ };
+ use phoenix_hook::arm64::Insn;
+ 
++use super::selectable::holders;
+ use crate::{
+    Found,
+    index::{
+@@ -983,6 +984,10 @@ pub struct MessageMentions {
     /// The vtable of the handler formatting `user-mention:{id}`. The handler
     /// closure is 8 bytes.
     pub vtable:          usize,
@@ -549,7 +557,7 @@ index 521b6d54..22b47b75 100644
     /// An item's size, the bytes the builder copies out of `add_child`'s
     /// `out`.
     pub item_bytes:      usize,
-@@ -821,6 +825,10 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1079,6 +1084,10 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
           "the user mention setter does not take a stack slot and a register copy".to_owned(),
        );
     };
@@ -560,7 +568,7 @@ index 521b6d54..22b47b75 100644
     let pushes = calls
        .iter()
        .filter(|call| {
-@@ -870,6 +878,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1128,6 +1137,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
        state,
        handler,
        vtable,
@@ -568,7 +576,7 @@ index 521b6d54..22b47b75 100644
        item_bytes,
        child_id,
        child_margin,
-@@ -881,6 +890,145 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1139,6 +1149,186 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
     })
  }
  
@@ -672,10 +680,51 @@ index 521b6d54..22b47b75 100644
 +   Ok(at)
 +}
 +
-+/// The item field holding the boxed state, the register `steps` load the state
-+/// into from that field, and the index of the step after that load.
++/// [`state_load`] where the item's state is made in place: `steps` load the
++/// state from the item, and store a new one from the same register when there
++/// is none.
++fn inlined_state(ix: &Index<'_>, steps: &[Step], item: Reg) -> Option<(usize, Reg, usize)> {
++   let seeded = super::seeded_steps(ix, steps.to_vec(), &[(item, 0)]);
++   let regs = super::regs_of(ix, &seeded);
++   let field = |at: usize, base: Reg, offset: isize| {
++      super::arg_offset(regs[at][usize::from(base)]).map(|field| field + offset)
++   };
++   let mut loaded = Vec::new();
++   seeded.iter().enumerate().find_map(|(at, step)| {
++      match step.op {
++         Op::Load {
++            reg,
++            base,
++            offset,
++            size: 8,
++         } => {
++            loaded.extend(field(at, base, offset).map(|field| (reg, field)));
++            None
++         },
++         Op::Store {
++            value: Value::Reg(state),
++            base,
++            offset,
++            size: 8,
++         } => {
++            let field = field(at, base, offset)?;
++            // `seeded` has one step more, so `at` is the one after in `steps`.
++            loaded
++               .contains(&(state, field))
++               .then(|| Some((usize::try_from(field).ok()?, state, at)))?
++         },
++         _ => None,
++      }
++   })
++}
++
++/// The item field holding the boxed state, the register holding the state, and
++/// the index of the step to follow that register from.
 +fn state_load(ix: &Index<'_>, steps: &[Step], item: Reg) -> Found<(usize, Reg, usize)> {
 +   let item_masks = holders(ix.isa, steps, item);
++   if let Some(found) = inlined_state(ix, steps, item) {
++      return Ok(found);
++   }
 +   let (field_at, field, state) = steps
 +      .iter()
 +      .zip(&item_masks)
@@ -711,10 +760,10 @@ index 521b6d54..22b47b75 100644
 +   Ok((state, state_ptr, from))
 +}
 +
- /// The bytes `add_child` copies from its child with `rep movsb`, and the
- /// offset of the child field whose address an argument register holds at its
- /// first call.
-@@ -1302,39 +1450,7 @@ fn closure_vtable(ix: &Index<'_>, vtable: usize) -> bool {
+ /// The bytes `add_child` copies from its child, and the offset of the child
+ /// field whose address an argument register holds at its first call.
+ fn child_copy(ix: &Index<'_>, add_child: usize) -> Found<(usize, usize)> {
+@@ -1536,39 +1726,7 @@ fn closure_vtable(ix: &Index<'_>, vtable: usize) -> bool {
  fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usize, usize)> {
     let item = ix.isa.arg(1).ok_or("no second argument register")?;
     let steps = setter.flat_steps();
@@ -755,7 +804,7 @@ index 521b6d54..22b47b75 100644
     let mut stores = Vec::new();
     flow::walk(ix.isa, &steps, |_, step, regs| {
        if let Op::Store {
-@@ -1348,7 +1464,7 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
+@@ -1582,7 +1740,7 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
        }
     });
     let mut handler = None;

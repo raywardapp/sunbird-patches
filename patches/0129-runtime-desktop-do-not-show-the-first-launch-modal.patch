@@ -1,4 +1,4 @@
-From f5d6b92b8028282b940b28bad80682cdbf607314 Mon Sep 17 00:00:00 2001
+From 99e7258de7aeabf2ef74809c860a185ab4896e6a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 11:04:43 +0000
 Subject: [PATCH 129/135] runtime-desktop: do not show the first-launch modal
@@ -30,7 +30,7 @@ the next modal that opens while the window draws is checked.
 The dev scripts no longer say that reset shows the modal again, and
 the -ResetOnboarding switch of dev.ps1 is now -Reset.
 ---
- crates/runtime-desktop/src/config.rs       |  20 +--
+ crates/runtime-desktop/src/config.rs       |  18 ++-
  crates/runtime-desktop/src/gpui/general.rs |   4 +-
  crates/runtime-desktop/src/lib.rs          |   7 +-
  crates/runtime-desktop/src/modal.rs        |  56 ++++++++-
@@ -40,23 +40,23 @@ the -ResetOnboarding switch of dev.ps1 is now -Reset.
  scripts/dev-macos.sh                       |   2 +-
  scripts/dev.nu                             |   2 +-
  scripts/dev.ps1                            |   4 +-
- 10 files changed, 66 insertions(+), 179 deletions(-)
+ 10 files changed, 68 insertions(+), 175 deletions(-)
  delete mode 100644 crates/runtime-desktop/src/onboarding.rs
 
 diff --git a/crates/runtime-desktop/src/config.rs b/crates/runtime-desktop/src/config.rs
-index 5c33cce2..f99cb1b8 100644
+index 31bda1a0..0cc8aa62 100644
 --- a/crates/runtime-desktop/src/config.rs
 +++ b/crates/runtime-desktop/src/config.rs
-@@ -20,8 +20,6 @@ use phoenix_ui_desktop::Autostart;
-    reason = "the config's keys are all flags"
- )]
+@@ -50,8 +50,6 @@ impl AppIcon {
+ // launchers read them as plain booleans.
+ #[expect(clippy::struct_excessive_bools, reason = "the config's keys are flags")]
  pub struct LauncherConfig {
 -   /// The first-launch modal was answered or dismissed.
 -   pub onboarded:          bool,
     /// The OS starts Sunbird's launcher at login.
     pub auto_start:         bool,
     /// Windows opens Discord in the tray at login.
-@@ -36,8 +34,7 @@ pub struct LauncherConfig {
+@@ -73,8 +71,7 @@ pub struct LauncherConfig {
  impl Default for LauncherConfig {
     fn default() -> Self {
        Self {
@@ -65,8 +65,8 @@ index 5c33cce2..f99cb1b8 100644
 +         auto_start:         false,
           start_minimized:    false,
           auto_update:        true,
-          patch_build_expiry: true,
-@@ -60,7 +57,6 @@ impl LauncherConfig {
+          update_themes:      false,
+@@ -105,7 +102,6 @@ impl LauncherConfig {
              _ => continue,
           };
           match key.trim() {
@@ -74,22 +74,20 @@ index 5c33cce2..f99cb1b8 100644
              "auto_start" => config.auto_start = value,
              "start_minimized" => config.start_minimized = value,
              "auto_update" => config.auto_update = value,
-@@ -74,12 +70,8 @@ impl LauncherConfig {
+@@ -122,8 +118,10 @@ impl LauncherConfig {
     #[must_use]
     pub fn render(self) -> String {
-       format!(
--         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\n",
+       let mut text = format!(
+-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\nupdate_themes={}\npatch_build_expiry={}\ntray_icon={}\nwide_composer={}\n",
 -         self.onboarded,
--         self.auto_start,
--         self.start_minimized,
--         self.auto_update,
--         self.patch_build_expiry
-+         "auto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\n",
-+         self.auto_start, self.start_minimized, self.auto_update, self.patch_build_expiry
-       )
-    }
- 
-@@ -183,8 +175,7 @@ mod tests {
++         concat!(
++            "auto_start={}\nstart_minimized={}\nauto_update={}\nupdate_themes={}\n",
++            "patch_build_expiry={}\ntray_icon={}\nwide_composer={}\n",
++         ),
+          self.auto_start,
+          self.start_minimized,
+          self.auto_update,
+@@ -271,8 +269,7 @@ mod tests {
        assert_eq!(LauncherConfig::parse(""), LauncherConfig::default());
        let defaults = LauncherConfig::default();
        assert!(
@@ -98,8 +96,8 @@ index 5c33cce2..f99cb1b8 100644
 +         !defaults.auto_start
              && !defaults.start_minimized
              && defaults.auto_update
-             && defaults.patch_build_expiry
-@@ -194,8 +185,7 @@ mod tests {
+             && !defaults.update_themes
+@@ -286,8 +283,7 @@ mod tests {
     #[test]
     fn round_trips_and_skips_junk() {
        let config = LauncherConfig {
@@ -108,27 +106,27 @@ index 5c33cce2..f99cb1b8 100644
 +         auto_start:         true,
           start_minimized:    true,
           auto_update:        false,
-          patch_build_expiry: false,
+          update_themes:      true,
 diff --git a/crates/runtime-desktop/src/gpui/general.rs b/crates/runtime-desktop/src/gpui/general.rs
-index bc51b1e9..b125f2d0 100644
+index 70f4c5a9..1c05f0be 100644
 --- a/crates/runtime-desktop/src/gpui/general.rs
 +++ b/crates/runtime-desktop/src/gpui/general.rs
-@@ -133,8 +133,8 @@ fn startup_card(b: &Builder) -> RawDiv {
+@@ -167,8 +167,8 @@ fn startup_card(b: &Builder) -> RawDiv {
        start_card,
        b.switch_row(
           "sunbird-auto-update",
 -         "Auto-update Sunbird on launch",
--         Some("Download the newest Sunbird loader each time the launcher starts Discord."),
+-         Some("Download the newest Sunbird loader and update plugins each time the launcher starts Discord."),
 +         "Auto-update on launch",
 +         Some("Download Rayward updates each time the launcher starts Discord."),
           config.auto_update,
           Action::SetStartupSetting(Setter(|config, on| config.auto_update = on)),
        ),
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index cf34262d..5bbcb1c2 100644
+index b2dcd64a..9ae3024b 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -82,7 +82,6 @@ mod message;
+@@ -98,7 +98,6 @@ mod message;
  mod modal;
  mod notices;
  mod observers;
@@ -136,7 +134,7 @@ index cf34262d..5bbcb1c2 100644
  mod os;
  mod pill_cache;
  #[cfg(x86_desktop)]
-@@ -405,8 +404,8 @@ struct DialogAnswer {
+@@ -428,8 +427,8 @@ struct DialogAnswer {
     index: i32,
  }
  
@@ -147,7 +145,7 @@ index cf34262d..5bbcb1c2 100644
  #[derive(serde::Serialize)]
  struct HealthReply {
     patches:        Vec<health::Patch>,
-@@ -1760,8 +1759,6 @@ impl Platform for Desktop {
+@@ -1881,8 +1880,6 @@ impl Platform for Desktop {
        }
        if !health::snapshot().critical_failures().is_empty() {
           recovery::start();
@@ -157,10 +155,10 @@ index cf34262d..5bbcb1c2 100644
     }
  
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 1c1a09e3..49c8be47 100644
+index 66caf157..89001029 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -3646,25 +3646,67 @@ pub fn has_entities() -> bool {
+@@ -3671,25 +3671,67 @@ pub fn has_entities() -> bool {
     FIELD_SYM.get().is_some()
  }
  
@@ -231,7 +229,7 @@ index 1c1a09e3..49c8be47 100644
  }
  
  /// Opens a native choose or sheet dialog and returns what it will answer.
-@@ -3822,8 +3864,12 @@ pub fn close_page(id: u64) -> bool {
+@@ -3850,8 +3892,12 @@ pub fn close_page(id: u64) -> bool {
  /// dialog or an editor on screen, the sheet waits until that dialog or editor
  /// closes.
  pub fn open_sheet(sheet: Arc<Sheet>) {
@@ -245,7 +243,7 @@ index 1c1a09e3..49c8be47 100644
  }
  
  pub fn sheet(id: u32) -> Option<Arc<Sheet>> {
-@@ -4755,7 +4801,7 @@ unsafe extern "C" fn overlay_render_detour(
+@@ -4783,7 +4829,7 @@ unsafe extern "C" fn overlay_render_detour(
     };
     // SAFETY: always render Discord's own overlay stack first.
     let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
@@ -397,10 +395,10 @@ index db9be1e5..00000000
 -   config::save_or_report();
 -}
 diff --git a/crates/runtime/src/discord.rs b/crates/runtime/src/discord.rs
-index 29ef5668..16b269a5 100644
+index 91f8b9fd..7b3e6fbe 100644
 --- a/crates/runtime/src/discord.rs
 +++ b/crates/runtime/src/discord.rs
-@@ -699,16 +699,6 @@ fn record_session(url: &str, headers: &[(String, String)]) {
+@@ -767,16 +767,6 @@ fn record_session(url: &str, headers: &[(String, String)]) {
     }
  }
  

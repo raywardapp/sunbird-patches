@@ -1,4 +1,4 @@
-From 759d66336a6660e0c1b64845ba2ce4a4f606cc59 Mon Sep 17 00:00:00 2001
+From 8077eda1a64de38d63c486c45a09c5aac01eb43c Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:13:31 +0000
 Subject: [PATCH 005/135] runtime: a message accessory can be a pill or follow
@@ -11,58 +11,33 @@ draws the accessory directly after the author's name. An icon off
 Discord's CDN draws only for a plugin with the http permission, as the
 other icons do.
 ---
- crates/runtime-mobile/src/js/ui.rs           | 36 ++++----
- crates/runtime-mobile/src/patches/mod.rs     | 20 +++--
- crates/runtime-mobile/src/patches/slots.rs   |  1 +
- crates/runtime-mobile/src/patches/targets.rs | 88 ++++++++++++++++----
- crates/runtime-mobile/src/patches/wasm.rs    | 12 ++-
+ crates/runtime-mobile/src/js/ui.rs           | 18 ++++-
+ crates/runtime-mobile/src/patches/mod.rs     | 14 +++-
+ crates/runtime-mobile/src/patches/slots.rs   |  4 +-
+ crates/runtime-mobile/src/patches/targets.rs | 78 +++++++++++++++++++-
+ crates/runtime-mobile/src/patches/wasm.rs    |  1 +
  crates/runtime/phoenix.d.ts                  | 16 +++-
- 6 files changed, 128 insertions(+), 45 deletions(-)
+ 6 files changed, 115 insertions(+), 16 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index 9d3d5b08..f43c77b0 100644
+index edfbe94c..b16a8e43 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
-@@ -233,11 +233,8 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
-       }
-       if let Some(text) = value.as_string() {
-          return Some(Rendered {
--            text:  text.to_string().ok()?,
--            color: None,
--            tint:  None,
--            icons: Vec::new(),
--            icon_tint: None,
-+            text: text.to_string().ok()?,
-+            ..Rendered::default()
-          });
-       }
-       if let Some(object) = value.as_object() {
-@@ -253,15 +250,15 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+@@ -245,8 +245,8 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                 })
           };
           return Some(Rendered {
--            text:  object
-+            text:       object
-                .get::<_, Option<String>>("text")
-                .ok()
-                .flatten()
-                .unwrap_or_default(),
--            color: argb("color"),
--            tint:  argb("tint"),
-+            color:      argb("color"),
+-            tint:   argb("tint"),
+-            pieces: vec![Piece {
 +            tint:       argb("tint"),
-             // Phoenix's images take no SVG, so only icons with a `uri` draw.
--            icons: object
-+            icons:      object
-                .get::<_, Option<Vec<Object<'_>>>>("icons")
-                .ok()
-                .flatten()
-@@ -270,15 +267,20 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
-                .filter_map(|icon| icon.get::<_, Option<String>>("uri").ok().flatten())
-                .filter(|uri| image_allowed(ctx, plugin, uri))
-                .collect(),
--            icon_tint: None,
-+            icon_tint:  None,
++            pieces:     vec![Piece {
+                text: object
+                   .get::<_, Option<String>>("text")
+                   .ok()
+@@ -265,6 +265,14 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+                   .collect(),
+                ..Piece::default()
+             }],
 +            background: argb("background"),
 +            icon:       object
 +               .get::<_, Option<String>>("icon")
@@ -73,18 +48,17 @@ index 9d3d5b08..f43c77b0 100644
 +            label:      object.get::<_, Option<String>>("label").ok().flatten(),
           });
        }
-       Some(Rendered {
--         text:  value.as_number()?.to_string(),
--         color: None,
--         tint:  None,
--         icons: Vec::new(),
--         icon_tint: None,
-+         text: value.as_number()?.to_string(),
+       let text = if let Some(text) = value.as_string() {
+@@ -277,7 +285,7 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+             text,
+             ..Piece::default()
+          }],
+-         tint:   None,
 +         ..Rendered::default()
        })
     });
     Outcome::Text(rendered)
-@@ -684,6 +686,7 @@ fn add_contribution<'js>(
+@@ -683,6 +691,7 @@ fn add_contribution<'js>(
     let placement = options.get::<_, Option<String>>("placement")?;
     let target = match (target, placement.as_deref()) {
        (Target::Content, Some("header")) => Target::Timestamp,
@@ -92,7 +66,7 @@ index 9d3d5b08..f43c77b0 100644
        _ => target,
     };
     let press = options.get::<_, Option<Function<'js>>>("onPress")?;
-@@ -709,7 +712,8 @@ fn add_contribution<'js>(
+@@ -710,7 +719,8 @@ fn add_contribution<'js>(
        | Target::Mark
        | Target::Member
        | Target::ProfileName
@@ -103,37 +77,27 @@ index 9d3d5b08..f43c77b0 100644
           (label.is_some() && evaluate.is_some(), "title and render")
        },
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 9514e3b9..aef6e69c 100644
+index 7dfd8feb..1e8e04e5 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -159,19 +159,27 @@ pub enum Place {
-    Guild(Option<String>),
+@@ -174,12 +174,20 @@ pub struct Piece {
+    pub icons: Vec<(String, Option<i64>)>,
  }
  
 -#[derive(Clone)]
 +#[derive(Clone, Default)]
  pub struct Rendered {
--   pub text:  String,
--   pub color: Option<i64>,
-+   pub text:       String,
-+   pub color:      Option<i64>,
+-   pub pieces: Vec<Piece>,
++   pub pieces:     Vec<Piece>,
     /// Under a message's content: the color of its author and text (32-bit
     /// ARGB).
--   pub tint:  Option<i64>,
+-   pub tint:   Option<i64>,
 +   pub tint:       Option<i64>,
-    /// Images drawn after names by member and header decorations, and as a
-    /// message's mark.
--   pub icons: Vec<String>,
-+   pub icons:      Vec<String>,
-    /// The color a message's mark fills its images with (32-bit ARGB), which
-    /// other places show as they are.
--   pub icon_tint: Option<i64>,
-+   pub icon_tint:  Option<i64>,
-+   /// Draws the text as a pill on this fill (32-bit ARGB).
++   /// Draws the first piece's text as a pill on this fill (32-bit ARGB).
 +   pub background: Option<i64>,
-+   /// An image URL before the text, tinted with `color`.
++   /// An image URL before the pill's text, tinted with its color.
 +   pub icon:       Option<String>,
-+   /// A second, lighter text after `text` in a pill.
++   /// A second, lighter text after the pill's text.
 +   pub detail:     Option<String>,
 +   /// What a screen reader announces for a pill, for one drawn without text.
 +   pub label:      Option<String>,
@@ -141,22 +105,40 @@ index 9514e3b9..aef6e69c 100644
  
  /// A plugin's answer for one place: the text it renders, or whether its row
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index c5f80a8a..baaebae6 100644
+index d4d4335f..92bde164 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -579,6 +579,7 @@ mod tests {
-             tint:      None,
-             icons:     vec!["res://icon".to_owned()],
-             icon_tint: Some(BLUE),
+@@ -741,7 +741,7 @@ mod tests {
+                icons: vec![("res://icon".to_owned(), Some(BLUE))],
+                ..Piece::default()
+             }],
+-            tint:   None,
 +            ..Rendered::default()
           })),
        );
  
+@@ -853,7 +853,7 @@ mod tests {
+                text: "Media hidden".to_owned(),
+                ..Piece::default()
+             }],
+-            tint:   None,
++            ..Rendered::default()
+          }))
+       };
+       for (place, column) in [(&first, 13), (&second, 23)] {
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index d2035c0a..c9ea9b59 100644
+index 13ae7b0f..2cd96b30 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
-@@ -48,6 +48,8 @@ pub enum Target {
+@@ -20,6 +20,7 @@ use crate::patches::{
+    Outcome,
+    Piece,
+    Place,
++   Rendered,
+    aids::{
+       self,
+       MessagePart,
+@@ -49,6 +50,8 @@ pub enum Target {
     /// A message's mark: after its timestamp, or without a header, in the
     /// gutter at the side of its text.
     Mark,
@@ -165,12 +147,12 @@ index d2035c0a..c9ea9b59 100644
     /// The message long-press menu, above Delete.
     Action,
     /// The first rows of the message long-press menu.
-@@ -75,12 +77,13 @@ pub enum Target {
+@@ -80,12 +83,13 @@ pub enum Target {
  }
  
  impl Target {
--   pub const ALL: [Self; 16] = [
-+   pub const ALL: [Self; 17] = [
+-   pub const ALL: [Self; 18] = [
++   pub const ALL: [Self; 19] = [
        Self::Header,
        Self::Composer,
        Self::Content,
@@ -180,15 +162,15 @@ index d2035c0a..c9ea9b59 100644
        Self::Action,
        Self::ActionTop,
        Self::ChannelAction,
-@@ -115,6 +118,7 @@ impl Target {
+@@ -125,6 +129,7 @@ impl Target {
                 Some((MessagePart::Timestamp | MessagePart::Content, _))
              )
           },
 +         Self::AuthorName => matches!(message_part(aid), Some((MessagePart::Author, _))),
           Self::Action | Self::ActionTop => aid == aids::MESSAGE_ACTIONS,
           // Discord names nothing in this menu, so its sheet is the anchor.
-          Self::ChannelAction => aid.is_empty(),
-@@ -156,6 +160,9 @@ impl Target {
+          Self::ChannelAction | Self::ChannelActionTop => aid.is_empty(),
+@@ -168,6 +173,9 @@ impl Target {
              })
           },
           Self::Mark => place_mark(mirror, id, aid),
@@ -198,7 +180,7 @@ index d2035c0a..c9ea9b59 100644
           Self::Action => {
              let groups = *mirror.kids(id).last()?;
              let delete = mirror.kids(groups).iter().copied().find(|group| {
-@@ -218,7 +225,6 @@ impl Target {
+@@ -230,7 +238,6 @@ impl Target {
              };
              after(mirror, member_name(mirror, id, aid)?.0, place)
           },
@@ -206,7 +188,7 @@ index d2035c0a..c9ea9b59 100644
           Self::GifPicker => {
              Some(Placement {
                 parent: mirror.parent(mirror.parent(id)?)?,
-@@ -258,6 +264,7 @@ impl Target {
+@@ -277,6 +284,7 @@ impl Target {
           Self::Content
              | Self::Timestamp
              | Self::Mark
@@ -214,62 +196,41 @@ index d2035c0a..c9ea9b59 100644
              | Self::Profile
              | Self::ProfileName
              | Self::TabPage
-@@ -513,11 +520,8 @@ impl Templates {
-             .and_then(|inner| inner.kids.get(1))
-       {
-          let mut head = text(&sample.props, &Rendered {
--            text:  title.to_owned(),
--            color: None,
--            tint:  None,
--            icons: Vec::new(),
--            icon_tint: None,
-+            text: title.to_owned(),
-+            ..Rendered::default()
-          });
-          head.set(Prop::MARGIN, Some(Value::Rect([4.0, 0.0, 4.0, 8.0])));
-          head.set(prop!("fontWeight"), Some(Value::I32(700)));
-@@ -673,17 +677,19 @@ impl Templates {
+@@ -699,6 +707,7 @@ impl Templates {
+ 
+    /// The nodes `contributions` draw at `place`. `outcome` answers what
+    /// plugins already evaluated there, `None` while it is pending.
++   #[expect(clippy::too_many_lines, reason = "one arm per target")]
+    pub fn draw(
+       &self,
+       target: Target,
+@@ -711,12 +720,19 @@ impl Templates {
              Self::icon_buttons(self.header.as_ref(), contributions, place)
           },
           Target::Composer => Self::icon_buttons(self.composer.as_ref(), contributions, place),
--         Target::Content | Target::Timestamp => {
-+         Target::Content | Target::Timestamp | Target::AuthorName => {
-             contributions
-                .iter()
-                .filter_map(|contribution| {
-                   let Some(Outcome::Text(Some(rendered))) = outcome(contribution) else {
-                      return None;
-                   };
--                  // A tint alone draws no line.
--                  if rendered.text.is_empty() {
-+                  if rendered.text.is_empty() && rendered.icon.is_none() {
-                      return None;
-                   }
-+                  if rendered.background.is_some() || rendered.icon.is_some() {
-+                     return Some(pill(&self.accessory_props(), &rendered));
-+                  }
-                   let mut node = text(&self.accessory_props(), &rendered);
-                   if target == Target::Content {
-                      node.set(Prop::MARGIN, Some(Value::Rect([0.0, 2.0, 0.0, 0.0])));
-@@ -752,11 +758,8 @@ impl Templates {
-                   };
-                   let mut node = Draft::from_node(section);
-                   let mut head = text(&section.kids[0].props, &Rendered {
--                     text:  contribution.label.clone(),
--                     color: None,
--                     tint:  None,
--                     icons: Vec::new(),
--                     icon_tint: None,
-+                     text: contribution.label.clone(),
-+                     ..Rendered::default()
-                   });
-                   head.set(
-                      Prop::ACCESSIBILITY_LABEL,
-@@ -1115,6 +1118,61 @@ fn mark(rendered: &Rendered) -> Option<Draft> {
-    Some(row)
+-         Target::Content | Target::Timestamp | Target::Mark => {
++         Target::Content | Target::Timestamp | Target::Mark | Target::AuthorName => {
+             let mut nodes = Vec::new();
+             for contribution in contributions {
+                let Some(Outcome::Text(Some(rendered))) = outcome(contribution) else {
+                   continue;
+                };
++               let named = rendered.pieces.iter().any(|piece| !piece.text.is_empty());
++               if target != Target::Mark
++                  && (rendered.icon.is_some() || rendered.background.is_some() && named)
++               {
++                  nodes.push(pill(&self.accessory_props(), &rendered));
++                  continue;
++               }
+                let taps = target != Target::Timestamp && super::wasm::takes_taps(contribution.id);
+                self.message_pieces(&mut nodes, contribution, place, &rendered.pieces, taps);
+             }
+@@ -1221,6 +1237,62 @@ fn place_mark(mirror: &Mirror, id: i32, aid: &str) -> Option<Placement> {
+    })
  }
  
 +fn pill(props: &Props, rendered: &Rendered) -> Draft {
++   let piece = &rendered.pieces[0];
 +   let mut kids = Vec::new();
 +   if let Some(icon) = &rendered.icon {
 +      let mut image = vec![
@@ -277,7 +238,7 @@ index d2035c0a..c9ea9b59 100644
 +         (prop!("width"), Value::F64(12.0)),
 +         (prop!("height"), Value::F64(12.0)),
 +      ];
-+      if let Some(color) = rendered.color {
++      if let Some(color) = piece.color {
 +         image.push((Prop::TINT, Value::I64(color)));
 +      }
 +      kids.push(Draft {
@@ -288,20 +249,20 @@ index d2035c0a..c9ea9b59 100644
 +         src:   None,
 +      });
 +   }
-+   if !rendered.text.is_empty() {
-+      let mut label = text(props, rendered);
++   if !piece.text.is_empty() {
++      let mut label = text(props, piece);
 +      label.set(Prop::FONT_SIZE, Some(Value::F64(11.0)));
 +      label.set(prop!("fontWeight"), Some(Value::I32(600)));
 +      kids.push(label);
 +   }
 +   if let Some(detail_text) = &rendered.detail {
-+      let mut detail = text(props, rendered);
++      let mut detail = text(props, piece);
 +      detail.set(Prop::TEXT, Some(Value::Str(detail_text.clone())));
 +      detail.set(Prop::FONT_SIZE, Some(Value::F64(11.0)));
 +      detail.set(prop!("fontWeight"), Some(Value::I32(500)));
 +      kids.push(detail);
 +   }
-+   let inset = if rendered.text.is_empty() { 4.0 } else { 6.0 };
++   let inset = if piece.text.is_empty() { 4.0 } else { 6.0 };
 +   let mut props = vec![
 +      (prop!("direction"), Value::Str("row".to_owned())),
 +      (prop!("align"), Value::Str("center".to_owned())),
@@ -324,48 +285,26 @@ index d2035c0a..c9ea9b59 100644
 +   }
 +}
 +
- pub fn text(props: &Props, rendered: &Rendered) -> Draft {
+ pub fn text(props: &Props, rendered: &Piece) -> Draft {
     let mut node = Draft {
        kind:  ViewKind::Text,
 diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
-index 0bcc2cb2..609b7456 100644
+index 8a27e7c5..0894769a 100644
 --- a/crates/runtime-mobile/src/patches/wasm.rs
 +++ b/crates/runtime-mobile/src/patches/wasm.rs
-@@ -414,14 +414,14 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
-    };
-    let rendered = rendered.map(|rendered| {
+@@ -478,6 +478,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
        Rendered {
--         text:  if is_markup {
-+         text:       if is_markup {
-             plain_markup(&rendered.text(), id)
-          } else {
-             rendered.text()
-          },
--         color: rendered.color().map(i64::from),
--         tint:  rendered.tint.map(i64::from),
--         icons: rendered
-+         color:      rendered.color().map(i64::from),
-+         tint:       rendered.tint.map(i64::from),
-+         icons:      rendered
-             .icons()
-             .filter_map(|icon| icon.uri.clone())
-             .collect(),
-@@ -430,6 +430,10 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
-             .next()
-             .and_then(|icon| icon.color)
-             .map(i64::from),
-+         background: None,
-+         icon:       None,
-+         detail:     None,
-+         label:      None,
+          pieces,
+          tint: rendered.tint.map(i64::from),
++         ..Rendered::default()
        }
     });
     Some(Outcome::Text(rendered))
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 12b04b86..a088c607 100644
+index e19578a4..58efbf80 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1583,7 +1583,9 @@ declare namespace Phoenix {
+@@ -1602,7 +1602,9 @@ declare namespace Phoenix {
    /// decorations), and `text` shows everywhere else. With `markup`, a message accessory's `text`
    /// is Discord markup (mentions, emojis, `<t:...>` timestamps and markdown) drawn like a message
    /// in its server and channel, `color` the text markdown leaves alone; Desktop Phoenix draws it,
@@ -376,7 +315,7 @@ index 12b04b86..a088c607 100644
    type Rendered =
      | string
      | {
-@@ -1593,6 +1595,11 @@ declare namespace Phoenix {
+@@ -1612,6 +1614,11 @@ declare namespace Phoenix {
          textColor?: number;
          icons?: RenderedIcon[];
          markup?: boolean;
@@ -388,7 +327,7 @@ index 12b04b86..a088c607 100644
        }
      | null
      | undefined
-@@ -1914,10 +1921,11 @@ declare namespace Phoenix {
+@@ -1936,10 +1943,11 @@ declare namespace Phoenix {
      /// its tooltip. A `res://` icon shows `label` instead. Only Desktop Phoenix draws it;
      /// elsewhere it does nothing.
      addAccountButton(options: ButtonOptions): ButtonRemover;

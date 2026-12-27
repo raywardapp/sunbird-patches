@@ -1,4 +1,4 @@
-From d17950b7a6a9607615f124c98fbb7908dfb9d6df Mon Sep 17 00:00:00 2001
+From 9b89244b52c9b57ce62973421d6e85daff3b43d0 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 10:22:36 +0000
 Subject: [PATCH 011/135] runtime: render callbacks get the cached message and
@@ -9,14 +9,14 @@ plugin had to read the message from the cache itself. Every accessory
 now gets the same context as a press, which includes the cached message
 and the user that is signed in.
 ---
- crates/runtime-mobile/src/patches/worker.rs | 20 +-------------------
- 1 file changed, 1 insertion(+), 19 deletions(-)
+ crates/runtime-mobile/src/patches/worker.rs | 26 +--------------------
+ 1 file changed, 1 insertion(+), 25 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index f25c577b..b01c2b61 100644
+index e84ed012..cd814343 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -436,29 +436,11 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
+@@ -457,8 +457,6 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
     {
        return Vec::new();
     }
@@ -24,17 +24,26 @@ index f25c577b..b01c2b61 100644
 -   // same context as the press.
     let action = matches!(
        target,
-       Some(Target::Action | Target::ActionTop | Target::ChannelAction | Target::ServerAction)
+       Some(
+@@ -469,29 +467,7 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
+             | Target::ServerAction
+       )
     );
 -   let context = if action {
 -      press_context(&place)
 -   } else {
+-      let message_id = match &place {
+-         Place::Message(id) => Some(id.clone()),
+-         // A message without text whose row names it nowhere.
+-         Place::MessageNear { .. } => press_context(&place).message_id,
+-         _ => None,
+-      };
+-      // Read apart: a guard held in the literal below would lock out
+-      // `press_context`, which takes it too.
+-      let channel_id = patches().channel.clone();
 -      UiContext {
--         channel_id:      patches().channel.clone(),
--         message_id:      match &place {
--            Place::Message(id) => Some(id.clone()),
--            _ => None,
--         },
+-         channel_id,
+-         message_id,
 -         user_id:         match &place {
 -            Place::User(id) => id.clone(),
 -            _ => None,
@@ -46,4 +55,4 @@ index f25c577b..b01c2b61 100644
 +   let context = press_context(&place);
     let owned = match &place {
        _ if action => wasm::visible(contribution, subject(&place, &context)),
-       Place::Message(id) | Place::User(Some(id)) => wasm::render(contribution, id),
+       _ if target == Some(Target::Status) => wasm::visible(contribution, None),

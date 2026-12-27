@@ -1,4 +1,4 @@
-From bd37e8dd6554187b116750316d1e67e5e6cf973a Mon Sep 17 00:00:00 2001
+From 218e1023d09befb69ce929b6a7df4f628be336bc Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:06:47 +0000
 Subject: [PATCH 030/135] settings: a plugin's settings page has sections,
@@ -39,12 +39,12 @@ needs the hooks permission, as phoenix.ui.mount does.
  crates/runtime-desktop/src/lib.rs             |   6 +
  crates/runtime-mobile/src/js/mount.rs         |  41 ++-
  crates/runtime-mobile/src/lib.rs              |   5 +
- crates/runtime-mobile/src/settings/actions.rs | 137 ++++----
+ crates/runtime-mobile/src/settings/actions.rs | 156 ++++-----
  crates/runtime-mobile/src/settings/batch.rs   |   4 +-
  crates/runtime-mobile/src/settings/code.rs    |  12 +-
- crates/runtime-mobile/src/settings/mod.rs     |  76 ++---
+ crates/runtime-mobile/src/settings/mod.rs     |  82 ++---
  crates/runtime-mobile/src/settings/pages.rs   |  26 +-
- crates/runtime-mobile/src/settings/plugin.rs  | 308 ++++++++++++------
+ crates/runtime-mobile/src/settings/plugin.rs  | 315 ++++++++++++------
  crates/runtime-mobile/src/settings/render.rs  | 151 +++++++--
  crates/runtime-mobile/src/settings/rows.rs    | 100 +++---
  crates/runtime-mobile/src/settings/themes.rs  |  42 ++-
@@ -57,13 +57,13 @@ needs the hooks permission, as phoenix.ui.mount does.
  crates/runtime/src/plugin_list.rs             |   8 +-
  crates/runtime/src/remote.rs                  |   6 +-
  crates/runtime/src/wasm/imports.rs            |  17 +-
- 24 files changed, 848 insertions(+), 381 deletions(-)
+ 24 files changed, 870 insertions(+), 391 deletions(-)
 
 diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
-index 1ce72c15..a5da38ff 100644
+index b0cd76df..b71c1893 100644
 --- a/crates/plugin-harness/src/recorder.rs
 +++ b/crates/plugin-harness/src/recorder.rs
-@@ -56,6 +56,7 @@ use phoenix_runtime::{
+@@ -59,6 +59,7 @@ use phoenix_runtime::{
     ThemeInfo,
     Tweak,
     UiRefusal,
@@ -71,7 +71,7 @@ index 1ce72c15..a5da38ff 100644
     VoiceAction,
     WasmAction,
     WasmCommand,
-@@ -791,6 +792,10 @@ impl Platform for Recorder {
+@@ -873,6 +874,10 @@ impl Platform for Recorder {
        Ok(())
     }
  
@@ -237,10 +237,10 @@ index 75c6eb5e..eadb43b5 100644
     if let Some(mut icon) = b.icon_button(
        &format!("sunbird-plugin-open-{}", plugin.name),
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index ba7aa942..9483ff6a 100644
+index 18b27308..0c38a8ed 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -183,6 +183,7 @@ use phoenix_runtime::{
+@@ -204,6 +204,7 @@ use phoenix_runtime::{
     ThemeInfo,
     Tweak,
     UiRefusal,
@@ -248,7 +248,7 @@ index ba7aa942..9483ff6a 100644
     WasmAction,
     WasmCompletions,
     WasmDecorator,
-@@ -1645,6 +1646,11 @@ impl Platform for Desktop {
+@@ -1760,6 +1761,11 @@ impl Platform for Desktop {
        js::ui::desktop_patch_api(ctx, plugin, api, messages)
     }
  
@@ -321,10 +321,10 @@ index 7f071f18..cd20a8f8 100644
     ctx: &Ctx<'js>,
     object: &Object<'js>,
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 0faf54c8..85d2ce05 100644
+index cc232a1b..d1c9d5c9 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -63,6 +63,7 @@ use phoenix_runtime::{
+@@ -65,6 +65,7 @@ use phoenix_runtime::{
     ThemeInfo,
     Tweak,
     UiRefusal,
@@ -332,7 +332,7 @@ index 0faf54c8..85d2ce05 100644
     WasmAction,
     WasmDecorator,
     WasmTab,
-@@ -145,6 +146,10 @@ impl Platform for Mobile {
+@@ -158,6 +159,10 @@ impl Platform for Mobile {
        Ok(())
     }
  
@@ -344,7 +344,7 @@ index 0faf54c8..85d2ce05 100644
        &self,
        ctx: &Ctx<'js>,
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index 85ea34a7..195d7ead 100644
+index ef12f942..4fb3ddff 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
 @@ -26,8 +26,19 @@ use crate::settings::{
@@ -369,7 +369,23 @@ index 85ea34a7..195d7ead 100644
  }
  
  /// Makes the runtime calls `job` asks for. They take the engine lock, so they
-@@ -74,7 +85,7 @@ pub fn act(job: &mut Job, haptics: &mut super::haptics::Haptics) {
+@@ -42,12 +53,9 @@ pub fn act(job: &mut Job, haptics: &mut super::haptics::Haptics) {
+       Job::NavigateTo(_) | Job::Draft(..) | Job::Refresh | Job::ThemeChanged => {},
+       Job::Chosen(ref name, ref key, ref value) => {
+          // Gone when the plugin offers other options by now.
+-         let offered = phoenix_runtime::plugins()
+-            .into_iter()
+-            .find(|plugin| plugin.name == *name)
+-            .and_then(|plugin| plugin.settings.into_iter().find(|setting| setting.key == *key))
+-            .is_some_and(|setting| offers(&setting.control, value));
+-         if offered {
++         if plugin(name).is_some_and(|plugin| {
++            control(&plugin, key).is_some_and(|control| offers(control, value))
++         }) {
+             haptics.play();
+             phoenix_runtime::set_setting(name, key, Chosen::Text(value.clone()));
+          }
+@@ -86,7 +94,7 @@ pub fn act(job: &mut Job, haptics: &mut super::haptics::Haptics) {
              },
           }
        },
@@ -378,8 +394,8 @@ index 85ea34a7..195d7ead 100644
           if feedback(pressed) {
              haptics.play();
           }
-@@ -83,11 +94,12 @@ pub fn act(job: &mut Job, haptics: &mut super::haptics::Haptics) {
-    }
+@@ -101,11 +109,12 @@ fn offers(control: &Control, value: &str) -> bool {
+       if options.iter().any(|option| option.value == value))
  }
  
 -const fn feedback(pressed: Press) -> bool {
@@ -390,10 +406,10 @@ index 85ea34a7..195d7ead 100644
 -         | Press::Setting(..)
 +         | Press::Switch(..)
 +         | Press::Button(..)
+          | Press::OpenSelect(..)
           | Press::Choose(..)
-          | Press::ToggleStaff
-          | Press::ToggleRemoteShell
-@@ -100,7 +112,7 @@ const fn feedback(pressed: Press) -> bool {
+          | Press::ToggleExpandComposer
+@@ -120,7 +129,7 @@ const fn feedback(pressed: Press) -> bool {
     )
  }
  
@@ -402,7 +418,7 @@ index 85ea34a7..195d7ead 100644
     // The editor is multiline: Enter is a newline there, and Save saves.
     if matches!(field, Field::Code(_)) {
        return;
-@@ -113,7 +125,7 @@ fn submit(field: Field) {
+@@ -133,7 +142,7 @@ fn submit(field: Field) {
        }
        return;
     }
@@ -411,7 +427,7 @@ index 85ea34a7..195d7ead 100644
        return;
     };
     let input = draft.trim();
-@@ -124,15 +136,15 @@ fn submit(field: Field) {
+@@ -144,15 +153,15 @@ fn submit(field: Field) {
        },
        Field::ThemeUrl if !input.is_empty() => theme_status(crate::themes::looks::download(input)),
        Field::IconUrl if !input.is_empty() => icon_status(download_icon(input)),
@@ -432,7 +448,7 @@ index 85ea34a7..195d7ead 100644
              Control::Text(_) | Control::Secret(_) => Chosen::Text(draft.clone()),
              Control::Color(_) => {
                 let digits = input.strip_prefix('#').unwrap_or(input);
-@@ -140,11 +152,7 @@ fn submit(field: Field) {
+@@ -160,11 +169,7 @@ fn submit(field: Field) {
              },
              Control::Number(_) | Control::Slider { .. } => {
                 let Ok(number) = input.parse::<f64>() else {
@@ -445,7 +461,7 @@ index 85ea34a7..195d7ead 100644
                    return;
                 };
                 Chosen::Number(number)
-@@ -152,11 +160,13 @@ fn submit(field: Field) {
+@@ -172,11 +177,13 @@ fn submit(field: Field) {
              Control::Switch(_)
              | Control::Select { .. }
              | Control::Multi { .. }
@@ -462,7 +478,7 @@ index 85ea34a7..195d7ead 100644
        },
        Field::Eval
        | Field::Install
-@@ -167,29 +177,30 @@ fn submit(field: Field) {
+@@ -187,29 +194,30 @@ fn submit(field: Field) {
     }
  }
  
@@ -505,7 +521,7 @@ index 85ea34a7..195d7ead 100644
              match phoenix_runtime::save_source(&plugin.name, source) {
                 Ok(()) => log::info!("saved {} and restarted it", plugin.name),
                 Err(err) => {
-@@ -199,49 +210,48 @@ fn press(pressed: Press) {
+@@ -219,58 +227,55 @@ fn press(pressed: Press) {
              }
           }
        },
@@ -552,12 +568,25 @@ index 85ea34a7..195d7ead 100644
 +            phoenix_runtime::set_setting(&plugin.name, key, Chosen::Switch(!on));
 +         }
 +      },
++      Press::OpenSelect(name, key) => {
++         if let Some(plugin) = plugin(name)
++            && let Some(Control::Select { options, chosen }) = control(&plugin, key)
++         {
++            crate::patches::menu::open_setting(name, key, options, chosen);
+          }
+       },
+-      Press::OpenSelect(index, at) => {
+-         if let Some(plugin) = plugin(index)
+-            && let Some(setting) = plugin.settings.get(at)
+-            && let Control::Select { options, chosen } = &setting.control
+-            && !options.is_empty()
 +      Press::Button(name, key) => {
 +         if let Some(plugin) = plugin(name)
 +            && let Some(Control::Button {
 +               pressable: true, ..
 +            }) = control(&plugin, key)
-+         {
+          {
+-            crate::patches::menu::open_setting(&plugin.name, &setting.key, options, chosen);
 +            phoenix_runtime::press(&plugin.name, key);
           }
        },
@@ -582,7 +611,7 @@ index 85ea34a7..195d7ead 100644
        Press::CheckUpdates => phoenix_runtime::update::check_now(),
        Press::ApplyUpdate => {
           phoenix_runtime::update::apply();
-@@ -252,15 +262,15 @@ fn press(pressed: Press) {
+@@ -285,15 +290,15 @@ fn press(pressed: Press) {
        Press::ToggleRemoteShell => {
           phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
        },
@@ -601,7 +630,7 @@ index 85ea34a7..195d7ead 100644
        Press::OpenMain
        | Press::OpenPlugins
        | Press::OpenUpdater
-@@ -269,6 +279,7 @@ fn press(pressed: Press) {
+@@ -302,6 +307,7 @@ fn press(pressed: Press) {
        | Press::OpenIconPack(_)
        | Press::OpenConsole
        | Press::OpenPlugin(_)
@@ -662,7 +691,7 @@ index 96270bb6..125e470b 100644
        )]),
     ]
 diff --git a/crates/runtime-mobile/src/settings/mod.rs b/crates/runtime-mobile/src/settings/mod.rs
-index aa4102d2..18c07ac3 100644
+index e1d54ad2..622e3929 100644
 --- a/crates/runtime-mobile/src/settings/mod.rs
 +++ b/crates/runtime-mobile/src/settings/mod.rs
 @@ -93,9 +93,10 @@ const ICON_SETTINGS: &str = "res://ic_mana_settings";
@@ -693,7 +722,7 @@ index aa4102d2..18c07ac3 100644
     PickFile,
     /// Copies the plugin list, and applies one the user picks.
     ExportList,
-@@ -115,13 +116,18 @@ enum Press {
+@@ -115,15 +116,22 @@ enum Press {
     /// Installs or uninstalls a plugin the site lists, by its index in
     /// [`phoenix_runtime::update::catalog`].
     Listed(usize),
@@ -702,7 +731,9 @@ index aa4102d2..18c07ac3 100644
 -   Uninstall(usize),
 -   /// A plugin's switch or button, by its index in [`PluginInfo::settings`].
 -   Setting(usize, usize),
--   /// Option `option` of a plugin's select setting.
+-   /// A plugin's select setting, which opens the sheet of its options.
+-   OpenSelect(usize, usize),
+-   /// Option `option` of a plugin's multi-select setting.
 -   Choose(usize, usize, usize),
 +   Toggle(String),
 +   Reload(String),
@@ -712,14 +743,18 @@ index aa4102d2..18c07ac3 100644
 +   Switch(String, String),
 +   /// A plugin's button, named like [`Press::Switch`].
 +   Button(String, String),
-+   /// The option with value `value` of a plugin's select setting.
++   /// A plugin's select setting without a section, which opens the sheet of
++   /// its options, named like [`Press::Switch`].
++   OpenSelect(String, String),
++   /// The option with value `value` of a plugin's select or multi-select
++   /// setting.
 +   Choose(String, String, String),
 +   /// The sub-page of a plugin's page setting, named like [`Press::Switch`].
 +   OpenPage(String, String),
     /// Asks the site for plugin updates.
     CheckUpdates,
     ApplyUpdate,
-@@ -153,7 +159,7 @@ enum Press {
+@@ -156,7 +164,7 @@ enum Press {
     Back,
  }
  
@@ -728,7 +763,7 @@ index aa4102d2..18c07ac3 100644
  enum PageKind {
     Main,
     Plugins,
-@@ -161,8 +167,10 @@ enum PageKind {
+@@ -164,8 +172,10 @@ enum PageKind {
     Console,
     Install,
     Import(Import),
@@ -741,7 +776,7 @@ index aa4102d2..18c07ac3 100644
     Themes,
     Theme(usize),
     IconPack(usize),
-@@ -203,7 +211,7 @@ enum Search {
+@@ -209,7 +219,7 @@ enum Search {
     Themes,
  }
  
@@ -750,7 +785,7 @@ index aa4102d2..18c07ac3 100644
  enum Field {
     Eval,
     Install,
-@@ -212,10 +220,10 @@ enum Field {
+@@ -218,10 +228,10 @@ enum Field {
     Search(Search),
     /// A number or color `@param`, indexed like [`Press::ThemeParam`].
     ThemeParam(usize, usize),
@@ -765,7 +800,7 @@ index aa4102d2..18c07ac3 100644
  }
  
  /// Nodes updated in place, so typing is not interrupted.
-@@ -366,31 +374,7 @@ pub fn start() {
+@@ -373,31 +383,7 @@ pub fn start() {
           let ops = {
              let mut state = settings();
              if let Some(plugins) = plugins {
@@ -799,11 +834,11 @@ index aa4102d2..18c07ac3 100644
              let mut ops = state.run(job);
              if !state.motion.is_empty() {
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index fffc0e3b..43afdd80 100644
+index 945703e3..adeb10a1 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
-@@ -67,9 +67,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
-    vec![
+@@ -75,9 +75,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+       )]),
        debug_section(),
        section("About", vec![
 -         value_row("Version", phoenix_runtime::update::VERSION),
@@ -815,7 +850,7 @@ index fffc0e3b..43afdd80 100644
           // iOS hooks nothing inline: it swaps the bridge's vtable slots.
           value_row(
              "Hook library",
-@@ -78,20 +78,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
+@@ -86,20 +86,16 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
              } else {
                 "ShadowHook"
              },
@@ -839,7 +874,7 @@ index fffc0e3b..43afdd80 100644
     sections.push(empty_results("No plugins found", ICON_SEARCH));
     sections
  }
-@@ -114,7 +110,7 @@ impl Import {
+@@ -122,7 +118,7 @@ impl Import {
           Self::Icons => (Field::IconUrl, "https://.../manifest.json", "Import"),
        };
        let form = vec![
@@ -848,7 +883,7 @@ index fffc0e3b..43afdd80 100644
           button(action, Press::Submit(field)),
        ];
        let mut sections = vec![column(12.0, form)];
-@@ -159,7 +155,7 @@ pub(super) fn empty_results(title: &str, icon: &str) -> Tree {
+@@ -167,7 +163,7 @@ pub(super) fn empty_results(title: &str, icon: &str) -> Tree {
     empty
  }
  
@@ -857,7 +892,7 @@ index fffc0e3b..43afdd80 100644
     let supported = plugin.state.supported();
     let subtitle = if !supported {
        "Unsupported".to_owned()
-@@ -172,13 +168,13 @@ fn plugin_card(index: usize, plugin: &PluginInfo) -> Tree {
+@@ -180,13 +176,13 @@ fn plugin_card(index: usize, plugin: &PluginInfo) -> Tree {
           .as_ref()
           .map_or_default(|author| format!("by {author}"))
     };
@@ -873,7 +908,7 @@ index fffc0e3b..43afdd80 100644
           &format!("Toggle {}", plugin.name),
        ));
     }
-@@ -193,7 +189,7 @@ fn plugin_card(index: usize, plugin: &PluginInfo) -> Tree {
+@@ -201,7 +197,7 @@ fn plugin_card(index: usize, plugin: &PluginInfo) -> Tree {
     );
     // Like a switch row, the nested track consumes its own press. Even a
     // plugin without controls has a page for status, permissions and removal.
@@ -883,10 +918,10 @@ index fffc0e3b..43afdd80 100644
     tile.set(
        Prop::ACCESSIBILITY_ID,
 diff --git a/crates/runtime-mobile/src/settings/plugin.rs b/crates/runtime-mobile/src/settings/plugin.rs
-index 73070984..b4cd66fa 100644
+index a93d0a3d..ccb5ade2 100644
 --- a/crates/runtime-mobile/src/settings/plugin.rs
 +++ b/crates/runtime-mobile/src/settings/plugin.rs
-@@ -4,95 +4,108 @@ use phoenix_runtime::{
+@@ -4,96 +4,108 @@ use phoenix_runtime::{
     Control,
     PluginInfo,
     PluginState,
@@ -905,6 +940,7 @@ index 73070984..b4cd66fa 100644
 -      button_row,
 -      danger,
 -      notice_section,
+-      picked_row,
 -      section,
 -      select_row,
 -      switch_row,
@@ -925,6 +961,7 @@ index 73070984..b4cd66fa 100644
 +         danger,
 +         notice_row,
 +         notice_section,
++         picked_row,
 +         section,
 +         select_row,
 +         switch_row,
@@ -932,7 +969,6 @@ index 73070984..b4cd66fa 100644
 +         value_row,
 +         view_row,
 +      },
-+      theme::Color,
 +      tree::Tree,
     },
 -   tree::Tree,
@@ -1029,7 +1065,7 @@ index 73070984..b4cd66fa 100644
           .collect()
     };
     sections.push(section("Permissions", permissions));
-@@ -100,83 +113,162 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
+@@ -101,78 +113,173 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
     sections
  }
  
@@ -1120,6 +1156,7 @@ index 73070984..b4cd66fa 100644
 +}
 +
 +/// The rows a setting of plugin `name` draws as.
++#[expect(clippy::too_many_lines, reason = "one arm per kind of setting")]
 +fn setting_rows(name: &str, setting: &Setting) -> Vec<Tree> {
 +   let description = setting.description.as_deref();
 +   let field = |value: &str, entry| {
@@ -1177,17 +1214,12 @@ index 73070984..b4cd66fa 100644
 -         },
 -         Control::Color(hex) => fields.push(field(hex, InputKind::Text)),
 -         Control::Select { options, chosen } => {
--            let rows = (0..)
--               .zip(options)
--               .map(|(option, choice)| {
--                  select_row(
--                     &choice.label,
--                     choice.value == *chosen,
--                     Press::Choose(index, at, option),
--                  )
--               })
--               .collect();
--            fields.push(section(&setting.title, rows));
+-            let picked = options
+-               .iter()
+-               .find(|choice| choice.value == *chosen)
+-               .map_or("Select", |choice| choice.label.as_str());
+-            let row = picked_row(picked, Press::OpenSelect(index, at));
+-            fields.push(section(&setting.title, vec![row]));
 -         },
 -         Control::Multi { options, chosen } => {
 -            let rows = (0..)
@@ -1220,6 +1252,16 @@ index 73070984..b4cd66fa 100644
 +               .0
 +               .downcast_ref::<MountNode>()
 +               .expect("mobile parses every view setting"),
++         )]
++      },
++      Control::Select { options, chosen } if setting.section.is_none() => {
++         let picked = options
++            .iter()
++            .find(|choice| choice.value == *chosen)
++            .map_or("Select", |choice| choice.label.as_str());
++         vec![picked_row(
++            picked,
++            Press::OpenSelect(name.to_owned(), setting.key.clone()),
 +         )]
 +      },
 +      Control::Select { options, chosen } => {
@@ -1267,7 +1309,7 @@ index 73070984..b4cd66fa 100644
 -   (rows, fields)
  }
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index e7972ea0..b96f4de5 100644
+index 63a2ec82..ad74832a 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -2,6 +2,10 @@
@@ -1378,7 +1420,7 @@ index e7972ea0..b96f4de5 100644
                       .map(|(id, _)| {
                          Op::Update {
                             id,
-@@ -316,6 +347,7 @@ impl Settings {
+@@ -317,6 +348,7 @@ impl Settings {
              Press::Submit(Field::Setting(..) | Field::ThemeParam(..))
              | Press::SaveCode(_)
              | Press::Reload(_)
@@ -1386,7 +1428,7 @@ index e7972ea0..b96f4de5 100644
              | Press::ApplyUpdate
              | Press::Listed(_)
              | Press::ThemeParam(..),
-@@ -342,26 +374,28 @@ impl Settings {
+@@ -344,16 +376,18 @@ impl Settings {
              ops.extend(self.log_ops());
              ops
           },
@@ -1406,8 +1448,9 @@ index e7972ea0..b96f4de5 100644
 +            | Press::Switch(..)
 +            | Press::Button(..)
              | Press::Choose(..)
+             | Press::ToggleExpandComposer
              | Press::ToggleStaff
-             | Press::ToggleRemoteShell
+@@ -361,10 +395,10 @@ impl Settings {
              | Press::ToggleTheme(_)
              | Press::SelectIconPack(_)
              | Press::ToggleHideInstalled),
@@ -1420,7 +1463,7 @@ index e7972ea0..b96f4de5 100644
              let mut ops = self.close_top();
              ops.extend(self.rerender_all(None));
              ops
-@@ -393,7 +427,7 @@ impl Settings {
+@@ -396,7 +430,7 @@ impl Settings {
        ops
     }
  
@@ -1429,7 +1472,7 @@ index e7972ea0..b96f4de5 100644
        match kind {
           PageKind::Main => ("General".to_owned(), main_sections(&self.plugins)),
           PageKind::Plugins => ("Plugins".to_owned(), plugins_sections(&self.plugins)),
-@@ -418,49 +452,93 @@ impl Settings {
+@@ -421,49 +455,93 @@ impl Settings {
                 ),
              )
           },
@@ -1540,7 +1583,7 @@ index e7972ea0..b96f4de5 100644
           // Same layout: update the changed nodes and spring the flipped switch,
           // so the other rows are not rebuilt (and do not flicker).
           let old = self
-@@ -556,9 +634,9 @@ impl Settings {
+@@ -559,9 +637,9 @@ impl Settings {
     }
  
     /// Restores unsubmitted text when a page with inputs is rebuilt.
@@ -1552,7 +1595,7 @@ index e7972ea0..b96f4de5 100644
              && let Some(draft) = drafts.get(&field)
           {
              if matches!(field, Field::Search(_)) {
-@@ -595,6 +673,9 @@ impl Settings {
+@@ -598,6 +676,9 @@ impl Settings {
     }
  
     fn open_page(&mut self, kind: PageKind) -> Vec<Op> {
@@ -1562,7 +1605,7 @@ index e7972ea0..b96f4de5 100644
        let Some(screen) = &self.screen else {
           return Vec::new();
        };
-@@ -606,8 +687,8 @@ impl Settings {
+@@ -609,8 +690,8 @@ impl Settings {
           return Vec::new();
        }
        let header = screen.header.clone();
@@ -1574,7 +1617,7 @@ index e7972ea0..b96f4de5 100644
  
        let mut page = Tree::from_template(&templates().page);
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 5ffcea9f..0b804f95 100644
+index 1bb0eebe..af8af3f4 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
 @@ -15,27 +15,30 @@ use phoenix_ui_mobile::{
@@ -1629,7 +1672,7 @@ index 5ffcea9f..0b804f95 100644
     },
  };
  
-@@ -127,15 +130,22 @@ pub fn select_row(label: &str, selected: bool, press: Press) -> Tree {
+@@ -136,15 +139,22 @@ pub fn select_row(label: &str, selected: bool, press: Press) -> Tree {
     root
  }
  
@@ -1657,7 +1700,7 @@ index 5ffcea9f..0b804f95 100644
     );
     if let Some(row) = root.kids.first_mut() {
        if let Some(label_node) = row.kids.get_mut(0) {
-@@ -149,28 +159,36 @@ pub fn value_row(label: &str, value: &str) -> Tree {
+@@ -158,28 +168,36 @@ pub fn value_row(label: &str, value: &str) -> Tree {
        {
           value_node.set(Prop::TEXT, Some(text(value)));
        }
@@ -1708,7 +1751,7 @@ index 5ffcea9f..0b804f95 100644
     root.set(Prop::ACCESSIBILITY_LABEL, Some(text(value)));
     if let Some(row) = root.kids.first_mut() {
        row.kids.truncate(1);
-@@ -206,7 +224,7 @@ pub fn switch_row(
+@@ -215,7 +233,7 @@ pub fn switch_row(
        Prop::ACCESSIBILITY_ID,
        Some(text(&format!("phoenix-{title}"))),
     );
@@ -1876,7 +1919,7 @@ index 6e834678..6380e3b4 100644
           animate.flipped = true;
        }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 72d22974..6e7ee301 100644
+index 6f39e52f..0e27b56f 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
 @@ -971,6 +971,14 @@ declare namespace Phoenix {
@@ -1927,7 +1970,7 @@ index 72d22974..6e7ee301 100644
    } & {
      -readonly [K in keyof S as S[K] extends WritableSetting ? K : never]: SettingValue<S[K]>;
    };
-@@ -1567,6 +1582,14 @@ declare namespace Phoenix {
+@@ -1586,6 +1601,14 @@ declare namespace Phoenix {
      key?: string;
    }
  
@@ -1943,10 +1986,10 @@ index 72d22974..6e7ee301 100644
      before?: "start" | "end" | number;
    }
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 7a821799..57230aa6 100644
+index 829d3a3b..9e98c9c9 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -593,6 +593,8 @@ impl Engine {
+@@ -605,6 +605,8 @@ impl Engine {
                          description: definition.description.clone(),
                          control:     definition.kind.current(picked),
                          multiline:   definition.multiline,
@@ -2139,7 +2182,7 @@ index 7d03b71f..e7bc72ee 100644
  }
  
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 12851dfe..e6adc625 100644
+index e22d7b1d..5775bf3c 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -6,16 +6,21 @@
@@ -2165,7 +2208,7 @@ index 12851dfe..e6adc625 100644
        Mutex,
        OnceLock,
        atomic::{
-@@ -433,6 +438,10 @@ pub struct Setting {
+@@ -440,6 +445,10 @@ pub struct Setting {
     pub control:     Control,
     /// A text setting edited over several lines.
     pub multiline:   bool,
@@ -2176,7 +2219,7 @@ index 12851dfe..e6adc625 100644
  }
  
  #[derive(Clone, Debug, PartialEq)]
-@@ -458,7 +467,10 @@ pub enum Control {
+@@ -465,7 +474,10 @@ pub enum Control {
        step:  f64,
     },
     Color(String),
@@ -2188,7 +2231,7 @@ index 12851dfe..e6adc625 100644
     Notice {
        danger: bool,
     },
-@@ -468,6 +480,25 @@ pub enum Control {
+@@ -475,6 +487,25 @@ pub enum Control {
        keys:    String,
        default: String,
     },
@@ -2214,7 +2257,7 @@ index 12851dfe..e6adc625 100644
  }
  
  impl Control {
-@@ -496,9 +527,11 @@ impl Control {
+@@ -503,9 +534,11 @@ impl Control {
           | Self::Number(_)
           | Self::Slider { .. }
           | Self::Color(_)
@@ -2229,7 +2272,7 @@ index 12851dfe..e6adc625 100644
     }
  }
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 2d5f8f73..a3761163 100644
+index 29cff827..737d2c0b 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
 @@ -28,6 +28,7 @@ use rquickjs::{
@@ -2240,7 +2283,7 @@ index 2d5f8f73..a3761163 100644
     account::FrontAccount,
     discord::{
        Authorization,
-@@ -1308,6 +1309,10 @@ pub trait Platform: Sync {
+@@ -1409,6 +1410,10 @@ pub trait Platform: Sync {
        messages: &Object<'js>,
     ) -> rquickjs::Result<()>;
  
@@ -2278,10 +2321,10 @@ index 1a12bc43..fa6108c2 100644
     }
  
 diff --git a/crates/runtime/src/remote.rs b/crates/runtime/src/remote.rs
-index e253c24d..130c84e9 100644
+index 90e2c1f3..c861e8b8 100644
 --- a/crates/runtime/src/remote.rs
 +++ b/crates/runtime/src/remote.rs
-@@ -902,6 +902,8 @@ enum ControlJson<'a> {
+@@ -906,6 +906,8 @@ enum ControlJson<'a> {
        value:   &'a str,
        default: &'a str,
     },
@@ -2290,7 +2333,7 @@ index e253c24d..130c84e9 100644
  }
  
  #[derive(Serialize)]
-@@ -964,7 +966,7 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
+@@ -968,7 +970,7 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
              }
           },
           Control::Color(value) => ControlJson::Color { value },
@@ -2299,7 +2342,7 @@ index e253c24d..130c84e9 100644
           Control::Notice { danger } => ControlJson::Notice { danger: *danger },
           Control::Shortcut { keys, default } => {
              ControlJson::Shortcut {
-@@ -972,6 +974,8 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
+@@ -976,6 +978,8 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
                 default,
              }
           },
@@ -2309,7 +2352,7 @@ index e253c24d..130c84e9 100644
        Self {
           key: &setting.key,
 diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
-index bc2cf0c4..437df81d 100644
+index e5505ca0..643e2357 100644
 --- a/crates/runtime/src/wasm/imports.rs
 +++ b/crates/runtime/src/wasm/imports.rs
 @@ -492,7 +492,12 @@ impl Definition {

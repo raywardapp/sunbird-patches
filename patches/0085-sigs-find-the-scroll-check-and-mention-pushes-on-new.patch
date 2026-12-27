@@ -1,4 +1,4 @@
-From 2264564b16a2da014edc0d7274618a2281bebcfd Mon Sep 17 00:00:00 2001
+From fe7a441662b76fbaa54998f6bb987023fcdaa886 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 09:22:14 +0000
 Subject: [PATCH 085/135] sigs: find the scroll check and mention pushes on
@@ -15,12 +15,12 @@ call through different registers. The mention locator now follows both,
 and counts only the pushes that come after the user mention handler's
 setter.
 ---
- crates/sigs/src/locate/message.rs      | 208 ++++++++++++++++++++-----
+ crates/sigs/src/locate/message.rs      | 206 +++++++++++++++++++------
  crates/sigs/src/locate/scroll_wheel.rs |  55 ++++---
- 2 files changed, 198 insertions(+), 65 deletions(-)
+ 2 files changed, 195 insertions(+), 66 deletions(-)
 
 diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
-index 22b47b75..b25df437 100644
+index 5ef9e7d5..b9fac517 100644
 --- a/crates/sigs/src/locate/message.rs
 +++ b/crates/sigs/src/locate/message.rs
 @@ -29,6 +29,7 @@ use crate::{
@@ -31,7 +31,7 @@ index 22b47b75..b25df437 100644
           Val,
        },
     },
-@@ -757,25 +758,23 @@ pub struct MessageMentions {
+@@ -1016,25 +1017,23 @@ pub struct MessageMentions {
  /// A call in the text builder, and what its first three arguments were set
  /// to.
  struct Call {
@@ -68,7 +68,7 @@ index 22b47b75..b25df437 100644
  pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
     let vtable = handler_vtable(ix)?;
     // A vtable keeps its closure's size in its second word.
-@@ -788,34 +787,13 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1047,34 +1046,13 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
     let (state, handler) = handler_slots(ix, &setter, vtable)?;
     let builder = setter.callers().one("message text builder")?;
  
@@ -106,7 +106,7 @@ index 22b47b75..b25df437 100644
     let setter_call = calls
        .iter()
        .find(|call| call.target == setter.start)
-@@ -832,7 +810,8 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1091,7 +1069,8 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
     let pushes = calls
        .iter()
        .filter(|call| {
@@ -116,7 +116,7 @@ index 22b47b75..b25df437 100644
              && matches!(call.out, Arg::Slot(_))
              && !calls
                 .iter()
-@@ -859,7 +838,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
+@@ -1118,7 +1097,7 @@ pub fn message_mentions(ix: &Index<'_>) -> Found<MessageMentions> {
        .iter()
        .find(|call| call.index == first_call)
        .ok_or("the first call after the game mention icon id has no known target")?;
@@ -125,7 +125,7 @@ index 22b47b75..b25df437 100644
        return Err("the call after the game mention icon id does not take the item".to_owned());
     }
     let (child_bytes, child_text_at) = child_copy(ix, add_child.target)?;
-@@ -914,7 +893,7 @@ fn press_slot(
+@@ -1173,7 +1152,7 @@ fn press_slot(
     for call in calls
        .iter()
        .rev()
@@ -134,7 +134,7 @@ index 22b47b75..b25df437 100644
     {
        let setter = ix.func(call.target)?;
        if id_setter(&setter) {
-@@ -1412,8 +1391,55 @@ enum Arg {
+@@ -1688,8 +1667,55 @@ enum Arg {
     Unknown,
  }
  
@@ -192,18 +192,17 @@ index 22b47b75..b25df437 100644
     before
        .iter()
        .rev()
-@@ -1478,3 +1504,101 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
-       handler.ok_or("user mention handler store not found")?,
-    ))
- }
-+
-+#[cfg(test)]
-+mod tests {
+@@ -1757,7 +1783,101 @@ fn handler_slots(ix: &Index<'_>, setter: &Func<'_>, vtable: usize) -> Found<(usi
+ 
+ #[cfg(test)]
+ mod tests {
+-   use super::time_fields;
 +   use super::{
 +      Arg,
 +      Call,
 +      calls_of,
 +      same_item,
++      time_fields,
 +   };
 +   use crate::index::{
 +      Isa,
@@ -293,9 +292,11 @@ index 22b47b75..b25df437 100644
 +      assert_eq!(calls[0].item, calls[1].item);
 +      assert!(!same_item(&calls[0], &calls[1]));
 +   }
-+}
+ 
+    const CALLS: [(isize, Option<isize>, bool); 6] = [
+       (0, None, false),
 diff --git a/crates/sigs/src/locate/scroll_wheel.rs b/crates/sigs/src/locate/scroll_wheel.rs
-index 19a13916..67043f30 100644
+index 2734b465..23ab1b9c 100644
 --- a/crates/sigs/src/locate/scroll_wheel.rs
 +++ b/crates/sigs/src/locate/scroll_wheel.rs
 @@ -2,7 +2,7 @@
@@ -307,7 +308,7 @@ index 19a13916..67043f30 100644
  //! `Hitbox::is_hovered` that reads the same hit-test list from the window but
  //! skips the window flag that `is_hovered` compares first, and the listeners
  //! its wrappers push are the scroll-wheel ones. x86-64 only, like
-@@ -21,16 +21,14 @@ use super::{
+@@ -23,16 +23,14 @@ use super::{
  use crate::{
     Found,
     index::{
@@ -325,7 +326,7 @@ index 19a13916..67043f30 100644
  /// The scroll check is this short.
  const SHORT: usize = 0x80;
  /// The scroll check reads at least the hit-test list's pointer and length.
-@@ -47,10 +45,10 @@ pub struct ScrollWheel {
+@@ -49,10 +47,10 @@ pub struct ScrollWheel {
     pub should_scroll: usize,
  }
  
@@ -339,7 +340,7 @@ index 19a13916..67043f30 100644
  /// length, and only window fields that `is_hovered` reads, and compares none,
  /// as the scroll check does. The lists at `taken` are left out, and the `Vec`
  /// must fit in an `Interactivity` of `interactivity_size` bytes.
-@@ -61,22 +59,11 @@ pub fn scroll_wheel(
+@@ -63,22 +61,11 @@ pub fn scroll_wheel(
     interactivity_size: usize,
  ) -> Found<ScrollWheel> {
     x86(ix)?;
@@ -366,7 +367,7 @@ index 19a13916..67043f30 100644
        if !scroll_check(ix.isa, &check.steps(), &hit_test)? {
           continue;
        }
-@@ -117,6 +104,14 @@ fn reads(isa: Isa, steps: &[Step]) -> Found<(BTreeSet<isize>, bool, bool)> {
+@@ -124,6 +111,14 @@ fn reads(isa: Isa, steps: &[Step]) -> Found<(BTreeSet<isize>, bool, bool)> {
     Ok((read, compares, through_hitbox))
  }
  
@@ -381,7 +382,7 @@ index 19a13916..67043f30 100644
  /// Whether `steps` are the scroll check: they read through the hitbox, read
  /// at least `LIST_READS` window fields and only ones in `hit_test`, and
  /// compare none.
-@@ -156,6 +151,7 @@ mod tests {
+@@ -163,6 +158,7 @@ mod tests {
  
     use super::{
        one_list,
@@ -389,7 +390,7 @@ index 19a13916..67043f30 100644
        scroll_check,
     };
     use crate::index::{
-@@ -200,7 +196,20 @@ mod tests {
+@@ -207,7 +203,20 @@ mod tests {
  
     #[test]
     fn a_check_that_reads_the_hitbox_and_the_list_is_the_scroll_check() {

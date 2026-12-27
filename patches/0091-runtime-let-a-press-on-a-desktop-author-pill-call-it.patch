@@ -1,4 +1,4 @@
-From 26042a9c230b27e35de84607de87d2e1d9801621 Mon Sep 17 00:00:00 2001
+From be6cca923797c0e194bd74455f2453a5f44083d8 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 08:18:31 +0000
 Subject: [PATCH 091/135] runtime: let a press on a desktop author pill call
@@ -18,25 +18,25 @@ Sigs finds the press in x86_64 System V code only. When sigs does not
 find it, or the toolbar's hook is not on that function, the pill ignores
 a press.
 ---
- crates/runtime-desktop/src/author_press.rs    | 164 +++++++++
+ crates/runtime-desktop/src/author_press.rs    | 174 ++++++++++
  crates/runtime-desktop/src/headers.rs         |  21 +-
- crates/runtime-desktop/src/js/ui.rs           |  31 +-
+ crates/runtime-desktop/src/js/ui.rs           |  32 +-
  crates/runtime-desktop/src/lib.rs             |   5 +
- crates/runtime-desktop/src/message_toolbar.rs |  17 +
+ crates/runtime-desktop/src/message_toolbar.rs |  21 +-
  crates/runtime/phoenix.d.ts                   |   9 +-
  crates/sigs/src/locate.rs                     |   1 +
- crates/sigs/src/locate/message_press.rs       | 316 ++++++++++++++++++
- crates/sigscan/src/main.rs                    |  15 +
- 9 files changed, 571 insertions(+), 8 deletions(-)
+ crates/sigs/src/locate/message_press.rs       | 319 ++++++++++++++++++
+ crates/sigscan/src/main.rs                    |  14 +
+ 9 files changed, 587 insertions(+), 9 deletions(-)
  create mode 100644 crates/runtime-desktop/src/author_press.rs
  create mode 100644 crates/sigs/src/locate/message_press.rs
 
 diff --git a/crates/runtime-desktop/src/author_press.rs b/crates/runtime-desktop/src/author_press.rs
 new file mode 100644
-index 00000000..767484a9
+index 00000000..7a0174ed
 --- /dev/null
 +++ b/crates/runtime-desktop/src/author_press.rs
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,174 @@
 +//! Presses on author accessory pills in message headers. A pill gets the press
 +//! Discord gives the author's name, with a command of its own type that names
 +//! the pill. The message toolbar's hook on the rows' dispatch gives each
@@ -62,11 +62,8 @@ index 00000000..767484a9
 +   message_toolbar,
 +};
 +
-+/// `alloc(align, size)`.
-+type AllocFn = unsafe extern "C" fn(usize, usize) -> *mut PillRc;
-+/// `attach(node, rc, vtable, store) -> node`, `Rc<Node>` handles in and out.
-+type AttachFn =
-+   unsafe extern "C" fn(*mut c_void, *mut PillRc, &'static Vtable, usize) -> *mut c_void;
++/// `node_mut(&mut node) -> &mut Node`, which clones a shared node first.
++type NodeMutFn = unsafe extern "C" fn(*mut *mut c_void) -> *mut u8;
 +
 +/// An `Rc<dyn Any>`, pointing at the `Rc` box.
 +#[repr(C)]
@@ -102,9 +99,9 @@ index 00000000..767484a9
 +};
 +
 +struct Press {
-+   alloc:  AllocFn,
-+   attach: AttachFn,
-+   store:  usize,
++   node_mut: NodeMutFn,
++   /// `Node` offset of its command, an `Option<Rc<dyn Any>>`.
++   command:  usize,
 +}
 +
 +static PRESS: OnceLock<Press> = OnceLock::new();
@@ -125,38 +122,51 @@ index 00000000..767484a9
 +         return;
 +      },
 +   };
-+   if !message_toolbar::receives(found.dispatch) {
++   if !message_toolbar::receives(&found.dispatch) {
 +      log::warn!("author press: the rows' dispatch is not hooked, author pills stay unpressable");
 +      return;
 +   }
-+   // SAFETY: the locator found `alloc` and `attach` with these signatures.
-+   let _ = PRESS.set(unsafe {
-+      Press {
-+         alloc:  std::mem::transmute::<usize, AllocFn>(found.alloc),
-+         attach: std::mem::transmute::<usize, AttachFn>(found.attach),
-+         store:  found.store,
-+      }
++   let _ = PRESS.set(Press {
++      // SAFETY: the locator found `node_mut` with this signature.
++      node_mut: unsafe { std::mem::transmute::<usize, NodeMutFn>(found.node_mut) },
++      command:  found.command,
 +   });
 +}
 +
-+/// Gives `node`, the pill of author accessory `accessory` in the header of
++/// Gives `node`, the new pill of author accessory `accessory` in the header of
 +/// `message_id`, the press that runs the accessory's `onPress`. Returns
-+/// `None` where the press did not decode.
-+pub fn give(node: *mut c_void, message_id: u64, accessory: u64) -> Option<*mut c_void> {
-+   let press = PRESS.get()?;
-+   // SAFETY: `alloc` returns a box for a `PillRc`, which Discord frees with
-+   // the size and alignment in `PILL`, and `attach` takes a node handle and
-+   // the box.
++/// whether it could, which it cannot where the press did not decode.
++#[expect(
++   clippy::cast_ptr_alignment,
++   reason = "allocated with `PillRc`'s alignment, and a command is a word-aligned field"
++)]
++pub fn give(node: &mut *mut c_void, message_id: u64, accessory: u64) -> bool {
++   let Some(press) = PRESS.get() else {
++      return false;
++   };
++   let Some(rc) = gpui::host_alloc(size_of::<PillRc>(), align_of::<PillRc>()) else {
++      return false;
++   };
++   let rc = rc.cast::<PillRc>();
++   // SAFETY: `rc` is a box for a `PillRc`, which Discord frees with the size
++   // and alignment in `PILL`. `node` is a live node handle, and a new pill has
++   // no command yet for the write to drop.
 +   unsafe {
-+      let rc = (press.alloc)(align_of::<PillRc>(), size_of::<PillRc>());
 +      rc.write(PillRc {
 +         strong: 1,
 +         weak: 1,
 +         message_id,
 +         accessory,
 +      });
-+      Some((press.attach)(node, rc, &PILL, press.store))
++      (press.node_mut)(node)
++         .add(press.command)
++         .cast::<Command>()
++         .write(Command {
++            rc,
++            vtable: &raw const PILL,
++         });
 +   }
++   true
 +}
 +
 +/// Runs the pill's press that `click` holds, if it holds one.
@@ -202,14 +212,18 @@ index 00000000..767484a9
 +   let _ = worker.send(pill);
 +}
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index 6d8e4999..0a217079 100644
+index d0883b3b..b58485cd 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
-@@ -974,7 +974,12 @@ fn push_icon(nodes: &PillNodes, node: *mut c_void, icon: &str) -> *mut c_void {
+@@ -1123,7 +1123,16 @@ fn push_icon(nodes: &PillNodes, node: *mut c_void, icon: &str) -> *mut c_void {
     }
  }
  
 -fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut c_void {
++#[cfg_attr(
++   not(x86_desktop),
++   expect(unused_variables, reason = "only x86-64 pills take a press")
++)]
 +fn append_pills(
 +   node: *mut c_void,
 +   symbols: &Symbols,
@@ -219,18 +233,14 @@ index 6d8e4999..0a217079 100644
     let Some(nodes) = &symbols.pills else {
        return node;
     };
-@@ -1002,6 +1007,18 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -1151,6 +1160,14 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           s.lengths(&s.at.gap, gpui_px(4.0));
           pill_style(s, &pill);
        });
 +      #[cfg(x86_desktop)]
 +      if let Some(accessory) = pill.press
-+         && let Some(pressable) = crate::author_press::give(wrap, message_id, accessory)
++         && crate::author_press::give(&mut wrap, message_id, accessory)
 +      {
-+         wrap = pressable;
-+         if wrap.is_null() {
-+            break;
-+         }
 +         style(nodes, &mut wrap, |s| {
 +            s.set(s.at.mouse_cursor, gpui::CURSOR_POINTING_HAND);
 +         });
@@ -238,7 +248,7 @@ index 6d8e4999..0a217079 100644
        if let Some(icon) = &pill.icon {
           wrap = push_icon(nodes, wrap, icon);
           if wrap.is_null() {
-@@ -1176,7 +1193,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -1350,7 +1367,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
        }
     }
     match std::panic::catch_unwind(|| pills_for((message_id, Spot::Author))) {
@@ -248,10 +258,10 @@ index 6d8e4999..0a217079 100644
     }
  }
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 9b990b67..17b9613f 100644
+index e1e04f50..139a5dab 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -159,6 +159,8 @@ pub struct DesktopAccessory<'js> {
+@@ -161,6 +161,8 @@ pub struct DesktopAccessory<'js> {
     pub priority:  i32,
     pub render:    Function<'js>,
     pub placement: Placement,
@@ -260,7 +270,7 @@ index 9b990b67..17b9613f 100644
  }
  
  /// Where a message accessory draws.
-@@ -589,6 +591,7 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -595,6 +597,7 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
     };
     for acc in snapshot {
        let (id, priority) = (acc.id, acc.priority);
@@ -268,7 +278,7 @@ index 9b990b67..17b9613f 100644
        restart_budget(ctx);
        match acc.render.call::<_, Value<'_>>((arg.clone(),)).catch(ctx) {
           Ok(val) if val.is_promise() => {
-@@ -602,7 +605,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -608,7 +611,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
                    ask,
                    id,
                    priority,
@@ -278,7 +288,7 @@ index 9b990b67..17b9613f 100644
                 );
              });
              let plugin = acc.plugin.clone();
-@@ -622,7 +626,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
+@@ -628,7 +632,8 @@ fn evaluate_spot_in_ctx<'js>(ctx: &Ctx<'js>, key: Key, ask: u64) {
                 ask,
                 id,
                 priority,
@@ -288,12 +298,13 @@ index 9b990b67..17b9613f 100644
              );
           },
           Err(err) => {
-@@ -851,6 +856,26 @@ pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u
+@@ -857,6 +862,27 @@ pub fn press_user(engine: &Engine, kind: users::Kind, user_id: u64, accessory: u
     });
  }
  
 +/// Runs the `onPress` of author accessory `accessory` for a press on its pill
 +/// in the header of `message_id`.
++#[cfg(x86_desktop)]
 +pub fn press_message_accessory(engine: &Engine, message_id: u64, accessory: u64) {
 +   engine.with(|ctx| {
 +      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
@@ -315,7 +326,7 @@ index 9b990b67..17b9613f 100644
  /// Evaluates every user accessory for `user_id` while it still waits for
  /// them.
  pub fn render_users(engine: &Engine, user_id: u64) {
-@@ -1187,6 +1212,7 @@ fn add_message_accessory<'js>(
+@@ -1193,6 +1219,7 @@ fn add_message_accessory<'js>(
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
  
     let render = options.get::<_, Function<'js>>("render")?;
@@ -323,7 +334,7 @@ index 9b990b67..17b9613f 100644
     let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
     let placement = match options.get::<_, Option<String>>("placement")?.as_deref() {
        Some("author") if headers::ready(Spot::Author) => Placement::Header(Spot::Author),
-@@ -1215,6 +1241,7 @@ fn add_message_accessory<'js>(
+@@ -1221,6 +1248,7 @@ fn add_message_accessory<'js>(
           priority,
           render,
           placement,
@@ -332,21 +343,21 @@ index 9b990b67..17b9613f 100644
        count_accessories(&list);
     }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index c2f580ce..5d64269b 100644
+index 790abed6..cbeaea7b 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -5,6 +5,7 @@
- #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
+@@ -6,6 +6,7 @@
  
  mod accessories;
+ mod app_icon;
 +#[cfg(x86_desktop)] mod author_press;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod autoscroll;
  mod avatar_viewer;
- mod backdrop;
- mod badges;
-@@ -613,6 +614,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
-    feature("channels", || channels::install(&image, &ix));
-    if let Some(header) = header {
-       feature("headers", || headers::install(&image, header));
+@@ -644,6 +645,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+       feature("timeout_icon", || {
+          headers::install_timeout_icon(&image, &ix);
+       });
 +      #[cfg(x86_desktop)]
 +      if headers::ready(headers::Spot::Author) {
 +         feature("author_press", || author_press::install(&ix));
@@ -355,7 +366,7 @@ index c2f580ce..5d64269b 100644
        #[cfg(arm64_desktop)]
        feature("headers", || headers::arm64::install(&image, &ix));
 diff --git a/crates/runtime-desktop/src/message_toolbar.rs b/crates/runtime-desktop/src/message_toolbar.rs
-index b60bccb5..a15500d8 100644
+index b60bccb5..b5011f29 100644
 --- a/crates/runtime-desktop/src/message_toolbar.rs
 +++ b/crates/runtime-desktop/src/message_toolbar.rs
 @@ -26,6 +26,7 @@ use phoenix_sigs::locate::message_toolbar::{
@@ -366,26 +377,37 @@ index b60bccb5..a15500d8 100644
     context_menu,
     gpui::{
        self,
-@@ -96,6 +97,18 @@ pub fn ready() -> bool {
+@@ -96,6 +97,19 @@ pub fn ready() -> bool {
     READY.load(Ordering::Acquire)
  }
  
-+/// Whether the message list's clicks at `dispatch` reach [`receive_detour`].
-+pub fn receives(dispatch: usize) -> bool {
++/// Whether the message list's clicks reach [`receive_detour`] in functions that
++/// are all among `dispatch`.
++pub fn receives(dispatch: &[usize]) -> bool {
 +   CALLS.get().is_some_and(|calls| {
 +      calls
 +         .found
 +         .receive
 +         .iter()
 +         .zip(&RECEIVE)
-+         .any(|(&site, original)| site == dispatch && original.get().is_some())
++         .all(|(site, original)| dispatch.contains(site) && original.get().is_some())
 +   })
 +}
 +
  pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
     let (found, header) = match (
        crate::located::MESSAGE_TOOLBAR.get(ix),
-@@ -275,6 +288,10 @@ unsafe extern "C" fn receive_detour<const I: usize>(
+@@ -261,7 +275,8 @@ unsafe extern "C" fn attach_detour(out: *mut u8, button: *const u8, command: *mu
+    }
+ }
+ 
+-/// Takes the presses of plugins' buttons out of the message list's clicks.
++/// Takes the presses of plugins' buttons and of author pills out of the message
++/// list's clicks.
+ unsafe extern "C" fn receive_detour<const I: usize>(
+    a0: *const c_void,
+    a1: *const c_void,
+@@ -275,6 +290,10 @@ unsafe extern "C" fn receive_detour<const I: usize>(
        context_menu::press(token);
        return;
     }
@@ -397,10 +419,10 @@ index b60bccb5..a15500d8 100644
     unsafe { (RECEIVE[I].wait())(a0, a1, a2, a3) }
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index e03783a9..883f9383 100644
+index 9104a7cd..98089076 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2077,10 +2077,11 @@ declare namespace Phoenix {
+@@ -2099,10 +2099,11 @@ declare namespace Phoenix {
      /// accessory's `onPress` is never called. On Desktop Phoenix for Linux x86_64, an author
      /// accessory with a background or an icon draws its text, `detail`, icon and background as a
      /// pill sized like the phone pill, and one with neither draws its text alone. The pill ignores
@@ -417,10 +439,10 @@ index e03783a9..883f9383 100644
      /// the pill, the reply icon or the mention icon draws the accessory's text under the content,
      /// and calls a mention accessory once per message without `mention`.
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 9e07ea16..d6d62d74 100644
+index 9d5a0af2..90c88edc 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -79,6 +79,7 @@ pub mod media_viewer;
+@@ -81,6 +81,7 @@ pub mod media_viewer;
  pub mod menu;
  #[cfg(desktop_locators)]
  pub mod message;
@@ -430,19 +452,18 @@ index 9e07ea16..d6d62d74 100644
  #[cfg(desktop_locators)]
 diff --git a/crates/sigs/src/locate/message_press.rs b/crates/sigs/src/locate/message_press.rs
 new file mode 100644
-index 00000000..80b06296
+index 00000000..b5a8d7dc
 --- /dev/null
 +++ b/crates/sigs/src/locate/message_press.rs
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,319 @@
 +//! The press Discord's message rows give a node, and the function that runs a
 +//! pressed node's command.
 +//!
 +//! The header's name producer gives the author's name its press with
-+//! `set(node, &command) -> node`, which moves the command into an `Rc` box from
-+//! `alloc(align, size)` and ends in `attach(node, rc, vtable, store) -> node`
-+//! to give the node that `Rc<dyn Any>`. A press hands the command to the rows'
-+//! `dispatch(handler, &command, window, app)`, the only caller of the panicking
-+//! downcast to the command's type.
++//! `set(node, &command) -> node`, which moves the command into an `Rc` box and
++//! stores that `Rc<dyn Any>` in the node that `node_mut(&mut node)` returns.
++//! A press hands the command to the rows' dispatchers, the callers of the
++//! panicking downcast to the command's type.
 +
 +use crate::{
 +   Found,
@@ -452,9 +473,9 @@ index 00000000..80b06296
 +      Op,
 +      Reg,
 +      Step,
++      Value,
 +      flow::{
 +         self,
-+         Regs,
 +         Val,
 +      },
 +   },
@@ -464,29 +485,26 @@ index 00000000..80b06296
 +      header::MessageHeader,
 +      regs_of,
 +      seeded_steps,
++      selectable::holders,
 +   },
 +   one,
 +   only,
 +};
 +
-+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 +pub struct MessagePress {
-+   /// `alloc(align, size)`, the allocator of an `Rc` box.
-+   pub alloc:    usize,
-+   /// `attach(node, rc, vtable, store) -> node`.
-+   pub attach:   usize,
-+   pub store:    usize,
-+   /// `dispatch(handler, command: &Rc<dyn Any>, window, app)`.
-+   pub dispatch: usize,
++   /// `node_mut(&mut node) -> &mut Node`, which clones a shared node first.
++   pub node_mut: usize,
++   /// `Node` offset of its command, an `Option<Rc<dyn Any>>`.
++   pub command:  usize,
++   /// The functions that take a command and downcast it.
++   pub dispatch: Vec<usize>,
 +}
 +
 +const RAX: Reg = 0;
 +const RCX: Reg = 1;
 +const RDX: Reg = 2;
 +const RSI: Reg = 6;
-+const RDI: Reg = 7;
-+/// The strong and weak counts before an `Rc`'s value.
-+const RC_HEADER: usize = 0x10;
 +
 +/// Finds the press from the name producer the header builders share.
 +pub fn message_press(ix: &Index<'_>, header: &MessageHeader) -> Found<MessagePress> {
@@ -499,20 +517,19 @@ index 00000000..80b06296
 +      .filter_map(|site| site.producer)
 +      .collect();
 +   let producer = only(producers, "header name producer")?;
-+   let (vtable, alloc, attach, store) = setter(ix, producer)?;
-+   let dispatch = dispatch(ix, vtable)?;
++   let (vtable, node_mut, command) = setter(ix, producer)?;
 +   Ok(MessagePress {
-+      alloc,
-+      attach,
-+      store,
-+      dispatch,
++      node_mut,
++      command,
++      dispatch: dispatch(ix, vtable)?,
 +   })
 +}
 +
-+/// The command vtable, `alloc`, `attach` and `store` of the one call of
-+/// `producer` that copies its second argument, as many bytes as the
-+/// `Rc<dyn Any>` vtable it passes to `attach` says.
-+fn setter(ix: &Index<'_>, producer: usize) -> Found<(usize, usize, usize, usize)> {
++/// The command vtable, `node_mut` and the command's offset in the node, from
++/// the one call of `producer` that copies its second argument, as many bytes
++/// as the `Rc<dyn Any>` vtable it stores says. The call stores the command
++/// itself, or passes the function that does as a fourth argument.
++fn setter(ix: &Index<'_>, producer: usize) -> Found<(usize, usize, usize)> {
 +   let mut found = Vec::new();
 +   for callee in ix.func(producer)?.calls() {
 +      let Ok(func) = ix.func(callee) else {
@@ -522,7 +539,7 @@ index 00000000..80b06296
 +      let regs = regs_of(ix, &steps);
 +      let copied = copies(ix, &steps, &regs)
 +         .into_iter()
-+         .filter(|copy| arg_offset(regs[copy.step][usize::from(RSI)]) == Some(0))
++         .filter(|copy| arg_offset(copy.src) == Some(0))
 +         .map(|copy| copy.len)
 +         .collect::<Vec<_>>();
 +      let layout = |vtable: usize| {
@@ -530,68 +547,82 @@ index 00000000..80b06296
 +         word(0).filter(|&drop| ix.image.is_code(drop))?;
 +         Some((word(8)?, word(0x10)?))
 +      };
-+      if let Some((vtable, size)) = command(&steps, &copied, layout)
-+         && let Some((alloc, attach, store)) = rc(ix.isa, &steps, &regs, vtable, size)
-+         && ix.image.is_code(store)
-+      {
-+         found.push((vtable, alloc, attach, store));
++      let Some(vtable) = command(&steps, &copied, layout) else {
++         continue;
++      };
++      let store = steps.iter().find_map(|step| {
++         match step.op {
++            Op::Addr { reg: RCX, target } if ix.image.is_code(target) => Some(target),
++            _ => None,
++         }
++      });
++      let stored = if let Some(store) = store {
++         let steps = ix.func(store)?.steps();
++         stored(ix.isa, &steps, &holders(ix.isa, &steps, RDX))
++      } else {
++         let holds = regs
++            .iter()
++            .map(|regs| {
++               (0..)
++                  .zip(regs)
++                  .filter(|&(_, &value)| value == Val::Addr(vtable))
++                  .fold(0, |held, (reg, _): (Reg, _)| held | 1 << reg)
++            })
++            .collect::<Vec<u32>>();
++         stored(ix.isa, &steps, &holds)
++      };
++      if let Some((node_mut, command)) = stored {
++         found.push((vtable, node_mut, command));
 +      }
 +   }
 +   only(found, "message press setter")
 +}
 +
-+/// The vtable and size of the command `steps` load into the third argument:
-+/// an `Rc<dyn Any>` vtable, aligned to 8, whose size is one of the `copied`
-+/// lengths. `layout` gives a vtable's size and alignment.
++/// The vtable of the command whose address `steps` load: an `Rc<dyn Any>`
++/// vtable, aligned to 8, whose size is one of the `copied` lengths. `layout`
++/// gives a vtable's size and alignment.
 +fn command(
 +   steps: &[Step],
 +   copied: &[usize],
 +   layout: impl Fn(usize) -> Option<(usize, usize)>,
-+) -> Option<(usize, usize)> {
++) -> Option<usize> {
 +   steps.iter().find_map(|step| {
-+      let Op::Addr { reg: RDX, target } = step.op else {
++      let Op::Addr { target, .. } = step.op else {
 +         return None;
 +      };
 +      let (size, align) = layout(target)?;
-+      (align == 8 && copied.contains(&size)).then_some((target, size))
++      (align == 8 && copied.contains(&size)).then_some(target)
 +   })
 +}
 +
-+/// `alloc`, `attach` and `store` in `steps`: the call that takes an `Rc` box
-+/// for a value of `size` bytes aligned to 8, and the jump out that passes the
-+/// entry's node, that box, `vtable` and `store`. `regs` holds the registers
-+/// before each step.
-+fn rc(
-+   isa: Isa,
-+   steps: &[Step],
-+   regs: &[Regs],
-+   vtable: usize,
-+   size: usize,
-+) -> Option<(usize, usize, usize)> {
-+   let reg = |at: usize, reg: Reg| regs[at][usize::from(reg)];
-+   let (call, alloc) = steps.iter().enumerate().find_map(|(at, step)| {
++/// `node_mut` and the offset that `steps` store a command at in the node it
++/// returned: the box, then right after it the vtable, which the registers in
++/// `vtables` hold before each step.
++fn stored(isa: Isa, steps: &[Step], vtables: &[u32]) -> Option<(usize, usize)> {
++   let word = |step: &Step| {
 +      match step.op {
-+         Op::Call(alloc)
-+            if reg(at, RDI) == Val::Imm(8)
-+               && reg(at, RSI) == Val::Imm((RC_HEADER + size) as u64) =>
-+         {
-+            Some((at, alloc))
-+         },
++         Op::Store {
++            value: Value::Reg(value),
++            base,
++            offset,
++            size: 8,
++         } => Some((value, base, offset)),
 +         _ => None,
 +      }
-+   })?;
-+   let (jump, attach, store) = steps.iter().enumerate().find_map(|(at, step)| {
-+      match (step.op, reg(at, RDX), reg(at, RCX)) {
-+         (Op::Jump(attach), Val::Addr(passed), Val::Addr(store)) if passed == vtable => {
-+            Some((at, attach, store))
-+         },
-+         _ => None,
++   };
++   steps.windows(2).enumerate().find_map(|(at, pair)| {
++      let ((_, node, offset), (vtable, base, next)) = (word(&pair[0])?, word(&pair[1])?);
++      if node != base || next != offset + 8 || vtables[at + 1] & 1 << vtable == 0 {
++         return None;
 +      }
-+   })?;
-+   (call < jump
-+      && carries(isa, &steps[..=jump], RDI, RDI)
-+      && carries(isa, &steps[call + 1..=jump], RAX, RSI))
-+   .then_some((alloc, attach, store))
++      let node_mut = (0..at).rev().find_map(|call| {
++         match steps[call].op {
++            Op::Call(callee) if carries(isa, &steps[call + 1..=at], RAX, node) => Some(callee),
++            _ => None,
++         }
++      })?;
++      Some((node_mut, usize::try_from(offset).ok()?))
++   })
 +}
 +
 +/// Whether `reg` carries the value `entry` held on entry to `steps` at its
@@ -602,9 +633,9 @@ index 00000000..80b06296
 +   held
 +}
 +
-+/// The caller of the panicking downcast whose type id `vtable`'s `type_id`
++/// The callers of the panicking downcast whose type id `vtable`'s `type_id`
 +/// returns, the only other code loading those 16 bytes.
-+fn dispatch(ix: &Index<'_>, vtable: usize) -> Found<usize> {
++fn dispatch(ix: &Index<'_>, vtable: usize) -> Found<Vec<usize>> {
 +   const TYPE_ID: usize = 0x18;
 +   let type_id = ix
 +      .image
@@ -632,17 +663,14 @@ index 00000000..80b06296
 +      .collect::<Vec<_>>();
 +   let downcast = ix.func(one("command downcast", &downcasts)?)?;
 +   let expect = downcast.callers().one("command downcast caller")?;
-+   expect
-+      .callers()
-+      .one("command dispatch")
-+      .map(|func| func.start)
++   Ok(expect.callers().iter().map(|func| func.start).collect())
 +}
 +
 +#[cfg(test)]
 +mod tests {
 +   use super::{
 +      command,
-+      rc,
++      stored,
 +   };
 +   use crate::index::{
 +      Isa,
@@ -650,20 +678,18 @@ index 00000000..80b06296
 +      Op,
 +      Reg,
 +      Step,
-+      flow,
++      Value,
 +   };
 +
 +   const ISA: Isa = Isa::X86_64 { win64: false };
 +   const RAX: Reg = 0;
 +   const RCX: Reg = 1;
-+   const RDX: Reg = 2;
 +   const RBX: Reg = 3;
-+   const RSI: Reg = 6;
-+   const RDI: Reg = 7;
++   const R12: Reg = 12;
++   const R14: Reg = 14;
++   const R15: Reg = 15;
 +   const VTABLE: usize = 0x1000;
-+   const ALLOC: usize = 0x2000;
-+   const ATTACH: usize = 0x3000;
-+   const STORE: usize = 0x4000;
++   const NODE_MUT: usize = 0x2000;
 +
 +   fn step(at: usize, op: Op, writes: u32) -> Step {
 +      Step {
@@ -676,85 +702,84 @@ index 00000000..80b06296
 +      }
 +   }
 +
-+   fn imm(at: usize, reg: Reg, value: u64) -> Step {
-+      step(at, Op::Imm { reg, value }, 1 << reg)
-+   }
-+
-+   fn addr(at: usize, reg: Reg, target: usize) -> Step {
-+      step(at, Op::Addr { reg, target }, 1 << reg)
-+   }
-+
 +   fn mov(at: usize, dst: Reg, src: Reg) -> Step {
 +      step(at, Op::Move { dst, src }, 1 << dst)
 +   }
 +
-+   /// `set` for a command of 0x88 bytes, keeping the node in `rbx`, its box
-+   /// from a call taking `align` and `size`, and the node, box, `vtable` and
-+   /// store passed to the jump out.
-+   fn set(align: u64, size: u64, vtable: usize) -> Vec<Step> {
++   fn call(at: usize, callee: usize) -> Step {
++      step(at, Op::Call(callee), 1 << RAX)
++   }
++
++   fn store(at: usize, base: Reg, offset: isize, value: Reg) -> Step {
++      let value = Value::Reg(value);
++      let op = Op::Store {
++         value,
++         base,
++         offset,
++         size: 8,
++      };
++      step(at, op, 0)
++   }
++
++   /// The end of `set`, with the box in `r15` and the vtable in `r12`, which
++   /// drops the node's old command before it stores the new one.
++   fn set() -> Vec<Step> {
 +      vec![
-+         mov(0, RBX, RDI),
-+         imm(1, RDI, align),
-+         imm(2, RSI, size),
-+         step(3, Op::Call(ALLOC), 1 << RAX),
-+         mov(4, RSI, RAX),
-+         mov(5, RDI, RBX),
-+         addr(6, RDX, vtable),
-+         addr(7, RCX, STORE),
-+         step(8, Op::Jump(ATTACH), 0),
++         call(0, NODE_MUT),
++         mov(1, R14, RAX),
++         call(2, 0x3000),
++         store(3, R14, 0x90, R15),
++         store(4, R14, 0x98, R12),
 +      ]
 +   }
 +
-+   fn decode(steps: &[Step]) -> Option<(usize, usize, usize)> {
-+      let mut regs = Vec::new();
-+      flow::walk(ISA, steps, |_, _, before| regs.push(*before));
-+      rc(ISA, steps, &regs, VTABLE, 0x88)
++   fn decode(steps: &[Step]) -> Option<(usize, usize)> {
++      stored(ISA, steps, &vec![1 << R12; steps.len()])
 +   }
 +
 +   #[test]
-+   fn the_rc_comes_from_the_call_that_takes_its_box() {
-+      assert_eq!(decode(&set(8, 0x98, VTABLE)), Some((ALLOC, ATTACH, STORE)));
++   fn the_command_is_stored_in_the_node_that_node_mut_returned() {
++      assert_eq!(decode(&set()), Some((NODE_MUT, 0x90)));
 +   }
 +
 +   #[test]
-+   fn a_call_that_takes_another_layout_is_not_the_allocator() {
-+      assert_eq!(decode(&set(8, 0x88, VTABLE)), None);
-+      assert_eq!(decode(&set(0x10, 0x98, VTABLE)), None);
-+   }
-+
-+   #[test]
-+   fn a_jump_that_passes_another_vtable_is_not_attach() {
-+      assert_eq!(decode(&set(8, 0x98, VTABLE + 8)), None);
-+   }
-+
-+   #[test]
-+   fn a_jump_that_passes_another_box_is_not_attach() {
-+      let mut steps = set(8, 0x98, VTABLE);
-+      steps[4] = mov(4, RSI, RBX);
++   fn a_store_without_the_vtable_is_not_the_command() {
++      let mut steps = set();
++      steps[4] = store(4, R14, 0x98, RBX);
 +      assert_eq!(decode(&steps), None);
 +   }
 +
 +   #[test]
-+   fn a_jump_that_passes_another_node_is_not_attach() {
-+      let mut steps = set(8, 0x98, VTABLE);
-+      steps[5] = mov(5, RDI, RAX);
++   fn a_vtable_that_does_not_follow_its_box_is_not_the_command() {
++      let mut steps = set();
++      steps[4] = store(4, R14, 0xA0, R12);
++      assert_eq!(decode(&steps), None);
++      steps[4] = store(4, RBX, 0x98, R12);
++      assert_eq!(decode(&steps), None);
++   }
++
++   #[test]
++   fn a_store_outside_a_returned_node_is_not_the_command() {
++      let mut steps = set();
++      steps[1] = mov(1, R14, RBX);
 +      assert_eq!(decode(&steps), None);
 +   }
 +
 +   #[test]
 +   fn the_command_needs_a_copy_of_its_size() {
-+      let steps = [imm(0, RCX, 0x88), addr(1, RDX, VTABLE)];
++      let target = VTABLE;
++      let steps = [step(0, Op::Addr { reg: RCX, target }, 1 << RCX)];
 +      let layout = |_| Some((0x88, 8));
 +      assert_eq!(command(&steps, &[], layout), None);
 +      assert_eq!(command(&steps, &[0x40], layout), None);
-+      assert_eq!(command(&steps, &[0x88], layout), Some((VTABLE, 0x88)));
++      assert_eq!(command(&steps, &[0x88], layout), Some(VTABLE));
 +   }
 +}
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 8db0ed84..a09ba415 100644
+index f3c88f16..4588fe6e 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
-@@ -763,6 +763,21 @@ fn check(
+@@ -776,6 +776,20 @@ fn check(
                    locate::header::reply_name(ix)
                       .map(|reply| format!("{} [rsp+{:#x}]", at(reply.site), reply.slot))
                 });
@@ -765,11 +790,10 @@ index 8db0ed84..a09ba415 100644
 +                     .and_then(|header| locate::message_press::message_press(ix, header))
 +                     .map(|press| {
 +                        format!(
-+                           "alloc {}, attach {} (store {}), dispatch {}",
-+                           at(press.alloc),
-+                           at(press.attach),
-+                           at(press.store),
-+                           at(press.dispatch)
++                           "node_mut {} (command +{:#x}), dispatch {:x?}",
++                           at(press.node_mut),
++                           press.command,
++                           press.dispatch
 +                        )
 +                     })
 +               });

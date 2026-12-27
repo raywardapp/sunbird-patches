@@ -1,4 +1,4 @@
-From 71e775cdea11032c9d34caae18b8bc02e659ee65 Mon Sep 17 00:00:00 2001
+From 87826fdb8dc22c25ab84cd1ad84cb904c85bcb19 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 06:57:33 +0000
 Subject: [PATCH 028/135] runtime: a recycled row's slots follow the message it
@@ -21,13 +21,13 @@ line indent that Phoenix set.
  .../src/patches/mention_icons.rs              |  10 +-
  crates/runtime-mobile/src/patches/mod.rs      |  11 +-
  crates/runtime-mobile/src/patches/mount.rs    |   2 +-
- crates/runtime-mobile/src/patches/sink.rs     | 700 +++++++++++++++++-
+ crates/runtime-mobile/src/patches/sink.rs     | 704 +++++++++++++++++-
  crates/runtime-mobile/src/patches/slots.rs    |  73 +-
  crates/runtime-mobile/src/patches/tints.rs    |   2 +-
- 6 files changed, 747 insertions(+), 51 deletions(-)
+ 6 files changed, 751 insertions(+), 51 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/patches/mention_icons.rs b/crates/runtime-mobile/src/patches/mention_icons.rs
-index 58316306..2e09dc29 100644
+index 5ac26a02..5002da6c 100644
 --- a/crates/runtime-mobile/src/patches/mention_icons.rs
 +++ b/crates/runtime-mobile/src/patches/mention_icons.rs
 @@ -28,7 +28,7 @@ impl Patches {
@@ -66,7 +66,7 @@ index 58316306..2e09dc29 100644
        self.marks.get(message)
     }
  }
-@@ -298,7 +298,7 @@ mod tests {
+@@ -307,7 +307,7 @@ mod tests {
  
     fn shown(spans: Vec<Value>) -> Patches {
        Patches {
@@ -76,10 +76,10 @@ index 58316306..2e09dc29 100644
        }
     }
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 53231257..ffbc5ef9 100644
+index 20204d86..9c7242da 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -511,13 +511,14 @@ struct Patches {
+@@ -527,13 +527,14 @@ struct Patches {
     tints:          HashMap<String, i64>,
     /// What plugins draw after each mention, by message id and mention name.
     marks:          HashMap<String, HashMap<String, Rendered>>,
@@ -113,7 +113,7 @@ index c08aa6ac..85b160c1 100644
           patches.replace_mount(7, "body", vec![node(None, Vec::new())]),
           []
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index d9050817..3e0f92d5 100644
+index 4ee7a5e1..a5f8da99 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -254,10 +254,9 @@ impl Patches {
@@ -130,7 +130,7 @@ index d9050817..3e0f92d5 100644
           let named = self.named(&created, renamed);
  
           let skip_action_placement =
-@@ -350,21 +349,26 @@ impl Patches {
+@@ -351,21 +350,26 @@ impl Patches {
     /// Keeps the props of message texts, and returns the messages whose text
     /// was respanned or replaced in this batch, since either can change which
     /// account a shown mention stands for. A text that only scrolls out or
@@ -160,7 +160,7 @@ index d9050817..3e0f92d5 100644
                 },
                 _ => None,
              }
-@@ -372,7 +376,7 @@ impl Patches {
+@@ -373,7 +377,7 @@ impl Patches {
           .collect::<HashSet<_>>();
        let mut removed = HashSet::new();
        for id in deleted {
@@ -169,7 +169,7 @@ index d9050817..3e0f92d5 100644
           self.indents.remove(id);
           self.line_indents.remove(id);
        }
-@@ -380,14 +384,24 @@ impl Patches {
+@@ -381,14 +385,24 @@ impl Patches {
           if let Some(Value::F64(indent)) = get_prop(props, super::slots::FIRST_LINE_INDENT) {
              self.line_indents.insert(*id, *indent);
           }
@@ -200,7 +200,7 @@ index d9050817..3e0f92d5 100644
        }
        for op in ops {
           if let Op::Update { id, props } = op
-@@ -415,6 +429,66 @@ impl Patches {
+@@ -416,6 +430,66 @@ impl Patches {
        changed
     }
  
@@ -267,7 +267,7 @@ index d9050817..3e0f92d5 100644
     fn learn(&mut self, named: &[i32], ops: &[Op], created: &Created<'_>) {
        for id in named {
           let aid = self
-@@ -530,16 +604,17 @@ impl Patches {
+@@ -529,16 +603,17 @@ impl Patches {
     }
  
     /// Forgets what went with `deleted` nodes and with `renamed` ones still on
@@ -288,7 +288,7 @@ index d9050817..3e0f92d5 100644
        touched.extend(parents);
        self.drop_held(deleted);
        // A replacement modal may reuse the hidden one's id.
-@@ -815,32 +890,613 @@ fn blame(ops: &[Op], why: &str) {
+@@ -814,32 +889,617 @@ fn blame(ops: &[Op], why: &str) {
  
  #[cfg(test)]
  mod tests {
@@ -310,6 +310,7 @@ index d9050817..3e0f92d5 100644
 +      Handler,
 +      Outcome,
        Patches,
++      Piece,
 +      Place,
 +      Rendered,
 +      Slot,
@@ -360,7 +361,10 @@ index d9050817..3e0f92d5 100644
 +
 +   fn flag(icon: Option<&str>) -> Rendered {
 +      Rendered {
-+         text: "Flagged".to_owned(),
++         pieces: vec![Piece {
++            text: "Flagged".to_owned(),
++            ..Piece::default()
++         }],
 +         icon: icon.map(str::to_owned),
 +         ..Rendered::default()
 +      }
@@ -908,10 +912,10 @@ index d9050817..3e0f92d5 100644
     }
  }
 diff --git a/crates/runtime-mobile/src/patches/slots.rs b/crates/runtime-mobile/src/patches/slots.rs
-index 2b1da384..2ea8ced2 100644
+index 64adc75b..e0417d81 100644
 --- a/crates/runtime-mobile/src/patches/slots.rs
 +++ b/crates/runtime-mobile/src/patches/slots.rs
-@@ -51,13 +51,37 @@ pub(super) fn indent(icons: usize) -> f64 {
+@@ -52,13 +52,37 @@ pub(super) fn indent(icons: usize) -> f64 {
  }
  
  impl Patches {
@@ -955,7 +959,7 @@ index 2b1da384..2ea8ced2 100644
        for id in deleted {
           self.grown.remove(id);
           for anchors in self.anchors.values_mut() {
-@@ -154,13 +178,27 @@ impl Patches {
+@@ -155,13 +179,27 @@ impl Patches {
           Target::ActionTop => Before::Start,
           _ => placement.before.map_or(Before::End, Before::Node),
        };
@@ -987,7 +991,7 @@ index 2b1da384..2ea8ced2 100644
        }
        if target == Target::Member
           && let Some(name) = Target::stretched_name(&self.mirror, id, &aid)
-@@ -322,7 +360,7 @@ impl Patches {
+@@ -445,7 +483,7 @@ impl Patches {
           roots.push(root);
        }
        if target == Target::Reply {
@@ -996,7 +1000,7 @@ index 2b1da384..2ea8ced2 100644
        }
        self.slots[index].roots = roots;
        self.slots[index].all = all;
-@@ -347,18 +385,19 @@ impl Patches {
+@@ -470,18 +508,19 @@ impl Patches {
        }
     }
  

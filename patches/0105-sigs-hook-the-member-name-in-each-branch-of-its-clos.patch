@@ -1,4 +1,4 @@
-From 084e6f4610ea9df98ea31936a0567752be2a593d Mon Sep 17 00:00:00 2001
+From a66b97f4561d44f74fa3a2fc099d00e7a8782c4f Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sun, 6 Dec 2026 09:19:52 +0000
 Subject: [PATCH 105/135] sigs: hook the member name in each branch of its
@@ -34,7 +34,7 @@ each call site that it hooks.
  3 files changed, 374 insertions(+), 54 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/members.rs b/crates/runtime-desktop/src/members.rs
-index 7ea80615..f4b4f23b 100644
+index e87ddbe3..bebfbf53 100644
 --- a/crates/runtime-desktop/src/members.rs
 +++ b/crates/runtime-desktop/src/members.rs
 @@ -33,6 +33,7 @@ use phoenix_sigs::locate::{
@@ -45,7 +45,7 @@ index 7ea80615..f4b4f23b 100644
        ProfileNameRow,
        Recipient,
     },
-@@ -413,7 +414,12 @@ impl Decorations {
+@@ -415,7 +416,12 @@ impl Decorations {
     }
  }
  
@@ -59,7 +59,7 @@ index 7ea80615..f4b4f23b 100644
  /// Where the name detour finds the closure's environment: `[frame+slot]`, or
  /// the frame itself with [`ENV_IS_FRAME`].
  static CLOSURE_SLOT: AtomicUsize = AtomicUsize::new(ENV_IS_FRAME);
-@@ -422,8 +428,15 @@ static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
+@@ -424,8 +430,15 @@ static ENV_USER_ID: AtomicUsize = AtomicUsize::new(0);
  
  /// Locates the member row and hooks the calls adding its name, from
  /// `DllMain`.
@@ -76,7 +76,7 @@ index 7ea80615..f4b4f23b 100644
     // Node rows draw through the header hooks' node primitives, not GPUI's.
     #[cfg(arm64_desktop)]
     if let Ok(MemberRow {
-@@ -751,18 +764,27 @@ fn install_name(
+@@ -776,18 +789,27 @@ fn install_name(
     CLOSURE_SLOT.store(closure_slot.unwrap_or(ENV_IS_FRAME), Ordering::Release);
     ENV_USER_ID.store(env, Ordering::Release);
     let island = frame.island(phoenix_hook::x86::Abi::of(image).arg(3));
@@ -110,7 +110,7 @@ index 7ea80615..f4b4f23b 100644
           Ok(_) => {
              users::set_hooked(image, users::Kind::User);
              log::info!("desktop members: hooked the member name @ {site:#x}");
-@@ -957,16 +979,17 @@ unsafe extern "C" fn builder_detour(
+@@ -986,16 +1008,17 @@ unsafe extern "C" fn builder_detour(
     unsafe { orig(user_id, a1, a2, a3, a4, a5, a6, a7) }
  }
  
@@ -132,10 +132,10 @@ index 7ea80615..f4b4f23b 100644
     if !(MEMBERS.active() || users::USERS.active()) || row.is_null() || frame.is_null() {
        return row;
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 25b09b31..522bc953 100644
+index 0b8a76c2..b4b47bb1 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -1265,14 +1265,22 @@ pub const LOCATORS: &[Locator] = &[
+@@ -1374,14 +1374,22 @@ pub const LOCATORS: &[Locator] = &[
     Locator {
        name:     "member row",
        families: DESKTOP,
@@ -161,7 +161,7 @@ index 25b09b31..522bc953 100644
                 func,
                 name: rows::MemberName::Calls { .. },
 diff --git a/crates/sigs/src/locate/rows.rs b/crates/sigs/src/locate/rows.rs
-index f3942a03..23bfdc9d 100644
+index 53c93f17..68551313 100644
 --- a/crates/sigs/src/locate/rows.rs
 +++ b/crates/sigs/src/locate/rows.rs
 @@ -38,6 +38,9 @@ use crate::{
@@ -388,7 +388,7 @@ index f3942a03..23bfdc9d 100644
  /// Whether `closure`, of 100 instructions or more, reads the user id behind
  /// `[x1+env]`.
  fn reads_user(ix: &Index<'_>, closure: usize, env: usize) -> bool {
-@@ -1218,12 +1313,12 @@ fn returned_into(
+@@ -1319,12 +1414,12 @@ fn returned_into(
           let (load, source) = (from..index).rev().find_map(|earlier| {
              match vector(ix, &code.steps[earlier])? {
                 (true, loaded, base, offset) if loaded == vreg => {
@@ -403,7 +403,7 @@ index f3942a03..23bfdc9d 100644
        }
        if let Op::Store {
           value,
-@@ -1242,12 +1337,12 @@ fn returned_into(
+@@ -1343,12 +1438,12 @@ fn returned_into(
           let (copy, source) = (from..index).rev().find_map(|earlier| {
              match load(&code.steps[earlier])? {
                 (loaded, base, offset) if loaded == held => {
@@ -418,7 +418,7 @@ index f3942a03..23bfdc9d 100644
        }
     }
     None
-@@ -1440,3 +1535,197 @@ fn member_hash_uses_the_same_id_in_both_branches() {
+@@ -1541,3 +1636,197 @@ fn member_hash_uses_the_same_id_in_both_branches() {
     words[7] = words[0];
     assert_eq!(read(&words), None);
  }

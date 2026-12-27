@@ -1,4 +1,4 @@
-From 6259702393843a839970952d5e387bd65a9b5903 Mon Sep 17 00:00:00 2001
+From fac9a630e308c739a2bad1117f605f1d1540e655 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 10:15:29 +0000
 Subject: [PATCH 051/135] sigs: find the user mention items of the message text
@@ -17,14 +17,14 @@ word of the child that tag the icon's image source. A runtime can
 compare them with the layout it expects. sigscan shows the result.
 ---
  crates/sigs/src/locate.rs         |  15 +
- crates/sigs/src/locate/message.rs | 692 +++++++++++++++++++++++++++++-
- 2 files changed, 706 insertions(+), 1 deletion(-)
+ crates/sigs/src/locate/message.rs | 667 +++++++++++++++++++++++++++++-
+ 2 files changed, 681 insertions(+), 1 deletion(-)
 
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index b192d544..13c445fc 100644
+index 7399d015..18c9e802 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -1461,6 +1461,21 @@ pub const LOCATORS: &[Locator] = &[
+@@ -1583,6 +1583,21 @@ pub const LOCATORS: &[Locator] = &[
        },
     },
     #[cfg(desktop_locators)]
@@ -44,13 +44,13 @@ index b192d544..13c445fc 100644
 +   },
 +   #[cfg(desktop_locators)]
     Locator {
-       name:     "settings label",
+       name:     "message times",
        families: DESKTOP,
 diff --git a/crates/sigs/src/locate/message.rs b/crates/sigs/src/locate/message.rs
-index 0a8b747e..521b6d54 100644
+index 8b04b7af..c17907d8 100644
 --- a/crates/sigs/src/locate/message.rs
 +++ b/crates/sigs/src/locate/message.rs
-@@ -3,8 +3,19 @@
+@@ -3,6 +3,16 @@
  
  use std::ops::Range;
  
@@ -66,11 +66,8 @@ index 0a8b747e..521b6d54 100644
 +};
  use phoenix_hook::arm64::Insn;
  
-+use super::selectable::holders;
  use crate::{
-    Found,
-    index::{
-@@ -16,7 +27,10 @@ use crate::{
+@@ -16,7 +26,10 @@ use crate::{
        Reg,
        Step,
        Value,
@@ -82,7 +79,7 @@ index 0a8b747e..521b6d54 100644
     },
  };
  
-@@ -27,6 +41,24 @@ const FIELD: Range<isize> = 0x100..0x2000;
+@@ -27,6 +40,24 @@ const FIELD: Range<isize> = 0x100..0x2000;
  /// `&message.id` helper on Linux branches between two templates in between.
  const ARG_REACH: usize = 32;
  
@@ -107,11 +104,10 @@ index 0a8b747e..521b6d54 100644
  /// `MessageRow::render`, and both paths from its row to the message id.
  #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
  pub struct MessageRow {
-@@ -672,3 +704,661 @@ fn message_base(ix: &Index<'_>, code: &[Step]) -> Option<(usize, Reg)> {
-       }
+@@ -932,6 +963,640 @@ fn message_base(ix: &Index<'_>, code: &[Step]) -> Option<(usize, Reg)> {
     })
  }
-+
+ 
 +/// The user mentions in a message's text.
 +///
 +/// The text builder pushes each inline item through one call, an item takes
@@ -288,70 +284,46 @@ index 0a8b747e..521b6d54 100644
 +   })
 +}
 +
-+/// The bytes `add_child` copies from its child with `rep movsb`, and the
-+/// offset of the child field whose address an argument register holds at its
-+/// first call.
++/// The bytes `add_child` copies from its child, and the offset of the child
++/// field whose address an argument register holds at its first call.
 +fn child_copy(ix: &Index<'_>, add_child: usize) -> Found<(usize, usize)> {
 +   let child = ix.isa.arg(2).ok_or("no third argument register")?;
-+   let steps = ix.func(add_child)?.steps();
++   let steps = super::seeded_steps(ix, ix.func(add_child)?.steps(), &[(child, 0)]);
++   let regs = super::regs_of(ix, &steps);
 +   let first_call = steps
 +      .iter()
 +      .position(flow::calls)
 +      .ok_or("add_child makes no call")?;
-+   let held = holders(ix.isa, &steps, child);
-+   let mut fields = [None; 32];
-+   let mut passed = Vec::new();
-+   let mut bytes = None;
-+   flow::walk(ix.isa, &steps, |index, step, regs| {
-+      let holds = |reg: Reg| held[index] & 1 << reg != 0;
-+      if index == first_call {
-+         passed = (0..)
-+            .map_while(|arg| ix.isa.arg(arg))
-+            .filter_map(|reg| fields[usize::from(reg)])
-+            .collect();
-+      }
-+      if bytes.is_none()
-+         && rep_movsb(ix, step)
-+         && holds(RSI)
-+         && let Val::Imm(count) = regs[usize::from(RCX)]
-+      {
-+         bytes = usize::try_from(count).ok();
-+      }
-+      if index >= first_call {
-+         return;
-+      }
-+      for (reg, field) in fields.iter_mut().enumerate() {
-+         if step.writes & 1 << reg != 0 {
-+            *field = None;
-+         }
-+      }
-+      if let Op::Offset { reg, base, offset } = step.op
-+         && holds(base)
-+      {
-+         fields[usize::from(reg)] = usize::try_from(offset).ok();
-+      }
-+   });
-+   let bytes = bytes.ok_or("add_child copies no child with rep movsb")?;
++   let bytes = super::copies(ix, &steps, &regs)
++      .iter()
++      .find(|copy| super::arg_offset(copy.src) == Some(0))
++      .map(|copy| copy.len)
++      .ok_or("add_child copies no child")?;
++   let passed = (0..)
++      .map_while(|arg| ix.isa.arg(arg))
++      .filter_map(|reg| super::arg_offset(regs[first_call][usize::from(reg)]))
++      .collect::<Vec<_>>();
 +   let [text_at] = passed[..] else {
 +      return Err(format!(
 +         "add_child passes {} child fields to its first call",
 +         passed.len()
 +      ));
 +   };
-+   Ok((bytes, text_at))
++   Ok((
++      bytes,
++      usize::try_from(text_at).map_err(|err| err.to_string())?,
++   ))
 +}
 +
 +/// The vtable of the closure formatting the `user-mention:{id}` template.
 +fn handler_vtable(ix: &Index<'_>) -> Found<usize> {
 +   // Where a closure's vtable keeps `call_once`, `call_mut` and `call`.
 +   const METHODS: [usize; 3] = [0x18, 0x20, 0x28];
-+   let format = ix
-+      .literal(b"\x0duser-mention:")
-+      .one("user mention id formatter")?;
-+   let mut vtables = ix
-+      .image
-+      .pointers_to(format.start)
-+      .into_iter()
++   // The closure's `call_once` can hold a copy of its `call`.
++   let formats = ix.literal(b"\x0duser-mention:");
++   let mut vtables = formats
++      .iter()
++      .flat_map(|format| ix.image.pointers_to(format.start))
 +      .flat_map(|slot| {
 +         METHODS
 +            .into_iter()
@@ -769,3 +741,7 @@ index 0a8b747e..521b6d54 100644
 +      handler.ok_or("user mention handler store not found")?,
 +   ))
 +}
++
+ #[cfg(test)]
+ mod tests {
+    use super::time_fields;

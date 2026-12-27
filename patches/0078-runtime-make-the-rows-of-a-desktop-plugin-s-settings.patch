@@ -1,4 +1,4 @@
-From 479c1cc16f85f7767555eaee952511f81783859a Mon Sep 17 00:00:00 2001
+From c0885ec0978e5909d591328cc2c1709b26e8dcdf Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 07:44:39 +0000
 Subject: [PATCH 078/135] runtime: make the rows of a desktop plugin's settings
@@ -1266,18 +1266,18 @@ index bae2311d..0480241a 100644
 +   }
  }
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 6086a7a4..f99c74d1 100644
+index a81350ee..0a860416 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -40,6 +40,7 @@ mod emoji;
- mod favorite_media;
+@@ -55,6 +55,7 @@ mod media_actions {
+ }
  mod fetch;
  mod floating_panels;
 +mod focus;
  mod folder_column;
  mod folder_icons;
  mod folder_toggle;
-@@ -568,6 +569,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+@@ -593,6 +594,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
        selectable::install(&ix);
        scrolling::install(&ix);
        edge_scroll::install(&ix);
@@ -1286,7 +1286,7 @@ index 6086a7a4..f99c74d1 100644
     #[cfg(all(target_os = "linux", x86_desktop))]
     feature("window_track", || window_track::install(&ix));
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index 6c570abb..436fc971 100644
+index 6031b02f..25128af3 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
 @@ -311,8 +311,11 @@ pub enum ModalRow {
@@ -1302,7 +1302,7 @@ index 6c570abb..436fc971 100644
        label:       String,
        description: Option<String>,
        value:       Option<String>,
-@@ -908,6 +911,8 @@ struct RenderFrame {
+@@ -930,6 +933,8 @@ struct RenderFrame {
     animating:   bool,
     interactive: bool,
     instance_id: u64,
@@ -1311,7 +1311,7 @@ index 6c570abb..436fc971 100644
     /// The active modal is a page with no Back row.
     root_page:   bool,
     root:        Option<(u64, PageModalSpec)>,
-@@ -926,6 +931,8 @@ struct ModalState {
+@@ -948,6 +953,8 @@ struct ModalState {
     closing:     Option<ActiveModal>,
     transition:  Option<Transition>,
     instance_id: u64,
@@ -1320,7 +1320,7 @@ index 6c570abb..436fc971 100644
     /// The root page while a subpage shows, with its instance, kept rendered
     /// out of sight so Back shows it at the scroll it had.
     root:        Option<(u64, PageModalSpec)>,
-@@ -941,6 +948,7 @@ impl ModalState {
+@@ -963,6 +970,7 @@ impl ModalState {
           closing:     None,
           transition:  None,
           instance_id: 0,
@@ -1328,7 +1328,7 @@ index 6c570abb..436fc971 100644
           root:        None,
           sheets:      Vec::new(),
        }
-@@ -984,6 +992,7 @@ impl ModalState {
+@@ -1006,6 +1014,7 @@ impl ModalState {
        };
        let back = spec.back.is_some();
        let left = std::mem::replace(slot, spec);
@@ -1336,7 +1336,7 @@ index 6c570abb..436fc971 100644
        if !turned || covered {
           return true;
        }
-@@ -1172,6 +1181,7 @@ impl ModalState {
+@@ -1211,6 +1220,7 @@ impl ModalState {
              animating,
              interactive: true,
              instance_id: self.instance_id,
@@ -1344,7 +1344,7 @@ index 6c570abb..436fc971 100644
              root: self.root.clone(),
           });
        }
-@@ -1193,6 +1203,7 @@ impl ModalState {
+@@ -1232,6 +1242,7 @@ impl ModalState {
           animating: true,
           interactive: false,
           instance_id: self.instance_id,
@@ -1352,7 +1352,7 @@ index 6c570abb..436fc971 100644
           root: None,
        })
     }
-@@ -1305,6 +1316,12 @@ fn active_modal() -> ActiveGuard {
+@@ -1344,6 +1355,12 @@ fn active_modal() -> ActiveGuard {
     ActiveGuard(ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner))
  }
  
@@ -1365,7 +1365,7 @@ index 6c570abb..436fc971 100644
  /// Has GPUI render the view rendering now again next frame, as its own
  /// animations do, and returns whether it asked. Does nothing where
  /// `animation_frame` was not located.
-@@ -2411,6 +2428,7 @@ unsafe fn scrim_press(
+@@ -2451,6 +2468,7 @@ unsafe fn scrim_press(
     let _ = std::panic::catch_unwind(|| {
        if phase == PHASE_CAPTURE {
           PRESS_IN_CARD.store(false, Ordering::Relaxed);
@@ -1373,7 +1373,7 @@ index 6c570abb..436fc971 100644
           return;
        }
        let Some(sym) = DISMISS_SYM.get() else {
-@@ -4633,6 +4651,7 @@ unsafe extern "C" fn settings_layer_detour(
+@@ -4672,6 +4690,7 @@ unsafe extern "C" fn settings_layer_detour(
           let scrim = if modal {
              build_overlay(window, app)
           } else {
@@ -1381,7 +1381,7 @@ index 6c570abb..436fc971 100644
              None
           };
           if scrim.is_some() {
-@@ -5198,14 +5217,13 @@ fn build_page_body(
+@@ -5237,14 +5256,13 @@ fn build_page_body(
                       _ => BtnVariant::Secondary,
                    };
                    let action = page_action(kept, ModalAction::PageButton(Arc::clone(&b.on_press)));
@@ -1403,7 +1403,7 @@ index 6c570abb..436fc971 100644
                       None => row,
                    }
                 };
-@@ -5310,14 +5328,7 @@ fn build_page_body(
+@@ -5349,14 +5367,7 @@ fn build_page_body(
              on_toggle,
           } => {
              let action = page_action(kept, ModalAction::Switch(Arc::clone(on_toggle)));
@@ -1419,7 +1419,7 @@ index 6c570abb..436fc971 100644
                 crate::floating_panels::leave_press_to_control(&mut row);
                 body = push_section(body, row, frame);
              }
-@@ -5871,33 +5882,7 @@ impl Tree<'_> {
+@@ -5910,33 +5921,7 @@ impl Tree<'_> {
           PageKind::Scroll {
              max_height,
              columns,
@@ -1454,7 +1454,7 @@ index 6c570abb..436fc971 100644
           PageKind::Text { text, style, color } => self.text(node, text, *style, *color),
           PageKind::Button {
              label,
-@@ -5955,14 +5940,7 @@ impl Tree<'_> {
+@@ -5994,14 +5979,7 @@ impl Tree<'_> {
                    on_event(PageEvent::Toggled(key, on));
                 })),
              );
@@ -1470,7 +1470,7 @@ index 6c570abb..436fc971 100644
           },
           PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
              let draw = |icon: &IconSpec, color: Option<u32>| {
-@@ -6562,6 +6540,42 @@ impl Tree<'_> {
+@@ -6601,6 +6579,42 @@ impl Tree<'_> {
        div
     }
  
@@ -1513,7 +1513,7 @@ index 6c570abb..436fc971 100644
     fn button(
        &self,
        node: &PageNode,
-@@ -6586,17 +6600,20 @@ impl Tree<'_> {
+@@ -6625,17 +6639,20 @@ impl Tree<'_> {
              }
           })),
        );
@@ -1540,7 +1540,7 @@ index 6c570abb..436fc971 100644
     }
  
     fn input(
-@@ -6755,16 +6772,19 @@ fn group_row(
+@@ -6794,16 +6811,19 @@ fn group_row(
              &raw const MODAL_SWITCH_VTBL,
              action,
           )?;
@@ -1562,7 +1562,7 @@ index 6c570abb..436fc971 100644
           label,
           description,
           value,
-@@ -6807,6 +6827,7 @@ fn group_row(
+@@ -6846,6 +6866,7 @@ fn group_row(
                    at: Some((section, row_idx)),
                    label: label.clone(),
                 },
@@ -1570,7 +1570,7 @@ index 6c570abb..436fc971 100644
                 on_press,
              );
           }
-@@ -6907,18 +6928,83 @@ fn back_row(
+@@ -6946,18 +6967,83 @@ fn back_row(
           at: None,
           label: label.to_owned(),
        },
@@ -1658,7 +1658,7 @@ index 6c570abb..436fc971 100644
  }
  
  /// A click on a row from [`pressable_row`].
-@@ -7500,15 +7586,21 @@ unsafe fn field_element(
+@@ -7539,15 +7625,21 @@ unsafe fn field_element(
  fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     let msym = MODAL_SYM.get()?;
  
@@ -1682,7 +1682,7 @@ index 6c570abb..436fc971 100644
     if animating {
        schedule_next_frame(window, app);
     }
-@@ -7786,6 +7878,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7825,6 +7917,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     if interactive {
        on_mouse_down(&mut scrim, &SCRIM_PRESS_VTBL);
        on_mouse_down(&mut card, &CARD_PRESS_VTBL);
@@ -1691,10 +1691,10 @@ index 6c570abb..436fc971 100644
     let mut scrim = gpui::push_div(with_hidden_root(scrim, root, msym, window, app), card);
     if let Some(menu) = panes::take_menu(false) {
 diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
-index 53f5b360..467b698d 100644
+index e7b24255..7deb6106 100644
 --- a/crates/sigs/src/locate.rs
 +++ b/crates/sigs/src/locate.rs
-@@ -33,6 +33,7 @@ pub mod dismiss_stack;
+@@ -35,6 +35,7 @@ pub mod dismiss_stack;
  pub mod dm_list;
  #[cfg(desktop_locators)]
  pub mod fields;
@@ -1702,7 +1702,7 @@ index 53f5b360..467b698d 100644
  #[cfg(desktop_locators)]
  pub mod favorite_media;
  #[cfg(desktop_locators)]
-@@ -1332,6 +1333,24 @@ pub const LOCATORS: &[Locator] = &[
+@@ -1441,6 +1442,24 @@ pub const LOCATORS: &[Locator] = &[
        run:      |ix| message::message_writer(ix).map(|found| format!("{found:x?}")),
     },
     #[cfg(desktop_locators)]
@@ -1727,7 +1727,7 @@ index 53f5b360..467b698d 100644
     Locator {
        name:     "scroll handle",
        families: DESKTOP,
-@@ -3889,13 +3908,44 @@ pub(crate) fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
+@@ -4082,13 +4101,44 @@ pub(crate) fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
  #[cfg(desktop_locators)]
  pub fn hookable(ix: &Index<'_>, func: usize) -> Found<String> {
     match ix.isa {
@@ -2518,7 +2518,7 @@ index 00000000..4f9e11ea
 +   }
 +}
 diff --git a/crates/sigs/src/locate/scroll.rs b/crates/sigs/src/locate/scroll.rs
-index 2861e825..3be72528 100644
+index 5526b6cf..79a70b38 100644
 --- a/crates/sigs/src/locate/scroll.rs
 +++ b/crates/sigs/src/locate/scroll.rs
 @@ -69,6 +69,9 @@ pub struct ScrollHandle {

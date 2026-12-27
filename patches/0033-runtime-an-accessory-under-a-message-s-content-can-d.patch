@@ -1,4 +1,4 @@
-From bfcdbc12e36c6a0b35e0f7aed456cea00bafa535 Mon Sep 17 00:00:00 2001
+From ac4f957eebecaf294237e99eb5b8e745d9292640 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 07:13:10 +0000
 Subject: [PATCH 033/135] runtime: an accessory under a message's content can
@@ -21,10 +21,9 @@ plugin with the hooks permission can draw a view there.
  crates/runtime-mobile/src/patches/mount.rs   | 29 +++++++----
  crates/runtime-mobile/src/patches/sink.rs    | 53 ++++++++++++++++++++
  crates/runtime-mobile/src/patches/tabs.rs    | 21 +++-----
- crates/runtime-mobile/src/patches/targets.rs |  8 ++-
- crates/runtime-mobile/src/patches/wasm.rs    |  1 +
+ crates/runtime-mobile/src/patches/targets.rs | 38 ++++++++------
  crates/runtime/phoenix.d.ts                  |  7 +++
- 9 files changed, 146 insertions(+), 36 deletions(-)
+ 8 files changed, 161 insertions(+), 50 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/js/mount.rs b/crates/runtime-mobile/src/js/mount.rs
 index cd20a8f8..c9dca1a2 100644
@@ -70,7 +69,7 @@ index cd20a8f8..c9dca1a2 100644
     ctx: &Ctx<'js>,
     object: &Object<'js>,
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
-index d01c2d9e..4d61b996 100644
+index c29bc372..da1327a4 100644
 --- a/crates/runtime-mobile/src/js/ui.rs
 +++ b/crates/runtime-mobile/src/js/ui.rs
 @@ -11,6 +11,7 @@ use phoenix_runtime::{
@@ -93,7 +92,7 @@ index d01c2d9e..4d61b996 100644
        page::{
           add_page,
           page_of,
-@@ -52,6 +56,7 @@ use crate::{
+@@ -53,6 +57,7 @@ use crate::{
        Rendered,
        TintChange,
        UiContext,
@@ -101,7 +100,7 @@ index d01c2d9e..4d61b996 100644
        targets::Target,
     },
  };
-@@ -290,6 +295,16 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+@@ -287,6 +292,16 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                 .filter(|uri| image_allowed(ctx, plugin, uri)),
              detail:     object.get::<_, Option<String>>("detail").ok().flatten(),
              label:      object.get::<_, Option<String>>("label").ok().flatten(),
@@ -117,8 +116,8 @@ index d01c2d9e..4d61b996 100644
 +            },
           });
        }
-       Some(Rendered {
-@@ -300,6 +315,23 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
+       let text = if let Some(text) = value.as_string() {
+@@ -305,6 +320,23 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
     Outcome::Text(rendered)
  }
  
@@ -143,19 +142,19 @@ index d01c2d9e..4d61b996 100644
  /// message accessory or profile tab, `update(id)` redraws one message or
  /// profile, and a profile tab's `open(id)` opens its page on that profile.
 diff --git a/crates/runtime-mobile/src/patches/mod.rs b/crates/runtime-mobile/src/patches/mod.rs
-index 531667de..b9610eb4 100644
+index a7fb0d82..df31f3a2 100644
 --- a/crates/runtime-mobile/src/patches/mod.rs
 +++ b/crates/runtime-mobile/src/patches/mod.rs
-@@ -181,7 +181,7 @@ impl Place {
-    }
+@@ -196,7 +196,7 @@ pub struct Piece {
+    pub icons: Vec<(String, Option<i64>)>,
  }
  
 -#[derive(Clone, Default, PartialEq, Eq)]
 +#[derive(Clone, Default, PartialEq)]
  pub struct Rendered {
-    pub text:       String,
-    pub color:      Option<i64>,
-@@ -202,6 +202,8 @@ pub struct Rendered {
+    pub pieces:     Vec<Piece>,
+    /// Under a message's content: the color of its author and text (32-bit
+@@ -210,6 +210,8 @@ pub struct Rendered {
     pub detail:     Option<String>,
     /// What a screen reader announces for a pill, for one drawn without text.
     pub label:      Option<String>,
@@ -217,7 +216,7 @@ index e5a8e659..a0c6535c 100644
  }
  
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index 3e0f92d5..d8cf12a0 100644
+index a5f8da99..a5496a78 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -913,6 +913,7 @@ mod tests {
@@ -228,7 +227,7 @@ index 3e0f92d5..d8cf12a0 100644
        slots::FIRST_LINE_INDENT,
        targets::Target,
     };
-@@ -1168,6 +1169,58 @@ mod tests {
+@@ -1171,6 +1172,58 @@ mod tests {
        }));
     }
  
@@ -328,57 +327,81 @@ index a1184e83..ee88ad2c 100644
  
  fn entry_head(
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index dcd3f9b1..cb014924 100644
+index a0a774fa..81570f5a 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
-@@ -29,6 +29,7 @@ use crate::patches::{
-       user_row,
+@@ -31,6 +31,7 @@ use crate::patches::{
     },
+    events::row_place,
     menu::SheetBody,
 +   mount,
     profile::profile_avatar,
     tabs,
  };
-@@ -847,6 +848,7 @@ impl Templates {
-                   let Some(Outcome::Text(Some(mut rendered))) = outcome(contribution) else {
-                      return None;
-                   };
-+                  let view = rendered.view.take();
-                   if compact {
-                      rendered.icon.as_ref()?;
-                      let text = std::mem::take(&mut rendered.text);
-@@ -856,10 +858,12 @@ impl Templates {
-                      };
-                      rendered.label.get_or_insert(label);
+@@ -889,6 +890,7 @@ impl Templates {
+                let Some(Outcome::Text(Some(mut rendered))) = outcome(contribution) else {
+                   continue;
+                };
++               let view = rendered.view.take();
+                if compact {
+                   if rendered.icon.is_none() {
+                      continue;
+@@ -901,30 +903,34 @@ impl Templates {
+                   rendered.label.get_or_insert(label);
+                }
+                let named = rendered.pieces.iter().any(|piece| !piece.text.is_empty());
+-               if target != Target::Mark
++               let mut node = if let Some(view) = view {
++                  mount::into_draft(*view, &|_| None)
++               } else if target != Target::Mark
+                   && (rendered.icon.is_some() || rendered.background.is_some() && named)
+                {
+                   let mut node = pill(&self.accessory_props(), &rendered);
+                   if matches!(target, Target::ProfileName | Target::UserName) {
+                      node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
                    }
--                  if rendered.text.is_empty() && rendered.icon.is_none() {
-+                  if view.is_none() && rendered.text.is_empty() && rendered.icon.is_none() {
-                      return None;
-                   }
--                  let mut node = if rendered.background.is_some() || rendered.icon.is_some() {
-+                  let mut node = if let Some(view) = view {
-+                     mount::into_draft(*view, &|_| None)
-+                  } else if rendered.background.is_some() || rendered.icon.is_some() {
-                      let mut node = pill(&self.accessory_props(), &rendered);
-                      if matches!(target, Target::ProfileName | Target::UserName) {
-                         node.set(Prop::MARGIN, Some(Value::Rect([6.0, 0.0, 0.0, 0.0])));
-diff --git a/crates/runtime-mobile/src/patches/wasm.rs b/crates/runtime-mobile/src/patches/wasm.rs
-index 85d93f11..435efa85 100644
---- a/crates/runtime-mobile/src/patches/wasm.rs
-+++ b/crates/runtime-mobile/src/patches/wasm.rs
-@@ -438,6 +438,7 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
-          icon:       None,
-          detail:     None,
-          label:      None,
-+         view:       None,
-       }
-    });
-    Some(Outcome::Text(rendered))
+-                  if target == Target::Content {
+-                     node.set(Prop::MARGIN, Some(Value::Rect([0.0, 2.0, 0.0, 0.0])));
+-                  }
+-                  if contribution.pressable {
+-                     node = tabs::pressable(node, Handler::Press {
+-                        piece:        None,
+-                        contribution: contribution.id,
+-                        place:        place.clone(),
+-                        dismiss:      false,
+-                     });
+-                  }
+-                  nodes.push(node);
++                  node
++               } else {
++                  let taps = contribution.pressable
++                     || target != Target::Timestamp && super::wasm::takes_taps(contribution.id);
++                  self.message_pieces(&mut nodes, contribution, place, &rendered.pieces, taps);
+                   continue;
++               };
++               if target == Target::Content {
++                  node.set(Prop::MARGIN, Some(Value::Rect([0.0, 2.0, 0.0, 0.0])));
++               }
++               if contribution.pressable {
++                  node = tabs::pressable(node, Handler::Press {
++                     piece:        None,
++                     contribution: contribution.id,
++                     place:        place.clone(),
++                     dismiss:      false,
++                  });
+                }
+-               let taps = contribution.pressable
+-                  || target != Target::Timestamp && super::wasm::takes_taps(contribution.id);
+-               self.message_pieces(&mut nodes, contribution, place, &rendered.pieces, taps);
++               nodes.push(node);
+             }
+             nodes
+          },
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index f27b1fb3..e86f70a2 100644
+index a3d2491a..3eb554b0 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1673,6 +1673,12 @@ declare namespace Phoenix {
+@@ -1692,6 +1692,12 @@ declare namespace Phoenix {
    /// and runtimes without it show the text as it is. `background` or `icon` (an image URL tinted
    /// with `color`) draw the text as a pill, with `detail` after it in a lighter weight. `label` is
    /// what a screen reader announces for the pill, which a pill with an icon and no text needs.
@@ -391,7 +414,7 @@ index f27b1fb3..e86f70a2 100644
    type Rendered =
      | string
      | {
-@@ -1687,6 +1693,7 @@ declare namespace Phoenix {
+@@ -1706,6 +1712,7 @@ declare namespace Phoenix {
          icon?: string;
          detail?: string;
          label?: string;

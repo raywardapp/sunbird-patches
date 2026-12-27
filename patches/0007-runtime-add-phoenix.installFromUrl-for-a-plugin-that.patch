@@ -1,4 +1,4 @@
-From 8a968c6da1aeb04e310bdc20f32ad8de6fcf5db6 Mon Sep 17 00:00:00 2001
+From 128307c377a982d8a3c9e32298ed854cd69c2485 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 09:15:14 +0000
 Subject: [PATCH 007/135] runtime: add phoenix.installFromUrl for a plugin that
@@ -28,10 +28,10 @@ and the old copy loads again.
  5 files changed, 128 insertions(+), 7 deletions(-)
 
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index da7ad7ee..4942bcde 100644
+index 25acc552..a0c6d75b 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1119,6 +1119,15 @@ declare namespace Phoenix {
+@@ -1124,6 +1124,15 @@ declare namespace Phoenix {
      readonly spotify?: Spotify;
      /// Discord's fonts swapped for installed ones on Desktop Phoenix.
      readonly fonts?: Fonts;
@@ -48,7 +48,7 @@ index da7ad7ee..4942bcde 100644
      readonly theme?: Theme;
    }
 diff --git a/crates/runtime/src/js/background.rs b/crates/runtime/src/js/background.rs
-index bcfdaf0b..15e8aa68 100644
+index 997a4ecd..2d6b94f9 100644
 --- a/crates/runtime/src/js/background.rs
 +++ b/crates/runtime/src/js/background.rs
 @@ -66,7 +66,9 @@ impl Engine {
@@ -62,10 +62,10 @@ index bcfdaf0b..15e8aa68 100644
              Settlement::Text(Ok(text)) => {
                 rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
              },
-@@ -79,7 +81,9 @@ impl Engine {
-             Settlement::Json(Ok(Some(json))) => ctx.json_parse(json).map(Ok),
-             Settlement::Json(Ok(None)) => Ok(Ok(Value::new_null(ctx.clone()))),
-             Settlement::Fetch(Err(err)) => Ok(Err(err.to_string())),
+@@ -85,7 +87,9 @@ impl Engine {
+             },
+             Settlement::Saved(Err(err)) => Ok(Err(err.to_owned())),
+             Settlement::Fetch(Err(err)) => Ok(Err(err.reason())),
 -            Settlement::Unit(Ok(())) => Ok(Ok(Value::new_undefined(ctx.clone()))),
 +            Settlement::Done(Ok(())) | Settlement::Unit(Ok(())) => {
 +               Ok(Ok(Value::new_undefined(ctx.clone())))
@@ -73,19 +73,19 @@ index bcfdaf0b..15e8aa68 100644
              Settlement::Discord(Err(err))
              | Settlement::Text(Err(err))
              | Settlement::Unit(Err(err)) => Ok(Err(err.to_string())),
-@@ -111,6 +115,7 @@ pub enum Settlement {
-    Int(Result<i32, String>),
-    Rows(Result<store::Rows, store::StoreError>),
+@@ -119,6 +123,7 @@ pub enum Settlement {
     Json(Result<Option<String>, store::StoreError>),
+    /// The name a file was saved under, `null` when the user cancelled.
+    Saved(Result<Option<String>, &'static str>),
 +   Done(Result<(), String>),
  }
  
  /// Runs `work` on its own thread and returns a promise it settles.
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index fc0357ae..51d66d6d 100644
+index 41045143..85c14dd1 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -627,7 +627,7 @@ impl Engine {
+@@ -647,7 +647,7 @@ impl Engine {
              let permissions = Arc::new(permissions);
              self.with(|ctx| {
                 let run = || -> rquickjs::Result<()> {
@@ -94,7 +94,7 @@ index fc0357ae..51d66d6d 100644
                    compile(&ctx, source)?.call((phoenix,))
                 };
                 run()
-@@ -914,7 +914,7 @@ impl Engine {
+@@ -976,7 +976,7 @@ impl Engine {
        let result = self.console.with(|ctx| {
           let run = || -> rquickjs::Result<String> {
              if !ctx.globals().contains_key("phoenix")? {
@@ -103,7 +103,7 @@ index fc0357ae..51d66d6d 100644
                 if let Some(platform) = crate::platform() {
                    platform.console(&ctx, &phoenix)?;
                 }
-@@ -1099,11 +1099,44 @@ fn here_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+@@ -1161,11 +1161,44 @@ fn here_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
     Ok(out)
  }
  
@@ -148,10 +148,10 @@ index fc0357ae..51d66d6d 100644
     permissions: &Arc<Permissions>,
  ) -> rquickjs::Result<Object<'js>> {
     ctx.userdata::<Registry<'js>>()
-@@ -1173,6 +1206,10 @@ fn api<'js>(
-       api.set("stores", stores_object(ctx, plugin)?)?;
+@@ -1238,6 +1271,10 @@ fn api<'js>(
+    if permissions.allows(Permission::Files) {
+       api.set("files", files_object(ctx, plugin)?)?;
     }
-    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
 +   api.set(
 +      "installFromUrl",
 +      install_from_url(ctx, plugin, source, permissions)?,
@@ -160,10 +160,10 @@ index fc0357ae..51d66d6d 100644
     let owner = plugin.to_owned();
     api.set(
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 56f5c58e..b5e5b6b8 100644
+index 5e04d4ad..06fd2ae8 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -221,6 +221,12 @@ pub enum Error {
+@@ -226,6 +226,12 @@ pub enum Error {
        expected: String,
        actual:   String,
     },
@@ -176,7 +176,7 @@ index 56f5c58e..b5e5b6b8 100644
  }
  
  pub struct State {
-@@ -1070,6 +1076,70 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+@@ -1103,6 +1109,70 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
     add(name, bytes, &download, None)
  }
  
@@ -248,7 +248,7 @@ index 56f5c58e..b5e5b6b8 100644
  pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, Error> {
     let name = installer::name_of(file, &[file], None).map_err(|err| {
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index b22b1cac..a830100e 100644
+index 811cc134..c840bcd2 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
 @@ -147,7 +147,7 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
@@ -260,7 +260,7 @@ index b22b1cac..a830100e 100644
     Installed,
     /// The user kept the running copy over an update that adds these.
     Declined(Vec<Permission>),
-@@ -701,7 +701,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -734,7 +734,7 @@ fn restore_permissions(update: &Update) -> Vec<String> {
  }
  
  /// A plugin as the site ships it.
@@ -269,7 +269,7 @@ index b22b1cac..a830100e 100644
     Js(String),
     Wasm(Vec<u8>),
  }
-@@ -726,7 +726,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
+@@ -759,7 +759,7 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
  
  /// Installs `fetched` as plugin `name`, asking `allow` first when it reaches
  /// past what the user agreed to.
