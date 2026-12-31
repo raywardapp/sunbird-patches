@@ -1,7 +1,7 @@
-From 4badc473a2bd239a1e8f285322779bd2b2e6f2ee Mon Sep 17 00:00:00 2001
+From 62f40346d9435d4abb9f109d8b4e3f8f0d7d957b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 06:16:23 +0000
-Subject: [PATCH 048/135] runtime: remove /debug from desktop
+Subject: [PATCH 048/133] runtime: remove /debug from desktop
 
 This patch removes upstream's /debug command from the desktop runtime.
 That command posts the recent log and the device details to a Discord
@@ -21,14 +21,14 @@ built-in command has that name.
  crates/runtime-desktop/src/js/commands.rs     |   5 -
  crates/runtime-desktop/src/lib.rs             |  28 ----
  crates/runtime-desktop/src/os.rs              |   1 +
- crates/runtime-mobile/src/about.rs            |  27 +++-
+ crates/runtime-mobile/src/about.rs            |  25 ++++
  crates/runtime-mobile/src/crash.rs            |   3 +-
  crates/runtime-mobile/src/lib.rs              |  25 ----
  crates/runtime/src/debug.rs                   | 131 ------------------
  crates/runtime/src/lib.rs                     |   1 -
  crates/runtime/src/platform.rs                |   6 -
  crates/runtime/src/wasm/commands.rs           |   4 +-
- 12 files changed, 33 insertions(+), 215 deletions(-)
+ 12 files changed, 32 insertions(+), 214 deletions(-)
  delete mode 100644 crates/runtime/src/debug.rs
 
 diff --git a/crates/runtime-desktop/src/commands.rs b/crates/runtime-desktop/src/commands.rs
@@ -107,10 +107,10 @@ index 6e66b75e..2298d945 100644
     };
     drop(registry);
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index f34f7faa..64381571 100644
+index 6d0e3d6b..9d52e024 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -2005,34 +2005,6 @@ impl Platform for Desktop {
+@@ -2100,34 +2100,6 @@ impl Platform for Desktop {
        }
     }
  
@@ -146,7 +146,7 @@ index f34f7faa..64381571 100644
        &self,
        title: Option<&str>,
 diff --git a/crates/runtime-desktop/src/os.rs b/crates/runtime-desktop/src/os.rs
-index 266e920a..00f81c9c 100644
+index 9696c67b..4abeefc0 100644
 --- a/crates/runtime-desktop/src/os.rs
 +++ b/crates/runtime-desktop/src/os.rs
 @@ -51,6 +51,7 @@ pub trait DesktopOs {
@@ -158,12 +158,12 @@ index 266e920a..00f81c9c 100644
  
     /// Whether the primary mouse button is down right now, where the OS says.
 diff --git a/crates/runtime-mobile/src/about.rs b/crates/runtime-mobile/src/about.rs
-index c37f3da8..991ebd97 100644
+index a79ac441..f4febe81 100644
 --- a/crates/runtime-mobile/src/about.rs
 +++ b/crates/runtime-mobile/src/about.rs
-@@ -2,8 +2,33 @@
- 
- use std::ffi::CStr;
+@@ -5,6 +5,31 @@ use std::{
+    sync::OnceLock,
+ };
  
 +/// The System, Device and Discord lines.
 +pub fn lines() -> Vec<(&'static str, String)> {
@@ -186,16 +186,13 @@ index c37f3da8..991ebd97 100644
 +            read(c"ro.product.model")
 +         ),
 +      ),
-+      ("Discord", running().unwrap_or_else(|err| err)),
++      ("Discord", running().map_or_else(|err| err, str::to_owned)),
 +   ]
 +}
 +
  /// The running Discord's version name and code, as its manifest says.
--pub fn running() -> Result<String, String> {
-+fn running() -> Result<String, String> {
-    let base = crate::host::base_apk().map_err(|err| err.to_string())?;
-    let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
-    let info = patcher::manifest_info(map.bytes()).map_err(|err| err.to_string())?;
+ pub fn running() -> Result<&'static str, String> {
+    static RUNNING: OnceLock<String> = OnceLock::new();
 diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
 index a9988077..b48b2d47 100644
 --- a/crates/runtime-mobile/src/crash.rs
@@ -218,10 +215,10 @@ index a9988077..b48b2d47 100644
        .into_keys()
        .collect::<Vec<_>>();
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index 2b1211b8..32f3b043 100644
+index 017930fe..9130010b 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -464,31 +464,6 @@ impl Platform for Mobile {
+@@ -498,31 +498,6 @@ impl Platform for Mobile {
        debug::ROUTES
     }
  
@@ -246,7 +243,7 @@ index 2b1211b8..32f3b043 100644
 -               property(c"ro.product.model")
 -            ),
 -         ),
--         ("Discord", about::running().unwrap_or_else(|err| err)),
+-         ("Discord", about::running().map_or_else(|err| err, str::to_owned)),
 -      ]
 -   }
 -
@@ -391,7 +388,7 @@ index 8ac72bb6..00000000
 -   .into_bytes())
 -}
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 657b41ea..3cd8d383 100644
+index 05d93877..31780537 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -49,7 +49,6 @@ pub mod capabilities;
@@ -403,10 +400,10 @@ index 657b41ea..3cd8d383 100644
  pub mod favorites;
  pub mod fetch;
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 737d2c0b..b8269134 100644
+index d5dfa8e2..25981bc2 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
-@@ -1483,12 +1483,6 @@ pub trait Platform: Sync {
+@@ -1546,12 +1546,6 @@ pub trait Platform: Sync {
        ""
     }
  
@@ -420,7 +417,7 @@ index 737d2c0b..b8269134 100644
     /// [`crate::wasm_button_pressed`].
     fn mount_button(
 diff --git a/crates/runtime/src/wasm/commands.rs b/crates/runtime/src/wasm/commands.rs
-index d79903e9..fb35c4ca 100644
+index 52310d4e..a65460b0 100644
 --- a/crates/runtime/src/wasm/commands.rs
 +++ b/crates/runtime/src/wasm/commands.rs
 @@ -381,9 +381,7 @@ impl Guest {

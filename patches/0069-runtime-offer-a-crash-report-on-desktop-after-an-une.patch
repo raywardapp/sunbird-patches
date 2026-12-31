@@ -1,28 +1,33 @@
-From 1fd33bd1477c5e4a46696ecd464540a3b0d5eeaa Mon Sep 17 00:00:00 2001
+From 4c4b1f0d1227d0831e434e32d4949cb02929b00b Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 11:04:28 +0000
-Subject: [PATCH 069/135] runtime: offer a crash report on desktop after an
+Subject: [PATCH 069/133] runtime: offer a crash report on desktop after an
  unexpected close
 
 On Linux, Sunbird writes a file named running in its home before plugins
-load. Discord quits through _exit(0). The runtime catches _exit and
-removes the file when the status is 0 and the process is the one that
-marked the run. A crash or a kill leaves the file, and the next start
-shows a banner that offers a crash report.
+load. Discord quits through _exit(0), which safe mode already catches.
+That hook now also removes the file when the main thread of the process
+that marked the run ends it with status 0. When Discord hangs, its
+watchdog calls _exit(0) from another thread, so the file stays. When the
+runtime restarts Discord, it calls exit(0), which the hook does not see,
+so an on_exit handler removes the file too. A crash, a hang or a kill
+leaves the file, and the next start shows a banner that offers a crash
+report.
 
 A click on the banner saves a crash report and opens its folder. When
 Sunbird cannot draw the banner, a system notification tells the user
 where to save the report. The banner title, icon and duration are shared
 with Android.
 ---
- crates/runtime-desktop/src/backdrop.rs |   2 +-
- crates/runtime-desktop/src/crash.rs    | 122 +++++++++++++++++++++++++
- crates/runtime-desktop/src/js/ui.rs    |   6 +-
- crates/runtime-desktop/src/lib.rs      |  22 +++--
- crates/runtime-desktop/src/notices.rs  |  72 +++++++++------
- crates/runtime-mobile/src/crash.rs     |   6 +-
- crates/runtime/src/crash.rs            |   6 ++
- 7 files changed, 193 insertions(+), 43 deletions(-)
+ crates/runtime-desktop/src/backdrop.rs  |   2 +-
+ crates/runtime-desktop/src/crash.rs     | 189 ++++++++++++++++++++++++
+ crates/runtime-desktop/src/js/ui.rs     |   6 +-
+ crates/runtime-desktop/src/lib.rs       |  22 +--
+ crates/runtime-desktop/src/notices.rs   |  72 +++++----
+ crates/runtime-desktop/src/safe_mode.rs |   5 +
+ crates/runtime-mobile/src/crash.rs      |   6 +-
+ crates/runtime/src/crash.rs             |   6 +
+ 8 files changed, 265 insertions(+), 43 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/backdrop.rs b/crates/runtime-desktop/src/backdrop.rs
 index 1d00c29b..2f87cb56 100644
@@ -38,10 +43,10 @@ index 1d00c29b..2f87cb56 100644
        actions,
        toast: false,
 diff --git a/crates/runtime-desktop/src/crash.rs b/crates/runtime-desktop/src/crash.rs
-index deac44cd..f80b680a 100644
+index deac44cd..b86ad3fe 100644
 --- a/crates/runtime-desktop/src/crash.rs
 +++ b/crates/runtime-desktop/src/crash.rs
-@@ -67,3 +67,125 @@ fn save() -> Result<(), String> {
+@@ -67,3 +67,192 @@ fn save() -> Result<(), String> {
     crate::gpui_theme::open_dir(home);
     Ok(())
  }
@@ -79,6 +84,8 @@ index deac44cd..f80b680a 100644
 +      let path = CString::new(marker.as_os_str().as_bytes()).expect("a path has no NUL");
 +      // SAFETY: `getpid` has no preconditions.
 +      let _ = MARKER.set((unsafe { libc::getpid() }, path));
++      // SAFETY: `exited` ignores its argument and only unlinks one file.
++      unsafe { on_exit(exited, std::ptr::null_mut()) };
 +      match fs::File::create_new(&marker) {
 +         Ok(_) => return,
 +         Err(err) if err.kind() == ErrorKind::AlreadyExists => {},
@@ -106,12 +113,14 @@ index deac44cd..f80b680a 100644
 +      }
 +   }
 +
-+   /// Discord quits through `_exit(0)`, which skips `atexit`, and a crash
-+   /// re-raises its signal instead, so only a clean quit removes the mark.
-+   #[unsafe(no_mangle)]
-+   pub extern "C" fn _exit(status: libc::c_int) -> ! {
-+      // SAFETY: `getpid`, `unlink` and `exit_group` are async-signal-safe, and
-+      // the path is a NUL-terminated string that lives as long as the process.
++   /// Removes the mark when the process that marked the run ends with status 0.
++   /// The `_exit` hook in [`crate::safe_mode`] runs this, so it makes only
++   /// async-signal-safe calls. The hook runs it only on the main thread,
++   /// because Discord's watchdog ends a hung client with status 0 from another
++   /// thread.
++   pub fn ended(status: libc::c_int) {
++      // SAFETY: `getpid` and `unlink` are async-signal-safe, and the path is a
++      // NUL-terminated string that lives as long as the process.
 +      unsafe {
 +         if status == 0
 +            && let Some((pid, marker)) = MARKER.get()
@@ -119,59 +128,122 @@ index deac44cd..f80b680a 100644
 +         {
 +            libc::unlink(marker.as_ptr());
 +         }
-+         libc::syscall(libc::SYS_exit_group, status);
 +      }
-+      unreachable!("exit_group returned")
++   }
++
++   /// When the runtime restarts Discord, `recovery::restart` calls `exit(0)`.
++   /// glibc then ends the process with its own `_exit`, which the hook does not
++   /// see.
++   extern "C" fn exited(status: libc::c_int, _: *mut libc::c_void) {
++      ended(status);
++   }
++
++   unsafe extern "C" {
++      /// glibc's `atexit` that also gets the exit status.
++      fn on_exit(
++         callback: extern "C" fn(libc::c_int, *mut libc::c_void),
++         arg: *mut libc::c_void,
++      ) -> libc::c_int;
 +   }
 +
 +   #[cfg(test)]
 +   mod tests {
-+      use std::path::Path;
++      const CASE: &str = "SUNBIRD_EXIT_CASE";
++      const DIR: &str = "SUNBIRD_EXIT_DIR";
 +
-+      /// Forks a child that runs `child` and then calls `_exit(status)`, and
-+      /// returns whether the mark in `dir` is still there after the child
-+      /// exits.
-+      fn mark_after_child_exits(dir: &Path, child: impl FnOnce(), status: libc::c_int) -> bool {
-+         // SAFETY: the child takes no lock but malloc's, which glibc resets in
-+         // the child after `fork`, and then exits.
-+         let pid = unsafe { libc::fork() };
-+         if pid == 0 {
-+            child();
-+            // SAFETY: `_exit` resolves to the hook above and ends the child.
-+            unsafe { libc::_exit(status) };
++      /// Runs [`exit_case`] for `case` in a new test process, which has no
++      /// mark or exit handler from other tests. Returns the exit status and
++      /// whether the mark is still there.
++      fn run_case(case: &str) -> (i32, bool) {
++         let dir = std::env::temp_dir().join(format!("sunbird-exit-{case}-{}", std::process::id()));
++         let _ = std::fs::remove_dir_all(&dir);
++         std::fs::create_dir_all(&dir).unwrap();
++         let status = std::process::Command::new(std::env::current_exe().unwrap())
++            .args([
++               "--exact",
++               "crash::running::tests::exit_case",
++               "--test-threads=1",
++            ])
++            .env(CASE, case)
++            .env(DIR, &dir)
++            .stdout(std::process::Stdio::null())
++            .status()
++            .unwrap();
++         let marked = dir.join(super::RUNNING).exists();
++         std::fs::remove_dir_all(&dir).unwrap();
++         (status.code().unwrap(), marked)
++      }
++
++      /// Runs `end` in a forked child, which must end with status 0. The
++      /// child's only thread is its main thread.
++      fn in_child(end: impl FnOnce()) {
++         // SAFETY: the test harness's main thread waits on a channel and holds
++         // no lock that `end`, the exit handlers or the stdio flush of `exit`
++         // take in the child.
++         unsafe {
++            let pid = libc::fork();
++            if pid == 0 {
++               end();
++               libc::abort();
++            }
++            assert!(pid > 0);
++            let mut wait = 0;
++            assert_eq!(libc::waitpid(pid, &raw mut wait, 0), pid);
++            assert!(libc::WIFEXITED(wait) && libc::WEXITSTATUS(wait) == 0);
 +         }
-+         assert!(pid > 0);
-+         let mut wait = 0;
-+         // SAFETY: `pid` is this process's child.
-+         assert_eq!(unsafe { libc::waitpid(pid, &raw mut wait, 0) }, pid);
-+         assert!(libc::WIFEXITED(wait) && libc::WEXITSTATUS(wait) == status);
-+         dir.join(super::RUNNING).exists()
++      }
++
++      /// Marks the run, then ends as `SUNBIRD_EXIT_CASE` says. Without it, this
++      /// test does nothing. The test harness runs it off the main thread, as
++      /// Discord's watchdog ends a hung client.
++      #[test]
++      fn exit_case() {
++         let Ok(case) = std::env::var(CASE) else {
++            return;
++         };
++         let mark = || super::mark(std::path::Path::new(&std::env::var(DIR).unwrap()));
++         if case == "quit" {
++            return in_child(|| {
++               mark();
++               // SAFETY: this ends the child.
++               unsafe { libc::_exit(0) }
++            });
++         }
++         mark();
++         // SAFETY: each call ends its process.
++         unsafe {
++            match case.as_str() {
++               "watchdog" => libc::_exit(0),
++               "crash" => libc::_exit(1),
++               "restart" => libc::exit(0),
++               "fail" => libc::exit(1),
++               "children" => {
++                  for exit in [libc::_exit, libc::exit] {
++                     in_child(|| exit(0));
++                  }
++                  libc::_exit(3)
++               },
++               _ => unreachable!("no case {case}"),
++            }
++         }
 +      }
 +
 +      #[test]
 +      fn only_a_clean_exit_by_the_marking_process_removes_the_mark() {
-+         let root = std::env::temp_dir().join(format!("sunbird-mark-{}", std::process::id()));
-+         let [clean, crashed, forked] = ["clean", "crashed", "forked"].map(|name| root.join(name));
-+         for dir in [&clean, &crashed, &forked] {
-+            std::fs::create_dir_all(dir).unwrap();
-+         }
-+         assert!(!mark_after_child_exits(&clean, || super::mark(&clean), 0));
-+         assert!(mark_after_child_exits(
-+            &crashed,
-+            || super::mark(&crashed),
-+            1
-+         ));
-+         super::mark(&forked);
-+         assert!(mark_after_child_exits(&forked, || {}, 0));
-+         std::fs::remove_dir_all(&root).unwrap();
++         assert_eq!(run_case("quit"), (0, false));
++         assert_eq!(run_case("watchdog"), (0, true));
++         assert_eq!(run_case("restart"), (0, false));
++         assert_eq!(run_case("crash"), (1, true));
++         assert_eq!(run_case("fail"), (1, true));
++         assert_eq!(run_case("children"), (3, true));
 +      }
 +   }
 +}
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 591ef4c1..514356be 100644
+index 1813836c..aba2a4ef 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
-@@ -4157,7 +4157,11 @@ fn notify<'js>(
+@@ -4172,7 +4172,11 @@ fn notify<'js>(
        icon,
        accent,
        duration,
@@ -185,10 +257,10 @@ index 591ef4c1..514356be 100644
        actions: Vec::new(),
        toast: false,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index e502844a..b5023536 100644
+index 85fcbe84..7576f947 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -1885,6 +1885,8 @@ impl Platform for Desktop {
+@@ -1980,6 +1980,8 @@ impl Platform for Desktop {
  
     fn before_plugins(&self, home: &Path) {
        phoenix_runtime::crash::keep_log(home);
@@ -197,7 +269,7 @@ index e502844a..b5023536 100644
        // The desktop loader installs no panic hook, unlike Android's.
        std::panic::set_hook(Box::new(|info| log::error!("{info}")));
     }
-@@ -1902,21 +1904,21 @@ impl Platform for Desktop {
+@@ -1997,21 +1999,21 @@ impl Platform for Desktop {
        picture: Option<phoenix_runtime::BannerPicture<'_>>,
     ) {
        let shown = notices::show(notices::Notice {
@@ -355,6 +427,22 @@ index bde8bbfc..abc81226 100644
        }
     }
  }
+diff --git a/crates/runtime-desktop/src/safe_mode.rs b/crates/runtime-desktop/src/safe_mode.rs
+index 1bdabf8a..8a583ea4 100644
+--- a/crates/runtime-desktop/src/safe_mode.rs
++++ b/crates/runtime-desktop/src/safe_mode.rs
+@@ -164,6 +164,11 @@ unsafe extern "C" fn _exit(code: c_int) -> ! {
+       /// libc's `_exit` under its C name, which this library doesn't replace.
+       fn _Exit(code: c_int) -> !;
+    }
++   // SAFETY: gettid and getpid take no arguments and only read this thread's
++   // IDs.
++   if unsafe { libc::gettid() == libc::getpid() } {
++      crate::crash::running::ended(code);
++   }
+    if code == 0
+       && let Some((main, file)) = CLEAN_QUIT.get()
+       // SAFETY: gettid takes no arguments and reads this thread's ID.
 diff --git a/crates/runtime-mobile/src/crash.rs b/crates/runtime-mobile/src/crash.rs
 index a3b346ac..7bcd0d95 100644
 --- a/crates/runtime-mobile/src/crash.rs

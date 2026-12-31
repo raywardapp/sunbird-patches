@@ -1,7 +1,7 @@
-From 4f2a01265be941e132b85b0fa1a5ae1b86d0dab5 Mon Sep 17 00:00:00 2001
+From a37e314ebdfc971b42edb067f0662be2c2e6cc64 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 09:39:56 +0000
-Subject: [PATCH 092/135] runtime: send a worker draw before Rust's next batch
+Subject: [PATCH 092/133] runtime: send a worker draw before Rust's next batch
  can reuse its nodes
 
 The worker drew plugin UI from the patch state and then released the
@@ -23,7 +23,7 @@ settings worker also builds its page ops under the UI lock.
  crates/runtime-mobile/src/bridge/mod.rs       |  22 ++--
  crates/runtime-mobile/src/icons.rs            |   2 +-
  crates/runtime-mobile/src/patches/banners.rs  |  22 +++-
- crates/runtime-mobile/src/patches/commands.rs |  69 ++++++----
+ crates/runtime-mobile/src/patches/commands.rs | 102 +++++++++-----
  .../src/patches/delete_confirm.rs             |  21 +--
  crates/runtime-mobile/src/patches/emoji.rs    |  45 ++++---
  crates/runtime-mobile/src/patches/events.rs   |   3 -
@@ -33,13 +33,13 @@ settings worker also builds its page ops under the UI lock.
  crates/runtime-mobile/src/patches/profile.rs  |  41 +++---
  crates/runtime-mobile/src/patches/worker.rs   | 124 ++++++++++--------
  crates/runtime-mobile/src/settings/mod.rs     |   6 +-
- 13 files changed, 217 insertions(+), 191 deletions(-)
+ 13 files changed, 243 insertions(+), 198 deletions(-)
 
 diff --git a/crates/runtime-mobile/src/bridge/mod.rs b/crates/runtime-mobile/src/bridge/mod.rs
-index 3b422da6..8ed4d99e 100644
+index c1b663eb..e6a9c902 100644
 --- a/crates/runtime-mobile/src/bridge/mod.rs
 +++ b/crates/runtime-mobile/src/bridge/mod.rs
-@@ -246,24 +246,20 @@ pub fn ready() -> bool {
+@@ -262,24 +262,20 @@ pub fn ready() -> bool {
     backend::ready()
  }
  
@@ -139,7 +139,7 @@ index 41c2fa7a..2b2c760c 100644
 -   ops
  }
 diff --git a/crates/runtime-mobile/src/patches/commands.rs b/crates/runtime-mobile/src/patches/commands.rs
-index 66803af3..93b8c5fc 100644
+index 6fbf5482..28b8f251 100644
 --- a/crates/runtime-mobile/src/patches/commands.rs
 +++ b/crates/runtime-mobile/src/patches/commands.rs
 @@ -39,6 +39,7 @@ use crate::{
@@ -150,16 +150,65 @@ index 66803af3..93b8c5fc 100644
           press_context,
           queue,
        },
-@@ -140,24 +141,26 @@ pub fn composer_text() -> Option<String> {
+@@ -135,25 +136,41 @@ pub fn composer_input() -> Option<i32> {
+    patches().mirror.sole_composer().map(|(id, _)| id)
  }
  
- /// Appends `text` to the open message box and sends whether one was open.
--pub(super) fn insert_composer(text: &str, answer: &std::sync::mpsc::SyncSender<bool>) -> Vec<Op> {
--   let current = patches()
--      .mirror
--      .composer()
--      .map(|(input, current)| (input, current.to_owned()));
--   let Some((input, current)) = current else {
+-/// Resolve the screen outside the lock, then check the input captured at
+-/// press time and use its text or ID under the same mirror lock.
+-fn composer<T>(
++/// The channel on screen that [`composer_in`] checks a target against. It takes
++/// the patches lock, so ask before holding it.
++fn screen_channel(target: Option<phoenix_runtime::ComposerTarget>) -> Option<String> {
++   target.and_then(|_| press_context(&Place::Screen).channel_id)
++}
++
++/// Checks the input captured at press time and uses its text or ID under the
++/// same mirror lock.
++fn composer_in<T>(
++   state: &Patches,
+    target: Option<phoenix_runtime::ComposerTarget>,
++   channel: Option<&str>,
+    read: impl FnOnce((i32, &str)) -> T,
+ ) -> Option<T> {
+    let Some(target) = target else {
+-      return patches().mirror.composer().map(read);
++      return state.mirror.composer().map(read);
+    };
+-   let channel = press_context(&Place::Screen).channel_id?;
++   let channel = channel?;
+    let input = target.input?;
+-   if channel.parse::<u64>().ok()? != target.channel {
++   if channel.parse::<u64>().ok()? != target.channel || state.channel.as_deref()? != channel {
+       return None;
+    }
+-   let state = patches();
+-   if state.channel.as_ref()? != &channel {
+-      return None;
+-   }
+-   state.mirror.sole_composer().filter(|&(id, _)| id == input).map(read)
++   state
++      .mirror
++      .sole_composer()
++      .filter(|&(id, _)| id == input)
++      .map(read)
++}
++
++fn composer<T>(
++   target: Option<phoenix_runtime::ComposerTarget>,
++   read: impl FnOnce((i32, &str)) -> T,
++) -> Option<T> {
++   let channel = screen_channel(target);
++   composer_in(&patches(), target, channel.as_deref(), read)
+ }
+ 
+ pub fn composer_visible(target: phoenix_runtime::ComposerTarget) -> bool {
+@@ -169,20 +186,25 @@ pub(super) fn insert_composer(
+    target: Option<phoenix_runtime::ComposerTarget>,
+    text: &str,
+    answer: &std::sync::mpsc::SyncSender<bool>,
+-) -> Vec<Op> {
+-   let Some((input, current)) = composer(target, |(id, text)| (id, text.to_owned())) else {
 -      let _ = answer.send(false);
 -      return Vec::new();
 -   };
@@ -172,13 +221,12 @@ index 66803af3..93b8c5fc 100644
 -   patches().mirror.set_composer_text(input, next.clone());
 -   let _ = answer.send(true);
 -   vec![force_text(input, &next)]
-+pub(super) fn insert_composer(text: &str, answer: &std::sync::mpsc::SyncSender<bool>) {
++) {
++   let channel = screen_channel(target);
 +   draw(|state| {
-+      let Some((input, current)) = state
-+         .mirror
-+         .composer()
-+         .map(|(input, current)| (input, current.to_owned()))
-+      else {
++      let Some((input, current)) = composer_in(state, target, channel.as_deref(), |(id, text)| {
++         (id, text.to_owned())
++      }) else {
 +         let _ = answer.send(false);
 +         return Vec::new();
 +      };
@@ -195,7 +243,7 @@ index 66803af3..93b8c5fc 100644
  }
  
  pub fn commands() -> Vec<Command> {
-@@ -392,7 +395,7 @@ pub fn force_text(input: i32, text: &str) -> Op {
+@@ -417,7 +439,7 @@ pub fn force_text(input: i32, text: &str) -> Op {
  
  /// Runs the commands and send interceptors on `text`, then sends what they
  /// left, or nothing.
@@ -204,7 +252,7 @@ index 66803af3..93b8c5fc 100644
     let context = press_context(&Place::Screen);
     let wasm_command = text.strip_prefix('/').and_then(|rest| {
        let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-@@ -437,7 +440,25 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
+@@ -462,7 +484,25 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
        patches().resent.push(frame.to_vec());
     }
     let delivered = match &sent {
@@ -231,7 +279,7 @@ index 66803af3..93b8c5fc 100644
        Sent::Text(text) => bridge::inject(&change_text(input, text)) && bridge::inject(frame),
        Sent::Unchanged => bridge::inject(frame),
     };
-@@ -445,14 +466,6 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
+@@ -470,14 +510,6 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
        patches().resent.retain(|sent| sent != frame);
        log::warn!("patches: the message box did not take the send back");
     }
@@ -427,7 +475,7 @@ index f3751c7b..d7e5e675 100644
        });
     if let Err(err) = spawned {
 diff --git a/crates/runtime-mobile/src/patches/mount.rs b/crates/runtime-mobile/src/patches/mount.rs
-index a0c6535c..865202a7 100644
+index c0653d11..aa03837b 100644
 --- a/crates/runtime-mobile/src/patches/mount.rs
 +++ b/crates/runtime-mobile/src/patches/mount.rs
 @@ -22,9 +22,9 @@ use crate::{
@@ -604,10 +652,10 @@ index 15c8f87d..15c351bc 100644
 +   }
  }
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index b0c2be12..ae5c94b9 100644
+index 315a7fd2..904e9bb1 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -129,8 +129,6 @@ pub enum Job {
+@@ -131,8 +131,6 @@ pub enum Job {
        place:        Place,
        index:        u32,
        text:         Option<String>,
@@ -616,7 +664,7 @@ index b0c2be12..ae5c94b9 100644
     },
     PageHeight {
        pager:        i32,
-@@ -324,24 +322,25 @@ pub fn try_queue(job: Job) -> bool {
+@@ -326,24 +324,25 @@ pub fn try_queue(job: Job) -> bool {
     sent
  }
  
@@ -650,7 +698,7 @@ index b0c2be12..ae5c94b9 100644
        Job::Send {
           contribution,
           place,
-@@ -352,11 +351,10 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -354,11 +353,10 @@ pub fn run(job: Job) -> Vec<Op> {
           body,
           items,
           answer,
@@ -664,7 +712,7 @@ index b0c2be12..ae5c94b9 100644
        },
        Job::OpenPage {
           id,
-@@ -364,35 +362,33 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -366,35 +364,33 @@ pub fn run(job: Job) -> Vec<Op> {
           sections,
        } => pages::open_sections(id, &title, sections),
        Job::OpenTree { id, title, root } => pages::open(id, &title, root),
@@ -699,7 +747,7 @@ index b0c2be12..ae5c94b9 100644
 +      Job::ArrangeComposer => draw(Patches::arrange_composer),
 +      Job::Pick { input, name } => draw(|state| state.pick(input, &name)),
        Job::Submit { input, text, frame } => commands::submit(input, &text, &frame),
-       Job::InsertComposer { text, answer } => commands::insert_composer(&text, &answer),
+       Job::InsertComposer(to, text, answer) => commands::insert_composer(to, &text, &answer),
        Job::Emoji { input, id, frame } => emoji::pick(input, &id, &frame),
        Job::Sticker { id, frame } => emoji::pick_sticker_press(&id, &frame),
 -      Job::RefreshPropPatches => patches().refresh_list_patches(),
@@ -709,7 +757,7 @@ index b0c2be12..ae5c94b9 100644
        Job::ViewEvent {
           node,
           event,
-@@ -410,12 +406,12 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -412,12 +408,12 @@ pub fn run(job: Job) -> Vec<Op> {
              message_id.as_deref(),
              mention,
              frame,
@@ -726,7 +774,7 @@ index b0c2be12..ae5c94b9 100644
        Job::DismissBanner(id) => banners::dismiss(id),
        Job::BannerPressed(id) => banners::pressed(id),
        Job::Mount {
-@@ -423,10 +419,10 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -425,10 +421,10 @@ pub fn run(job: Job) -> Vec<Op> {
           parent,
           before,
           node,
@@ -740,7 +788,7 @@ index b0c2be12..ae5c94b9 100644
        Job::MountCallback {
           mount,
           callback: id,
-@@ -434,29 +430,36 @@ pub fn run(job: Job) -> Vec<Op> {
+@@ -436,29 +432,36 @@ pub fn run(job: Job) -> Vec<Op> {
     }
  }
  
@@ -784,7 +832,7 @@ index b0c2be12..ae5c94b9 100644
  }
  
  /// What a menu at `place` is on.
-@@ -471,9 +474,9 @@ fn subject(place: &Place, context: &UiContext) -> Option<Subject> {
+@@ -473,9 +476,9 @@ fn subject(place: &Place, context: &UiContext) -> Option<Subject> {
     }
  }
  
@@ -796,7 +844,7 @@ index b0c2be12..ae5c94b9 100644
     }
     let target = patches()
        .contributions
-@@ -487,7 +490,7 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -489,7 +492,7 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
     if let Place::User(Some(user)) = &place
        && wasm::tab_opened(contribution, user)
     {
@@ -805,7 +853,7 @@ index b0c2be12..ae5c94b9 100644
     }
     let action = matches!(
        target,
-@@ -515,12 +518,12 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -517,12 +520,12 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        gone
     };
     if forget(true) {
@@ -820,7 +868,7 @@ index b0c2be12..ae5c94b9 100644
     }
     let (_, place) = key;
     let owned = match &place {
-@@ -529,7 +532,8 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -531,7 +534,8 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        Place::Message(id) | Place::User(Some(id)) => wasm::render(contribution, id),
        Place::MessageNear { .. } => {
           let Some(id) = &context.message_id else {
@@ -830,7 +878,7 @@ index b0c2be12..ae5c94b9 100644
           };
           wasm::render(contribution, id)
        },
-@@ -539,14 +543,14 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -541,14 +545,14 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        phoenix_runtime::engine()
           .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation))
     });
@@ -849,7 +897,7 @@ index b0c2be12..ae5c94b9 100644
     let known = patches().users.get(&place).cloned();
     let user = if let Some(user) = known {
        user
-@@ -560,7 +564,10 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -562,7 +566,10 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
                 Recipient::Nobody => None,
                 // Left out of `users`, so the next redraw looks again.
                 Recipient::Uncached => {
@@ -861,7 +909,7 @@ index b0c2be12..ae5c94b9 100644
                 },
              }
           },
-@@ -577,10 +584,12 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -579,10 +586,12 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
        user
     };
     let Some(user) = user else {
@@ -876,7 +924,7 @@ index b0c2be12..ae5c94b9 100644
     }
     let context = UiContext {
        user_id: Some(user),
-@@ -588,9 +597,9 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -590,9 +599,9 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
     };
     let outcome = phoenix_runtime::engine()
        .and_then(|engine| ui_evaluate(&engine, contribution, &place, &context, generation));
@@ -889,7 +937,7 @@ index b0c2be12..ae5c94b9 100644
  }
  
  /// A row of Phoenix's cache by its key, as JSON.
-@@ -671,7 +680,7 @@ fn view_event(
+@@ -688,7 +697,7 @@ fn view_event(
     message_id: Option<&str>,
     mention: Option<(MentionKey, usize)>,
     frame: Option<Vec<u8>>,
@@ -898,7 +946,7 @@ index b0c2be12..ae5c94b9 100644
     let context = message_id.map(|id| {
        let mut context = press_context(&Place::Message(id.to_owned()));
        if let Some(((name, index), count)) = mention {
-@@ -683,11 +692,11 @@ fn view_event(
+@@ -700,11 +709,11 @@ fn view_event(
     });
     let message = context.as_ref().and_then(|context| context.message.as_deref());
     if message.is_some_and(|message| double_tap::tapped(node, event, payload, message)) {
@@ -912,7 +960,7 @@ index b0c2be12..ae5c94b9 100644
     }
     let consumed = phoenix_runtime::engine().is_some_and(|engine| {
        view::view_event(
-@@ -709,7 +718,6 @@ fn view_event(
+@@ -726,7 +735,6 @@ fn view_event(
           log::warn!("patches: view event re-inject failed");
        }
     }

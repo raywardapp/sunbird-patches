@@ -1,7 +1,7 @@
-From 0612b0f6878733b1b4c51f4de60775a8e8371aa2 Mon Sep 17 00:00:00 2001
+From ad9e4be9c8e438185712114ff9d6ea20745a2ed6 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 08:48:24 +0000
-Subject: [PATCH 068/135] runtime: keep a desktop settings page under its
+Subject: [PATCH 068/133] runtime: keep a desktop settings page under its
  subpage
 
 When a plugin settings page on desktop opens a subpage, the page stays
@@ -12,10 +12,10 @@ had, as on Android.
  1 file changed, 484 insertions(+), 140 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index ba44eaaf..084f51da 100644
+index 264368bd..e9f92d31 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -914,6 +914,9 @@ struct RenderFrame {
+@@ -928,6 +928,9 @@ struct RenderFrame {
     animating:   bool,
     interactive: bool,
     instance_id: u64,
@@ -25,7 +25,7 @@ index ba44eaaf..084f51da 100644
  }
  
  /// What [`ModalState::dismiss`] closed.
-@@ -929,6 +932,9 @@ struct ModalState {
+@@ -943,6 +946,9 @@ struct ModalState {
     closing:     Option<ActiveModal>,
     transition:  Option<Transition>,
     instance_id: u64,
@@ -35,7 +35,7 @@ index ba44eaaf..084f51da 100644
     /// Mounted sheets, oldest first. The newest shows when no page, dialog or
     /// editor is open.
     sheets:      Vec<Arc<Sheet>>,
-@@ -941,6 +947,7 @@ impl ModalState {
+@@ -955,6 +961,7 @@ impl ModalState {
           closing:     None,
           transition:  None,
           instance_id: 0,
@@ -43,7 +43,7 @@ index ba44eaaf..084f51da 100644
           sheets:      Vec::new(),
        }
     }
-@@ -949,9 +956,12 @@ impl ModalState {
+@@ -963,9 +970,12 @@ impl ModalState {
        self.active.is_some() || self.closing.is_some()
     }
  
@@ -58,7 +58,7 @@ index ba44eaaf..084f51da 100644
        let slot = match self.active.as_mut() {
           Some(
              ActiveModal::Page { id: cur, spec }
-@@ -970,9 +980,18 @@ impl ModalState {
+@@ -984,9 +994,18 @@ impl ModalState {
           ) if *cur == id => spec,
           _ => return false,
        };
@@ -79,7 +79,7 @@ index ba44eaaf..084f51da 100644
        }
        true
     }
-@@ -998,6 +1017,9 @@ impl ModalState {
+@@ -1012,6 +1031,9 @@ impl ModalState {
              self.transition = Some(Transition::open(now));
           }
        }
@@ -89,7 +89,7 @@ index ba44eaaf..084f51da 100644
        self.closing = None;
        self.active = Some(modal);
     }
-@@ -1014,6 +1036,7 @@ impl ModalState {
+@@ -1028,6 +1050,7 @@ impl ModalState {
              | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
           ) if under.as_ref().is_some_and(|(cur, _)| *cur == id) => {
              *under = None;
@@ -97,7 +97,7 @@ index ba44eaaf..084f51da 100644
              true
           },
           _ => false,
-@@ -1037,6 +1060,15 @@ impl ModalState {
+@@ -1051,6 +1074,15 @@ impl ModalState {
           self.closing = Some(taken);
           self.transition = Some(Transition::close_from(pos, vel, now));
        }
@@ -113,7 +113,7 @@ index ba44eaaf..084f51da 100644
        true
     }
  
-@@ -1110,11 +1142,13 @@ impl ModalState {
+@@ -1124,11 +1156,13 @@ impl ModalState {
              None => (1.0, false),
           };
           return Some(RenderFrame {
@@ -127,7 +127,7 @@ index ba44eaaf..084f51da 100644
           });
        }
        let closing = self.closing.as_mut()?;
-@@ -1129,15 +1163,21 @@ impl ModalState {
+@@ -1143,15 +1177,21 @@ impl ModalState {
           return None;
        }
        Some(RenderFrame {
@@ -149,7 +149,7 @@ index ba44eaaf..084f51da 100644
  fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
     match modal {
        ActiveModal::Page { id, spec } => Snapshot::Page(*id, spec.clone()),
-@@ -1362,6 +1402,8 @@ struct PageFieldState {
+@@ -1376,6 +1416,8 @@ struct PageFieldState {
     reported: VecDeque<String>,
     /// A value a panel update set, written on the box's next frame.
     write:    Option<String>,
@@ -158,7 +158,7 @@ index ba44eaaf..084f51da 100644
  }
  
  /// Reports kept per box. An echo further behind than this is written.
-@@ -1513,7 +1555,12 @@ pub fn recycle_fields(sections: Option<u64>, nodes: &[u64]) {
+@@ -1527,7 +1569,12 @@ pub fn recycle_fields(sections: Option<u64>, nodes: &[u64]) {
     fields.retain(|id, field| {
        let open = !prefixes.iter().any(|prefix| id.starts_with(prefix));
        if !open {
@@ -172,7 +172,7 @@ index ba44eaaf..084f51da 100644
        }
        open
     });
-@@ -1565,7 +1612,12 @@ pub fn keep_page_fields(owner: u64, kept: &[KeptField]) {
+@@ -1579,7 +1626,12 @@ pub fn keep_page_fields(owner: u64, kept: &[KeptField]) {
     fields.retain(|id, field| {
        let keep = !id.starts_with(&prefix) || kept_ids.contains(id.as_str());
        if !keep {
@@ -186,7 +186,7 @@ index ba44eaaf..084f51da 100644
           retired.push(id.clone());
        }
        keep
-@@ -1823,7 +1875,7 @@ fn ensure_page_field(
+@@ -1837,7 +1889,7 @@ fn ensure_page_field(
                 FREE_FIELDS
                    .lock()
                    .unwrap_or_else(PoisonError::into_inner)
@@ -195,7 +195,7 @@ index ba44eaaf..084f51da 100644
                 (old, typed)
              })
           },
-@@ -1886,6 +1938,7 @@ fn ensure_page_field(
+@@ -1900,6 +1952,7 @@ fn ensure_page_field(
                 written: None,
                 given: old.given,
                 reported: old.reported,
@@ -203,7 +203,7 @@ index ba44eaaf..084f51da 100644
              }
           },
           None => {
-@@ -1898,6 +1951,7 @@ fn ensure_page_field(
+@@ -1912,6 +1965,7 @@ fn ensure_page_field(
                 given: String::new(),
                 reported: VecDeque::new(),
                 write: None,
@@ -211,7 +211,7 @@ index ba44eaaf..084f51da 100644
              }
           },
        }
-@@ -2188,6 +2242,7 @@ pub fn drag_live() -> bool {
+@@ -2202,6 +2256,7 @@ pub fn drag_live() -> bool {
  // ---------------------------------------------------------------------------
  
  static MODAL_CLOSE_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_close_callback as *const c_void);
@@ -219,7 +219,7 @@ index ba44eaaf..084f51da 100644
  static MODAL_SWITCH_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_switch_callback as *const c_void);
  static MODAL_SELECT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_select_callback as *const c_void);
  static SWATCH_PICK_VTBL: RcFnVtbl = RcFnVtbl::for_u64(swatch_pick_callback as *const c_void);
-@@ -2816,6 +2871,13 @@ unsafe extern "C" fn modal_close_callback(
+@@ -2830,6 +2885,13 @@ unsafe extern "C" fn modal_close_callback(
     let _ = std::panic::catch_unwind(close_active);
  }
  
@@ -233,7 +233,7 @@ index ba44eaaf..084f51da 100644
  /// A modal `Switch`'s `on_change`, with the Rust ABI of the `Fn::call` slot
  /// it fills, like `gpui::switch_callback`.
  unsafe fn modal_switch_callback(
-@@ -4589,9 +4651,8 @@ fn make_modal_button(
+@@ -4616,9 +4678,8 @@ fn make_modal_button(
     label: &str,
     variant: BtnVariant,
     size: BtnSize,
@@ -244,7 +244,7 @@ index ba44eaaf..084f51da 100644
     gpui::build_raw_button(
        id,
        label,
-@@ -4602,18 +4663,15 @@ fn make_modal_button(
+@@ -4629,18 +4690,15 @@ fn make_modal_button(
     )
  }
  
@@ -272,7 +272,7 @@ index ba44eaaf..084f51da 100644
  }
  
  fn mono_span(text: &str, argb: u32) -> Option<RawDiv> {
-@@ -4949,7 +5007,16 @@ pub unsafe fn draw_page_body(
+@@ -4976,7 +5034,16 @@ pub unsafe fn draw_page_body(
     app: *mut c_void,
  ) -> Option<RawDiv> {
     let _scope = scope_actions(page);
@@ -290,7 +290,7 @@ index ba44eaaf..084f51da 100644
  }
  
  /// `root`'s nodes drawn outside a body, in a floating panel's header,
-@@ -4987,12 +5054,17 @@ pub unsafe fn draw_page_nodes(
+@@ -5014,12 +5081,17 @@ pub unsafe fn draw_page_nodes(
  const HEADER_SECTION: usize = usize::MAX;
  
  #[expect(clippy::too_many_lines, reason = "one arm per section kind")]
@@ -308,7 +308,7 @@ index ba44eaaf..084f51da 100644
     window: *mut c_void,
     app: *mut c_void,
     interactive: bool,
-@@ -5021,6 +5093,11 @@ fn build_page_body(
+@@ -5048,6 +5120,11 @@ fn build_page_body(
                 };
                 let size = b.size.unwrap_or(BtnSize::Small);
                 let drawn = b.icon.as_ref().and_then(|icon| {
@@ -320,7 +320,7 @@ index ba44eaaf..084f51da 100644
                    icon_button(
                       &b.label,
                       Some(icon),
-@@ -5028,7 +5105,7 @@ fn build_page_body(
+@@ -5055,7 +5132,7 @@ fn build_page_body(
                       Some(size),
                       false,
                       false,
@@ -329,7 +329,7 @@ index ba44eaaf..084f51da 100644
                    )
                 });
                 row = if let Some(btn) = drawn {
-@@ -5039,14 +5116,17 @@ fn build_page_body(
+@@ -5066,14 +5143,17 @@ fn build_page_body(
                       ButtonStyle::Primary => BtnVariant::Primary,
                       _ => BtnVariant::Secondary,
                    };
@@ -351,7 +351,7 @@ index ba44eaaf..084f51da 100644
                 };
              }
              crate::floating_panels::leave_press_to_control(&mut row);
-@@ -5144,7 +5224,7 @@ fn build_page_body(
+@@ -5171,7 +5251,7 @@ fn build_page_body(
              checked,
              on_toggle,
           } => {
@@ -360,7 +360,7 @@ index ba44eaaf..084f51da 100644
              if let Some(mut row) = gpui::build_raw_switch(
                 id,
                 label,
-@@ -5194,6 +5274,7 @@ fn build_page_body(
+@@ -5221,6 +5301,7 @@ fn build_page_body(
                 recording: *recording,
                 on_edit,
                 on_reset: on_reset.as_ref(),
@@ -368,7 +368,7 @@ index ba44eaaf..084f51da 100644
              };
              body = gpui::push_div(body, gpui::push_div(block, keybind.build()?));
           },
-@@ -5213,12 +5294,12 @@ fn build_page_body(
+@@ -5240,12 +5321,12 @@ fn build_page_body(
                 multiline: *multiline,
                 on_change,
              };
@@ -383,7 +383,7 @@ index ba44eaaf..084f51da 100644
              });
              body = push_section(body, card_section(title.as_deref(), rows)?, frame);
           },
-@@ -5255,6 +5336,8 @@ struct Keybind<'a> {
+@@ -5282,6 +5363,8 @@ struct Keybind<'a> {
     recording: bool,
     on_edit:   &'a OnPress,
     on_reset:  Option<&'a OnPress>,
@@ -392,7 +392,7 @@ index ba44eaaf..084f51da 100644
  }
  
  impl Keybind<'_> {
-@@ -5287,15 +5370,21 @@ impl Keybind<'_> {
+@@ -5314,15 +5397,21 @@ impl Keybind<'_> {
        if let Some(text) = plain_text_div(&shown, color, 14.0) {
           field = gpui::push_div(field, text);
        }
@@ -417,7 +417,7 @@ index ba44eaaf..084f51da 100644
           );
        }
        let (label, variant) = if self.recording {
-@@ -5303,13 +5392,12 @@ impl Keybind<'_> {
+@@ -5330,13 +5419,12 @@ impl Keybind<'_> {
        } else {
           ("Edit Keybind", BtnVariant::Secondary)
        };
@@ -433,7 +433,7 @@ index ba44eaaf..084f51da 100644
        );
        Some(gpui::push_div(field, buttons))
     }
-@@ -6393,17 +6481,22 @@ impl Tree<'_> {
+@@ -6428,17 +6516,22 @@ impl Tree<'_> {
        };
        let key = node.key;
        let on_event = Arc::clone(self.on_event);
@@ -459,7 +459,7 @@ index ba44eaaf..084f51da 100644
     }
  
     fn input(
-@@ -6515,7 +6608,7 @@ const GROUP_RADIUS: f32 = 10.0;
+@@ -6550,7 +6643,7 @@ const GROUP_RADIUS: f32 = 10.0;
  const DIVIDER_INSET: f32 = 56.0;
  
  /// One row of a [`ModalSection::Group`], drawn with element id `id`.
@@ -468,7 +468,7 @@ index ba44eaaf..084f51da 100644
     let mut div = match row {
        ModalRow::Switch {
           id: switch_id,
-@@ -6525,7 +6618,7 @@ fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
+@@ -6560,7 +6653,7 @@ fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
           checked,
           on_toggle,
        } => {
@@ -477,7 +477,7 @@ index ba44eaaf..084f51da 100644
           let picture = image.as_ref().and_then(|(uri, aspect_ratio)| {
              gpui::image_styled(uri, |s| {
                 s.length(s.at.size[0], gpui_px(ROW_IMAGE_HEIGHT * aspect_ratio));
-@@ -6586,7 +6679,7 @@ fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
+@@ -6621,7 +6714,7 @@ fn group_row(row: &ModalRow, id: &str) -> Option<RawDiv> {
           });
           line = gpui::push_div(line, lead);
           line = gpui::push_div(line, item_end(value.as_deref(), *checked, *opens)?);
@@ -486,7 +486,7 @@ index ba44eaaf..084f51da 100644
              pressable_row(&mut line, on_press);
           }
           line
-@@ -7011,12 +7104,18 @@ fn field_block(
+@@ -7046,12 +7139,18 @@ fn field_block(
     app: *mut c_void,
     description: Option<&str>,
     field: &PageFieldSpec<'_>,
@@ -508,7 +508,7 @@ index ba44eaaf..084f51da 100644
        let mut wrap = gpui::raw_div()?;
        gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
        crate::floating_panels::leave_press_to_control(&mut wrap);
-@@ -7027,6 +7126,46 @@ fn field_block(
+@@ -7062,6 +7161,46 @@ fn field_block(
     Some(block)
  }
  
@@ -555,7 +555,7 @@ index ba44eaaf..084f51da 100644
  /// Section `id`'s text box: made and filled with `initial` the first time,
  /// filled again after [`refill_page_fields`], and its text handed to
  /// `on_change` whenever it differs from the last frame's.
-@@ -7178,6 +7317,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7213,6 +7352,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        animating,
        interactive,
        instance_id,
@@ -564,7 +564,7 @@ index ba44eaaf..084f51da 100644
     } = active_modal().render_frame(Instant::now())?;
     if animating {
        schedule_next_frame(window, app);
-@@ -7188,16 +7329,16 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7223,16 +7364,16 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), child);
     };
     let footer_button = |id: &str, label: &str, variant: BtnVariant, action: ModalAction| {
@@ -589,7 +589,7 @@ index ba44eaaf..084f51da 100644
        Snapshot::Sheet(sheet) => {
           let mut card = crate::sheet::card(&sheet, interactive)?;
           let alpha = progress.clamp(0.0, 1.0);
-@@ -7216,79 +7357,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7251,79 +7392,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        },
        // By the page's own id rather than the modal's, which a replacement
        // keeps: a slider settling on the old page would draw in the new one.
@@ -670,7 +670,7 @@ index ba44eaaf..084f51da 100644
        Snapshot::Choice(spec) => {
           // A dialog's options are its footer buttons, the first one rightmost
           // like Discord's own confirms. A picker keeps its list in the body.
-@@ -7332,6 +7401,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7367,6 +7436,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
              &spec,
              instance_id,
              BodyWidth::Fitted(PAGE_WIDTH),
@@ -678,7 +678,7 @@ index ba44eaaf..084f51da 100644
              window,
              app,
              interactive,
-@@ -7506,7 +7576,135 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7541,7 +7611,135 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        },
     };
  
@@ -815,7 +815,7 @@ index ba44eaaf..084f51da 100644
     let close_rc = gpui::alloc_rc_u64(0)?;
  
     // Build `mana_html::hosted::modal::Modal`.
-@@ -7520,7 +7718,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7555,7 +7753,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        m.put(at.subtitle, SharedString::from_str(&sub));
     }
     m.put(at.on_close, close_rc);
@@ -824,7 +824,7 @@ index ba44eaaf..084f51da 100644
     // SAFETY: `modal_child_div`, `modal_footer_button` and `modal_into_any`
     // take the `Modal` by value and return it through buffers that fit it.
     let modal_any = unsafe {
-@@ -7540,7 +7738,6 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7575,7 +7773,6 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     };
  
     let alpha = progress.clamp(0.0, 1.0);
@@ -832,7 +832,7 @@ index ba44eaaf..084f51da 100644
     let mut card = gpui::raw_div()?;
     // Keep ScaleFade mounted at progress 1.0 once settled so layout does not shift.
     let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
-@@ -7556,24 +7753,52 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7591,24 +7788,52 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
              }
           });
           // Without ScaleFade the card carries the instance, so a new one
@@ -896,7 +896,7 @@ index ba44eaaf..084f51da 100644
  }
  
  const SCRIM: [f32; 4] = [0.0, 0.0, 0.0, 0.68];
-@@ -7935,6 +8160,125 @@ mod tests {
+@@ -7970,6 +8195,125 @@ mod tests {
        }
     }
  

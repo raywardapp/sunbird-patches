@@ -1,7 +1,7 @@
-From 91e39aa92906959ee516a7ef884e130f8303e074 Mon Sep 17 00:00:00 2001
+From f7c67351e1fac138fd57f2534a8c0e53e05b5bf5 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 20:39:55 +0000
-Subject: [PATCH 045/135] runtime: author accessories draw after the name in
+Subject: [PATCH 045/133] runtime: author accessories draw after the name in
  desktop message headers
 
 On Desktop Phoenix for Linux x86_64, addMessageAccessory with placement
@@ -32,10 +32,10 @@ draw only the text of an author accessory under the content.
  7 files changed, 838 insertions(+), 48 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index 84bfd6fc..26912afa 100644
+index dbf88348..53a95258 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -1154,7 +1154,7 @@ impl Style {
+@@ -1162,7 +1162,7 @@ impl Style {
     fn put<T>(&self, field: usize, value: T) {
        if field + size_of::<T>() <= self.at.bytes {
           // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes that
@@ -45,7 +45,7 @@ index 84bfd6fc..26912afa 100644
        }
     }
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index c9e83afe..bc02b97f 100644
+index 669cf472..abd17ecc 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -12,6 +12,11 @@
@@ -165,7 +165,7 @@ index c9e83afe..bc02b97f 100644
  
  /// The name style's scale, which Discord gives its chrome too: px times the
  /// zoom, without the chat font size the rem size also carries.
-@@ -427,6 +470,8 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -433,6 +476,8 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        return;
     }
     let frame = frame.island(phoenix_hook::x86::Abi::of(image).arg(2));
@@ -174,7 +174,7 @@ index c9e83afe..bc02b97f 100644
     for (site, detour) in sites.into_iter().zip(detours) {
        // SAFETY: runs from `prepare` before Discord threads execute; the island
        // only sets the third argument register, which the two-argument
-@@ -434,12 +479,14 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -440,12 +485,14 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        // stored above.
        match unsafe { image.hook_call(site, &frame, detour) } {
           Ok(target) if target == child_node => {
@@ -189,7 +189,7 @@ index c9e83afe..bc02b97f 100644
     install_name_tint(image, &tinted);
  }
  
-@@ -551,6 +598,45 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -557,6 +604,45 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
     if svg.size > LEAF_WORDS * 8 {
        return Err(format!("the node SVG leaf is {:#x} bytes", svg.size));
     }
@@ -235,7 +235,7 @@ index c9e83afe..bc02b97f 100644
     // SAFETY: decoded from Discord's own calls with these signatures: two
     // handles; `out`, path and the float size; the handle and the leaf's
     // address.
-@@ -561,9 +647,10 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -567,9 +653,10 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
              svg_new:    std::mem::transmute::<usize, SvgNewFn>(svg.new),
              push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
              svg_color:  svg.color,
@@ -247,7 +247,7 @@ index c9e83afe..bc02b97f 100644
        }
     };
     let sites = found.sites.iter().map(|site| site.site).collect();
-@@ -757,15 +844,246 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
+@@ -768,15 +855,246 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
     drawn
  }
  
@@ -502,7 +502,7 @@ index c9e83afe..bc02b97f 100644
  }
  
  /// Only a clickable header needs a holder around its icons. The holder's
-@@ -874,8 +1192,9 @@ fn append_text(
+@@ -885,8 +1203,9 @@ fn append_text(
  }
  
  /// `child_node` adding the name wrapper, then the decorations' icons, or
@@ -514,7 +514,7 @@ index c9e83afe..bc02b97f 100644
  unsafe extern "C" fn name_detour<const SITE: usize>(
     node: *mut c_void,
     child: *mut c_void,
-@@ -885,21 +1204,34 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -896,21 +1215,34 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
        return node;
     };
     // SAFETY: forwards `child_node`'s own arguments.
@@ -559,7 +559,7 @@ index c9e83afe..bc02b97f 100644
  }
  
  /// The box header icons get: the name's line height, or [`ICON_SIZE`] where
-@@ -1311,4 +1643,63 @@ mod tests {
+@@ -1322,4 +1654,63 @@ mod tests {
        let len = usize::from_ne_bytes(cut.0[16..].try_into().unwrap());
        assert_eq!(len, SmolStr::MAX);
     }
@@ -639,7 +639,7 @@ index e37a25ee..5b477434 100644
     }
     drop(list);
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index 86a6a61d..f6e88846 100644
+index 73f005fd..a6601a74 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -54,6 +54,7 @@ use phoenix_runtime::{
@@ -912,10 +912,10 @@ index 86a6a61d..f6e88846 100644
     Ok(remove)
  }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index e0ba4606..7a48bf8c 100644
+index 5b7b0455..ad03106a 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2095,7 +2095,10 @@ declare namespace Phoenix {
+@@ -2130,7 +2130,10 @@ declare namespace Phoenix {
      /// draws only its icon inline after that mention, and its `name` in place of the one the
      /// mention shows, except for one in a spoiler that is still hidden. An inline icon takes no
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
@@ -1172,7 +1172,7 @@ index 2fb17982..e48f7fbc 100644
  mod tests {
     use super::{
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 156301e8..5d6b86af 100644
+index 20251293..b61664fc 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
 @@ -706,6 +706,25 @@ fn check(

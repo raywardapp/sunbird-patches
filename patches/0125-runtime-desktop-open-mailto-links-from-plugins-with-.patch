@@ -1,0 +1,58 @@
+From 069d73599c982f4ee8fb97f96983db5ba21431c9 Mon Sep 17 00:00:00 2001
+From: jaxron <126792083+jaxron@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 08:33:10 +0000
+Subject: [PATCH 125/133] runtime-desktop: open mailto links from plugins with
+ http
+
+On desktop, the URL opener accepted only https, http, discord and magnet
+links, so phoenix.ui.openUrl refused a mailto link.
+
+openUrl now gives a mailto link to the OS. A mailto link can carry an
+address, a subject and a body, and xdg-open prints a URL that no handler
+opens to standard error. The Linux host discards that output for all
+targets, including the plugins directory.
+---
+ crates/ui-desktop/src/lib.rs   | 4 +++-
+ crates/ui-desktop/src/linux.rs | 2 +-
+ 2 files changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/crates/ui-desktop/src/lib.rs b/crates/ui-desktop/src/lib.rs
+index a57737ea..4d7a7521 100644
+--- a/crates/ui-desktop/src/lib.rs
++++ b/crates/ui-desktop/src/lib.rs
+@@ -606,12 +606,13 @@ fn validate_url(url: &str) -> Result<(), Error> {
+    if starts("https://")
+       || starts("http://")
+       || starts("discord://")
++      || starts("mailto:")
+       || starts("magnet:?") && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+       Ok(())
+    } else {
+       Err(Error::Platform {
+-         message: "refusing to open non-web URL".to_owned(),
++         message: "refusing to open a URL with an unsupported scheme".to_owned(),
+       })
+    }
+ }
+@@ -760,6 +761,7 @@ mod tests {
+       assert!(open_url("file:///C:/Windows/notepad.exe").is_err());
+       assert!(open_url("javascript:alert(1)").is_err());
+       assert!(validate_url("HTTPS://example.invalid").is_ok());
++      assert!(validate_url("mailto:contact@example.com").is_ok());
+       assert!(validate_url("magnet:?bad arg").is_err());
+       assert!(
+          !open_url("file:///private")
+diff --git a/crates/ui-desktop/src/linux.rs b/crates/ui-desktop/src/linux.rs
+index 0d7293a6..b12bae22 100644
+--- a/crates/ui-desktop/src/linux.rs
++++ b/crates/ui-desktop/src/linux.rs
+@@ -559,7 +559,7 @@ impl DesktopHost for Host {
+    }
+ 
+    fn open(target: &str) -> Result<(), Error> {
+-      spawn_reaped(Command::new("xdg-open").arg(target))
++      spawn_reaped(Command::new("xdg-open").arg(target).stderr(Stdio::null()))
+    }
+ 
+    fn set_app_icon(icon: Option<&std::path::Path>) -> Result<(), Error> {

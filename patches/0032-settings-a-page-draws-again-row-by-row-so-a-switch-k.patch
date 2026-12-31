@@ -1,7 +1,7 @@
-From 39ad2d99fdb578a0096409a9a029ce9dba0a7c8a Mon Sep 17 00:00:00 2001
+From 5d1e89109c73c2f9bfecf809c393db6b18d33991 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 04:27:44 +0000
-Subject: [PATCH 032/135] settings: a page draws again row by row, so a switch
+Subject: [PATCH 032/133] settings: a page draws again row by row, so a switch
  keeps its node
 
 A page drew again in place only when every section kept its shape. In
@@ -43,12 +43,12 @@ title in another language.
  crates/runtime-mobile/src/settings/mod.rs    |  54 +-
  crates/runtime-mobile/src/settings/pages.rs  |   2 +
  crates/runtime-mobile/src/settings/plugin.rs |  71 ++-
- crates/runtime-mobile/src/settings/render.rs | 191 +++++--
+ crates/runtime-mobile/src/settings/render.rs | 195 +++++--
  crates/runtime-mobile/src/settings/rows.rs   |   3 +
  crates/runtime-mobile/src/settings/tests.rs  | 536 +++++++++++++++++++
  crates/runtime-mobile/src/settings/tree.rs   |  48 +-
  crates/runtime/phoenix.d.ts                  |   2 +
- 9 files changed, 801 insertions(+), 107 deletions(-)
+ 9 files changed, 803 insertions(+), 109 deletions(-)
  create mode 100644 crates/runtime-mobile/src/settings/tests.rs
 
 diff --git a/crates/runtime-mobile/src/settings/cards.rs b/crates/runtime-mobile/src/settings/cards.rs
@@ -145,7 +145,7 @@ index 622e3929..e94fae32 100644
  static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
  /// Set while a [`Job::Log`] is queued, so a burst of lines costs one update.
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index adeb10a1..ce704c38 100644
+index b49cb1fe..b81cb720 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -56,6 +56,7 @@ use crate::settings::{
@@ -288,7 +288,7 @@ index 022bdf7c..3325ffd9 100644
              .collect()
        },
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index ad74832a..02eb44f9 100644
+index 5efbca0f..66509358 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -1,12 +1,16 @@
@@ -560,8 +560,21 @@ index ad74832a..02eb44f9 100644
              content,
              slots,
              trees,
+@@ -829,10 +916,10 @@ mod tests {
+       let row = |on| switch_row(None, "Title", None, on, Press::OpenConsole, None);
+       for on in [true, false] {
+          let (old, mut new) = (row(!on), row(on));
+-         assert!(same_shape(&old, &new));
++         assert!(same_node(&old, &new));
+          let mut state = settings();
+          let mut ops = Vec::new();
+-         state.patch(&old, &mut new, &mut ops);
++         state.reconcile(&old, &mut new, None, &mut ops);
+          assert!(state.motion.is_empty());
+          let changed = ops
+             .iter()
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index cce5de4a..e726b8d8 100644
+index 2aed4468..d1fc4969 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
 @@ -38,6 +38,7 @@ use crate::{
@@ -1225,10 +1238,10 @@ index 6380e3b4..7fb80bdb 100644
  
  pub fn text(value: &str) -> Value {
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 9d6b3f05..a3d2491a 100644
+index 54b7cb56..993e2b8d 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1615,6 +1615,8 @@ declare namespace Phoenix {
+@@ -1640,6 +1640,8 @@ declare namespace Phoenix {
      kind?: string;
      props?: Record<string, unknown>;
      children?: SettingViewNode[];

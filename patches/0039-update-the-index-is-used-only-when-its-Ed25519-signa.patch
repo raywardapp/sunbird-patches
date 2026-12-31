@@ -1,7 +1,7 @@
-From 6fe0da986b8d1049d4c1bded996565e26031180b Mon Sep 17 00:00:00 2001
+From 784858df7e2acc591c84da588de3d1987c40bcfc Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Mon, 30 Nov 2026 13:29:57 +0000
-Subject: [PATCH 039/135] update: the index is used only when its Ed25519
+Subject: [PATCH 039/133] update: the index is used only when its Ed25519
  signature verifies
 
 The runtime uses Rayward's index.json for plugin updates and for the
@@ -28,10 +28,10 @@ RAYWARD_INDEX_PUBLIC_KEY that is not an Ed25519 public key in SPKI PEM.
  5 files changed, 262 insertions(+), 19 deletions(-)
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 75fdb735..73f4d630 100644
+index 7f02b697..af22972b 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -503,6 +503,32 @@ dependencies = [
+@@ -519,6 +519,32 @@ dependencies = [
   "subtle",
  ]
  
@@ -64,7 +64,7 @@ index 75fdb735..73f4d630 100644
  [[package]]
  name = "der"
  version = "0.8.3"
-@@ -564,6 +590,28 @@ dependencies = [
+@@ -580,6 +606,28 @@ dependencies = [
   "zeroize",
  ]
  
@@ -93,7 +93,7 @@ index 75fdb735..73f4d630 100644
  [[package]]
  name = "either"
  version = "1.19.0"
-@@ -672,6 +720,12 @@ dependencies = [
+@@ -688,6 +736,12 @@ dependencies = [
   "subtle",
  ]
  
@@ -106,8 +106,8 @@ index 75fdb735..73f4d630 100644
  [[package]]
  name = "filetime"
  version = "0.2.30"
-@@ -1326,6 +1380,8 @@ name = "phoenix-runtime"
- version = "0.8.8"
+@@ -1342,6 +1396,8 @@ name = "phoenix-runtime"
+ version = "0.8.9"
  dependencies = [
   "base64",
 + "base64ct",
@@ -115,7 +115,7 @@ index 75fdb735..73f4d630 100644
   "flub",
   "futures",
   "getrandom",
-@@ -1794,6 +1850,15 @@ version = "2.1.3"
+@@ -1814,6 +1870,15 @@ version = "2.1.3"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
  
@@ -212,10 +212,10 @@ index 4b304bc7..47fe8e6e 100644
 +   println!("cargo:rustc-env=RAYWARD_INDEX_PUBLIC_KEY={der}");
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 3c5e2cc6..657b41ea 100644
+index 7bc0303d..05d93877 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -223,6 +223,8 @@ pub enum Error {
+@@ -234,6 +234,8 @@ pub enum Error {
     Fetch(#[from] fetch::FetchError),
     #[error("index.json: {0}")]
     PluginIndex(#[source] serde_json::Error),
@@ -225,10 +225,10 @@ index 3c5e2cc6..657b41ea 100644
        "the plugin list is for runtime {index}, and this is runtime {runtime}. Rebuild Rayward \
         Phoenix on rayward.app/access/discord to get runtime {index}"
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index 031e506c..b8146fec 100644
+index 01072973..2478cca2 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
-@@ -15,9 +15,20 @@ use std::{
+@@ -14,9 +14,20 @@ use std::{
     thread,
  };
  
@@ -249,7 +249,7 @@ index 031e506c..b8146fec 100644
     permissions::{
        Permission,
        Permissions,
-@@ -256,7 +267,40 @@ pub fn install_listed(listed: &Listed) -> Result<crate::installer::Installed, cr
+@@ -273,7 +284,40 @@ pub fn install_listed(listed: &Listed) -> Result<crate::installer::Installed, cr
  
  fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
     let body = crate::fetch::get(&format!("{SITE}index.json"))?;
@@ -291,7 +291,7 @@ index 031e506c..b8146fec 100644
     // The index's plugins can call API that another runtime version lacks.
     if index.runtime != VERSION {
        *FOUND.lock().unwrap_or_else(PoisonError::into_inner) = None;
-@@ -268,6 +312,18 @@ fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
+@@ -285,6 +329,18 @@ fn fetch_plugins() -> Result<Vec<Listed>, crate::Error> {
     Ok(index.plugins)
  }
  
@@ -310,7 +310,7 @@ index 031e506c..b8146fec 100644
  /// Whether a plugin that needs loader `min_sunbird` is held back on [`BASE`].
  /// Versions are `<UTC date>-<hash>`, which sort by date first as strings.
  #[must_use]
-@@ -619,8 +675,109 @@ pub fn download_plugin(listed: &Listed) -> Result<String, String> {
+@@ -637,8 +693,109 @@ pub fn download_plugin(listed: &Listed) -> Result<String, String> {
  
  #[cfg(test)]
  mod tests {

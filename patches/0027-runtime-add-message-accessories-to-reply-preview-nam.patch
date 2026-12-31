@@ -1,7 +1,7 @@
-From 60a88e2f411839e5149390ba40782971223d44fd Mon Sep 17 00:00:00 2001
+From c539913dc5ef4b437960427995777d7cac91f7ab Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 14:11:15 +0000
-Subject: [PATCH 027/135] runtime: add message accessories to reply preview
+Subject: [PATCH 027/133] runtime: add message accessories to reply preview
  names and mentions
 
 The reply placement draws the accessory icon after the name in the reply
@@ -14,7 +14,7 @@ each name, the runtime draws the icon of the highest-priority
 contribution that gives one.
 ---
  crates/runtime-mobile/src/js/ui.rs            |   7 +
- .../src/patches/mention_icons.rs              | 368 ++++++++++++++++++
+ .../src/patches/mention_icons.rs              | 363 ++++++++++++++++++
  crates/runtime-mobile/src/patches/mod.rs      |  48 ++-
  crates/runtime-mobile/src/patches/sink.rs     |  95 ++++-
  crates/runtime-mobile/src/patches/slots.rs    | 119 +++++-
@@ -22,7 +22,7 @@ contribution that gives one.
  crates/runtime-mobile/src/patches/tints.rs    |  32 +-
  crates/runtime-mobile/src/patches/worker.rs   |  34 +-
  crates/runtime/phoenix.d.ts                   |  11 +-
- 9 files changed, 708 insertions(+), 61 deletions(-)
+ 9 files changed, 703 insertions(+), 61 deletions(-)
  create mode 100644 crates/runtime-mobile/src/patches/mention_icons.rs
 
 diff --git a/crates/runtime-mobile/src/js/ui.rs b/crates/runtime-mobile/src/js/ui.rs
@@ -59,10 +59,10 @@ index de4ba5b7..c29bc372 100644
        Target::Profile | Target::Tab | Target::TabPage => {
 diff --git a/crates/runtime-mobile/src/patches/mention_icons.rs b/crates/runtime-mobile/src/patches/mention_icons.rs
 new file mode 100644
-index 00000000..5ac26a02
+index 00000000..1cd43c33
 --- /dev/null
 +++ b/crates/runtime-mobile/src/patches/mention_icons.rs
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,363 @@
 +//! Plugin images after the user mentions in message text.
 +
 +use std::collections::HashMap;
@@ -237,12 +237,7 @@ index 00000000..5ac26a02
 +         out.push(Value::Obj(vec![
 +            (
 +               Prop::TEXT.key(),
-+               Value::Str(label.clone().unwrap_or_else(|| {
-+                  pieces
-+                     .first()
-+                     .map(|piece| piece.text.clone())
-+                     .unwrap_or_default()
-+               })),
++               Value::Str(label.clone().unwrap_or_else(|| pieces[0].text.clone())),
 +            ),
 +            (
 +               IMAGE.key(),
@@ -535,7 +530,7 @@ index ed74724e..20204d86 100644
           }) {
              state.pending.insert(key.clone());
 diff --git a/crates/runtime-mobile/src/patches/sink.rs b/crates/runtime-mobile/src/patches/sink.rs
-index a96ff4e9..4ee7a5e1 100644
+index 7004f865..4f20b34c 100644
 --- a/crates/runtime-mobile/src/patches/sink.rs
 +++ b/crates/runtime-mobile/src/patches/sink.rs
 @@ -59,7 +59,6 @@ use crate::{
@@ -889,7 +884,7 @@ index 2ffbce8c..64adc75b 100644
        // The content's tint waits for the last answer about the message, so
        // that answer draws it even when its own row stays hidden: the tint an
 diff --git a/crates/runtime-mobile/src/patches/targets.rs b/crates/runtime-mobile/src/patches/targets.rs
-index 66684875..a0a774fa 100644
+index b70a13c6..3a47a2be 100644
 --- a/crates/runtime-mobile/src/patches/targets.rs
 +++ b/crates/runtime-mobile/src/patches/targets.rs
 @@ -55,6 +55,10 @@ pub enum Target {
@@ -1092,10 +1087,10 @@ index 32b76f69..66cb3e27 100644
              continue;
           };
 diff --git a/crates/runtime-mobile/src/patches/worker.rs b/crates/runtime-mobile/src/patches/worker.rs
-index 3299ff3b..a60a26e8 100644
+index 015814ce..26602137 100644
 --- a/crates/runtime-mobile/src/patches/worker.rs
 +++ b/crates/runtime-mobile/src/patches/worker.rs
-@@ -490,17 +490,30 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -492,17 +492,30 @@ fn evaluate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
              | Target::ServerAction
        )
     );
@@ -1132,7 +1127,7 @@ index 3299ff3b..a60a26e8 100644
     let owned = match &place {
        _ if action => wasm::visible(contribution, subject(&place, &context)),
        _ if target == Some(Target::Status) => wasm::visible(contribution, None),
-@@ -542,7 +555,9 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
+@@ -544,7 +557,9 @@ fn decorate(contribution: ContributionId, place: Place, generation: u64) -> Vec<
                 },
              }
           },
@@ -1143,7 +1138,7 @@ index 3299ff3b..a60a26e8 100644
        };
        let mut state = patches();
        if state.users.len() >= RESULTS_CAP {
-@@ -838,10 +853,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
+@@ -855,10 +870,13 @@ fn place_context(place: &Place) -> (UiContext, bool) {
        (context.channel_id, context.message) = message(&id);
        context.message_id = Some(id);
     }
@@ -1159,10 +1154,10 @@ index 3299ff3b..a60a26e8 100644
        context.user_id.clone_from(id);
     }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 347a8010..6f39e52f 100644
+index ae967c2c..e4002d3a 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1521,6 +1521,8 @@ declare namespace Phoenix {
+@@ -1546,6 +1546,8 @@ declare namespace Phoenix {
      messageId: string;
      /// The message as Phoenix cached it, when it did.
      message?: Message;
@@ -1171,7 +1166,7 @@ index 347a8010..6f39e52f 100644
    }
  
    /// Where a plugin's menu row goes: before or after Discord's own `row`, or with it at the end of
-@@ -2012,9 +2014,14 @@ declare namespace Phoenix {
+@@ -2047,9 +2049,14 @@ declare namespace Phoenix {
      addAccountButton(options: ButtonOptions): ButtonRemover;
      /// A line under each message's content, after its timestamp with `placement: "header"`, or
      /// after its author's name with `placement: "author"`. It runs once per message and place,

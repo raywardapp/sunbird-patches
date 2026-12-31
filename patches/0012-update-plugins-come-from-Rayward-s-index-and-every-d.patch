@@ -1,63 +1,78 @@
-From 06c4f579c04949e6cf6a9a6a6dbe6a04fe07319f Mon Sep 17 00:00:00 2001
+From e3b24a7f53fd2fb2805538d093dede198c3d141a Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 17:17:43 +0000
-Subject: [PATCH 012/135] update: plugins come from Rayward's index, and every
+Subject: [PATCH 012/133] update: plugins come from Rayward's index, and every
  download is checked by sha256
 
 The update check and the install page read the plugin list from
 Rayward's index.json, which gives each bundle a title, a path and a
 sha256. The runtime refuses a bundle whose sha256 is not the value in
-the index, and it offers updates only from an index for this runtime. A
-newer runtime needs a new APK, so the update check never applies one.
+the index, and it offers updates only from an index for this runtime. The
+update check never applies a newer runtime.
 Plugin repositories that the user adds and Sunbird's plugin registry are
 not available on Android or desktop, so the install page and the desktop
 catalog list only Rayward's index. An imported plugin list installs from
 Rayward's index too.
-
-The desktop runtime no longer installs plugin updates at launch. Each
-installed copy whose sha256 is not in the index counts as an update, so
-that would replace a copy that the user edited. The launch check shows a
-notice, and the user starts the update.
 
 Installed wasm plugins no longer get updates. An update that adds a
 permission now asks first, also when the running copy declares no
 permissions. Only the bundled copy can grant what an update adds without
 a prompt.
 ---
+ AGENTS.md                                     |   3 +-
  Cargo.lock                                    |   1 -
  README.md                                     |   6 +-
  crates/runtime-desktop/src/gpui.rs            |  99 +--
  crates/runtime-desktop/src/gpui/catalog.rs    | 240 ++----
  crates/runtime-desktop/src/gpui/general.rs    |   2 +-
- crates/runtime-desktop/src/lib.rs             |   4 +-
+ crates/runtime-desktop/src/lib.rs             |   2 +-
  crates/runtime-desktop/src/theme_links.rs     |   8 +-
  crates/runtime-mobile/src/lib.rs              |   2 +-
- crates/runtime-mobile/src/settings/actions.rs | 162 +---
+ crates/runtime-mobile/src/settings/actions.rs | 170 +---
  crates/runtime-mobile/src/settings/mod.rs     |  14 -
  crates/runtime-mobile/src/settings/pages.rs   | 151 +---
  crates/runtime-mobile/src/settings/render.rs  |   7 +-
  crates/runtime/Cargo.toml                     |   3 +-
  crates/runtime/build.rs                       |   5 +
  crates/runtime/src/fetch.rs                   |   2 +-
+ crates/runtime/src/js/secrets.rs              |   2 +-
  crates/runtime/src/lib.rs                     |  92 +--
  crates/runtime/src/plugin_list.rs             |  18 +-
  crates/runtime/src/plugin_platform.rs         |   6 +-
  crates/runtime/src/plugin_registry.rs         | 195 -----
  crates/runtime/src/remote.rs                  |  19 +-
  crates/runtime/src/repos.rs                   | 758 ------------------
- crates/runtime/src/update.rs                  | 559 ++++---------
+ crates/runtime/src/secrets.rs                 |   8 +-
+ crates/runtime/src/update.rs                  | 518 ++++--------
  crates/runtime/src/wasm/database.rs           |   2 +-
  crates/runtime/src/wasm/mod.rs                |  44 +-
- 24 files changed, 326 insertions(+), 2073 deletions(-)
+ crates/runtime/src/wasm/secrets.rs            |   2 +-
+ 28 files changed, 333 insertions(+), 2046 deletions(-)
  delete mode 100644 crates/runtime/src/plugin_registry.rs
  delete mode 100644 crates/runtime/src/repos.rs
 
+diff --git a/AGENTS.md b/AGENTS.md
+index fbe337a4..109a1e88 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -49,10 +49,9 @@ Read this file before changing code. Every fact here cost someone hours to learn
+ | `crates/icon` | Icon drawing shared by the patcher and the desktop runtime: PNG decode, crop and resample, the launcher shapes, and ICO and ICNS writers. |
+ | `crates/stand-in*` | Fake gateway library and demo to test hooks without Discord. |
+ | `crates/plugin-harness` | Starts every built wasm plugin with no Discord, on the stand-in and a `Platform` that records each call and refuses the ones the client it runs as lacks (the recorder shares the runtime's checks for mobile buttons, menus and controls and for tweaks, but can't tell which UI components a build has). `plugin-harness <libstand_in.so> <events> <plugins dir> <host>` runs them as android, ios, linux, macos or windows (`Platform::host`, used for both plugin manifests and `running_on`) with the gateway events of one Discord build (`sigscan <binary> events`), and a plugin name as a fifth argument prints that plugin's calls. Circus's `plugins-<platform>` checks run it on the builds the `locators-<platform>` checks passed, so a plugin whose `init` fails or that subscribes to an event a pinned build lacks fails there, as does one that still holds a registration after it is turned off or that starts differently the second time. The stand-in must be a release build, since `ok_word` reads a stored constant out of its handlers. Its library is also what each plugin's own tests run on (`tests/plugins/<name>.rs` with `_` for `-`, listed as modules in `main.rs` beside them, which plain `cargo test` skips): `scenario!` runs its body once per client in `SUNBIRD_EVENTS`, each in a child process since the runtime starts once per process, against an `App` (`src/app.rs`) that presses menu rows and mounted buttons, delivers gateway events, scripts Discord's replies to requests, sets up servers, channels, messages, pings, mutes, friends and settings (`src/discord.rs`), and reads back requests, toasts, decorations and what is still unread. A scenario also fails when its plugin sent a write to the account's settings or read states itself (`Api::bypasses`), since those go through the client's own functions. They are the rows the plugins' SQL finds, in a `cache.sqlite` written from them before each query (`src/cache.rs`, shaped like 2498's on Linux), and Discord's own Mark As Read (`Platform::mark_read`) clears their read states and its own settings writes (`Platform::set_game_activity`, `Platform::set_account_switch`) change their settings. Those rows are also the contract with real builds: `plugin-harness probe <host:port>` reads up to 50 rows of each table the harness writes from a running client's cache through its debug shell (token in `SUNBIRD_DEBUG_TOKEN`, a guest's shell reached over `ssh -L`), fails when one no longer parses as the struct the harness writes there (`Table::check`), and prints the fields the client keeps that the struct lacks. The console blanks every string and number of a row before it leaves, so nothing of the account is printed. It also fails on a hook `/health` reports as not landed or a plugin that is on with an error, and only reads. `GET /plugins/<name>/buttons` lists the slots a plugin has a button in, and `POST` with `{"slot"}` presses one. Use Microcord as the only backend for live Phoenix tests. The isolated runner in `scripts/microcord/` starts a private PostgreSQL database and Microcord, seeds disposable users with a guild in the harness ID range, and writes the client's test profile. The harness calls Microcord REST directly, and the real client receives the corresponding events over Microcord's gateway. Both go to the same local server. Never log or publish the temporary profile. See [the live testing guide](scripts/microcord/README.md). A release build refuses to start with `LIBDISCORD_API_BASE` or `LIBDISCORD_GATEWAY_URL` set. Circus's `live-linux-x86_64` check (`nix/live.nix`) does all of that in a NixOS VM with no network on every patch set: the pinned Discord for Linux in an FHS env with the loader, a headless sway, a keyring, socat as the TLS proxy, every built plugin in Sunbird's `plugins` folder, then `plugin-harness live` (`src/live.rs`), which holds every step after the client starts: it waits for the account to sign in, turns on every plugin that is off but `supported` in `GET /plugins` (a plugin for other clients stays off and passes) and fails when one stays off or holds an error, runs the probe, opens the harness's channel by a `discord://` link, runs the canary and presses every plugin's buttons, has a second Microcord user send, edit and delete messages (24 of them made from seed 1, or from `SUNBIRD_LIVE_SEED` to try other ones), reads from Discord's cache that block-keywords and no-blocked-messages kept a message out and clear-urls took a tracker off a link, and has game-activity-toggle hide and show the game, each of which the fake must get as a write to `/users/@me/settings-proto/1`. It fails when a hook does not land on the real client, a plugin does not start, the client's cache rows stop fitting, a decoration is not drawn, or a plugin did something else with a message. A new step on the real client goes there, not in the Nix test script. `nix build .#checks.x86_64-linux.live-linux-x86_64 -L` runs it locally in under a minute once built. `.#checks.x86_64-linux.live-linux-x86_64.dev` is the same run on a `dev-fast` loader, 4 minutes after an edit where the release loader takes 10. Circus's `live-windows-x86_64` check (`nix/live-windows.nix`) runs the same `plugin-harness live` on the pinned Discord for Windows, in Validation OS (Microsoft's free Windows 11 for hardware labs, with cmd as its shell) under QEMU: Microcord and the TLS proxy stay on the builder, QEMU forwards `10.0.2.100` to them, a FAT disk carries Discord, the loader, the plugins and `nix/live-windows/run.cmd` in, and the result comes out on the serial port. The image is `GenImage.cmd`'s on Windows from the 26100.10068 ISO (every common package plus BenchMarkingToolsSupport, DeveloperTools and WPF-Support, and a startup command that runs `run.cmd` from whichever disk has one), added by hand to each builder's store (`nix-store --add-fixed sha256`) since only DISM on desktop Windows adds those packages. Voice is untested there, since the image has no `qwave.dll` or `xinput1_4.dll` and Discord says its installation is corrupt. `live-macos-aarch64` (`nix/live-macos.nix`) is the same check for the Mac builders, in a Tart guest cloned from Cirrus Labs' `macos-tahoe-vanilla` pinned by digest: Microcord and the TLS proxy stay on the builder and reach the guest through `ssh -R`, and `nix/live-macos/guest.sh` copies the pinned app the way `sunbird-macos.sh` does and puts the token in a keychain of its own, as the one `libdiscord:secrets` item macOS reads, with the copy on the item's list and its cdhash in the partition list so no prompt comes up. A build's user cannot boot a guest (Virtualization.framework answers -9 to a user with no desktop session), so a builder advertises the system feature `tart-guests` only while its signed-in user runs `nix/live-macos/guests.sh`, which boots a guest for each folder a build makes under `/Users/Shared/sunbird-live/asks`. Discord for macOS takes its roots from the system store alone, and macOS 26 with SIP on trusts a new root only after its password dialog, so the build types the image's password through Tart's own screen server (the guest's Screen Sharing cannot type into that dialog). The fixture also names the account as `desktop.main_account`, since macOS starts a second client that never connects and Sunbird ran its commands on that one. `plugin-harness probe <host:port> canary <canary.wasm>` installs `plugins/canary` (unlisted, built with `plugin-pack --dev plugins/canary`) for six seconds: it asks for a button in every slot, every decoration, a message menu row, a gateway subscription and the cache, logs what it got, and logs each decoration Discord then calls it to draw. Keep a text message and its header visible. The probe requires fresh draws of message content, markup and header, plus message text on desktop. It also fails on any refusal other than `not-on-this-platform`. A loader older than a decoration refuses it as `not-found-in-this-build`, which fails too. While the canary is in, `plugin-harness live` records the element ID paths Discord lays out (`/themes/elements`) and fails when a `composer-actions`, `account-actions` or `header-actions` button the canary got was never laid out or sits outside `emoji-tooltip`, `account-row` or `channel-header`. `nu scripts/test-plugins.nu --linux <discord-phoenix>` builds what they need and runs them, and circus's `plugin-tests` check runs them on each client's pin and the build before it. The `plugins-<platform>` and `plugin-tests` checks also take every plugin of sunbird-tools/plugins, the flake's `plugins` input (moved with `nix flake update plugins`), built against this checkout's SDK, so tests of those plugins live here too and run locally with `--plugins-repo <its checkout>`. |
+-| `plugins/*/src/lib.rs` | Bundled plugins, Rust crates in the `plugins/` workspace compiled to wasm components by `crates/plugin-pack` (driven by `web/tools/bundle-plugins.ts`, the only bundler `phoenix.nu` and `dev.ps1` use). `#[sunbird_sdk::plugin(..)]` carries the manifest (`description`, `version`, `author`, `platform`, `warning`, `unlisted`, `restart`, `min_sunbird`, `min_discord`) and `grants`, which `wit/worlds.wit` turns into the component's imports; a handler needing an undeclared grant fails to compile. `warning` shows on the site, `unlisted` keeps a plugin off the site and out of updates, and grants refuse APIs at compile time. `min_discord` (`YYYY-MM-DD`) is compared with the UTC day in Desktop Phoenix's Sentry release (`discord-desktop-phoenix@0.1.0-dev.<YYYYMMDDhhmmss>.g<hash>`, `locate::build_date`), which kept its shape on every OS while the file version went from 0.1.0.2498 to 2.0.2 and 2.0.101321; the mobile host library has no such day, so phones never hold a plugin back on it. Clients update a plugin only when its `version` is newer than the installed one (`plugin_versions` in `version.json`), so bump it with every change that should ship. |
++| `plugins/*/src/lib.rs` | Bundled plugins, Rust crates in the `plugins/` workspace compiled to wasm components by `crates/plugin-pack` (driven by `web/tools/bundle-plugins.ts`, the only bundler `phoenix.nu` and `dev.ps1` use). `#[sunbird_sdk::plugin(..)]` carries the manifest (`description`, `version`, `author`, `platform`, `warning`, `unlisted`, `restart`, `min_sunbird`, `min_discord`) and `grants`, which `wit/worlds.wit` turns into the component's imports; a handler needing an undeclared grant fails to compile. `warning` shows on the site, `unlisted` keeps a plugin off the site and out of updates, and grants refuse APIs at compile time. `min_discord` (`YYYY-MM-DD`) is compared with the UTC day in Desktop Phoenix's Sentry release (`discord-desktop-phoenix@0.1.0-dev.<YYYYMMDDhhmmss>.g<hash>`, `locate::build_date`), which kept its shape on every OS while the file version went from 0.1.0.2498 to 2.0.2 and 2.0.101321; the mobile host library has no such day, so phones never hold a plugin back on it. Clients offer an update for an installed JavaScript plugin when its sha256 differs from the one in Rayward's `index.json`. They do not update installed wasm plugins. |
+ | `docs/phoenix-356207.*` | Phoenix schema extracted from the APK by `scripts/extract-schema.py`: 29 view kinds, 855 props, 79 host modules with 433 methods, 109 events, 286 `ic_mana_*` icons, and accessibility ids. Read this before decompiling. |
+ | `web/` | What CI deploys to assets.sunbird.tools with a `site.tar.gz` that `sunbird-tools/site` builds from (patcher wasm, loader libs, plugin bundles, `version.json`). Builds before `76bc0d7` fetch the last three from sunbird.tools, so the site keeps serving them at the same paths. |
+-| `crates/runtime/src/plugin_registry.rs` | The official plugin registry at https://plugins.sunbird.tools/index.json. The client and site read the plain JSON index over HTTPS, check the SDK and plugin minimum builds and verify each download against its listed SHA-256. |
+ | `frida/` | Optional Frida gadget bootstrap for x86 debugging. |
+ | `scripts/mobile-colors.py` | Writes `slots.in` and `raw_aliases.in` from pinned Android, desktop, web and Themelings inputs, with a list for each build in `mobile-colors.json` (Android 359204 stands in for iOS 358.0, whose tables are byte-identical and whose IPA has no stable URL; circus's `mobile-colors-<build>` checks fail when one stops fitting); `--check <apk or ipa>` asks `sigscan colors` whether the lists fit another build. When an Android pin changes the slot count, add its build rather than replacing the one iOS uses. |
+ | `scripts/*.nu` | `phoenix.nu` builds, patches, and installs on a phone; `site.nu` builds the site's native libs and wasm. |
 diff --git a/Cargo.lock b/Cargo.lock
-index f475f480..f8554591 100644
+index 3cf3de29..6b3f24ea 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1326,7 +1326,6 @@ name = "phoenix-runtime"
- version = "0.8.8"
+@@ -1342,7 +1342,6 @@ name = "phoenix-runtime"
+ version = "0.8.9"
  dependencies = [
   "base64",
 - "crc32fast",
@@ -65,7 +80,7 @@ index f475f480..f8554591 100644
   "futures",
   "getrandom",
 diff --git a/README.md b/README.md
-index e4fcd8d7..b9cd67a9 100644
+index 0916e2bf..eb484df1 100644
 --- a/README.md
 +++ b/README.md
 @@ -57,9 +57,9 @@ On mobile, remove the Sunbird app as you would any other app.
@@ -80,7 +95,7 @@ index e4fcd8d7..b9cd67a9 100644
  
  <details>
  <summary>Bundled plugins</summary>
-@@ -351,7 +351,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
+@@ -358,7 +358,7 @@ The repository's bundler also builds a JavaScript plugin from TypeScript: `plugi
  - **Hooks:** gateway events are hooked by walking Phoenix's event registry by name and swapping handler pointers. On mobile, Sunbird works through Phoenix's UI-op bridge, with [sunhook](https://github.com/sunbird-tools/sunhook) inline hooks on Android and vtable swaps on iOS. On desktop it hooks GPUI builders, `libdiscord/crates/http` vtables, and native settings directly.
  - **Pre-release builds:** Phoenix is currently gated and changes often. Sunbird finds the gate and its other targets from strings and code shape rather than fixed offsets, patches the gate in current builds, and ships no-plugin desktop fallbacks for builds it has not caught up with yet.
  - **Signing:** Android builds are signed with an ECDSA P-256 key that the user holds, using APK Signature Scheme v3, so a build installs over an earlier one only when the same key signed both.
@@ -90,10 +105,10 @@ index e4fcd8d7..b9cd67a9 100644
  ## Building from source
  
 diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
-index a5ff9bf0..84bfd6fc 100644
+index 8f0ea220..dbf88348 100644
 --- a/crates/runtime-desktop/src/gpui.rs
 +++ b/crates/runtime-desktop/src/gpui.rs
-@@ -695,11 +695,7 @@ enum Action {
+@@ -702,11 +702,7 @@ enum Action {
     InstallFromFile,
     ExportPlugins,
     ImportPlugins,
@@ -106,7 +121,7 @@ index a5ff9bf0..84bfd6fc 100644
     ToggleTheme(String),
     ImportThemeFile,
     ImportThemeUrl,
-@@ -844,7 +840,6 @@ unsafe extern "C" fn button_callback(
+@@ -851,7 +847,6 @@ unsafe extern "C" fn button_callback(
  /// Runs a pressed button's or element's action. `window` and `app` are the
  /// live GPUI handles from the callback; actions that do not open a page or
  /// touch GPUI pass null for both.
@@ -114,7 +129,7 @@ index a5ff9bf0..84bfd6fc 100644
  fn run(action: Action, window: *mut c_void, app: *mut c_void) {
     let _ = std::panic::catch_unwind(move || {
        match action {
-@@ -893,17 +888,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+@@ -901,17 +896,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
           },
           Action::ChooseAppIcon => crate::app_icon::choose(),
           Action::ResetAppIcon(to) => crate::app_icon::reset(to),
@@ -133,7 +148,7 @@ index a5ff9bf0..84bfd6fc 100644
           Action::EditPluginCode(name) => {
              let Some(source) = phoenix_runtime::source(&name) else {
                 phoenix_ui_desktop::toast(&format!("Could not read source for {name}"));
-@@ -945,88 +930,16 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
+@@ -953,88 +938,16 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
           Action::DeleteIconPack(folder) => themes::confirm_delete_icon_pack(&folder),
           Action::OpenThemesFolder => themes::open_folder(),
           Action::OpenPluginsFolder => plugins::open_folder(),
@@ -539,19 +554,10 @@ index bc083f34..951e61e9 100644
           BtnVariant::Primary,
           Action::ApplyUpdates,
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 8a6c943c..18b27308 100644
+index 7c4239bd..e13d7f8d 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -1834,7 +1834,7 @@ impl Platform for Desktop {
-       }
-       let config = config::load();
-       if config.auto_update {
--         std::thread::spawn(phoenix_runtime::update::check_and_apply_plugins);
-+         phoenix_runtime::update::check();
-       }
-       if config.update_themes {
-          std::thread::spawn(theme_links::update_all);
-@@ -1895,7 +1895,7 @@ impl Platform for Desktop {
+@@ -1990,7 +1990,7 @@ impl Platform for Desktop {
     fn notify(&self, notice: Notice<'_>) {
        match notice {
           Notice::UpdateAvailable(update) => {
@@ -601,10 +607,10 @@ index 40676074..4c55531d 100644
     Ok(true)
  }
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index ec37035c..e2678b55 100644
+index e5b015bf..1f8b9a10 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -425,7 +425,7 @@ impl Platform for Mobile {
+@@ -459,7 +459,7 @@ impl Platform for Mobile {
           Notice::UpdateAvailable(update) => {
              let body = format!(
                 "Updated plugins: {}, tap to update now",
@@ -614,7 +620,7 @@ index ec37035c..e2678b55 100644
              banners::show_banner(
                 "Plugin updates available".to_owned(),
 diff --git a/crates/runtime-mobile/src/settings/actions.rs b/crates/runtime-mobile/src/settings/actions.rs
-index d535d666..d13094fa 100644
+index 1e60aa2f..d13094fa 100644
 --- a/crates/runtime-mobile/src/settings/actions.rs
 +++ b/crates/runtime-mobile/src/settings/actions.rs
 @@ -7,11 +7,6 @@ use phoenix_runtime::{
@@ -675,7 +681,7 @@ index d535d666..d13094fa 100644
        Press::PluginEntry(id) => crate::js::settings_entry_pressed(id),
        Press::OpenMain
        | Press::OpenPlugins
-@@ -532,157 +518,17 @@ fn listed(index: usize) {
+@@ -532,165 +518,17 @@ fn listed(index: usize) {
        .cloned();
     match present {
        None => {
@@ -806,6 +812,18 @@ index d535d666..d13094fa 100644
 -/// Asks before adding repository `input`, since its plugins run with the
 -/// user's Discord session and nobody has checked them.
 -fn confirm_repo(input: &str) -> bool {
+-   confirm(
+-      "Add this repository?",
+-      &format!(
+-         "Plugins from {input} run inside Discord as you: they can read your messages, send \
+-          messages and change your account. Sunbird does not review them. Add it only if you \
+-          trust whoever runs it."
+-      ),
+-      "Add repository",
+-   )
+-}
+-
+-fn confirm(title: &str, text: &str, action: &str) -> bool {
 -   use crate::patches::menu::{
 -      MenuItem,
 -      SheetBody,
@@ -819,16 +837,12 @@ index d535d666..d13094fa 100644
 -      }
 -   };
 -   let body = SheetBody {
--      text:      format!(
--         "Plugins from {input} run inside Discord as you: they can read your messages, send \
--          messages and change your account. Sunbird does not review them. Add it only if you \
--          trust whoever runs it."
--      ),
+-      text:      text.to_owned(),
 -      monospace: false,
 -      highlight: false,
 -   };
--   show(Some("Add this repository?".to_owned()), Some(body), vec![
--      item("Add repository", true),
+-   show(Some(title.to_owned()), Some(body), vec![
+-      item(action, true),
 -      item("Cancel", false),
 -   ]) == Some(0)
 -}
@@ -897,7 +911,7 @@ index b3002f0d..e1d54ad2 100644
                       | Field::IconUrl
                       | Field::Search(_)
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index eb5bd96f..945703e3 100644
+index adb2f642..63ac63c4 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -2,10 +2,6 @@
@@ -960,7 +974,7 @@ index eb5bd96f..945703e3 100644
 +      ];
        let mut sections = vec![column(12.0, form)];
        if matches!(self, Self::Theme | Self::Icons) {
-          let press = if self == Self::Theme {
+          let (label, press) = if self == Self::Theme {
 @@ -166,33 +142,6 @@ impl Import {
        if let Some((message, color)) = status {
           sections.push(line(message, *color));
@@ -1183,7 +1197,7 @@ index eb5bd96f..945703e3 100644
     sections
  }
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index 716127d6..63a2ec82 100644
+index 181d73cc..b1f9ea25 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -314,14 +314,11 @@ impl Settings {
@@ -1259,8 +1273,21 @@ index 943a506f..ff03b5d4 100644
     for scheme in ["http://", "https://"] {
        if location.get(..scheme.len()).is_some_and(|it| it.eq_ignore_ascii_case(scheme)) {
           return format!("{scheme}{}", &location[scheme.len()..]);
+diff --git a/crates/runtime/src/js/secrets.rs b/crates/runtime/src/js/secrets.rs
+index 0771db81..52ee362b 100644
+--- a/crates/runtime/src/js/secrets.rs
++++ b/crates/runtime/src/js/secrets.rs
+@@ -15,7 +15,7 @@ use crate::{
+       in_background,
+    },
+    permissions::Permissions,
+-   repos::plugin_name,
++   plugin_list::plugin_name,
+    secrets::{
+       Call,
+       MAX,
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 06fd2ae8..62703c6c 100644
+index a659bbdb..7b6b6b4f 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -16,7 +16,6 @@ use std::{
@@ -1288,10 +1315,10 @@ index 06fd2ae8..62703c6c 100644
  pub mod presence;
  pub mod remote;
 -pub mod repos;
+ mod secrets;
  mod settings;
  pub mod store;
- pub mod timestamps;
-@@ -220,11 +215,15 @@ pub enum Error {
+@@ -231,11 +226,15 @@ pub enum Error {
     NotUtf8 { url: String },
     #[error(transparent)]
     Fetch(#[from] fetch::FetchError),
@@ -1312,7 +1339,7 @@ index 06fd2ae8..62703c6c 100644
     },
     #[error("{url}: the download's sha256 is {actual}, not {expected}")]
     Checksum {
-@@ -626,11 +625,6 @@ pub fn intercept_response(
+@@ -637,11 +636,6 @@ pub fn intercept_response(
     }
  }
  
@@ -1324,7 +1351,7 @@ index 06fd2ae8..62703c6c 100644
  /// `bytes` as lowercase hex.
  #[must_use]
  pub fn hex(bytes: &[u8]) -> String {
-@@ -642,47 +636,15 @@ pub fn hex(bytes: &[u8]) -> String {
+@@ -653,47 +647,15 @@ pub fn hex(bytes: &[u8]) -> String {
        })
  }
  
@@ -1375,7 +1402,7 @@ index 06fd2ae8..62703c6c 100644
  }
  
  /// Whether a wasm plugin wants to see outgoing messages.
-@@ -1106,7 +1068,7 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
+@@ -1117,7 +1079,7 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
        installer::Link::Gist { id, anchor } => installer::gist(url, &id, anchor.as_deref())?,
     };
     let bytes = fetch::get(&download)?;
@@ -1384,7 +1411,7 @@ index 06fd2ae8..62703c6c 100644
  }
  
  /// [`install`] for a plugin updating itself.
-@@ -1123,7 +1085,7 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -1134,7 +1096,7 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
                 "{name} was removed or replaced before its update finished"
              ));
           }
@@ -1393,7 +1420,7 @@ index 06fd2ae8..62703c6c 100644
              update::Outcome::Installed => Ok(()),
              update::Outcome::Declined(adds) => {
                 Err(format!(
-@@ -1149,6 +1111,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
+@@ -1160,6 +1122,16 @@ pub fn install_named(url: &str, name: &str, sha256: &str, requested: &str) -> Re
     }
  }
  
@@ -1410,7 +1437,7 @@ index 06fd2ae8..62703c6c 100644
  /// The text at `url`, refused unless its sha256 is `sha256`.
  fn verified(url: &str, sha256: &str) -> Result<String, Error> {
     let bytes = fetch::get(url)?;
-@@ -1185,24 +1157,18 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
+@@ -1196,24 +1168,18 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed,
           other => other,
        }
     })?;
@@ -1438,7 +1465,7 @@ index 06fd2ae8..62703c6c 100644
           needs_restart(&name);
           return Ok(installer::Installed { name, replaced });
        }
-@@ -1215,7 +1181,6 @@ fn add(
+@@ -1226,7 +1192,6 @@ fn add(
     installer::check(&name, &source)?;
     let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
     save_source_locked(&name, source, true)?;
@@ -1446,7 +1473,7 @@ index 06fd2ae8..62703c6c 100644
     needs_restart(&name);
     Ok(installer::Installed { name, replaced })
  }
-@@ -1275,7 +1240,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8], reinstall: bool) -> Result<(), Err
+@@ -1286,7 +1251,6 @@ fn save_wasm_locked(name: &str, bytes: &[u8], reinstall: bool) -> Result<(), Err
     host.load_checked(
        name,
        wasm::Source::file(file, bytes),
@@ -1454,15 +1481,15 @@ index 06fd2ae8..62703c6c 100644
        choices,
        checked,
        state.storage_path(name),
-@@ -1376,7 +1340,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+@@ -1390,7 +1354,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
        let file = state.plugins_dir().join(format!("{name}.wasm"));
        std::fs::remove_file(&file).map_err(io_error(&file))?;
        native::forget(name);
 -      repos::record(name, None);
        let Some(prepared) = prepared else {
           host.unload(name);
-          return Ok(Uninstalled::Removed);
-@@ -1387,7 +1350,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
+          // Or it would come back with its old switch and settings once
+@@ -1407,7 +1370,6 @@ fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
     let file = state.plugins_dir().join(format!("{name}.js"));
     std::fs::remove_file(&file).map_err(io_error(&file))?;
     native::forget(name);
@@ -1471,7 +1498,7 @@ index 06fd2ae8..62703c6c 100644
  }
  
 diff --git a/crates/runtime/src/plugin_list.rs b/crates/runtime/src/plugin_list.rs
-index 7f82fa6b..1a12bc43 100644
+index 7f82fa6b..2862067e 100644
 --- a/crates/runtime/src/plugin_list.rs
 +++ b/crates/runtime/src/plugin_list.rs
 @@ -168,7 +168,7 @@ fn parse(bytes: &[u8]) -> Result<List, ListError> {
@@ -1515,7 +1542,7 @@ index 7f82fa6b..1a12bc43 100644
  }
  
 +/// Whether `name` is safe as a file stem under `plugins/`.
-+fn plugin_name(name: &str) -> bool {
++pub(crate) fn plugin_name(name: &str) -> bool {
 +   (1..=64).contains(&name.len())
 +      && name
 +         .bytes()
@@ -2553,19 +2580,44 @@ index 61d80856..00000000
 -      );
 -   }
 -}
+diff --git a/crates/runtime/src/secrets.rs b/crates/runtime/src/secrets.rs
+index 60bd3d56..30e42436 100644
+--- a/crates/runtime/src/secrets.rs
++++ b/crates/runtime/src/secrets.rs
+@@ -10,10 +10,8 @@ use std::sync::{
+ 
+ use crate::{
+    platform::SecretError,
+-   repos::{
+-      plugin_name,
+-      sha256,
+-   },
++   plugin_list::plugin_name,
++   sha256_hex,
+    update::Format,
+ };
+ 
+@@ -52,7 +50,7 @@ pub fn owner(format: Format, plugin: &str) -> Arc<str> {
+    if plugin_name(plugin) {
+       format!("{ext}__{plugin}").into()
+    } else {
+-      format!("{ext}_{}", sha256(plugin.as_bytes())).into()
++      format!("{ext}_{}", sha256_hex(plugin.as_bytes())).into()
+    }
+ }
+ 
 diff --git a/crates/runtime/src/update.rs b/crates/runtime/src/update.rs
-index c840bcd2..e14af30b 100644
+index 44c4004d..17351326 100644
 --- a/crates/runtime/src/update.rs
 +++ b/crates/runtime/src/update.rs
-@@ -1,11 +1,12 @@
+@@ -1,11 +1,11 @@
 -//! Checks for updates to installed plugins and verifies each download against
 -//! the site catalog.
 +//! Tells the user when Rayward's index lists plugin bundles that differ from
 +//! the installed ones.
 +//!
 +//! Plugin updates download each changed bundle, verify its sha256 against
-+//! `index.json` and hot-reload it. A newer runtime needs a new APK, so it is
-+//! never applied here.
++//! `index.json` and hot-reload it. The check never applies a newer runtime.
  
  use std::{
 -   collections::{
@@ -2576,7 +2628,7 @@ index c840bcd2..e14af30b 100644
     sync::{
        Mutex,
        MutexGuard,
-@@ -24,113 +25,51 @@ use crate::{
+@@ -24,101 +24,57 @@ use crate::{
  };
  /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
  pub const VERSION: &str = env!("PHOENIX_VERSION");
@@ -2698,27 +2750,20 @@ index c840bcd2..e14af30b 100644
 -/// How the site ships a plugin.
 -#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 -#[serde(rename_all = "lowercase")]
--pub enum Format {
--   #[default]
--   Js,
--   Wasm,
--}
--
--impl Format {
--   #[must_use]
--   pub const fn extension(self) -> &'static str {
--      match self {
--         Self::Js => "js",
--         Self::Wasm => "wasm",
--      }
--   }
 +   /// The bundle's path under [`SITE`].
 +   pub path:        String,
 +   pub sha256:      String,
++}
++
++/// What a plugin is made of, which keeps the secrets of a script and a
++/// component with the same name apart.
++#[derive(Clone, Copy)]
+ pub enum Format {
+-   #[default]
+    Js,
+    Wasm,
  }
- 
- /// The site's plugin list, fetched when the install page first opens.
-@@ -284,30 +223,11 @@ pub fn catalog_now() -> Catalog {
+@@ -284,30 +240,11 @@ pub fn catalog_now() -> Catalog {
  }
  
  fn load_catalog() -> Catalog {
@@ -2751,7 +2796,7 @@ index c840bcd2..e14af30b 100644
        },
     };
     *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = catalog.clone();
-@@ -316,26 +236,26 @@ fn load_catalog() -> Catalog {
+@@ -316,26 +253,26 @@ fn load_catalog() -> Catalog {
  }
  
  /// Installs a plugin the site lists.
@@ -2797,7 +2842,7 @@ index c840bcd2..e14af30b 100644
  }
  
  /// Whether a plugin that needs loader `min_sunbird` is held back on this one.
-@@ -387,76 +307,21 @@ fn is_day(date: &str) -> bool {
+@@ -387,76 +324,21 @@ fn is_day(date: &str) -> bool {
  
  /// Asks the site what this install lacks, and remembers it for [`found`].
  /// `None` means up to date.
@@ -2885,7 +2930,7 @@ index c840bcd2..e14af30b 100644
     FOUND
        .lock()
        .unwrap_or_else(PoisonError::into_inner)
-@@ -478,52 +343,20 @@ fn plugin_version(version: &str) -> Option<semver::Version> {
+@@ -478,7 +360,7 @@ fn plugin_version(version: &str) -> Option<semver::Version> {
     })
  }
  
@@ -2894,10 +2939,10 @@ index c840bcd2..e14af30b 100644
  #[must_use]
  pub fn newer_version(listed: &str, running: &str) -> Option<bool> {
     let listed = plugin_version(listed)?;
-    let running = plugin_version(running)?;
+@@ -486,44 +368,13 @@ pub fn newer_version(listed: &str, running: &str) -> Option<bool> {
     Some(listed.cmp_precedence(&running).is_gt())
  }
--
+ 
 -/// Downloads `plugins/<asset>` and checks that it starts with `magic` and
 -/// has CRC-32 `expected_crc`, for files `version.json` lists without a
 -/// version marker (the desktop launchers).
@@ -2940,7 +2985,7 @@ index c840bcd2..e14af30b 100644
     let answer = query();
     match &answer {
        Ok(Some(_)) => {},
-@@ -534,24 +367,13 @@ fn query_logged() -> Result<Option<Update>, String> {
+@@ -534,7 +385,7 @@ fn query_logged() -> Result<Option<Update>, String> {
  }
  
  fn announce(update: &Update) {
@@ -2949,39 +2994,7 @@ index c840bcd2..e14af30b 100644
     if let Some(platform) = crate::platform() {
        platform.notify(Notice::UpdateAvailable(update));
     }
- }
- 
- fn check_and_notify() {
--   check_and_notify_with(false);
--}
--
--/// [`check`] for launchers that update plugins on their own: what it finds is
--/// applied straight away, which hot-reloads the plugins, instead of offered.
--/// Blocks on the site, so it runs on a thread of its own.
--pub fn check_and_apply_plugins() {
--   check_and_notify_with(true);
--}
--
--fn check_and_notify_with(apply_plugins: bool) {
-    let Ok(Some(update)) = query_logged() else {
-       return;
-    };
-@@ -563,13 +385,7 @@ fn check_and_notify_with(apply_plugins: bool) {
-          platform.notify(Notice::PluginsUpdated(&restored));
-       }
-    }
--   let Some(update) = found() else {
--      return;
--   };
--   if apply_plugins {
--      log::info!("updating plugins on launch: {:?}", update.plugins);
--      apply_found(update);
--   } else {
-+   if let Some(update) = found() {
-       announce(&update);
-    }
- }
-@@ -611,31 +427,29 @@ pub fn apply() {
+@@ -594,15 +445,24 @@ pub fn apply() {
     thread::spawn(move || {
        // The last check ran when Discord started, and the site may have shipped
        // since, so what it found can be out of date by the time this runs.
@@ -3015,23 +3028,7 @@ index c840bcd2..e14af30b 100644
        };
        apply_update(slot, &update);
     });
- }
- 
--/// Applies an update that [`check_and_apply_plugins`] already found, without
--/// querying the site again.
--fn apply_found(update: Update) {
--   let Some(slot) = begin("Applying updates...") else {
--      log::info!("update apply: already running");
--      crate::toast("Update already in progress...");
--      return;
--   };
--   apply_update(slot, &update);
--}
--
- fn apply_update(slot: Slot, update: &Update) {
-    let mut updated_plugins = Vec::new();
-    let mut failed = Vec::new();
-@@ -645,9 +459,10 @@ fn apply_update(slot: Slot, update: &Update) {
+@@ -617,9 +477,10 @@ fn apply_update(slot: Slot, update: &Update) {
        update.plugins.len(),
        if update.plugins.len() == 1 { "" } else { "s" }
     ));
@@ -3045,7 +3042,7 @@ index c840bcd2..e14af30b 100644
        match installed {
           Ok(Outcome::Installed) => {
              log::info!("ota updated plugin {name}");
-@@ -687,12 +502,9 @@ fn apply_update(slot: Slot, update: &Update) {
+@@ -659,12 +520,9 @@ fn apply_update(slot: Slot, update: &Update) {
  fn forget_updated(updated: &[String]) {
     let mut guard = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(pending) = guard.as_mut() {
@@ -3060,7 +3057,7 @@ index c840bcd2..e14af30b 100644
        if pending.plugins.is_empty() {
           *guard = None;
        }
-@@ -700,7 +512,8 @@ fn forget_updated(updated: &[String]) {
+@@ -672,7 +530,8 @@ fn forget_updated(updated: &[String]) {
  }
  
  /// Copies from before the `@permissions` line load with no permissions, so an
@@ -3070,7 +3067,7 @@ index c840bcd2..e14af30b 100644
  fn restore_permissions(update: &Update) -> Vec<String> {
     let declares = |source: &str| {
        source
-@@ -708,22 +521,20 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -680,22 +539,20 @@ fn restore_permissions(update: &Update) -> Vec<String> {
           .is_ok_and(|permissions| !permissions.declared().is_empty())
     };
     let mut restored = Vec::new();
@@ -3105,7 +3102,7 @@ index c840bcd2..e14af30b 100644
        match installed {
           Ok(true) => restored.push(name.clone()),
           Ok(false) => {},
-@@ -733,122 +544,69 @@ fn restore_permissions(update: &Update) -> Vec<String> {
+@@ -705,122 +562,69 @@ fn restore_permissions(update: &Update) -> Vec<String> {
     restored
  }
  
@@ -3254,15 +3251,7 @@ index c840bcd2..e14af30b 100644
  }
  
  #[cfg(test)]
-@@ -878,6 +636,7 @@ mod tests {
- 
-    #[test]
-    fn compares_plugin_versions() {
-+      use super::newer_version;
-       assert_eq!(newer_version("1.2.1", "1.2.0"), Some(true));
-       assert_eq!(newer_version("1.10.0", "1.9.3"), Some(true));
-       assert_eq!(newer_version("1.2", "1.2.0"), Some(false));
-@@ -895,47 +654,19 @@ mod tests {
+@@ -867,47 +671,19 @@ mod tests {
     }
  
     #[test]
@@ -3320,12 +3309,12 @@ index c840bcd2..e14af30b 100644
     }
  }
 diff --git a/crates/runtime/src/wasm/database.rs b/crates/runtime/src/wasm/database.rs
-index 3f9d86e1..6563ebc3 100644
+index 21ec3ef0..5aaabe47 100644
 --- a/crates/runtime/src/wasm/database.rs
 +++ b/crates/runtime/src/wasm/database.rs
-@@ -64,7 +64,7 @@ fn open(home: &Path, name: &str) -> Result<Connection, String> {
-    let dir = home.join("databases");
-    std::fs::create_dir_all(&dir).map_err(|_| "cannot create plugin database directory")?;
+@@ -69,7 +69,7 @@ fn open(home: &Path, name: &str) -> Result<Connection, String> {
+       .canonicalize()
+       .map_err(|_| "cannot resolve plugin database directory")?;
     // A digest keeps plugin names distinct even on case-insensitive filesystems.
 -   let path = dir.join(format!("{}.sqlite", crate::repos::sha256(name.as_bytes())));
 +   let path = dir.join(format!("{}.sqlite", crate::sha256_hex(name.as_bytes())));
@@ -3333,10 +3322,10 @@ index 3f9d86e1..6563ebc3 100644
        | OpenFlags::SQLITE_OPEN_CREATE
        | OpenFlags::SQLITE_OPEN_NO_MUTEX
 diff --git a/crates/runtime/src/wasm/mod.rs b/crates/runtime/src/wasm/mod.rs
-index ef7b4c5a..b3da0c72 100644
+index 2135ced1..c85659ef 100644
 --- a/crates/runtime/src/wasm/mod.rs
 +++ b/crates/runtime/src/wasm/mod.rs
-@@ -411,8 +411,6 @@ impl Source {
+@@ -422,8 +422,6 @@ impl Source {
  pub(crate) struct Plugin {
     shared: Arc<Shared>,
     source: Source,
@@ -3345,7 +3334,7 @@ index ef7b4c5a..b3da0c72 100644
     header: Header,
     state:  Mutex<Lifecycle>,
  }
-@@ -425,7 +423,6 @@ pub(super) struct Checked {
+@@ -436,7 +434,6 @@ pub(super) struct Checked {
  
  pub(super) struct PreparedBundled {
     source:  Source,
@@ -3353,7 +3342,7 @@ index ef7b4c5a..b3da0c72 100644
     choices: Choices,
     checked: Checked,
  }
-@@ -799,7 +796,7 @@ impl Host {
+@@ -818,7 +815,7 @@ impl Host {
     ) -> Result<bool, WasmError> {
        let state = crate::state().ok_or(WasmError::NotStarted)?;
        let checked = self.check_for_choices(name, bytes, &choices)?;
@@ -3362,7 +3351,7 @@ index ef7b4c5a..b3da0c72 100644
     }
  
     fn check_for_choices(
-@@ -832,7 +829,6 @@ impl Host {
+@@ -851,7 +848,6 @@ impl Host {
        &'static self,
        name: &str,
        source: Source,
@@ -3370,7 +3359,7 @@ index ef7b4c5a..b3da0c72 100644
        choices: Choices,
        checked: Checked,
        storage: PathBuf,
-@@ -854,8 +850,6 @@ impl Host {
+@@ -873,8 +869,6 @@ impl Host {
           min_discord: manifest.min_discord,
           restart:     manifest.restart,
        };
@@ -3379,7 +3368,7 @@ index ef7b4c5a..b3da0c72 100644
        let token = token();
        let (state, pre) = match code {
           Code::Foreign => (Lifecycle::Unsupported { requested }, None),
-@@ -876,8 +870,6 @@ impl Host {
+@@ -895,8 +889,6 @@ impl Host {
              io:          Mutex::default(),
           }),
           source,
@@ -3388,7 +3377,7 @@ index ef7b4c5a..b3da0c72 100644
           header,
           state: Mutex::new(state),
        });
-@@ -1016,7 +1008,6 @@ impl Host {
+@@ -1038,7 +1030,6 @@ impl Host {
        let checked = self.check_for_choices(name, &bytes, &choices)?;
        Ok(Some(PreparedBundled {
           source,
@@ -3396,7 +3385,7 @@ index ef7b4c5a..b3da0c72 100644
           choices,
           checked,
        }))
-@@ -1031,37 +1022,12 @@ impl Host {
+@@ -1053,37 +1044,12 @@ impl Host {
        self.load_checked(
           name,
           prepared.source,
@@ -3434,7 +3423,7 @@ index ef7b4c5a..b3da0c72 100644
     #[must_use]
     pub fn owns(&self, name: &str) -> bool {
        lock(&self.plugins).contains_key(name)
-@@ -1510,9 +1476,8 @@ pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
+@@ -1598,9 +1564,8 @@ pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
  
  /// What a component would be granted as plugin `name`.
  ///
@@ -3446,7 +3435,7 @@ index ef7b4c5a..b3da0c72 100644
  pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
     let broken = |err: wasmparser::BinaryReaderError| {
        WasmError::Compile {
-@@ -1643,7 +1608,6 @@ mod platform_tests {
+@@ -1731,7 +1696,6 @@ mod platform_tests {
        assert!(!host.load_checked(
           name,
           Source::Bytes(bytes.clone().into()),
@@ -3454,7 +3443,7 @@ index ef7b4c5a..b3da0c72 100644
           choices,
           checked,
           dir.join("storage.json"),
-@@ -1685,7 +1649,6 @@ mod platform_tests {
+@@ -1773,7 +1737,6 @@ mod platform_tests {
        assert!(!host.load_checked(
           name,
           Source::Bytes(bytes.clone().into()),
@@ -3462,7 +3451,7 @@ index ef7b4c5a..b3da0c72 100644
           choices,
           checked,
           dir.join("storage.json"),
-@@ -1693,7 +1656,6 @@ mod platform_tests {
+@@ -1781,7 +1744,6 @@ mod platform_tests {
        let info = host.plugin(name).unwrap().info();
        assert!(info.state.error().is_some());
        assert_eq!(info.header.version.as_deref(), Some("1.0.0"));
@@ -3470,3 +3459,16 @@ index ef7b4c5a..b3da0c72 100644
        host.unload(name);
     }
  
+diff --git a/crates/runtime/src/wasm/secrets.rs b/crates/runtime/src/wasm/secrets.rs
+index 6e904075..d77cb1f5 100644
+--- a/crates/runtime/src/wasm/secrets.rs
++++ b/crates/runtime/src/wasm/secrets.rs
+@@ -18,7 +18,7 @@ use super::{
+ };
+ use crate::{
+    platform::SecretError,
+-   repos::plugin_name,
++   plugin_list::plugin_name,
+    secrets::{
+       Call,
+       Operation,

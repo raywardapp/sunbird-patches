@@ -1,7 +1,7 @@
-From fcc6ce25b6ec4b2a62ff5dbf4d1f5641eed31648 Mon Sep 17 00:00:00 2001
+From 7987abfbc09f9bac8b3c106d3aaffbccb1169125 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:32:14 +0000
-Subject: [PATCH 026/135] runtime: phoenix.rebuild builds the update in-app and
+Subject: [PATCH 026/133] runtime: phoenix.rebuild builds the update in-app and
  opens Android's installer
 
 On Android, a plugin can rebuild the app with the same inputs as the
@@ -61,18 +61,18 @@ deletes the APK and tells the user how much space to free.
  create mode 100644 crates/runtime-mobile/src/rebuild.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index f8554591..75fdb735 100644
+index 6b3f24ea..7f02b697 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1369,6 +1369,7 @@ name = "phoenix-runtime-mobile"
- version = "0.8.8"
+@@ -1385,6 +1385,7 @@ name = "phoenix-runtime-mobile"
+ version = "0.8.9"
  dependencies = [
   "base64",
 + "base64ct",
   "flub",
   "jni-sys",
   "libc",
-@@ -1385,6 +1386,7 @@ dependencies = [
+@@ -1402,6 +1403,7 @@ dependencies = [
   "serde",
   "serde_json",
   "sha2 0.11.3",
@@ -81,7 +81,7 @@ index f8554591..75fdb735 100644
  
  [[package]]
 diff --git a/crates/runtime-mobile/Cargo.toml b/crates/runtime-mobile/Cargo.toml
-index 25cb5174..18eaddc0 100644
+index 2e73798f..ec02363a 100644
 --- a/crates/runtime-mobile/Cargo.toml
 +++ b/crates/runtime-mobile/Cargo.toml
 @@ -22,9 +22,11 @@ serde_json        = { workspace = true }
@@ -98,7 +98,7 @@ index 25cb5174..18eaddc0 100644
 +zeroize  = "1"
  
  [target.'cfg(target_os = "ios")'.dependencies]
- phoenix-runtime = { features = [ "sqlite" ], workspace = true }
+ phoenix-runtime    = { features = [ "sqlite" ], workspace = true }
 diff --git a/crates/runtime-mobile/src/fetch.rs b/crates/runtime-mobile/src/fetch.rs
 index 5922d1dd..e0b4d840 100644
 --- a/crates/runtime-mobile/src/fetch.rs
@@ -290,7 +290,7 @@ index 5922d1dd..e0b4d840 100644
  }
  
 diff --git a/crates/runtime-mobile/src/install.rs b/crates/runtime-mobile/src/install.rs
-index 65feb205..2e7d322e 100644
+index e025949d..8e4d7b1f 100644
 --- a/crates/runtime-mobile/src/install.rs
 +++ b/crates/runtime-mobile/src/install.rs
 @@ -3,7 +3,10 @@
@@ -377,7 +377,7 @@ index 65feb205..2e7d322e 100644
           .ok()
     }
  }
-@@ -337,6 +360,245 @@ pub fn restart() -> Result<(), String> {
+@@ -342,6 +365,245 @@ fn restart_here() -> Result<(), String> {
     Ok(())
  }
  
@@ -623,7 +623,7 @@ index 65feb205..2e7d322e 100644
  /// The app's `Application`.
  ///
  /// # Safety
-@@ -544,7 +806,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
+@@ -549,7 +811,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
           intent,
           add_flags,
           [jvalue {
@@ -673,18 +673,18 @@ index 03d8a5df..49724cd2 100644
        patches::pages::close_page(id);
     }
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index e2678b55..cc232a1b 100644
+index 1f8b9a10..9e5e0592 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -24,6 +24,7 @@ mod js;
+@@ -25,6 +25,7 @@ mod js;
  #[cfg(any(target_os = "android", target_os = "ios"))] mod located;
  mod patches;
  mod picker;
 +#[cfg(target_os = "android")] mod rebuild;
+ #[cfg(target_os = "android")] mod secrets;
  mod settings;
  mod socket;
- #[cfg(target_os = "android")] mod staff;
-@@ -221,6 +222,8 @@ impl Platform for Mobile {
+@@ -237,6 +238,8 @@ impl Platform for Mobile {
     fn started(&self, _first_run: bool, _plugins: &[String]) {
        // The shell is a saved setting here, so it comes back on at launch.
        phoenix_runtime::remote::ensure_started();
@@ -1628,10 +1628,10 @@ index 00000000..89402695
 +   }
 +}
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 2062786f..347a8010 100644
+index da397a93..ae967c2c 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -1061,6 +1061,30 @@ declare namespace Phoenix {
+@@ -1084,6 +1084,30 @@ declare namespace Phoenix {
      cancelRestart(): void;
    }
  
@@ -1662,7 +1662,7 @@ index 2062786f..347a8010 100644
    interface Api {
      /// This runtime's version, which goes up when its plugin API grows.
      readonly runtimeVersion: number;
-@@ -1137,6 +1161,15 @@ declare namespace Phoenix {
+@@ -1162,6 +1186,15 @@ declare namespace Phoenix {
      /// never settles, also when the new code does not compile or throws and the old copy loads
      /// again.
      installFromUrl(url: string, sha256: string): Promise<void>;
@@ -1678,7 +1678,7 @@ index 2062786f..347a8010 100644
      /// Mobile only. The app's theme. Ash, Dark and Onyx are all `"dark"`.
      readonly theme?: Theme;
    }
-@@ -1297,6 +1330,8 @@ declare namespace Phoenix {
+@@ -1322,6 +1355,8 @@ declare namespace Phoenix {
    /// start on, while its plugin stays on, it runs from Sunbird's constructor before Discord's own
    /// code, and the first `load` of such a library asks the user to restart.
    /// On Desktop the debug console's inspection methods (`strings`, `read`, `dis`, ...) are here too.
@@ -1703,10 +1703,10 @@ index ff03b5d4..8acb0191 100644
  pub const TIMEOUT_MS: i32 = 15_000;
  
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index a50cdce1..829d3a3b 100644
+index 478216ce..bf49cc90 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -264,6 +264,15 @@ impl Loaded {
+@@ -266,6 +266,15 @@ impl Loaded {
           self.origin = Origin::Replacing(old);
        }
     }
@@ -1722,7 +1722,7 @@ index a50cdce1..829d3a3b 100644
  }
  
  type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
-@@ -553,12 +562,22 @@ impl Engine {
+@@ -546,12 +555,22 @@ impl Engine {
     /// The bundled copy, whether it runs or an installed one replaced it.
     #[must_use]
     pub fn bundled(&self, name: &str) -> Option<String> {
@@ -1782,10 +1782,10 @@ index a50cdce1..829d3a3b 100644
 +   }
  }
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index 685442ab..e22d7b1d 100644
+index 58a9d449..84241d08 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
-@@ -1311,6 +1311,13 @@ pub fn bundled(name: &str) -> Option<Code> {
+@@ -1325,6 +1325,13 @@ pub fn bundled(name: &str) -> Option<Code> {
     bundled_source(name).map(Code::Js)
  }
  

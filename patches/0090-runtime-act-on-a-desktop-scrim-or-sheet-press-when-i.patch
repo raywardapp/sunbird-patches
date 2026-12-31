@@ -1,7 +1,7 @@
-From dd050d23e93827e7f3fecaaceca8896c3149af94 Mon Sep 17 00:00:00 2001
+From 411186e976006a317856a965c205c5c783b90d69 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 10:06:34 +0000
-Subject: [PATCH 090/135] runtime: act on a desktop scrim or sheet press when
+Subject: [PATCH 090/133] runtime: act on a desktop scrim or sheet press when
  it is released
 
 The scrim of a sheet or a modal now acts on a click, as the icon buttons
@@ -31,10 +31,10 @@ chat under it does not get the press.
  3 files changed, 411 insertions(+), 104 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
-index a0c81e6b..8ef3e6f6 100644
+index b40f14a5..3b039978 100644
 --- a/crates/runtime-desktop/src/modal.rs
 +++ b/crates/runtime-desktop/src/modal.rs
-@@ -831,8 +831,6 @@ static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
+@@ -845,8 +845,6 @@ static DISMISS_STACK: OnceLock<DismissStack> = OnceLock::new();
  static ANIMATION_FRAME: OnceLock<AnimationFrameFn> = OnceLock::new();
  static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
  static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -43,7 +43,7 @@ index a0c81e6b..8ef3e6f6 100644
  static FORCE_UPDATE: OnceLock<phoenix_sigs::locate::gpui::ForceUpdate> = OnceLock::new();
  
  // Discord's `modal-layer-card` spring parameters (open underdamped, close overdamped).
-@@ -937,6 +935,7 @@ struct RenderFrame {
+@@ -951,6 +949,7 @@ struct RenderFrame {
     /// Which swap of page data or update of the sheet on screen the snapshot
     /// shows.
     generation:  u64,
@@ -51,7 +51,7 @@ index a0c81e6b..8ef3e6f6 100644
     /// The active modal is a page with no Back row.
     root_page:   bool,
     root:        Option<(u64, PageModalSpec)>,
-@@ -957,6 +956,9 @@ struct ModalState {
+@@ -971,6 +970,9 @@ struct ModalState {
     instance_id: u64,
     /// Counts the swaps of page data and the updates of the sheet on screen.
     generation:  u64,
@@ -61,7 +61,7 @@ index a0c81e6b..8ef3e6f6 100644
     /// The root page while a subpage shows, with its instance, kept rendered
     /// out of sight so Back shows it at the scroll it had.
     root:        Option<(u64, PageModalSpec)>,
-@@ -973,6 +975,7 @@ impl ModalState {
+@@ -987,6 +989,7 @@ impl ModalState {
           transition:  None,
           instance_id: 0,
           generation:  0,
@@ -69,7 +69,7 @@ index a0c81e6b..8ef3e6f6 100644
           root:        None,
           sheets:      Vec::new(),
        }
-@@ -1078,6 +1081,7 @@ impl ModalState {
+@@ -1092,6 +1095,7 @@ impl ModalState {
        };
        self.closing = None;
        self.active = Some(modal);
@@ -77,7 +77,7 @@ index a0c81e6b..8ef3e6f6 100644
     }
  
     /// Closes page `id` on screen. Under a dialog, editor or sheet the page is
-@@ -1124,6 +1128,7 @@ impl ModalState {
+@@ -1138,6 +1142,7 @@ impl ModalState {
        if let Some(restored) = restored {
           self.active = Some(restored);
           self.closing = None;
@@ -85,7 +85,7 @@ index a0c81e6b..8ef3e6f6 100644
        } else {
           let (pos, vel) = self.sample_current(now);
           self.closing = Some(taken);
-@@ -1223,6 +1228,7 @@ impl ModalState {
+@@ -1237,6 +1242,7 @@ impl ModalState {
              interactive: true,
              instance_id: self.instance_id,
              generation: self.generation,
@@ -93,7 +93,7 @@ index a0c81e6b..8ef3e6f6 100644
              root: self.root.clone(),
           });
        }
-@@ -1245,6 +1251,7 @@ impl ModalState {
+@@ -1259,6 +1265,7 @@ impl ModalState {
           interactive: false,
           instance_id: self.instance_id,
           generation: self.generation,
@@ -101,7 +101,7 @@ index a0c81e6b..8ef3e6f6 100644
           root: None,
        })
     }
-@@ -2339,8 +2346,8 @@ static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_button_callback as *co
+@@ -2353,8 +2360,8 @@ static MODAL_BTN_VTBL: RcFnVtbl = RcFnVtbl::for_u64(modal_button_callback as *co
  // `Box<dyn Fn(&MouseDownEvent, DispatchPhase, &Hitbox, &mut Window, &mut App)>`
  // vtables for zero-sized listeners, so the box holds no allocation.
  static SCRIM_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(scrim_press as *const c_void);
@@ -111,7 +111,7 @@ index a0c81e6b..8ef3e6f6 100644
  /// A wheel turn over a scrim. It is zero-sized and carries no data.
  static SWALLOW_SCROLL_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_scroll as *const c_void);
  
-@@ -2452,13 +2459,12 @@ pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
+@@ -2466,13 +2473,12 @@ pub fn install_dismiss(ix: &crate::located::LazyIndex<'_>) {
     log::info!("desktop modal: modals join mana's dismiss stack (kind {:#x})", found.kind);
  }
  
@@ -130,7 +130,7 @@ index a0c81e6b..8ef3e6f6 100644
  unsafe fn scrim_press(
     _data: *const u8,
     _event: *const c_void,
-@@ -2469,42 +2475,94 @@ unsafe fn scrim_press(
+@@ -2483,42 +2489,94 @@ unsafe fn scrim_press(
  ) {
     let _ = std::panic::catch_unwind(|| {
        if phase == PHASE_CAPTURE {
@@ -250,7 +250,7 @@ index a0c81e6b..8ef3e6f6 100644
        }
     });
  }
-@@ -2538,6 +2596,27 @@ unsafe fn modal_press(
+@@ -2552,6 +2610,27 @@ unsafe fn modal_press(
     });
  }
  
@@ -278,7 +278,7 @@ index a0c81e6b..8ef3e6f6 100644
  /// Ends a press on the element after its own listeners ran, so what lies
  /// under it never sees the press.
  unsafe fn swallow_press(
-@@ -2563,6 +2642,29 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
+@@ -2577,6 +2656,29 @@ pub fn swallow_presses(div: &mut RawDiv) -> bool {
     on_mouse_down(div, &SWALLOW_PRESS_VTBL)
  }
  
@@ -308,7 +308,7 @@ index a0c81e6b..8ef3e6f6 100644
  /// Ends a wheel turn over the element after its own listeners ran, so what
  /// lies under it never scrolls. It asks the same check GPUI's scroll boxes
  /// ask, which still holds after the user types.
-@@ -2802,8 +2904,11 @@ pub trait Click: 'static {
+@@ -2816,8 +2918,11 @@ pub trait Click: 'static {
     fn click(key: Self::Key, window: *mut c_void, app: *mut c_void);
  }
  
@@ -322,7 +322,7 @@ index a0c81e6b..8ef3e6f6 100644
  
  /// Runs `C::click` when a left press that started on `div` is released over
  /// it, as a GPUI click does. Of nested elements, the innermost one under the
-@@ -2844,29 +2949,25 @@ const fn click_vtbl(call: *const c_void) -> RcFnVtbl {
+@@ -2858,29 +2963,25 @@ const fn click_vtbl(call: *const c_void) -> RcFnVtbl {
     }
  }
  
@@ -356,7 +356,7 @@ index a0c81e6b..8ef3e6f6 100644
     if pressed.as_ref().and_then(|held| held.downcast_ref::<K>()) != Some(key) {
        return false;
     }
-@@ -2874,6 +2975,29 @@ pub fn release<K: PartialEq + Any>(
+@@ -2888,6 +2989,29 @@ pub fn release<K: PartialEq + Any>(
     over
  }
  
@@ -386,7 +386,7 @@ index a0c81e6b..8ef3e6f6 100644
  /// Whether a mouse-down listener got a left press over its element on the
  /// way up.
  ///
-@@ -2902,16 +3026,9 @@ unsafe fn click_down<C: Click>(
+@@ -2916,16 +3040,9 @@ unsafe fn click_down<C: Click>(
     _app: *mut c_void,
  ) {
     let _ = std::panic::catch_unwind(|| {
@@ -405,7 +405,7 @@ index a0c81e6b..8ef3e6f6 100644
     });
  }
  
-@@ -2932,12 +3049,10 @@ unsafe fn click_up<C: Click>(
+@@ -2946,12 +3063,10 @@ unsafe fn click_up<C: Click>(
        if phase != PHASE_BUBBLE || !left {
           return;
        }
@@ -422,7 +422,7 @@ index a0c81e6b..8ef3e6f6 100644
        }
     });
  }
-@@ -3685,8 +3800,14 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
+@@ -3699,8 +3814,14 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
  }
  
  fn close_active() {
@@ -439,7 +439,7 @@ index a0c81e6b..8ef3e6f6 100644
     let on_close = match guard.active.as_ref() {
        Some(ActiveModal::Page { id, .. }) => take_on_close(*id),
        _ => None,
-@@ -7651,6 +7772,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7686,6 +7807,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
        interactive,
        instance_id,
        generation,
@@ -447,7 +447,7 @@ index a0c81e6b..8ef3e6f6 100644
        root_page,
        root,
     }) = active_modal().render_frame(Instant::now())
-@@ -7700,8 +7822,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7735,8 +7857,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
           }
           swallow_wheel(&mut sheet_scrim);
           if interactive {
@@ -458,7 +458,7 @@ index a0c81e6b..8ef3e6f6 100644
           }
           let overlay = gpui::push_div(sheet_scrim, card);
           let Some(spec) = under else {
-@@ -7947,8 +8069,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+@@ -7982,8 +8104,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
     let mut scrim = scrim(SCRIM, progress.clamp(0.0, 1.0))?;
     swallow_wheel(&mut scrim);
     if interactive {
@@ -468,7 +468,7 @@ index a0c81e6b..8ef3e6f6 100644
        crate::focus::card(&mut card);
     }
     let mut scrim = gpui::push_div(with_hidden_root(scrim, root, msym, window, app), card);
-@@ -8210,23 +8331,72 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
+@@ -8245,23 +8366,72 @@ fn scrim(color: [f32; 4], alpha: f32) -> Option<RawDiv> {
     Some(scrim)
  }
  
@@ -547,7 +547,7 @@ index a0c81e6b..8ef3e6f6 100644
     fn row(page: u64, at: Option<(usize, usize)>, label: &str) -> RowPress {
        RowPress {
           id:       RowId {
-@@ -8297,6 +8467,67 @@ mod tests {
+@@ -8332,6 +8502,67 @@ mod tests {
        assert!(!release(&mut pressed, &1_u64, true));
     }
  
@@ -615,7 +615,7 @@ index a0c81e6b..8ef3e6f6 100644
     #[test]
     fn a_new_press_replaces_an_unreleased_one() {
        let mut pressed: Pressed = None;
-@@ -8687,6 +8918,22 @@ mod tests {
+@@ -8722,6 +8953,22 @@ mod tests {
        assert!(state.page().is_some());
     }
  

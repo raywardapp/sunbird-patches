@@ -1,7 +1,7 @@
-From 218e1023d09befb69ce929b6a7df4f628be336bc Mon Sep 17 00:00:00 2001
+From 126b602b4e0c839305f17fde2f1dc5945f5b6da8 Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:06:47 +0000
-Subject: [PATCH 030/135] settings: a plugin's settings page has sections,
+Subject: [PATCH 030/133] settings: a plugin's settings page has sections,
  values, sub-pages and views
 
 A setting now takes a section. Consecutive switches, buttons, selects,
@@ -60,10 +60,10 @@ needs the hooks permission, as phoenix.ui.mount does.
  24 files changed, 870 insertions(+), 391 deletions(-)
 
 diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
-index b0cd76df..b71c1893 100644
+index 625388b2..e369535c 100644
 --- a/crates/plugin-harness/src/recorder.rs
 +++ b/crates/plugin-harness/src/recorder.rs
-@@ -59,6 +59,7 @@ use phoenix_runtime::{
+@@ -60,6 +60,7 @@ use phoenix_runtime::{
     ThemeInfo,
     Tweak,
     UiRefusal,
@@ -71,7 +71,7 @@ index b0cd76df..b71c1893 100644
     VoiceAction,
     WasmAction,
     WasmCommand,
-@@ -873,6 +874,10 @@ impl Platform for Recorder {
+@@ -940,6 +941,10 @@ impl Platform for Recorder {
        Ok(())
     }
  
@@ -219,10 +219,10 @@ index 7ea478f8..8160d84c 100644
           assert!(matches!(setting_section("test", &setting, 0, 0),
              super::ModalSection::Secret { set, editor: None, .. } if set != value.is_empty()));
 diff --git a/crates/runtime-desktop/src/gpui/plugins.rs b/crates/runtime-desktop/src/gpui/plugins.rs
-index 75c6eb5e..eadb43b5 100644
+index 0fb7fadd..300cf584 100644
 --- a/crates/runtime-desktop/src/gpui/plugins.rs
 +++ b/crates/runtime-desktop/src/gpui/plugins.rs
-@@ -196,10 +196,10 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
+@@ -200,10 +200,10 @@ fn card(b: &Builder, plugin: &PluginInfo) -> RawDiv {
     let text = card_text(b, &plugin.name, &desc, badge);
  
     let mut controls = b.h_row(8.0, false);
@@ -237,10 +237,10 @@ index 75c6eb5e..eadb43b5 100644
     if let Some(mut icon) = b.icon_button(
        &format!("sunbird-plugin-open-{}", plugin.name),
 diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
-index 18b27308..0c38a8ed 100644
+index e13d7f8d..902943a4 100644
 --- a/crates/runtime-desktop/src/lib.rs
 +++ b/crates/runtime-desktop/src/lib.rs
-@@ -204,6 +204,7 @@ use phoenix_runtime::{
+@@ -215,6 +215,7 @@ use phoenix_runtime::{
     ThemeInfo,
     Tweak,
     UiRefusal,
@@ -248,7 +248,7 @@ index 18b27308..0c38a8ed 100644
     WasmAction,
     WasmCompletions,
     WasmDecorator,
-@@ -1760,6 +1761,11 @@ impl Platform for Desktop {
+@@ -1855,6 +1856,11 @@ impl Platform for Desktop {
        js::ui::desktop_patch_api(ctx, plugin, api, messages)
     }
  
@@ -321,10 +321,10 @@ index 7f071f18..cd20a8f8 100644
     ctx: &Ctx<'js>,
     object: &Object<'js>,
 diff --git a/crates/runtime-mobile/src/lib.rs b/crates/runtime-mobile/src/lib.rs
-index cc232a1b..d1c9d5c9 100644
+index 9e5e0592..0f437bfa 100644
 --- a/crates/runtime-mobile/src/lib.rs
 +++ b/crates/runtime-mobile/src/lib.rs
-@@ -65,6 +65,7 @@ use phoenix_runtime::{
+@@ -68,6 +68,7 @@ use phoenix_runtime::{
     ThemeInfo,
     Tweak,
     UiRefusal,
@@ -332,7 +332,7 @@ index cc232a1b..d1c9d5c9 100644
     WasmAction,
     WasmDecorator,
     WasmTab,
-@@ -158,6 +159,10 @@ impl Platform for Mobile {
+@@ -174,6 +175,10 @@ impl Platform for Mobile {
        Ok(())
     }
  
@@ -639,10 +639,10 @@ index ef12f942..4fb3ddff 100644
        | Press::Back => {},
     }
 diff --git a/crates/runtime-mobile/src/settings/batch.rs b/crates/runtime-mobile/src/settings/batch.rs
-index 0a2e1cb6..dcbbc4b0 100644
+index 45831ebd..1fe0cd68 100644
 --- a/crates/runtime-mobile/src/settings/batch.rs
 +++ b/crates/runtime-mobile/src/settings/batch.rs
-@@ -188,8 +188,8 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
+@@ -173,8 +173,8 @@ pub fn filter_dispatch(frame: &[u8]) -> Action {
                 Slot::Log => continue,
                 _ => None,
              }
@@ -834,7 +834,7 @@ index e1d54ad2..622e3929 100644
              let mut ops = state.run(job);
              if !state.motion.is_empty() {
 diff --git a/crates/runtime-mobile/src/settings/pages.rs b/crates/runtime-mobile/src/settings/pages.rs
-index 945703e3..adeb10a1 100644
+index 63ac63c4..b49cb1fe 100644
 --- a/crates/runtime-mobile/src/settings/pages.rs
 +++ b/crates/runtime-mobile/src/settings/pages.rs
 @@ -75,9 +75,9 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
@@ -1309,7 +1309,7 @@ index a93d0a3d..ccb5ade2 100644
 -   (rows, fields)
  }
 diff --git a/crates/runtime-mobile/src/settings/render.rs b/crates/runtime-mobile/src/settings/render.rs
-index 63a2ec82..ad74832a 100644
+index b1f9ea25..5efbca0f 100644
 --- a/crates/runtime-mobile/src/settings/render.rs
 +++ b/crates/runtime-mobile/src/settings/render.rs
 @@ -2,6 +2,10 @@
@@ -1617,7 +1617,7 @@ index 63a2ec82..ad74832a 100644
  
        let mut page = Tree::from_template(&templates().page);
 diff --git a/crates/runtime-mobile/src/settings/rows.rs b/crates/runtime-mobile/src/settings/rows.rs
-index 1bb0eebe..af8af3f4 100644
+index 074ddef3..49f1fb31 100644
 --- a/crates/runtime-mobile/src/settings/rows.rs
 +++ b/crates/runtime-mobile/src/settings/rows.rs
 @@ -15,27 +15,30 @@ use phoenix_ui_mobile::{
@@ -1919,10 +1919,10 @@ index 6e834678..6380e3b4 100644
           animate.flipped = true;
        }
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 6f39e52f..0e27b56f 100644
+index e4002d3a..cf192a6a 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -971,6 +971,14 @@ declare namespace Phoenix {
+@@ -994,6 +994,14 @@ declare namespace Phoenix {
    interface SpecBase {
      title: string;
      description?: string;
@@ -1937,7 +1937,7 @@ index 6f39e52f..0e27b56f 100644
    }
  
    type SettingSpec =
-@@ -1020,12 +1028,19 @@ declare namespace Phoenix {
+@@ -1043,12 +1051,19 @@ declare namespace Phoenix {
        })
      /// Six hex digits with a leading #. Assignments skip onChange.
      | (SpecBase & { type: "color"; default: string; onChange?(value: string): void })
@@ -1961,7 +1961,7 @@ index 6f39e52f..0e27b56f 100644
    type SettingValue<S> = S extends { type: "switch" }
      ? boolean
      : S extends { type: "select"; options: readonly { value: infer V }[] }
-@@ -1042,7 +1057,7 @@ declare namespace Phoenix {
+@@ -1065,7 +1080,7 @@ declare namespace Phoenix {
      | { type: "number"; min: number; max: number };
  
    type SettingValues<S> = {
@@ -1970,7 +1970,7 @@ index 6f39e52f..0e27b56f 100644
    } & {
      -readonly [K in keyof S as S[K] extends WritableSetting ? K : never]: SettingValue<S[K]>;
    };
-@@ -1586,6 +1601,14 @@ declare namespace Phoenix {
+@@ -1611,6 +1626,14 @@ declare namespace Phoenix {
      key?: string;
    }
  
@@ -1986,10 +1986,10 @@ index 6f39e52f..0e27b56f 100644
      before?: "start" | "end" | number;
    }
 diff --git a/crates/runtime/src/js/mod.rs b/crates/runtime/src/js/mod.rs
-index 829d3a3b..9e98c9c9 100644
+index bf49cc90..6cc52e1c 100644
 --- a/crates/runtime/src/js/mod.rs
 +++ b/crates/runtime/src/js/mod.rs
-@@ -605,6 +605,8 @@ impl Engine {
+@@ -598,6 +598,8 @@ impl Engine {
                          description: definition.description.clone(),
                          control:     definition.kind.current(picked),
                          multiline:   definition.multiline,
@@ -2182,7 +2182,7 @@ index 7d03b71f..e7bc72ee 100644
  }
  
 diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
-index e22d7b1d..5775bf3c 100644
+index 84241d08..ba31032f 100644
 --- a/crates/runtime/src/lib.rs
 +++ b/crates/runtime/src/lib.rs
 @@ -6,16 +6,21 @@
@@ -2208,7 +2208,7 @@ index e22d7b1d..5775bf3c 100644
        Mutex,
        OnceLock,
        atomic::{
-@@ -440,6 +445,10 @@ pub struct Setting {
+@@ -451,6 +456,10 @@ pub struct Setting {
     pub control:     Control,
     /// A text setting edited over several lines.
     pub multiline:   bool,
@@ -2219,7 +2219,7 @@ index e22d7b1d..5775bf3c 100644
  }
  
  #[derive(Clone, Debug, PartialEq)]
-@@ -465,7 +474,10 @@ pub enum Control {
+@@ -476,7 +485,10 @@ pub enum Control {
        step:  f64,
     },
     Color(String),
@@ -2231,7 +2231,7 @@ index e22d7b1d..5775bf3c 100644
     Notice {
        danger: bool,
     },
-@@ -475,6 +487,25 @@ pub enum Control {
+@@ -486,6 +498,25 @@ pub enum Control {
        keys:    String,
        default: String,
     },
@@ -2257,7 +2257,7 @@ index e22d7b1d..5775bf3c 100644
  }
  
  impl Control {
-@@ -503,9 +534,11 @@ impl Control {
+@@ -514,9 +545,11 @@ impl Control {
           | Self::Number(_)
           | Self::Slider { .. }
           | Self::Color(_)
@@ -2272,7 +2272,7 @@ index e22d7b1d..5775bf3c 100644
     }
  }
 diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
-index 29cff827..737d2c0b 100644
+index 5d0533e8..d5dfa8e2 100644
 --- a/crates/runtime/src/platform.rs
 +++ b/crates/runtime/src/platform.rs
 @@ -28,6 +28,7 @@ use rquickjs::{
@@ -2283,7 +2283,7 @@ index 29cff827..737d2c0b 100644
     account::FrontAccount,
     discord::{
        Authorization,
-@@ -1409,6 +1410,10 @@ pub trait Platform: Sync {
+@@ -1472,6 +1473,10 @@ pub trait Platform: Sync {
        messages: &Object<'js>,
     ) -> rquickjs::Result<()>;
  
@@ -2295,7 +2295,7 @@ index 29cff827..737d2c0b 100644
     fn console<'js>(&self, _ctx: &Ctx<'js>, _phoenix: &Object<'js>) -> rquickjs::Result<()> {
        Ok(())
 diff --git a/crates/runtime/src/plugin_list.rs b/crates/runtime/src/plugin_list.rs
-index 1a12bc43..fa6108c2 100644
+index 2862067e..7e320ddb 100644
 --- a/crates/runtime/src/plugin_list.rs
 +++ b/crates/runtime/src/plugin_list.rs
 @@ -148,7 +148,11 @@ fn current(control: &Control) -> Option<Chosen> {
@@ -2352,7 +2352,7 @@ index 90e2c1f3..c861e8b8 100644
        Self {
           key: &setting.key,
 diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
-index e5505ca0..643e2357 100644
+index 33885085..90975984 100644
 --- a/crates/runtime/src/wasm/imports.rs
 +++ b/crates/runtime/src/wasm/imports.rs
 @@ -492,7 +492,12 @@ impl Definition {

@@ -1,7 +1,7 @@
-From a806a3f9fcef17ea5c61bca326709f017625bdbf Mon Sep 17 00:00:00 2001
+From 13f67c5b7c8ed57bd718d2c345ba827ca4102ecc Mon Sep 17 00:00:00 2001
 From: jaxron <126792083+jaxron@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 15:57:28 +0000
-Subject: [PATCH 046/135] runtime: reply accessories draw their icon after the
+Subject: [PATCH 046/133] runtime: reply accessories draw their icon after the
  name in desktop reply previews
 
 On Desktop Phoenix for Linux x86_64, a reply accessory draws its icon
@@ -30,7 +30,7 @@ as text under the content.
  5 files changed, 394 insertions(+), 138 deletions(-)
 
 diff --git a/crates/runtime-desktop/src/headers.rs b/crates/runtime-desktop/src/headers.rs
-index bc02b97f..24ca2ac4 100644
+index abd17ecc..2f34e4a2 100644
 --- a/crates/runtime-desktop/src/headers.rs
 +++ b/crates/runtime-desktop/src/headers.rs
 @@ -17,6 +17,10 @@
@@ -79,7 +79,7 @@ index bc02b97f..24ca2ac4 100644
  
  /// The name style's scale, which Discord gives its chrome too: px times the
  /// zoom, without the chat font size the rem size also carries.
-@@ -451,9 +467,10 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
+@@ -457,9 +473,10 @@ unsafe extern "C" fn producer_detour<const PRODUCER: usize>(
     unsafe { orig(a0, a1, a2, color, a4, a5, s0, s1, s2, s3, s4, s5, s6, s7) }
  }
  
@@ -92,7 +92,7 @@ index bc02b97f..24ca2ac4 100644
        Ok(found) => found,
        Err(err) => {
           log::warn!("desktop headers: {err}, skipping");
-@@ -487,6 +504,17 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
+@@ -493,6 +510,17 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
        }
     }
     HOOKED.store(hooked == count, Ordering::Release);
@@ -110,7 +110,7 @@ index bc02b97f..24ca2ac4 100644
     install_name_tint(image, &tinted);
  }
  
-@@ -584,9 +612,16 @@ unsafe extern "C" fn timeout_text_detour(
+@@ -590,9 +618,16 @@ unsafe extern "C" fn timeout_text_detour(
     unsafe { (TIMEOUT_TEXT.wait())(out, key, key_len, hash, default) }
  }
  
@@ -130,7 +130,7 @@ index bc02b97f..24ca2ac4 100644
  
  /// Finds [`Located`]. Runs before any hook goes in.
  pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
-@@ -634,9 +669,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -640,9 +675,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
                    }
                 })
              })
@@ -151,7 +151,7 @@ index bc02b97f..24ca2ac4 100644
     // SAFETY: decoded from Discord's own calls with these signatures: two
     // handles; `out`, path and the float size; the handle and the leaf's
     // address.
-@@ -650,6 +695,12 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -656,6 +701,12 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
              text,
           },
           slots: found.sites.iter().map(|site| site.slot).collect(),
@@ -164,7 +164,7 @@ index bc02b97f..24ca2ac4 100644
           pills,
        }
     };
-@@ -660,6 +711,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
+@@ -666,6 +717,7 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
     Ok((
        symbols,
        sites,
@@ -172,7 +172,7 @@ index bc02b97f..24ca2ac4 100644
        Frame::of(phoenix_hook::x86::Abi::of(image)),
        tinted,
     ))
-@@ -844,7 +896,8 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
+@@ -855,7 +907,8 @@ fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
     drawn
  }
  
@@ -182,7 +182,7 @@ index bc02b97f..24ca2ac4 100644
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub struct Pill {
     pub text:       String,
-@@ -854,7 +907,19 @@ pub struct Pill {
+@@ -865,7 +918,19 @@ pub struct Pill {
     pub icon:       Option<String>,
  }
  
@@ -203,7 +203,7 @@ index bc02b97f..24ca2ac4 100644
  #[derive(Default)]
  struct Drawn {
     /// Whether the worker started the ask of this entry's revision, the only
-@@ -864,69 +929,89 @@ struct Drawn {
+@@ -875,69 +940,89 @@ struct Drawn {
     pills:   Vec<(u64, i32, Pill)>,
  }
  
@@ -322,7 +322,7 @@ index bc02b97f..24ca2ac4 100644
        claimed: true,
        pills,
     })?;
-@@ -934,15 +1019,28 @@ fn claim(message_id: u64) -> Option<u64> {
+@@ -945,15 +1030,28 @@ fn claim(message_id: u64) -> Option<u64> {
     Some(revision)
  }
  
@@ -358,7 +358,7 @@ index bc02b97f..24ca2ac4 100644
           return false;
        };
        let mut pills = before.clone();
-@@ -953,7 +1051,7 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
+@@ -964,7 +1062,7 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
        }
        pills != before
           && map
@@ -367,7 +367,7 @@ index bc02b97f..24ca2ac4 100644
                 claimed: true,
                 pills,
              })
-@@ -964,20 +1062,20 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
+@@ -975,20 +1073,20 @@ pub fn set_pill(message_id: u64, ask: u64, id: u64, priority: i32, pill: Option<
     }
  }
  
@@ -394,7 +394,7 @@ index bc02b97f..24ca2ac4 100644
                 }
              }
           });
-@@ -985,26 +1083,26 @@ fn pill_worker() -> &'static mpsc::Sender<u64> {
+@@ -996,26 +1094,26 @@ fn pill_worker() -> &'static mpsc::Sender<u64> {
     })
  }
  
@@ -430,7 +430,7 @@ index bc02b97f..24ca2ac4 100644
     }
     Vec::new()
  }
-@@ -1021,6 +1119,20 @@ fn style(nodes: &PillNodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
+@@ -1032,6 +1130,20 @@ fn style(nodes: &PillNodes, node: &mut *mut c_void, f: impl FnOnce(&Style)) {
     }
  }
  
@@ -451,7 +451,7 @@ index bc02b97f..24ca2ac4 100644
  fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut c_void {
     let Some(nodes) = &symbols.pills else {
        return node;
-@@ -1059,16 +1171,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
+@@ -1070,16 +1182,7 @@ fn append_pills(node: *mut c_void, symbols: &Symbols, pills: Vec<Pill>) -> *mut
           }
        });
        if let Some(icon) = &pill.icon {
@@ -469,7 +469,7 @@ index bc02b97f..24ca2ac4 100644
        }
        if !pill.text.is_empty() {
           let text = SmolStr::new(&pill.text);
-@@ -1228,7 +1331,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
+@@ -1239,7 +1342,7 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
           return node;
        }
     }
@@ -478,7 +478,7 @@ index bc02b97f..24ca2ac4 100644
        Ok(pills) if !pills.is_empty() => append_pills(node, symbols, pills),
        _ => node,
     }
-@@ -1357,6 +1460,42 @@ fn append_drawn(
+@@ -1368,6 +1471,42 @@ fn append_drawn(
     node
  }
  
@@ -521,7 +521,7 @@ index bc02b97f..24ca2ac4 100644
  /// Message header decorations on arm64
  /// ([`phoenix_sigs::locate::header::message_header`]).
  #[cfg(arm64_desktop)]
-@@ -1653,8 +1792,8 @@ mod tests {
+@@ -1664,8 +1803,8 @@ mod tests {
        }
     }
  
@@ -532,7 +532,7 @@ index bc02b97f..24ca2ac4 100644
           drawn
              .pills
              .iter()
-@@ -1663,43 +1802,79 @@ mod tests {
+@@ -1674,43 +1813,79 @@ mod tests {
        })
     }
  
@@ -634,7 +634,7 @@ index bc02b97f..24ca2ac4 100644
     }
  }
 diff --git a/crates/runtime-desktop/src/js/ui.rs b/crates/runtime-desktop/src/js/ui.rs
-index f6e88846..834bb9f5 100644
+index a6601a74..26a2d2ae 100644
 --- a/crates/runtime-desktop/src/js/ui.rs
 +++ b/crates/runtime-desktop/src/js/ui.rs
 @@ -102,7 +102,9 @@ use crate::{
@@ -816,10 +816,10 @@ index f6e88846..834bb9f5 100644
                    if let Some(revision) = accessories::begin_render(mid) {
                       let items = evaluate_accessories_in_ctx(&ctx, mid, revision);
 diff --git a/crates/runtime/phoenix.d.ts b/crates/runtime/phoenix.d.ts
-index 7a48bf8c..bdeb1588 100644
+index ad03106a..6357f2e9 100644
 --- a/crates/runtime/phoenix.d.ts
 +++ b/crates/runtime/phoenix.d.ts
-@@ -2097,8 +2097,10 @@ declare namespace Phoenix {
+@@ -2132,8 +2132,10 @@ declare namespace Phoenix {
      /// press, so a mention accessory's `onPress` is never called. `onEvent("linkPress")` sees a
      /// press on the mention. On Desktop Phoenix for Linux x86_64, an author accessory draws its
      /// text, icon and background as a pill. The pill ignores `detail`, `label` and `onPress`, and
@@ -924,7 +924,7 @@ index e48f7fbc..9ef39320 100644
  mod tests {
     use super::{
 diff --git a/crates/sigscan/src/main.rs b/crates/sigscan/src/main.rs
-index 5d6b86af..2f610173 100644
+index b61664fc..06652573 100644
 --- a/crates/sigscan/src/main.rs
 +++ b/crates/sigscan/src/main.rs
 @@ -707,6 +707,10 @@ fn check(
